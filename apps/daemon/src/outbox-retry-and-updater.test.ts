@@ -482,6 +482,50 @@ describe('regressions', () => {
     }
   });
 
+  test('signing out ends the cookies a browser had before and the pairing of its device, but no other device', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sign-out-'));
+    const daemon = await startDaemon({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: join(dir, 'data'),
+      dbPath: join(dir, 'data', 'goodvibes.db'),
+      writeDiscoveryFile: false,
+    });
+    const post = (path: string, headers: Record<string, string>): Promise<Response> =>
+      fetch(`${daemon.url}${path}`, { method: 'POST', headers: { Origin: daemon.url, ...headers } });
+    const pair = async (byToken: string): Promise<string> => {
+      const offer = await callRpc<{ code: string }>(daemon.url, byToken, 'remote.createPairingCode', { scopes: ['admin'] });
+      const redeemed = await fetch(`${daemon.url}/api/pair/redeem`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: offer.result!.code, deviceName: 'Phone', principalId: 'owner' }),
+      });
+      return ((await redeemed.json()) as { bearerToken: string }).bearerToken;
+    };
+    const statusWith = async ({ token = '', cookie }: { readonly token?: string; readonly cookie?: string }): Promise<number> =>
+      (await callRpc(daemon.url, token, 'shell.snapshot', undefined, cookie, daemon.url)).status;
+
+    try {
+      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+      const phone = await pair(daemon.token);
+      const pairedByPhone = await pair(phone);
+      const other = await pair(daemon.token);
+      const before = extractSessionCookie(await post('/api/browser-session', { Authorization: `Bearer ${phone}` }));
+      const cookie = extractSessionCookie(await post('/api/browser-session', { Authorization: `Bearer ${phone}`, Cookie: before }));
+      expect(await Promise.all([statusWith({ cookie: before }), statusWith({ cookie })])).toEqual([200, 200]);
+
+      expect((await post('/api/logout', { Cookie: cookie })).status).toBe(200);
+      expect(await Promise.all([statusWith({ cookie: before }), statusWith({ cookie }), statusWith({ token: phone })])).toEqual([401, 401, 401]);
+      expect(await Promise.all([statusWith({ token: pairedByPhone }), statusWith({ token: other })])).toEqual([200, 200]);
+
+      // The same once more, as when the answer to the first was lost
+      expect((await post('/api/logout', { Cookie: cookie })).status).toBe(200);
+    } finally {
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('browserSessions and wsTickets partition eviction per principal so peer/device floods cannot evict owner sessions or tickets', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r9-eviction-'));
 

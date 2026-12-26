@@ -11,6 +11,7 @@ import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
   createInitialClientState,
+  isWithCookie,
   parseRelayPairingPayload,
   relayBase64UrlDecode,
   type ClientAccess,
@@ -74,6 +75,7 @@ import {
   safeSetSessionStorage,
 } from '../lib/safe-browser.ts';
 import { forgetShareSignIn, hasShareSignIn, isSharePage, setSharePageState, sharePageState } from '../lib/share-page.ts';
+import { cookieIsFree, freeCookie, goOnSigningOut } from '../lib/sign-out.ts';
 import {
   clearCachedStepUpWsTickets,
   createStepUpAwareClientProxy,
@@ -199,6 +201,13 @@ function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing
       relayCode: relay.relayCode,
     } satisfies ClientRelayOptions,
   };
+}
+
+/** Connects in the background. At the page's own address a sign-out that is still due comes first: it would end the new sign-in. */
+function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: readonly ClientRoute[]): void {
+  void cookieIsFree(routes.map(({ url }) => normalizeHttpBaseUrl(url)))
+    .then(() => pool.connectEnvironment(envId))
+    .catch(() => {});
 }
 
 export function useClientPool(params: UseClientPoolParams): UseClientPoolResult {
@@ -428,9 +437,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setActiveClientState(client);
     clientStore.setClient(rawClient);
     setPoolEnvironments(pool.listEnvironments());
-    if (rawClient.getState().connection === 'disconnected') {
-      void pool.connectEnvironment(envId).catch(() => {});
-    }
+    if (rawClient.getState().connection === 'disconnected') dial(pool, envId, routes);
   }, [
     activeEnvIdRef,
     cancelAllGlobalStepUps,
@@ -501,6 +508,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     };
 
     void (async () => {
+      await goOnSigningOut();
+      if (isStaleBootstrap()) return;
       const lastPairing = initialPairPendingRef.current ? undefined : pairingToOpen();
       if (lastPairing && await openPairing(lastPairing)) return;
       const cfg = await resolveDaemonConnection({ signal: abortCtrl.signal });
@@ -516,7 +525,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         || (!isTauriDesktop() && initialValidated.ok && initialValidated.isSameOrigin)
         || Boolean(cfg.discoveryPending);
       if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && !sharePageState() && isLoopbackBrowserOrigin() && isDefaultLocalTarget) {
-        await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
+        if (await freeCookie()) await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
         if (isStaleBootstrap()) return;
       }
       manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
@@ -733,11 +742,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   // The service can have been updated while it was away. The page then offers to load its new version.
   const wasConnectedRef = useRef(false);
   useEffect(() => {
-    noteServiceAway(wasConnectedRef.current && connection !== 'connected');
+    noteServiceAway(!signedOut && wasConnectedRef.current && connection !== 'connected');
     if (connection !== 'connected') return;
     if (wasConnectedRef.current) void checkForPwaUpdate().catch(() => {});
     wasConnectedRef.current = true;
-  }, [connection]);
+  }, [connection, signedOut]);
 
   /** The service on screen has another key or address now. Connects with them and leaves every screen as it is. */
   const goOnWith = useCallback((access: ClientAccess): void => {
@@ -1173,9 +1182,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginWidgets([]);
     safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     clientStore.setClient(rawClient);
-    if (rawClient.getState().connection === 'disconnected') {
-      void pool.connectEnvironment(envId).catch(() => {});
-    }
+    if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${record.label ?? 'the other computer'}`, 'info');
   }, [
@@ -1355,10 +1362,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     notify(`${environments.find((e) => e.environmentId === envId)?.label ?? 'The other computer'} is disconnected.`, 'info');
   }, [activeEnvIdRef, notify]);
 
-  const handleSignOut = useCallback(() => {
+  const signOut = useCallback((isToldByOtherTab: boolean) => {
     let detachedPool: MultiEnvironmentConnectionPool | null = null;
     const isSignedInByLink = isSharePage();
     performSignOutReset({
+      isToldByOtherTab,
       detachClient: () => {
         cancelAllGlobalStepUps();
         phoneDispatchDetachRef.current?.();
@@ -1407,18 +1415,17 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         setPluginWidgets([]);
         clientStore.setState(createInitialClientState(), true);
       },
-      onLogoutDone: () => {
+      onNotReached: () => notify('GoodVibes can’t be reached right now. Your sign-in ends there as soon as this browser reaches it again.', 'info'),
+      onSignedOut: () => {
         // Only now: signing out takes the link's sign-in as well.
-        if (signedOutRef.current) setSharePageState(undefined);
+        setSharePageState(undefined);
         // The browser's own sign-out leaves the link's alone: a tab opened later still joins with it.
         if (isSignedInByLink) forgetShareSignIn();
         if (detachedPool && !detachedPool.isDisposed) {
           detachedPool.dispose();
         }
         detachedPool = null;
-        if (!poolRef.current && !clientRef.current) {
-          notify('You are signed out.', 'info');
-        }
+        notify('You are signed out.', 'info');
       },
     });
   }, [
@@ -1440,19 +1447,23 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
-  // Signing out in one tab ends the pairings in all of them, as it ends a direct sign-in.
+  const handleSignOut = useCallback(() => signOut(false), [signOut]);
+
+  // Signing out in one tab ends the pairings and the cookie in all of them. A page that a link opened has a cookie of its own.
   useEffect(() => onSignOutInOtherTab(() => {
     if (signedOutRef.current) return;
-    if (rawClientRef.current?.getActiveRoute()?.kind === 'relay') {
-      handleSignOut();
-      return;
-    }
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
-    for (const { environmentId, routes } of pool.listEnvironments()) {
+    const environments = pool.listEnvironments();
+    const route = environments.find(({ environmentId }) => environmentId === activeEnvIdRef.current)?.routes[0];
+    if (route?.kind === 'relay' || (route && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) }))) {
+      signOut(true);
+      return;
+    }
+    for (const { environmentId, routes } of environments) {
       if (environmentId !== activeEnvIdRef.current && routes[0]?.kind === 'relay') pool.removeEnvironment(environmentId);
     }
-  }), [activeEnvIdRef, handleSignOut, rawClientRef]);
+  }), [activeEnvIdRef, signOut]);
 
   return {
     clientStore,

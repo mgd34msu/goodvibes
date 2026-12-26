@@ -107,6 +107,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings â
   - Connects remote browsers, phones, and laptops to a local daemon through an untrusted relay without exposing plaintext traffic.
   - Uses a Noise-NK-shaped handshake supporting both **P-256** and **X25519** key agreements, **`aes-256-gcm`** and **`chacha20-poly1305`** AEAD cipher suites, transcript- and counter-bound AAD on every frame for replay protection, and a deterministic **SAS verification code** (`channel.verificationCode`) to verify peer identity out of band.
   - A browser paired over the relay stays paired when the page is loaded again or closed, and opens with the connection used last. It keeps the pairing encrypted, with a key that cannot be read out of the browser. Signing out in the browser or removing the device in GoodVibes ends the pairing.
+  - Signing out also ends the pairing of a browser that was paired without a relay, and of every computer in its list of connections. Devices paired with a code from that browser stay paired. If a computer can't be reached at that moment, the browser tells it later: while the page is open, or when it is opened again.
   - Self-host your own relay anywhere with:
     ```sh
     goodvibes relay serve --hostname 0.0.0.0 --port 4880

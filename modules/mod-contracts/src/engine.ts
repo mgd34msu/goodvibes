@@ -1,7 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import type { ListPage } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
+import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
   changedFinalAcceptancePolicy,
   createAcceptancePolicySnapshot,
@@ -16,11 +18,11 @@ import {
 } from './git-helpers.ts';
 import { ContractAttemptStore } from './engine-attempts.ts';
 import { settleContract } from './budget.ts';
+import { refusedResult, type RefusedResult } from './refusal.ts';
 import {
   isFixRoundBudgetExhausted,
   isPastFixing,
   isTerminalContractStatus,
-  rowToAttempt,
   rowToContract,
   safeParseJson,
   StaleVerificationError,
@@ -32,6 +34,7 @@ import {
   type ContractAttemptRecord,
   type ContractAttemptSessions,
   type ContractCheckReceipt,
+  type ContractDetailRecord,
   type ContractEngineOptions,
   type ContractPostTurnInput,
   type ContractProofRecord,
@@ -43,7 +46,6 @@ import {
   type OpenAttempt,
   type PendingSessionAttemptPatch,
   type PickWinnerResult,
-  type RawAttemptRow,
   type RawContractRow,
   type StructuredCriterion,
   type VerifyAttemptOptions,
@@ -79,6 +81,9 @@ export class ContractEngine {
   /** A contract, or one of its tasks or attempts, is no longer as it was. */
   onChanged: ((contractId: string) => void) | undefined;
   private readonly changedContracts = new Set<string>();
+
+  /** The result of an attempt was refused. */
+  onRefused: ((refused: RefusedResult) => void) | undefined;
 
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
     this.attemptSessions = options?.attemptSessions;
@@ -169,35 +174,39 @@ export class ContractEngine {
       now,
     );
     this.noteChange(id);
-    return this.getContractDetail(id)!.contract;
+    return this.getContract(id)!;
   }
 
-  listContracts(limit = 100, projectId?: string): WorkContractRecord[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 100)));
-    if (projectId !== undefined) {
-      return this.db.query<RawContractRow, [string, number]>(
-        'SELECT * FROM mod_contracts WHERE project_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?',
-      ).all(projectId, clamped).map(rowToContract);
-    }
-    return this.db.query<RawContractRow, [number]>(
-      'SELECT * FROM mod_contracts ORDER BY updated_at DESC, rowid DESC LIMIT ?',
-    ).all(clamped).map(rowToContract);
+  /** The contracts from the one changed last on, page by page. */
+  listContracts(wanted: Parameters<typeof contractsPage>[1]): ListPage<WorkContractRecord> {
+    return contractsPage(this.db, wanted);
   }
 
-  getContractDetail(contractId: string): {
-    readonly contract: WorkContractRecord;
-    readonly tasks: ContractTaskRecord[];
-    readonly attempts: ContractAttemptRecord[];
-    readonly checks: ContractCheckReceipt[];
-    readonly amendments: ContractAmendmentRecord[];
-    readonly proofs: ContractProofRecord[];
-  } | null {
-    const r = this.db.query<RawContractRow, [string]>('SELECT * FROM mod_contracts WHERE id = ?').get(contractId);
-    if (!r) return null;
-    const tasks = this.db.query<
+  /** A contract by itself, for whoever doesn't need its tasks, attempts and checks. */
+  getContract(contractId: string): WorkContractRecord | null {
+    const row = this.db.query<RawContractRow, [string]>('SELECT * FROM mod_contracts WHERE id = ?').get(contractId);
+    return row && rowToContract(row);
+  }
+
+  /** The attempts of a contract from the oldest on, page by page. */
+  listAttempts(contractId: string, cursor: string): ListPage<ContractAttemptRecord> {
+    const { items, nextCursor } = attemptsPage(this.db, contractId, cursor);
+    return { items: this.withPauses(items), nextCursor };
+  }
+
+  private withPauses(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
+    return attempts.map((attempt) => (
+      attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId)
+        ? { ...attempt, isPaused: true as const }
+        : attempt
+    ));
+  }
+
+  private listTasks(contractId: string): ContractTaskRecord[] {
+    return this.db.query<
       { id: string; contract_id: string; title: string; depends_on_json: string; status: string; session_id: string | null; evidence: string | null; updated_at: number },
       [string]
-    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC, rowid ASC LIMIT 200').all(contractId).map((t) => {
+    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC, rowid ASC').all(contractId).map((t) => {
       const depsRaw = safeParseJson<unknown>(t.depends_on_json, []);
       const dependsOn = Array.isArray(depsRaw) ? depsRaw.filter((x): x is string => typeof x === 'string') : [];
       return {
@@ -211,17 +220,27 @@ export class ContractEngine {
         updatedAt: t.updated_at,
       };
     });
-    const attempts = this.db.query<RawAttemptRow, [string]>(
-      'SELECT * FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 50',
-    ).all(contractId).map(rowToAttempt).map((attempt) => (
-      attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId)
-        ? { ...attempt, isPaused: true as const }
-        : attempt
-    ));
-    return {
-      contract: rowToContract(r),
-      tasks,
-      attempts,
+  }
+
+  /** A contract and all that belongs to it: every attempt with its answer and its changes. */
+  getContractDetail(contractId: string): ContractDetailRecord | null {
+    const about = this.aboutContract(contractId);
+    return about && { ...about, attempts: this.withPauses(allAttempts(this.db, contractId)) };
+  }
+
+  /** The same with the first page of its attempts. `listAttempts` has the others. */
+  openContract(contractId: string): (ContractDetailRecord & { readonly nextAttempts?: string | undefined }) | null {
+    const about = this.aboutContract(contractId);
+    if (!about) return null;
+    const { items, nextCursor } = this.listAttempts(contractId, '');
+    return { ...about, attempts: [...items], nextAttempts: nextCursor };
+  }
+
+  private aboutContract(contractId: string): Omit<ContractDetailRecord, 'attempts'> | null {
+    const contract = this.getContract(contractId);
+    return contract && {
+      contract,
+      tasks: this.listTasks(contractId),
       checks: this.listChecks(contractId),
       amendments: this.listAmendments(contractId),
       proofs: this.listProofs(contractId),
@@ -469,7 +488,7 @@ export class ContractEngine {
     return { ...input, id, createdAt };
   }
 
-  listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
+  listChecks(contractId: string, limit = 50, scope?: ContractCheckReceipt['scope']): ContractCheckReceipt[] {
     return this.db.query<
       {
         id: string;
@@ -483,8 +502,11 @@ export class ContractEngine {
         receipt_json: string;
         created_at: number;
       },
-      [string, number]
-    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
+      [string, string | null, string | null, number]
+    >(`
+      SELECT * FROM mod_contract_checks WHERE contract_id = ? AND (? IS NULL OR scope = ?)
+      ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(contractId, scope ?? null, scope ?? null, limit).map((r) => {
       const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
       const receiptRaw = safeParseJson<unknown>(r.receipt_json, {});
       return {
@@ -541,12 +563,12 @@ export class ContractEngine {
   }
 
   needsRecheckForPolicy(contractId: string): boolean {
-    const detail = this.getContractDetail(contractId);
-    if (!detail) return false;
-    const latestDeliverable = detail.checks.find((c) => c.scope === 'deliverable');
+    const contract = this.getContract(contractId);
+    if (!contract) return false;
+    const [latestDeliverable] = this.listChecks(contractId, 1, 'deliverable');
     return changedFinalAcceptancePolicy(
       latestDeliverable?.policy,
-      createAcceptancePolicySnapshot(detail.contract.stakes),
+      createAcceptancePolicySnapshot(contract.stakes),
     );
   }
 
@@ -744,7 +766,7 @@ export class ContractEngine {
       if (guards?.expectedContractSnapshot && !this.matchesContractVerificationSnapshot(contractId, guards.expectedContractSnapshot)) {
         return false;
       }
-      const contract = this.getContractDetail(contractId)?.contract;
+      const contract = this.getContract(contractId);
       if (!contract || isTerminalContractStatus(contract.status) || isPastFixing(contract, this.getAttempt(attemptId))) return false;
       this.db.query(`
         UPDATE mod_contract_attempts
@@ -769,7 +791,21 @@ export class ContractEngine {
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
-    return updated ? this.getAttempt(attemptId) : null;
+    if (!updated) return null;
+    const failed = this.getAttempt(attemptId);
+    this.tellRefused(failed);
+    return failed;
+  }
+
+  /** What was refused of the attempt a session works on, if its last result was. */
+  refusedResultOf(sessionId: string): RefusedResult | undefined {
+    return refusedResult(this.db, sessionId);
+  }
+
+  private tellRefused(attempt: ContractAttemptRecord | null): void {
+    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onRefused) return;
+    const refused = this.refusedResultOf(attempt.sessionId);
+    if (refused) this.onRefused(refused);
   }
 
   /** Attempts of contracts that are not over, which began and have no verdict yet. */
@@ -917,7 +953,8 @@ export class ContractEngine {
       inFlightWinnerPicks: this.inFlightWinnerPicks,
       pendingPostTurns: this.attempts.pendingPostTurns,
       getGeneration: () => this.generation,
-      getContractDetail: (contractId) => this.getContractDetail(contractId),
+      getContract: (contractId) => this.getContract(contractId),
+      allAttempts: (contractId) => allAttempts(this.db, contractId),
       getAttempt: (attemptId) => this.getAttempt(attemptId),
       getAttemptBySession: (sessionId) => this.getAttemptBySession(sessionId),
       updateAttempt: (attemptId, patch) => this.updateAttempt(attemptId, patch),
@@ -932,6 +969,7 @@ export class ContractEngine {
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
+      tellRefused: (attempt) => this.tellRefused(attempt),
       stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
       resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
         this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),

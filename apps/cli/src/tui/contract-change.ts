@@ -12,9 +12,12 @@ import {
   type ContractAttemptState,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
-import type { DriverId } from '@goodvibes/contracts';
-import { inspectorRefreshTicketMap, loadResourceInspector, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
-import { filterInspectorItems } from './modals.ts';
+import { refreshList, type DriverId, type ListPage } from '@goodvibes/contracts';
+import { showItems } from './modal-keys/inspector-items.ts';
+import {
+  inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
+} from './modal-keys/loaders.ts';
+import type { ResourceInspectorItem } from './modals.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { rowOfHit, type PagesOnScreen } from './pages.ts';
@@ -151,38 +154,76 @@ function showFreshCriteria(screen: ContractChangeScreen): void {
 
 const newestLoad = new WeakMap<ContractChangeScreen, symbol>();
 
+/** The contract with its first attempts is shown at once, the other attempts as they come. */
 function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
+  const { contractId } = screen;
   const isShown = whileShown(tui, screen);
   const ticket = Symbol();
   newestLoad.set(screen, ticket);
-  void tui.client.call<{ contract: ChangeableContract; attempts: readonly ContractAttemptState[] }>('contracts.detail', { contractId: screen.contractId }).then(
-    ({ contract, attempts }) => {
-      if (newestLoad.get(screen) !== ticket) return;
-      screen.contract = contract;
+  const readAttempts = async (cursor: string): Promise<ListPage<ContractAttemptState>> => {
+    if (cursor) {
+      const { attempts, nextCursor } = await tui.client.call<{ attempts: readonly ContractAttemptState[]; nextCursor?: string }>(
+        'contracts.attempts.list', { contractId, cursor },
+      );
+      return { items: attempts, nextCursor };
+    }
+    const { contract, attempts, nextAttempts } = await tui.client.call<{
+      contract: ChangeableContract; attempts: readonly ContractAttemptState[]; nextAttempts?: string;
+    }>('contracts.detail', { contractId });
+    if (newestLoad.get(screen) === ticket) screen.contract = contract;
+    return { items: attempts, nextCursor: nextAttempts };
+  };
+  void refreshList<ContractAttemptState>({
+    readPage: readAttempts,
+    idOf: ({ id }) => id,
+    shown: () => screen.attempts,
+    show: (attempts) => {
+      if (newestLoad.get(screen) !== ticket) return false;
       screen.attempts = attempts;
       showFreshCriteria(screen);
       if (isShown()) actions.renderNow();
+      return true;
     },
-    (err: unknown) => {
-      screen.statusNotice = failure(err);
-      if (isShown()) actions.renderNow();
-    },
-  );
+  }).catch((err: unknown) => {
+    screen.statusNotice = failure(err);
+    if (isShown()) actions.renderNow();
+  });
 }
 
-function loadList(tui: TuiSessionState, actions: Actions, list: ContractChangeScreen['list']): void {
+/** Shows the contracts page by page. `opened` is what the list was opened with, so that its page isn't read twice. */
+export async function showContracts(
+  tui: TuiSessionState,
+  actions: Actions,
+  list: ContractChangeScreen['list'],
+  opened?: ResourceInspectorList,
+): Promise<void> {
   const { hostGen } = tui;
   const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
   inspectorRefreshTicketMap.set(list, ticket);
-  void loadResourceInspector(tui, 'work').then(({ items, problem }) => {
-    if (tui.closed || tui.hostGen !== hostGen || problem !== undefined || inspectorRefreshTicketMap.get(list) !== ticket) return;
-    const selected = filterInspectorItems(list.items, list.query)[list.selectedIndex]?.id;
-    list.items = items;
-    const shown = filterInspectorItems(items, list.query);
-    const at = shown.findIndex(({ id }) => id === selected);
-    list.selectedIndex = Math.max(0, at === -1 ? Math.min(list.selectedIndex, shown.length - 1) : at);
-    if (tui.activeWorkspaceModal === list) actions.renderNow();
-  });
+  const isWanted = (): boolean => !tui.closed && tui.hostGen === hostGen && inspectorRefreshTicketMap.get(list) === ticket;
+  let head = opened;
+  try {
+    await refreshList<ResourceInspectorItem>({
+      readPage: async (cursor) => {
+        if (cursor) return readContractItems(tui, cursor);
+        head ??= await loadResourceInspector(tui, 'work');
+        if (head.problem !== undefined) throw new Error(head.problem);
+        return head;
+      },
+      idOf: ({ id }) => id,
+      shown: () => list.items,
+      show: (items) => {
+        if (!isWanted() || !head) return false;
+        showItems(list, { ...head, items: [...items] });
+        if (tui.activeWorkspaceModal === list) actions.renderNow();
+        return true;
+      },
+    });
+  } catch (err) {
+    if (!isWanted() || tui.activeWorkspaceModal !== list) return;
+    list.statusNotice = failure(err);
+    actions.renderNow();
+  }
 }
 
 /** Contracts changed, or may have while there was no connection: what is shown of them is loaded again. */
@@ -190,9 +231,9 @@ export function refreshContracts(tui: TuiSessionState, actions: Actions): void {
   const modal = tui.activeWorkspaceModal;
   if (modal?.kind === 'contract-change') {
     load(tui, actions, modal);
-    loadList(tui, actions, modal.list);
+    void showContracts(tui, actions, modal.list);
   } else if (modal?.kind === 'inspector' && modal.resourceKind === 'work') {
-    loadList(tui, actions, modal);
+    void showContracts(tui, actions, modal);
   }
 }
 
@@ -213,8 +254,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   screen.isSaving = true;
   const isShown = whileShown(tui, screen);
   void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
-    const fresh = await loadResourceInspector(tui, 'work');
-    if (fresh.problem === undefined) list.items = fresh.items;
+    await showContracts(tui, actions, list);
     if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
   }).catch((err: unknown) => {
     screen.isSaving = false;

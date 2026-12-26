@@ -18,6 +18,8 @@ import {
   nameProgramWork,
   sameValues,
   unrefTimer,
+  waitRowId,
+  withoutMiddle,
 } from '@goodvibes/contracts';
 import {
   detectUnverifiableCommand,
@@ -37,6 +39,7 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
+import type { TurnExecutionContext } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
@@ -79,6 +82,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { removeUnheldFiles } from './seen-files.ts';
@@ -89,13 +93,15 @@ import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
-  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, renewAttachedTexts, withAttachedFiles, withAttachedTexts, withLongTexts,
+  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, workflowSources } from './workflow-sources.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
+/** So much a workflow step is told of all the steps before it together. */
+const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -304,6 +310,8 @@ export interface DaemonTurnPipeline {
     timerClock?: PausableTimerClock,
   ) => Promise<string>;
   readonly runWorkflowToolInDaemon: WorkflowToolRunner;
+  /** An agent gets to read what the steps of a run said: what they have read from outside, it has too. */
+  readonly noteRunRead: (sessionId: string, runId: string, text: string) => void;
 }
 
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
@@ -372,7 +380,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     () => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id)),
     dataDir,
   ).catch(() => {});
-  void renewAttachedTexts(dataDir).catch(() => {});
+  void tidyAttachmentFiles(dataDir).catch(() => {});
 
   const isAutonomousSession = (sid: string): boolean =>
     isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
@@ -686,10 +694,68 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
   });
 
+  /** Says in the chat what a turn waits for, as long as that takes or until the turn is stopped. */
+  const showWait = async (
+    { sessionId, turnId, signal }: { readonly sessionId: string; readonly turnId: string; readonly signal: AbortSignal },
+    what: string,
+    label: string,
+    wait: Promise<unknown>,
+    labelAfter: () => string = () => label,
+  ): Promise<void> => {
+    const row: ToolActivitySummary = { callId: waitRowId(turnId, what), toolName: 'wait', label, status: 'running', startedAt: Date.now() };
+    engine.emitToolCall(sessionId, turnId, row);
+    await doneOrAborted(wait, signal);
+    if (sink.isClosed()) return;
+    engine.emitToolCall(sessionId, turnId, {
+      ...row,
+      label: signal.aborted ? label : labelAfter(),
+      status: signal.aborted ? 'cancelled' : 'done',
+      finishedAt: Date.now(),
+    });
+  };
+
+  /** By session: the servers it has already gone on without, because they had not answered yet since the start. */
+  const goneOnWithout = new Map<string, ReadonlySet<string>>();
+
+  /**
+   * Right after the start the servers of a project may still be being connected. A message of the user waits for them
+   * as a call to a restarting server does; work that goes on by itself waits until each has come up or failed.
+   */
+  const waitForServersAfterStart = async (ctx: TurnExecutionContext): Promise<void> => {
+    const { id: sessionId, parentSessionId } = ctx.session;
+    const connecting = daemon.mcpServersInFirstTry({ sessionId });
+    if (connecting.length === 0) {
+      goneOnWithout.delete(sessionId);
+      return;
+    }
+    const doneWithout = new Set([...goneOnWithout.get(sessionId) ?? [], ...(parentSessionId ? goneOnWithout.get(parentSessionId) ?? [] : [])]);
+    const awaited = connecting.filter((id) => !doneWithout.has(id));
+    if (awaited.length > 0) {
+      const isAskedByUser = ctx.explicitOwnerTurn && !ctx.continuation;
+      const limit = isAskedByUser ? AbortSignal.any([ctx.signal, AbortSignal.timeout(MCP_RESTART_WAIT_MS)]) : ctx.signal;
+      const named = (ids: readonly string[]): string => `the MCP server${ids.length === 1 ? '' : 's'} ${ids.join(', ')}`;
+      const left = (): string[] => daemon.mcpServersInFirstTry({ sessionId }).filter((id) => awaited.includes(id));
+      await showWait(
+        { sessionId, turnId: ctx.turnId, signal: ctx.signal },
+        'mcp-servers',
+        `Waits for ${named(awaited)}`,
+        daemon.whenFirstTriesAreOver(awaited, limit),
+        () => (left().length > 0 ? `Goes on without ${named(left())}: no answer yet` : `Waited for ${named(awaited)}`),
+      );
+      for (const id of left()) doneWithout.add(id);
+    }
+    if (doneWithout.size > 0) goneOnWithout.set(sessionId, doneWithout);
+  };
+
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
       onPreTurn: async (hctx) => {
+        const ofTurns = ['register.tool', 'register.hook', 'register.provider'] as const;
+        if (pluginHost.isLoading(ofTurns)) {
+          await showWait(hctx, 'plugins', 'Waits until the plugins are loaded', pluginHost.whenLoaded(ofTurns));
+          if (hctx.signal.aborted) return { allow: true };
+        }
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
               cwd: hctx.cwd,
@@ -716,6 +782,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           prompt: hctx.prompt.slice(0, 500),
         });
         const preTurnContextParts: string[] = [];
+        // The agent of a contract's attempt reads in its own chat why its last result was refused.
+        const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
+        if (refused) preTurnContextParts.push(refused.prompt);
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preTurnContextParts.push(res.additionalContext.join('\n'));
         }
@@ -1567,6 +1636,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // It goes on with the model and settings it has. What the user has picked since is for the next message.
         const goesOn = ownTurns.programOf(ctx);
         const ownDriver = goesOn && daemon.drivers.get(goesOn.session.driverId);
+        if (!goesOn && !isHeld) await waitForServersAfterStart(ctx);
         const { driver, model: effectiveModel } = goesOn && ownDriver
           ? { driver: ownDriver, model: goesOn.model }
           : await resolveTurnDriver(daemon, {
@@ -1620,7 +1690,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? ownTurns.checkpoint(ctx.session.id, ctx.turnId)
             : daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal }));
         } catch {
-          // Non-fatal if git repo is empty or unavailable
+          // The reply comes without one too. What can't be saved in Git stands in the chat already.
         }
 
         // Run turn recall BEFORE evaluating overrides or starting the driver session so
@@ -1718,16 +1788,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         /** A program does not start on an account that a sign-in is changing. */
         const signInOver = async (account: ProgramAccount): Promise<void> => {
           if (!harnessProviderService.isSigningIn(driver.id, account)) return;
-          const row: ToolActivitySummary = {
-            callId: `sign-in-${ctx.turnId}`,
-            toolName: 'sign_in',
-            label: `Waits until the sign-in to ${programAsking(driver.id)} is over`,
-            status: 'running',
-            startedAt: Date.now(),
-          };
-          engine.emitToolCall(ctx.session.id, ctx.turnId, row);
-          await doneOrAborted(harnessProviderService.accountReady(driver.id, account), ctx.signal);
-          if (!ctx.signal.aborted) engine.emitToolCall(ctx.session.id, ctx.turnId, { ...row, status: 'done', finishedAt: Date.now() });
+          await showWait(
+            { sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal },
+            'sign-in',
+            `Waits until the sign-in to ${programAsking(driver.id)} is over`,
+            harnessProviderService.accountReady(driver.id, account),
+          );
         };
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
@@ -2004,7 +2070,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
                 || latest.acpAgentId !== attemptAcpAgentId
-                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen)
+                // Servers that keep changing don't keep the message waiting: with the next one the program gets them as they are then.
+                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen && attempt < MAX_STARTUP_SECURITY_RETRIES)
                 || harnessProviderService.isSigningIn(driver.id, latest);
               if (boundaryChanged) {
                 if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
@@ -2691,6 +2758,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     context?.onReadOutside?.();
   };
 
+  const noteRunRead: DaemonTurnPipeline['noteRunRead'] = (sessionId, runId, text) => {
+    const { stepSessionIds, hasReadOutside } = workflowSources(sink, runId, undefined);
+    for (const stepSessionId of stepSessionIds) {
+      exposure.inherit(stepSessionId, sessionId);
+      policy.taintLedger.inherit(stepSessionId, sessionId);
+    }
+    if (!hasReadOutside) return;
+    if (!exposure.isExposed(sessionId)) exposure.record(sessionId, 'mcp', `workflow:${runId}:steps`);
+    policy.taintLedger.recordRead(sessionId, 'mcp', `workflow:${runId}:steps`, text);
+  };
+
   /** Whether the user answers a step. One from another machine brings that along. */
   const isAnsweredStep = (context: WorkflowStepRunContext | undefined): boolean =>
     !context?.startedFrom && !(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
@@ -2785,9 +2863,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
-    const priorSummary = Object.entries(priorOutputs)
-      .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
-      .join('\n');
+    const prior = Object.entries(priorOutputs);
+    const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
+    const priorSummary = prior.map(([k, v]) => `[${k}]: ${withoutMiddle(v, maxEach)}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
@@ -2921,6 +2999,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const toolName = step.toolName?.trim();
     if (!toolName) {
       throw new Error(`Workflow tool step "${step.name}" is missing toolName`);
+    }
+    if (!tools.get(toolName)) {
+      await pluginHost.whenLoaded(['register.tool'], combinedSignal);
+      await daemon.whenFirstTriesAreOver(daemon.mcpServersInFirstTry({ toolName }), combinedSignal);
+      if (combinedSignal.aborted) throw new Error(daemonShutdownAbort.signal.aborted ? 'Daemon shutting down' : 'Workflow tool step cancelled');
     }
     const tool = tools.get(toolName);
     if (!tool) {
@@ -3123,7 +3206,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       });
     }
     if (!result.ok) {
-      const errMsg = result.error || result.output || `Workflow tool "${tool.name}" failed`;
+      const errMsg = toolFailureText(tool.name, result);
       await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
         cwd: project.path,
         sessionId: sess.id,
@@ -3156,5 +3239,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     wireTurnExecutor,
     runWorkflowStepInDaemon,
     runWorkflowToolInDaemon,
+    noteRunRead,
   };
 }

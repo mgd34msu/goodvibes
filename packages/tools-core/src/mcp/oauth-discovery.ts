@@ -959,6 +959,8 @@ const inFlightMcpRefreshes = new Map<string, InFlightMcpRefreshEntry>();
 /** A sign-in that cannot be renewed any more: only a new one helps. */
 export class McpSignInOverError extends Error {}
 
+const SIGN_IN_OVER = 'The sign-in to the MCP server has ended. Sign in to it again.';
+
 /**
  * Single-flight + file-locked OAuth refresh preventing rotating refresh tokens from being double-spent.
  */
@@ -978,7 +980,7 @@ export async function refreshMcpOAuthTokens(
     throw new Error(`Refused cross-origin OAuth token refresh: token resource "${token.resource}" does not match server "${serverUrl}".`);
   }
   if (token.clientSecretExpiresAt !== undefined && token.clientSecretExpiresAt > 0 && Date.now() >= token.clientSecretExpiresAt * 1_000) {
-    throw new McpSignInOverError('MCP OAuth client_secret has expired; re-registration is required.');
+    throw new McpSignInOverError(SIGN_IN_OVER);
   }
 
   // Key both in-process single-flight and cross-process exclusive file lock on the token family
@@ -1047,7 +1049,7 @@ export async function refreshMcpOAuthTokens(
       }
       const active = latest && latest.refreshToken && oauthTokenMatchesServerUrl(latest.resource, serverUrl) ? latest : token;
       if (active.clientSecretExpiresAt !== undefined && active.clientSecretExpiresAt > 0 && Date.now() >= active.clientSecretExpiresAt * 1_000) {
-        throw new McpSignInOverError('MCP OAuth client_secret has expired; re-registration is required.');
+        throw new McpSignInOverError(SIGN_IN_OVER);
       }
 
       const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
@@ -1068,9 +1070,11 @@ export async function refreshMcpOAuthTokens(
         signal: undefined,
       });
       if (status !== 200) {
-        const text = `OAuth token refresh failed with HTTP ${status}: ${formatSafeOAuthError(json)}`;
+        const said = `HTTP ${status}, ${formatSafeOAuthError(json)}`;
         const isRefused = status >= 400 && status < 500 && status !== 408 && status !== 429;
-        throw isRefused ? new McpSignInOverError(text) : new Error(text);
+        throw isRefused
+          ? new McpSignInOverError(`${SIGN_IN_OVER} The server does not renew it (${said}).`)
+          : new Error(`The sign-in to the MCP server could not be renewed (${said}).`);
       }
       const validated = parseValidatedOAuthTokenFields(json, active.tokenType);
       const { expiresAt: _oldExp, ...rest } = active;

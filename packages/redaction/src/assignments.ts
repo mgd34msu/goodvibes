@@ -1,4 +1,5 @@
 import { isSecretContent, NAME_CORE_SRC, nameStrength, SPACED_KEY_RE, type NameStrength } from './credential-names.ts';
+import { secretsInText, yamlBlockAt, yamlValueEnd } from './log-values.ts';
 import { headerReferenceEnd, isEmptyContent, isReference, MAX_REFERENCE_CHARS, type ValueSite } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
@@ -173,7 +174,13 @@ export function collectValueSpans(
   outSpans: RedactionSpan[],
 ): void {
   if (at >= scan.text.length) return;
-  readValue({ site: { text: scan.text, scan, name, nameStart, delimiter: ':', tight: false }, strength, isQuoted: true, at }, at, outSpans);
+  const found: FoundName = { site: { text: scan.text, scan, name, nameStart, delimiter: ':', tight: false }, strength, isQuoted: true, at };
+  const { end } = readValue(found, at, outSpans);
+  const last = outSpans.at(-1);
+  // Without quotes and brackets it goes to the end of its line.
+  if (last?.start === at && last.end === end && !/["'`\\]/.test(scan.text[at]!) && !endsAtBrackets(found.site, at)) {
+    outSpans[outSpans.length - 1] = { ...last, end: Math.max(end, yamlValueEnd(scan, nameStart, at)) };
+  }
 }
 
 function isHidden({ site, strength }: FoundName, content: string, isTemplate = false): boolean {
@@ -352,6 +359,12 @@ function endsAtBrackets(site: ValueSite, at: number): boolean {
 /** Up to the first sign that may end code, or longer than any that is taken for a reference. */
 const CODE_PART_RE = new RegExp(`[^,;}\\]]{0,${MAX_REFERENCE_CHARS + 1}}`, 'y');
 
+function hideInLog({ site: { text, scan, name, nameStart }, strength }: FoundName, at: number, wordEnd: number, isCode: boolean, outSpans: RedactionSpan[]): void {
+  for (const value of secretsInText({ scan, name, nameStart, at, wordEnd, isCode })) {
+    if (isSecretContent(strength, name, text.slice(value.start, value.end))) outSpans.push({ ...value, replacement: '[REDACTED]', priority: 60 });
+  }
+}
+
 /** A plain word, which is only a name in code where nothing is attached to it. */
 const PLAIN_WORD_RE = /^(?!(?:null|undefined|none|nil|true|false)$)[A-Za-z_][\w-]*$/i;
 
@@ -366,6 +379,16 @@ function readUnquoted(found: FoundName, at: number, outSpans: RedactionSpan[]): 
   // A marker on its own stays as it is, so that hiding twice changes nothing.
   if (marker !== -1 && matchEnd(AFTER_MARKER_RE, text, marker) !== -1) return { end: marker, resume: marker };
 
+  const isText = site.delimiter === ':' && !site.tight && !found.isQuoted;
+  const isLogText = isText && site.scan.isLog;
+  if (site.scan.isLog && site.delimiter === ':') {
+    const block = yamlBlockAt(site.scan, site.nameStart, at);
+    if (block && isHidden(found, text.slice(block.start, block.end))) {
+      outSpans.push({ ...block, replacement: '[REDACTED]', priority: 60 });
+      return { end: block.end, resume: block.end };
+    }
+  }
+
   const inBrackets = endsAtBrackets(site, at);
   const end = inBrackets ? site.scan.endInBrackets(startInBrackets(text, at, marker)) : site.scan.next(VALUE_END_RE, at);
   if (end === at) return { end: at, resume: at };
@@ -373,16 +396,27 @@ function readUnquoted(found: FoundName, at: number, outSpans: RedactionSpan[]): 
   if (marker === -1) {
     const stop = Math.min(end, matchEnd(CODE_PART_RE, text, at));
     const goesOn = !inBrackets && !/^[)}\]]*$/.test(text.slice(stop, end)) && PLAIN_WORD_RE.test(text.slice(at, stop));
-    if (stop > at && !goesOn && isReference(site, at, stop)) return { end: stop, resume: at, isReference: true };
+    if (stop > at && !goesOn && isReference(site, at, stop)) {
+      if (isLogText) hideInLog(found, at, end, true, outSpans);
+      return { end: stop, resume: at, isReference: true };
+    }
   }
-  if (!isSecretContent(found.strength, site.name, text.slice(at, end))) return { end, resume: at, isReference: true };
-  // `Missing token: check your settings`
-  const sentence = site.delimiter === ':' && !site.tight && !found.isQuoted ? readSentence(site.scan, site.name, site.nameStart, at) : undefined;
-  if (sentence) {
-    if (sentence.value) outSpans.push({ ...sentence.value, replacement: '[REDACTED]', priority: 60 });
-    return { end: at, resume: at, isReference: true };
+  if (!isSecretContent(found.strength, site.name, text.slice(at, end))) {
+    if (isLogText) hideInLog(found, at, end, true, outSpans);
+    return { end, resume: at, isReference: true };
   }
-  outSpans.push({ start: at, end: site.scan.isLog ? site.scan.endInQuotes(site.nameStart, at, end) : end, replacement: '[REDACTED]', priority: 60 });
+  if (site.scan.isLog) {
+    outSpans.push({ start: at, end: site.scan.endInQuotes(site.nameStart, at, end), replacement: '[REDACTED]', priority: 60 });
+    if (isLogText) hideInLog(found, at, end, false, outSpans);
+  } else {
+    // `Missing token: check your settings`
+    const sentence = isText ? readSentence(site.scan, site.name, site.nameStart, at) : undefined;
+    if (sentence) {
+      if (sentence.value) outSpans.push({ ...sentence.value, replacement: '[REDACTED]', priority: 60 });
+      return { end: at, resume: at, isReference: true };
+    }
+    outSpans.push({ start: at, end, replacement: '[REDACTED]', priority: 60 });
+  }
   // `password: firstpassword: second`: what ends in a name again may have its own value behind it.
   return { end, resume: /[:=]/.test(text[end - 1]!) ? at : end };
 }

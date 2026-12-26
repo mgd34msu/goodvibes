@@ -8,6 +8,7 @@ import {
   detectLandlockBackend,
   detectSeatbeltPath,
   type SandboxBackend,
+  setAfterEndStarter,
   setBackendSyncProbeRunner,
 } from './backends.ts';
 import {
@@ -32,6 +33,15 @@ setBackendSyncProbeRunner((cmd, options) => {
     exitCode: res.exitCode,
     stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
   };
+});
+
+/** Kept, because their input ends when they are forgotten. */
+const forAfterEnd: Bun.Subprocess[] = [];
+setAfterEndStarter((cmd) => {
+  // In a session of its own, so that a Ctrl+C in the terminal doesn't end it first.
+  const proc = Bun.spawn([...cmd], { cwd: '/', env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore', detached: true });
+  proc.unref();
+  forAfterEnd.push(proc);
 });
 
 /**
@@ -76,6 +86,8 @@ export interface ContainedRunOptions {
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
+  /** What the command reads. Nothing without it. */
+  readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
@@ -296,6 +308,7 @@ export async function runContained(
     const proc = Bun.spawn(cmd, {
       cwd,
       env,
+      stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
@@ -653,7 +666,11 @@ export interface StopChildOptions {
  * 4. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
  */
 export async function stopChildGracefully(
-  child: Pick<ContainedProcessHandle, 'exited' | 'kill'> & { readonly pid?: number | undefined; readonly stdin?: ContainedProcessHandle['stdin'] | undefined },
+  child: Pick<ContainedProcessHandle, 'kill'> & {
+    readonly exited: Promise<unknown>;
+    readonly pid?: number | undefined;
+    readonly stdin?: ContainedProcessHandle['stdin'] | undefined;
+  },
   options?: StopChildOptions,
 ): Promise<void> {
   const graceMs = Math.max(10, options?.graceMs ?? 250);

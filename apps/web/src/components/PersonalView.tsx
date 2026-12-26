@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User, X } from 'lucide-react';
+import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
   PurchaseList,
   purchaseActions,
@@ -18,20 +18,8 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
-import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
+import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-
-type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
-
-const MAIL_FOLDERS: ReadonlyArray<{ readonly id: MailFolder; readonly name: string; readonly whenEmpty: string }> = [
-  { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet.' },
-  { id: 'sent', name: 'Sent', whenEmpty: 'No sent mail yet.' },
-  { id: 'drafts', name: 'Drafts', whenEmpty: 'No drafts.' },
-  { id: 'archive', name: 'Archived', whenEmpty: 'No archived mail.' },
-];
-
-/** How much of each mail the list shows; the whole text comes with opening it. */
-const MAIL_PREVIEW_CHARS = 180;
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
 
@@ -48,34 +36,14 @@ const PERSONAL_MODS: Record<PersonalTab, string> = {
 export function PersonalView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  /** The machine this page belongs to, which what is typed into a mail is kept for. */
+  readonly hostId?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, onNotify } = props;
+  const { client, state, hostId = 'default', onNotify } = props;
   const [tab, setTab] = useState<PersonalTab>('calendar');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
-  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string; attachments?: readonly MailAttachment[] }>>([]);
-  /** The folder the listed mail is from; the ref is the one asked for last, which may still be loading. */
-  const [mailFolder, setMailFolder] = useState<MailFolder>('inbox');
-  const mailFolderRef = useRef<MailFolder>('inbox');
-  const [emailAccounts, setEmailAccounts] = useState<Array<{ id: string; label: string; provider: string; emailAddress: string; smtpHost?: string }>>([]);
-  /** A mailbox set up in the settings of the service, next to the connected accounts. */
-  const [configuredMailSender, setConfiguredMailSender] = useState<{ address?: string } | null>(null);
-  const [emailExpectations, setEmailExpectations] = useState<Array<{
-    readonly id: string;
-    readonly label: string;
-    readonly fromPattern?: string | undefined;
-    readonly subjectPattern?: string | undefined;
-    readonly expiresAt: number;
-    readonly matchedEmailId?: string | undefined;
-    readonly matchedAt?: number | undefined;
-    readonly createdAt: number;
-  }>>([]);
-  const [expLabel, setExpLabel] = useState('');
-  const [expFromPattern, setExpFromPattern] = useState('');
-  const [expSubjectPattern, setExpSubjectPattern] = useState('');
-  const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; replyTo?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -210,27 +178,6 @@ export function PersonalView(props: {
   const [ownerNoteSection, setOwnerNoteSection] = useState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('preferences');
   const [ownerNoteText, setOwnerNoteText] = useState('');
   const [ownerNoteDisclosure, setOwnerNoteDisclosure] = useState<'auto' | 'open' | 'closed'>('auto');
-  const [mailTo, setMailTo] = useState('');
-  const [mailSubject, setMailSubject] = useState('');
-  const [mailBody, setMailBody] = useState('');
-  /** The account chosen to send from; '' is the mailbox from the settings, null the first in the list. */
-  const [mailFrom, setMailFrom] = useState<string | null>(null);
-  /** The mail that the one being written answers. */
-  const [answeredMail, setAnsweredMail] = useState<{ readonly id: string; readonly subject: string } | null>(null);
-  const [syncingMail, setSyncingMail] = useState(false);
-  const mailSenders = [
-    ...(configuredMailSender ? [{ id: '', name: configuredMailSender.address ?? 'The mailbox set up in the settings' }] : []),
-    ...emailAccounts.filter((a) => a.provider !== 'imap-smtp' || a.smtpHost).map((a) => ({ id: a.id, name: `${a.label} (${a.emailAddress})` })),
-  ];
-  const mailSender = mailSenders.find((s) => s.id === mailFrom) ?? mailSenders[0];
-  const shownMailFolder = MAIL_FOLDERS.find((f) => f.id === mailFolder)!;
-  const listsOwnMail = mailFolder === 'sent' || mailFolder === 'drafts';
-  const [mailAccLabel, setMailAccLabel] = useState('');
-  const [mailAccProvider, setMailAccProvider] = useState<'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth'>('imap-smtp');
-  const [mailAccAddr, setMailAccAddr] = useState('');
-  const [mailAccImapHost, setMailAccImapHost] = useState('');
-  const [mailAccSmtpHost, setMailAccSmtpHost] = useState('');
-  const [mailAccSecret, setMailAccSecret] = useState('');
   const [calView, setCalView] = useState<'agenda' | 'month'>('month');
   const [calMonthOffset, setCalMonthOffset] = useState(0);
   const [eventsShown, setEventsShown] = useState(500);
@@ -250,7 +197,6 @@ export function PersonalView(props: {
   const [haDomain, setHaDomain] = useState('light');
   const [haService, setHaService] = useState('toggle');
   const [haEntityId, setHaEntityId] = useState('');
-  const [sendingEmail, setSendingEmail] = useState(false);
   const [callingHaService, setCallingHaService] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
@@ -261,12 +207,10 @@ export function PersonalView(props: {
     readonly alternative?: { readonly label: string; readonly run: () => Promise<void> } | undefined;
   } | null>(null);
   const loadGenRef = useRef(0);
-  const emailReadGenRef = useRef(0);
   const payCheckGenRef = useRef(0);
   const budgetGenRef = useRef(0);
   const giftsGenRef = useRef(0);
   const notesGenRef = useRef(0);
-  const sendingEmailRef = useRef(false);
   const callingHaServiceRef = useRef(false);
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -287,11 +231,9 @@ export function PersonalView(props: {
       mountedRef.current = false;
       hostGenRef.current += 1;
       loadGenRef.current += 1;
-      emailReadGenRef.current += 1;
       payCheckGenRef.current += 1;
       budgetGenRef.current += 1;
       giftsGenRef.current += 1;
-      sendingEmailRef.current = false;
       callingHaServiceRef.current = false;
     };
   }, []);
@@ -317,29 +259,13 @@ export function PersonalView(props: {
       prevClientRef.current = client;
       hostGenRef.current += 1;
       loadGenRef.current += 1;
-      emailReadGenRef.current += 1;
       payCheckGenRef.current += 1;
       budgetGenRef.current += 1;
       giftsGenRef.current += 1;
-      sendingEmailRef.current = false;
       callingHaServiceRef.current = false;
-      setSendingEmail(false);
       setCallingHaService(false);
       setDisabledMod(null);
       setConfirmAction(null);
-      setEmails([]);
-      mailFolderRef.current = 'inbox';
-      setMailFolder('inbox');
-      setEmailAccounts([]);
-      setConfiguredMailSender(null);
-      setMailFrom(null);
-      setAnsweredMail(null);
-      setSyncingMail(false);
-      setEmailExpectations([]);
-      setExpLabel('');
-      setExpFromPattern('');
-      setExpSubjectPattern('');
-      setSelectedEmail(null);
       setEvents([]);
       setCalendarAccounts([]);
       setCalendarSubs([]);
@@ -372,7 +298,6 @@ export function PersonalView(props: {
       setCardVaultCvv('');
       setCardVaultPostal('');
       setCardVaultStatus('');
-      setMailAccSecret('');
       setCalAccSecret('');
       setAddresses([]);
       setStandingRules([]);
@@ -403,21 +328,7 @@ export function PersonalView(props: {
     const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
-      if (targetTab === 'mail') {
-        const folder = mailFolderRef.current;
-        const [res, accRes, expRes] = await Promise.all([
-          reqClient.call<{ messages: typeof emails }>('email.list', { folder, previewChars: MAIL_PREVIEW_CHARS }),
-          reqClient.call<{ accounts: typeof emailAccounts; configuredSender?: { address?: string } }>('email.accounts.list', {})
-            .catch(() => ({ accounts: [], configuredSender: undefined })),
-          reqClient.call<{ expectations?: typeof emailExpectations }>('email.expectations.list', {}).catch(() => ({ expectations: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setEmails(res.messages ?? []);
-        setMailFolder(folder);
-        setEmailAccounts(accRes.accounts ?? []);
-        setConfiguredMailSender(accRes.configuredSender ?? null);
-        setEmailExpectations(expRes.expectations ?? []);
-      } else if (targetTab === 'calendar') {
+      if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
         const [loaded, accRes, subsRes] = await Promise.all([
@@ -499,9 +410,6 @@ export function PersonalView(props: {
       setCardVaultNumber('');
       setCardVaultCvv('');
     }
-    if (tab !== 'mail') {
-      setMailAccSecret('');
-    }
     if (tab !== 'calendar') {
       setCalAccSecret('');
       setCalSubUrl('');
@@ -513,7 +421,6 @@ export function PersonalView(props: {
       setOccasionGifts([]);
       giftsGenRef.current += 1;
     }
-    emailReadGenRef.current += 1;
     payCheckGenRef.current += 1;
     budgetGenRef.current += 1;
     if (state.connection === 'connected') void loadTab();
@@ -1060,336 +967,14 @@ export function PersonalView(props: {
           )}
 
           {tab === 'mail' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Compose Email</strong>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={syncingMail}
-                    onClick={async () => {
-                      setSyncingMail(true);
-                      await runGuardedMutation(
-                        (c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }> }>(
-                          'email.sync',
-                          { limit: 15 },
-                          { timeoutMs: 120_000 },
-                        ),
-                        async (res) => {
-                          await loadTab();
-                          if (res.mailboxes === 0) {
-                            onNotify('No email account is connected. Connect one below.', 'info');
-                            return;
-                          }
-                          const news = res.synced === 0 ? 'No new mail' : `Fetched ${res.synced} new mail${res.synced === 1 ? '' : 's'}`;
-                          if (res.failed.length === 0) onNotify(news, 'success');
-                          else onNotify(`${news}. ${res.failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; ')}`, 'error');
-                        },
-                      );
-                      if (mountedRef.current) setSyncingMail(false);
-                    }}
-                  >
-                    {syncingMail ? 'Syncing…' : 'Sync Inbox'}
-                  </button>
-                </div>
-                {mailSender && (mailSenders.length > 1 ? (
-                  <select className="gv-input" aria-label="Send from" value={mailSender.id} onChange={(e) => setMailFrom(e.target.value)}>
-                    {mailSenders.map((s) => <option key={s.id} value={s.id}>From: {s.name}</option>)}
-                  </select>
-                ) : (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>From: {mailSender.name}</div>
-                ))}
-                {answeredMail && (
-                  <div className="gv-row-between gv-muted" style={{ fontSize: 12 }}>
-                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>In reply to: {answeredMail.subject}</span>
-                    <button type="button" className="gv-btn" aria-label="Not a reply" title="Not a reply" onClick={() => setAnsweredMail(null)}>
-                      <X size={13} />
-                    </button>
-                  </div>
-                )}
-                <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
-                <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
-                <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={sendingEmail || !mailTo.trim() || !mailSubject.trim()}
-                  onClick={async () => {
-                    const reqClient = client;
-                    if (!reqClient || sendingEmailRef.current) return;
-                    const reqHostGen = hostGenRef.current;
-                    sendingEmailRef.current = true;
-                    setSendingEmail(true);
-                    try {
-                      await reqClient.call('email.send', {
-                        to: mailTo.trim(),
-                        subject: mailSubject.trim(),
-                        body: mailBody,
-                        ...(mailSender?.id ? { accountId: mailSender.id } : {}),
-                        ...(answeredMail ? { repliesTo: answeredMail.id } : {}),
-                      }, { timeoutMs: 0 });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null); setAnsweredMail(null);
-                      await loadTab();
-                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent email', 'success');
-                    } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        sendingEmailRef.current = false;
-                        setSendingEmail(false);
-                      }
-                    }
-                  }}
-                >
-                  <Send size={13} /> {sendingEmail ? 'Sending…' : 'Send Email'}
-                </button>
-                <div className="gv-section-label">Connected Email Accounts ({emailAccounts.length})</div>
-                <input className="gv-input" placeholder="Account label (Personal Mail)" value={mailAccLabel} onChange={(e) => setMailAccLabel(e.target.value)} />
-                <select className="gv-input" value={mailAccProvider} onChange={(e) => setMailAccProvider(e.target.value as 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth')}>
-                  <option value="imap-smtp">IMAP / SMTP</option>
-                  <option value="gmail-oauth">Gmail (OAuth)</option>
-                  <option value="msgraph-oauth">Microsoft Graph (OAuth)</option>
-                </select>
-                <input className="gv-input" placeholder="Email address" value={mailAccAddr} onChange={(e) => setMailAccAddr(e.target.value)} />
-                {mailAccProvider === 'imap-smtp' && (
-                  <div className="gv-row">
-                    <input className="gv-input" placeholder="IMAP host" value={mailAccImapHost} onChange={(e) => setMailAccImapHost(e.target.value)} />
-                    <input className="gv-input" placeholder="SMTP host" value={mailAccSmtpHost} onChange={(e) => setMailAccSmtpHost(e.target.value)} />
-                  </div>
-                )}
-                <input
-                  className="gv-input"
-                  type="password"
-                  placeholder={mailAccProvider === 'imap-smtp' ? 'App password (optional)' : 'OAuth access token (optional)'}
-                  value={mailAccSecret}
-                  onChange={(e) => setMailAccSecret(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={!mailAccLabel.trim() || !mailAccAddr.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('email.accounts.register', {
-                      label: mailAccLabel.trim(),
-                      provider: mailAccProvider,
-                      emailAddress: mailAccAddr.trim(),
-                      ...(mailAccImapHost.trim() ? { imapHost: mailAccImapHost.trim() } : {}),
-                      ...(mailAccSmtpHost.trim() ? { smtpHost: mailAccSmtpHost.trim() } : {}),
-                      ...(mailAccSecret.trim()
-                        ? {
-                            credentials: mailAccProvider === 'imap-smtp'
-                              ? { username: mailAccAddr.trim(), password: mailAccSecret.trim() }
-                              : { accessToken: mailAccSecret.trim() },
-                          }
-                        : {}),
-                    }),
-                    async () => {
-                      setMailAccLabel(''); setMailAccAddr(''); setMailAccImapHost(''); setMailAccSmtpHost(''); setMailAccSecret('');
-                      await loadTab();
-                      onNotify('Registered email account', 'success');
-                    },
-                  )}
-                >
-                  Connect Email Account
-                </button>
-                {emailAccounts.map((acc) => (
-                  <div key={acc.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span>{acc.label} ({acc.provider}) · {acc.emailAddress}</span>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Remove email account ${acc.label}`}
-                      onClick={() => void runGuardedMutation(
-                        (c) => c.call('email.accounts.remove', { id: acc.id }),
-                        async () => {
-                          await loadTab();
-                          onNotify(`Removed email account ${acc.label}`, 'info');
-                        },
-                      )}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-                <div className="gv-section-label" data-testid="email-expectations-panel">Reply Expectations ({emailExpectations.length})</div>
-                <input
-                  className="gv-input"
-                  aria-label="Email expectation label"
-                  placeholder="Expectation label (e.g. Acme Order Receipt)"
-                  value={expLabel}
-                  onChange={(e) => setExpLabel(e.target.value)}
-                />
-                <div className="gv-row">
-                  <input
-                    className="gv-input"
-                    aria-label="Email expectation from pattern"
-                    placeholder="From pattern (e.g. acme.com)"
-                    value={expFromPattern}
-                    onChange={(e) => setExpFromPattern(e.target.value)}
-                  />
-                  <input
-                    className="gv-input"
-                    aria-label="Email expectation subject pattern"
-                    placeholder="Subject pattern (e.g. confirmation)"
-                    value={expSubjectPattern}
-                    onChange={(e) => setExpSubjectPattern(e.target.value)}
-                  />
-                </div>
-                <div className="gv-row">
-                  <input
-                    className="gv-input"
-                    type="number"
-                    min={1}
-                    style={{ width: 110 }}
-                    aria-label="Email expectation TTL hours"
-                    placeholder="TTL hours"
-                    value={expTtlHours}
-                    onChange={(e) => setExpTtlHours(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={!expLabel.trim() || (!expFromPattern.trim() && !expSubjectPattern.trim())}
-                    onClick={() => {
-                      const ttlHoursNum = Number(expTtlHours);
-                      const ttlMs = Number.isFinite(ttlHoursNum) && ttlHoursNum > 0
-                        ? Math.round(ttlHoursNum * 3_600_000)
-                        : undefined;
-                      void runGuardedMutation(
-                        (c) => c.call('email.expectations.add', {
-                          label: expLabel.trim(),
-                          ...(expFromPattern.trim() ? { fromPattern: expFromPattern.trim() } : {}),
-                          ...(expSubjectPattern.trim() ? { subjectPattern: expSubjectPattern.trim() } : {}),
-                          ...(ttlMs !== undefined ? { ttlMs } : {}),
-                        }),
-                        async () => {
-                          setExpLabel('');
-                          setExpFromPattern('');
-                          setExpSubjectPattern('');
-                          await loadTab('mail');
-                          onNotify('Added email reply expectation', 'success');
-                        },
-                      );
-                    }}
-                  >
-                    Add Expectation
-                  </button>
-                </div>
-                {emailExpectations.map((exp) => (
-                  <div key={exp.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span>
-                      <strong>{exp.label}</strong>
-                      {exp.fromPattern ? <span className="gv-muted"> · from: {exp.fromPattern}</span> : null}
-                      {exp.subjectPattern ? <span className="gv-muted"> · subject: {exp.subjectPattern}</span> : null}
-                    </span>
-                    <span className="gv-pill">{exp.matchedEmailId ? 'matched' : 'watching'}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="gv-card">
-                <div className="gv-row-wrap">
-                  {MAIL_FOLDERS.map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      className={`gv-btn ${mailFolder === f.id ? 'gv-btn-accent' : ''}`}
-                      aria-pressed={mailFolder === f.id}
-                      onClick={() => {
-                        mailFolderRef.current = f.id;
-                        emailReadGenRef.current += 1;
-                        setSelectedEmail(null);
-                        void loadTab('mail');
-                      }}
-                    >
-                      {f.name}
-                    </button>
-                  ))}
-                </div>
-                <strong>{shownMailFolder.name} ({emails.length})</strong>
-                {emails.length === 0 ? (
-                  <div className="gv-muted">{shownMailFolder.whenEmpty}</div>
-                ) : (
-                  emails.map((em) => (
-                    <div key={em.id} className="gv-card">
-                      <div className="gv-row-between">
-                        <strong>{em.subject}</strong>
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            const reqGen = ++emailReadGenRef.current;
-                            try {
-                              const full = await reqClient.call<typeof selectedEmail>(
-                                'email.read',
-                                { id: em.id },
-                              );
-                              if (
-                                reqGen === emailReadGenRef.current
-                                && activeTabRef.current === 'mail'
-                                && isCurrentHost(reqClient, reqHostGen)
-                                && full
-                              ) {
-                                setSelectedEmail(full);
-                              }
-                            } catch (err) {
-                              if (reqGen === emailReadGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                            }
-                          }}
-                        >
-                          Read
-                        </button>
-                      </div>
-                      <div className="gv-muted" style={{ fontSize: 12 }}>
-                        {listsOwnMail ? `To: ${em.toAddr}` : `From: ${em.fromAddr}`}
-                      </div>
-                      <div>{em.body}</div>
-                      <MailAttachments client={client} attachments={em.attachments} onNotify={onNotify} />
-                    </div>
-                  ))
-                )}
-                {selectedEmail && (
-                  <div className="gv-card" style={{ borderColor: 'var(--accent)' }}>
-                    <div className="gv-row-between">
-                      <strong>{selectedEmail.subject}</strong>
-                      <div className="gv-row">
-                        {selectedEmail.folder !== 'drafts' && (
-                          <button
-                            type="button"
-                            className="gv-btn"
-                            onClick={() => {
-                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.replyTo ?? selectedEmail.fromAddr);
-                              setMailSubject(/^re:/i.test(selectedEmail.subject) ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
-                              setAnsweredMail({ id: selectedEmail.id, subject: selectedEmail.subject });
-                              const cameTo = mailSenders.find((s) => s.id === (selectedEmail.accountId === 'default' ? '' : selectedEmail.accountId ?? ''));
-                              setMailFrom(cameTo?.id ?? null);
-                              onNotify(
-                                cameTo || !mailSenders[0]
-                                  ? 'Prefilled reply composer'
-                                  : `The account this mail is in cannot send. Your reply goes out from ${mailSenders[0].name}.`,
-                                'info',
-                              );
-                            }}
-                          >
-                            Reply
-                          </button>
-                        )}
-                        <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
-                      </div>
-                    </div>
-                    <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
-                      From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
-                      {selectedEmail.replyTo ? ` · Reply to: ${selectedEmail.replyTo}` : ''}
-                    </div>
-                    <MailContent key={selectedEmail.id} client={client} body={selectedEmail.body} attachments={selectedEmail.attachments} onNotify={onNotify} />
-                  </div>
-                )}
-              </div>
-            </div>
+            <MailPage
+              client={client}
+              hostId={hostId}
+              isConnected={state.connection === 'connected'}
+              changes={state.mailChanges}
+              onNotify={onNotify}
+              onModuleOff={() => setDisabledMod(PERSONAL_MODS.mail)}
+            />
           )}
 
           {tab === 'occasions' && (

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync,readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -18,7 +17,8 @@ import {
   filesHiddenFromStatus,
   GitHardeningError,
   inspectSubmodules,
-  prepareGit,
+  type PreparedGit,
+  withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_FILE_BYTES,
@@ -50,8 +50,6 @@ export function isValidGitCommitSha(sha: string | undefined): sha is string {
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
 const MAX_FILE_LISTING_BYTES = 64 * 1024 * 1024;
-/** Staging and committing a large change takes its time. */
-const COMMIT_TIMEOUT_MS = 120_000;
 
 export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
   return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
@@ -181,23 +179,34 @@ function buildHardenedContractGitEnv(): Record<string, string> {
   return buildHardenedGitEnv(sanitizedEnv);
 }
 
-async function runHardenedGit(
-  safeWorktreePath: string,
-  args: readonly string[],
-  opts?: {
-    readonly timeoutMs?: number | undefined;
-    readonly maxOutputBytes?: number | undefined;
-    readonly requireOsContainment?: boolean | undefined;
-    readonly writableGitDirs?: boolean | undefined;
-    readonly extraEnv?: Readonly<Record<string, string>> | undefined;
-  },
-): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
-  const requireContainment = Boolean(opts?.requireOsContainment);
+interface HardenedGitOptions {
+  readonly maxOutputBytes?: number | undefined;
+  readonly requireOsContainment?: boolean | undefined;
+  readonly writableGitDirs?: boolean | undefined;
+  readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+}
+
+interface HardenedGitResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly truncated: boolean;
+}
+
+function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
   const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
-  const { hardenedArgs, filters } = await prepareGit(safeWorktreePath, args, gitEnv, { contained: requireContainment });
+  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment) }, (prepared) =>
+    runPreparedGit(safeWorktreePath, prepared, opts));
+}
+
+async function runPreparedGit(
+  safeWorktreePath: string,
+  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
+  opts: HardenedGitOptions | undefined,
+): Promise<HardenedGitResult> {
+  const requireContainment = Boolean(opts?.requireOsContainment);
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const hardenedEnv = { ...gitEnv, ...filters.env };
-  const timeoutMs = opts?.timeoutMs ?? 10_000;
   const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
 
   if (requireContainment) {
@@ -220,20 +229,6 @@ async function runHardenedGit(
     });
     filters.begun(proc.pid);
     const readerKill = new AbortController();
-    let timedOut = false;
-    let terminating = false;
-    const terminateChild = (): void => {
-      if (terminating) return;
-      terminating = true;
-      void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).finally(() => {
-        readerKill.abort();
-      });
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild();
-    }, timeoutMs);
-    unrefTimer(timer);
     try {
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
         readBoundedGitStream(proc.stdout, maxOutputBytes, readerKill.signal),
@@ -242,36 +237,30 @@ async function runHardenedGit(
       ]);
       const hadStreamError = stdoutRes.streamError !== undefined || stderrRes.streamError !== undefined;
       return {
-        ok: !timedOut && !hadStreamError && exitCode === 0,
+        ok: !hadStreamError && exitCode === 0,
         stdout: stdoutRes.text,
-        stderr: timedOut
-          ? 'git command timed out'
-          : hadStreamError
-            ? String(stdoutRes.streamError ?? stderrRes.streamError)
-            : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-        exitCode: timedOut || hadStreamError ? -1 : exitCode,
+        stderr: hadStreamError
+          ? String(stdoutRes.streamError ?? stderrRes.streamError)
+          : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
+        exitCode: hadStreamError ? -1 : exitCode,
         truncated: stdoutRes.truncated || stderrRes.truncated,
       };
     } catch (err) {
-      terminateChild();
+      void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).finally(() => { readerKill.abort(); });
       await proc.exited.catch(() => -1);
       throw err;
-    } finally {
-      clearTimeout(timer);
-      filters.finish();
     }
   }
 
   const res = await runContained(gitArgv, {
     cwd: safeWorktreePath,
     workspaceRoot: safeWorktreePath,
-    timeoutMs,
     maxOutputBytes,
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
     onStart: filters.begun,
-  }).finally(filters.finish);
+  });
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,
@@ -285,12 +274,11 @@ async function hashHardenedGitBlob(
   safeWorktreePath: string,
   blobSha: string,
   expectedSizeBytes: number,
-  opts?: { readonly timeoutMs?: number | undefined; readonly requireOsContainment?: boolean | undefined },
+  opts?: { readonly requireOsContainment?: boolean | undefined },
 ): Promise<
   | { readonly ok: true; readonly sha256: string; readonly sizeBytes: number }
   | { readonly ok: false; readonly failureCode: string; readonly reason: string }
 > {
-  const timeoutMs = opts?.timeoutMs ?? 10_000;
   const requireContainment = Boolean(opts?.requireOsContainment);
   if (!isValidGitCommitSha(blobSha)) {
     return { ok: false, failureCode: 'read-error', reason: 'Invalid git blob SHA' };
@@ -333,7 +321,6 @@ async function hashHardenedGitBlob(
       reason: err instanceof Error ? err.message : String(err),
     };
   }
-  let timedOut = false;
   let oversized = false;
   let terminating = false;
   let settled = false;
@@ -342,11 +329,6 @@ async function hashHardenedGitBlob(
     terminating = true;
     void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).catch(() => {});
   };
-  const timer = setTimeout(() => {
-    timedOut = true;
-    terminateChild();
-  }, timeoutMs);
-  unrefTimer(timer);
 
   const drainStderr = async (): Promise<void> => {
     const stderr = proc.stderr;
@@ -402,9 +384,6 @@ async function hashHardenedGitBlob(
     }
     const [exitCode] = await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
     settled = true;
-    if (timedOut) {
-      return { ok: false, failureCode: 'read-error', reason: 'Timed out reading committed git blob' };
-    }
     if (oversized) {
       return {
         ok: false,
@@ -431,7 +410,6 @@ async function hashHardenedGitBlob(
     }
     return { ok: true, sha256: hasher.digest('hex'), sizeBytes: totalRead };
   } finally {
-    clearTimeout(timer);
     if (!settled) {
       terminateChild();
       await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
@@ -592,7 +570,7 @@ export async function verifyGitHeadArtifacts(
         verified: false,
         artifacts,
         failureCode: 'missing-committed-artifact',
-        reason: `Expected artifact is not committed as a regular file at HEAD (${headSha}): ${canonicalRelPath}`,
+        reason: `The file "${canonicalRelPath}" is expected, but no such file was committed.`,
       };
     }
     const entry = entries[0]!;
@@ -910,7 +888,6 @@ export async function autoCommitContractWorktree(
 
   try {
     const addRes = await runGitAlsoOutsideSparse(['add', '-A'], () => discoverRepoLayout(safeWorktreePath).gitDir, (args) => runHardenedGit(safeWorktreePath, args, {
-      timeoutMs: COMMIT_TIMEOUT_MS,
       requireOsContainment,
       writableGitDirs: true,
     }));
@@ -935,7 +912,6 @@ export async function autoCommitContractWorktree(
     }
     const cleanMsg = commitMessage.trim().replace(/[\r\n\0]+/g, ' ').slice(0, 200) || 'Auto-commit contract attempt changes';
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
-      timeoutMs: COMMIT_TIMEOUT_MS,
       requireOsContainment,
       writableGitDirs: true,
       ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),

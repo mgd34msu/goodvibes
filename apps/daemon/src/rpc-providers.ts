@@ -25,6 +25,7 @@ import {
   parseOpenAiCodexCallbackInput,
   pollCopilotDeviceAuth,
   pollDeviceCodeOAuth,
+  ProviderHttpError,
   startCopilotDeviceAuth,
   startDeviceCodeOAuth,
   SUBSCRIPTION_PROVIDERS,
@@ -79,6 +80,11 @@ import { projectFolderFor } from './work-project.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
+const SIGN_IN_TOO_LATE = 'The sign-in took too long. Start it again.';
+const SIGN_IN_GONE = 'This sign-in is no longer open. Start it again.';
+
+/** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
+const WAIT_FOR_PLUGINS = z.boolean().optional();
 
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -151,8 +157,9 @@ export function registerProviderRpcs(
     method: 'providers.list',
     riskClass: 'read',
     description: 'List all built-in and plugin-registered native model providers and live configuration status',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
+    inputSchema: z.object({ waitForPlugins: WAIT_FOR_PLUGINS }).optional(),
+    handler: async (p) => {
+      if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const baseProviders = nativeDriver
         ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, ...p }) => p)
         : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
@@ -339,6 +346,83 @@ export function registerProviderRpcs(
         }),
       ],
     };
+  };
+
+  /** With the models that plugins add. */
+  const withPluginsModels = <T extends { readonly models: readonly ModelCatalogRecord[] }>(catalog: T, onlyProvider?: string): T => {
+    const existingIds = new Set(catalog.models.map((m) => m.id));
+    const reservedCatalogPrefixes = new Set<string>([
+      ...RESERVED_BUILTIN_PROVIDER_IDS,
+      ...BUILTIN_PROVIDERS.map((bp) => bp.id.toLowerCase()),
+      'multi',
+    ]);
+    const hasReservedBuiltinPrefix = (rawModelId: string): boolean => {
+      const trimmedId = rawModelId.trim();
+      const slashIdx = trimmedId.indexOf('/');
+      if (slashIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, slashIdx).toLowerCase())) {
+        return true;
+      }
+      const colonIdx = trimmedId.indexOf(':');
+      if (colonIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, colonIdx).toLowerCase())) {
+        return true;
+      }
+      return false;
+    };
+    const extraModels: ModelCatalogRecord[] = [];
+    for (const prov of pluginHost.listProviders()) {
+      if (reservedCatalogPrefixes.has(prov.name.toLowerCase())) continue;
+      if (onlyProvider && prov.name !== onlyProvider) continue;
+      for (const rawModel of prov.models) {
+        const rawId = (typeof rawModel === 'string'
+          ? rawModel
+          : rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
+            ? (typeof (rawModel as Record<string, unknown>)['id'] === 'string'
+                ? ((rawModel as Record<string, unknown>)['id'] as string)
+                : typeof (rawModel as Record<string, unknown>)['name'] === 'string'
+                  ? ((rawModel as Record<string, unknown>)['name'] as string)
+                  : '')
+            : '').trim();
+        if (!rawId) continue;
+        if (hasReservedBuiltinPrefix(rawId)) continue;
+        const slashIdx = rawId.indexOf('/');
+        const alreadyOwnedPrefix =
+          slashIdx > 0 && rawId.slice(0, slashIdx).toLowerCase() === prov.name.toLowerCase();
+        const qualifiedId = alreadyOwnedPrefix ? rawId : `${prov.name}/${rawId}`;
+        if (existingIds.has(qualifiedId)) continue;
+        existingIds.add(qualifiedId);
+        extraModels.push({
+          id: qualifiedId,
+          rawId,
+          bareModelName: rawId,
+          provider: prov.name,
+          displayName: `${rawId} (${prov.name})`,
+          pricingTier: 'unknown',
+          qualityTier: 'unknown',
+          source: 'live',
+          available: true,
+        });
+      }
+    }
+    for (const vm of pluginHost.listVirtualModels()) {
+      if (hasReservedBuiltinPrefix(vm.id)) continue;
+      if (vm.providerName && reservedCatalogPrefixes.has(vm.providerName.toLowerCase())) continue;
+      const providerName = vm.providerName ?? `plugin:${vm.pluginId}`;
+      if (onlyProvider && providerName !== onlyProvider && vm.pluginId !== onlyProvider) continue;
+      if (existingIds.has(vm.id)) continue;
+      existingIds.add(vm.id);
+      extraModels.push({
+        id: vm.id,
+        rawId: vm.id,
+        bareModelName: vm.id,
+        provider: providerName,
+        displayName: vm.displayName ?? vm.id,
+        pricingTier: 'unknown',
+        qualityTier: 'unknown',
+        source: 'synthetic',
+        available: true,
+      });
+    }
+    return extraModels.length === 0 ? catalog : { ...catalog, models: [...catalog.models, ...extraModels] };
   };
 
   ctx.registerRpc({
@@ -978,24 +1062,18 @@ export function registerProviderRpcs(
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
-      const rawPanels = pluginHost.getSurfaces().panels;
-      const panels = await Promise.all(
-        rawPanels.map(async (panel) => {
-          const hasUiHtml = panel.hasUiHtml === true || await pluginHost.detectPanelHasUiHtml(panel.pluginId, panel.id);
-          return {
-            pluginId: panel.pluginId,
-            panelId: panel.id,
-            title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
-            hasActions: panel.hasActions,
-            ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
-            ...(panel.description !== undefined
-              ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
-              : {}),
-            ...(hasUiHtml ? { hasUiHtml: true } : {}),
-          };
-        }),
-      );
-      return { panels };
+      return {
+        panels: pluginHost.getSurfaces().panels.map((panel) => ({
+          pluginId: panel.pluginId,
+          panelId: panel.id,
+          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          hasActions: panel.hasActions,
+          ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+          ...(panel.description !== undefined
+            ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
+            : {}),
+        })),
+      };
     },
   });
 
@@ -1136,6 +1214,7 @@ export function registerProviderRpcs(
         };
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
+      await pluginHost.whenLoaded(['register.provider']);
       const pluginProv = pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
@@ -1170,8 +1249,10 @@ export function registerProviderRpcs(
     inputSchema: z.object({
       providerId: z.string().min(1).optional(),
       includeUnconfigured: z.boolean().optional(),
+      waitForPlugins: WAIT_FOR_PLUGINS,
     }).optional(),
     handler: async (p) => {
+      if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const base = nativeDriver
         ? await nativeDriver.modelCatalog.getSnapshotAsync({
             ...(p?.providerId ? { providerId: p.providerId } : {}),
@@ -1184,80 +1265,7 @@ export function registerProviderRpcs(
             sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
             reports: [],
           };
-      const existingIds = new Set(base.models.map((m) => m.id));
-      const reservedCatalogPrefixes = new Set<string>([
-        ...RESERVED_BUILTIN_PROVIDER_IDS,
-        ...BUILTIN_PROVIDERS.map((bp) => bp.id.toLowerCase()),
-        'multi',
-      ]);
-      const hasReservedBuiltinPrefix = (rawModelId: string): boolean => {
-        const trimmedId = rawModelId.trim();
-        const slashIdx = trimmedId.indexOf('/');
-        if (slashIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, slashIdx).toLowerCase())) {
-          return true;
-        }
-        const colonIdx = trimmedId.indexOf(':');
-        if (colonIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, colonIdx).toLowerCase())) {
-          return true;
-        }
-        return false;
-      };
-      const extraModels: Array<typeof base.models[number]> = [];
-      for (const prov of pluginHost.listProviders()) {
-        if (reservedCatalogPrefixes.has(prov.name.toLowerCase())) continue;
-        if (p?.providerId && prov.name !== p.providerId) continue;
-        for (const rawModel of prov.models) {
-          const rawId = (typeof rawModel === 'string'
-            ? rawModel
-            : rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
-              ? (typeof (rawModel as Record<string, unknown>)['id'] === 'string'
-                  ? ((rawModel as Record<string, unknown>)['id'] as string)
-                  : typeof (rawModel as Record<string, unknown>)['name'] === 'string'
-                    ? ((rawModel as Record<string, unknown>)['name'] as string)
-                    : '')
-              : '').trim();
-          if (!rawId) continue;
-          if (hasReservedBuiltinPrefix(rawId)) continue;
-          const slashIdx = rawId.indexOf('/');
-          const alreadyOwnedPrefix =
-            slashIdx > 0 && rawId.slice(0, slashIdx).toLowerCase() === prov.name.toLowerCase();
-          const qualifiedId = alreadyOwnedPrefix ? rawId : `${prov.name}/${rawId}`;
-          if (existingIds.has(qualifiedId)) continue;
-          existingIds.add(qualifiedId);
-          extraModels.push({
-            id: qualifiedId,
-            rawId,
-            bareModelName: rawId,
-            provider: prov.name,
-            displayName: `${rawId} (${prov.name})`,
-            pricingTier: 'unknown',
-            qualityTier: 'unknown',
-            source: 'live',
-            available: true,
-          });
-        }
-      }
-      for (const vm of pluginHost.listVirtualModels()) {
-        if (hasReservedBuiltinPrefix(vm.id)) continue;
-        if (vm.providerName && reservedCatalogPrefixes.has(vm.providerName.toLowerCase())) continue;
-        const providerName = vm.providerName ?? `plugin:${vm.pluginId}`;
-        if (p?.providerId && providerName !== p.providerId && vm.pluginId !== p.providerId) continue;
-        if (existingIds.has(vm.id)) continue;
-        existingIds.add(vm.id);
-        extraModels.push({
-          id: vm.id,
-          rawId: vm.id,
-          bareModelName: vm.id,
-          provider: providerName,
-          displayName: vm.displayName ?? vm.id,
-          pricingTier: 'unknown',
-          qualityTier: 'unknown',
-          source: 'synthetic',
-          available: true,
-        });
-      }
-      const catalog = withProgramsModels(base, p?.providerId);
-      return extraModels.length === 0 ? catalog : { ...catalog, models: [...catalog.models, ...extraModels] };
+      return withPluginsModels(withProgramsModels(base, p?.providerId), p?.providerId);
     },
   });
 
@@ -1285,11 +1293,12 @@ export function registerProviderRpcs(
         };
       }
       await secrets.warmExternalRefsAsync().catch(() => {});
-      return withProgramsModels(await nativeDriver.modelCatalog.refresh({
+      const refreshed = await nativeDriver.modelCatalog.refresh({
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-      }), p?.providerId);
+      });
+      return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
     },
   });
 
@@ -1534,7 +1543,7 @@ export function registerProviderRpcs(
       if (flow.status === 'pending' && nowMs > flow.expiresAt) {
         flow.status = 'expired';
         flow.completedAt = flow.completedAt ?? nowMs;
-        flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
+        flow.message = flow.message ?? SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(id);
       }
     }
@@ -1580,7 +1589,7 @@ export function registerProviderRpcs(
       if (rec.status === 'pending') {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired; restart to try again.';
+        rec.message = SIGN_IN_TOO_LATE;
       }
       cleanupSubscriptionFlow(flowId);
       pruneSubscriptionFlows();
@@ -1659,7 +1668,7 @@ export function registerProviderRpcs(
               if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
                 rec.status = 'expired';
                 rec.completedAt = Date.now();
-                rec.message = 'Sign-in flow expired; restart to try again.';
+                rec.message = SIGN_IN_TOO_LATE;
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
@@ -1765,6 +1774,7 @@ export function registerProviderRpcs(
         userCode: flow.userCode,
         deviceCode: flow.deviceCode,
         domain: p.domain,
+        askEverySec: flow.intervalSec,
         expiresAt: Date.now() + ttlMs,
       };
       flowEpochs.set(rec, flowEpoch);
@@ -1792,22 +1802,28 @@ export function registerProviderRpcs(
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) {
-        return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
+        return { flowId: p.flowId, status: 'expired' as const, message: SIGN_IN_GONE };
       }
       if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired.';
+        rec.message = SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(p.flowId);
       }
-      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
+      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing && Date.now() >= (rec.askAgainAt ?? 0)) {
         const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
         rec.completing = true;
         try {
-          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
-            status: 'error' as const,
-            error: err instanceof Error ? err.message : String(err),
-          }));
+          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err: unknown) => (
+            // GitHub that can't be reached for a moment has not refused anything.
+            err instanceof ProviderHttpError && err.statusCode < 500 && err.statusCode !== 429
+              ? { status: 'error' as const, error: err.message }
+              : { status: 'pending' as const }
+          ));
+          if (polled.status === 'slow_down') {
+            rec.askEverySec = (rec.askEverySec ?? 5) + (polled.extraIntervalSec ?? 5);
+            rec.askAgainAt = Date.now() + rec.askEverySec * 1000;
+          }
           // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
           if (isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             if (polled.status === 'authorized') {
@@ -1860,21 +1876,25 @@ export function registerProviderRpcs(
     handler: async (p) => {
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
-      if (!rec) throw new Error('Sign-in flow not found or expired');
+      if (!rec) throw new Error(SIGN_IN_GONE);
+      // The browser may have come back to this computer before the address was pasted.
+      if (rec.status === 'authorized') {
+        return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
+      }
       if (Date.now() > rec.expiresAt) {
         if (rec.status === 'pending') {
           rec.status = 'expired';
           rec.completedAt = Date.now();
-          rec.message = 'Sign-in flow expired; restart to try again.';
+          rec.message = SIGN_IN_TOO_LATE;
           cleanupSubscriptionFlow(p.flowId);
         }
-        throw new Error('Sign-in flow has expired; restart to try again');
+        throw new Error(SIGN_IN_TOO_LATE);
       }
       if (rec.status !== 'pending') {
-        throw new Error(`Sign-in flow "${p.flowId}" is no longer pending (status: ${rec.status})`);
+        throw new Error(rec.message ?? SIGN_IN_GONE);
       }
       if (rec.completing) {
-        throw new Error(`Sign-in flow "${p.flowId}" is already being completed`);
+        return { status: 'pending' as const, provider: rec.provider, message: 'The sign-in is being finished.' };
       }
       const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
       rec.completing = true;
@@ -1920,6 +1940,8 @@ export function registerProviderRpcs(
     handler: async (p) => {
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) return { cancelled: false };
+      // What is signed in already is not undone by this. Signing out is another button.
+      if (rec.status === 'authorized') return { cancelled: false, status: rec.status, message: rec.message };
       rec.status = 'cancelled';
       rec.completedAt = Date.now();
       rec.message = 'Sign-in cancelled.';
@@ -1939,15 +1961,13 @@ export function registerProviderRpcs(
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
       cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
-      if (p.provider === 'openai-codex') {
-        secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
-        secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-        nativeDriver?.providerHealth.clearProvider('openai-codex');
-        return { loggedOut: true, provider: p.provider };
-      }
-      secrets.delete('GITHUB_COPILOT_TOKEN');
-      nativeDriver?.providerHealth.clearProvider('github-copilot');
-      return { loggedOut: true, provider: p.provider };
+      const names = p.provider === 'openai-codex'
+        ? ['OPENAI_CODEX_ACCESS_TOKEN', 'OPENAI_CODEX_REFRESH_TOKEN']
+        : ['GITHUB_COPILOT_TOKEN', 'COPILOT_GITHUB_TOKEN'];
+      for (const name of names) secrets.delete(name);
+      nativeDriver?.providerHealth.clearProvider(p.provider);
+      const inEnvironment = names.find((name) => process.env[name]?.trim());
+      return { loggedOut: inEnvironment === undefined, provider: p.provider, ...(inEnvironment ? { inEnvironment } : {}) };
     },
   });
 

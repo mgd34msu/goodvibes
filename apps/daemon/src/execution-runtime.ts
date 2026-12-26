@@ -44,7 +44,7 @@ import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 import { mcpServersOfValue } from './mcp-manager.ts';
-import { keepInSession } from './safety-checkpoints.ts';
+import { keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -125,6 +125,8 @@ export interface DaemonExecutionRuntime {
     readonly workspaceRestored: boolean;
     /** What the restore left alone because it is, or belongs to, another repository inside the project. */
     readonly leftAlone?: readonly string[] | undefined;
+    /** What stays since it can have been there at the checkpoint, which does not hold it. */
+    readonly notRemoved?: readonly string[] | undefined;
   }>;
   readonly cleanupSessionResources: (
     sessionId: string,
@@ -383,7 +385,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         .filter((r) => r.readOnly !== true)
         .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
     ];
-    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs });
+    const onFailed = (dir: string, error: unknown): void => sayWithoutCheckpoint(daemon, { sessionId, dir, error, signal });
+    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs, signal }, onFailed);
     const gitRepos = folders.map((folder) => {
       const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
       return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
@@ -400,7 +403,12 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         turnNumber,
         turnId,
         requireOsContainment: requireOs,
+        signal,
+      }).catch((err: unknown) => {
+        onFailed(single.cwd, err);
+        return undefined;
       });
+      if (!cp) return [];
       if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
         daemon.sink.recordCheckpoint({
           ...cp,
@@ -418,6 +426,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       turnId,
       repos: gitRepos,
       requireOsContainment: requireOs,
+      signal,
+      onFailed,
     });
     if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
       for (const cp of group.checkpoints) {
@@ -472,7 +482,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const restored = entries.length > 1 || groupCps.length > 1
       ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
       : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
-    return { workspaceRestored: true, leftAlone: restored.leftAlone };
+    return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (

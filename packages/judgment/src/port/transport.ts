@@ -3,7 +3,7 @@ import { APIError, APITimeoutError, type Questions } from './wire-types.ts';
 import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
-import { DEFAULT_ATTEMPT_TIMEOUT_MS, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
+import { DEFAULT_ATTEMPT_TIMEOUT_MS, HOSTED_BASE_URL, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
 import { AnswerWatch, type AnswerWatches } from './answer-watch.ts';
 import { JudgmentContextLimitError, JudgmentError, type JudgmentFailureReason } from './errors.ts';
 import { partitionJudgmentInput, type JudgmentPart, type RequestLimit } from './fit.ts';
@@ -15,7 +15,8 @@ import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPo
 import { recordNativeModelObservation } from './model-observation.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, SILENT_MODELS_NOTICE } from './availability-notice.ts';
-import { noul, type EntryType, type JudgmentAttempt, type JudgmentEndpointHealth, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
+import { TEST_QUESTION } from './target-check.ts';
+import { type EntryType, type JudgmentAttempt, type JudgmentEndpointHealth, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
 
 /** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
 export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
@@ -76,16 +77,24 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
   const what = reason === 'endpoint-status' && status !== undefined ? `answered HTTP ${status}`
     : reason === 'endpoint-timeout' ? `did not answer within ${timeoutMs} ms`
     : reason === 'unreachable' ? 'could not be reached'
-    : reason === 'no-credential' ? 'has no API key' : undefined;
+    : reason === 'no-credential' ? 'has no key' : undefined;
   if (what === undefined) return DECISION_MODELS_UNAVAILABLE_NOTICE;
-  const next = reason === 'no-credential' ? 'Set "Jev key source" and "Decision model key name" in Settings, then retry.'
+  const next = reason === 'no-credential' ? 'Add one under Settings → Permissions → Decision model.'
     : reason === 'unreachable' ? 'Check that the decision endpoint is running and its address is right, then retry.'
     : 'Retry in a moment.';
   return targets === 1 ? `The decision endpoint ${what}. ${next}` : `None of the ${targets} decision targets answered; the last ${what}. ${next}`;
 }
 
-/** The smallest request there is, to find out whether a model answers at all. */
-const TEST_QUESTION = serializeInput('', { ok: noul('Answer yes.') });
+/** Says of a server that let nobody in whether it was given a key. */
+function withKeyReason(error: JudgmentError, { apiKey, authentication }: JudgmentEndpoint): JudgmentError {
+  const { kind, status, reason, requestId, message } = error;
+  if (kind !== 'rejected' || reason !== undefined || (status !== 401 && status !== 403)) return error;
+  return new JudgmentError(kind, message, {
+    status,
+    reason: apiKey && authentication !== 'none' ? 'key-refused' : 'no-credential',
+    ...(requestId === undefined ? {} : { requestId }),
+  });
+}
 
 /** Whether an error came from the model's server, also when it refuses the question. A server that is down or overloaded does not count. */
 const isAnswer = (error: unknown): boolean => error instanceof APIError
@@ -172,7 +181,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   for (const [index, watch] of watches.entries()) {
     watch.ownedBy({
       test: () => testTarget(targets[index]!),
-      isNeeded: () => config.isNeeded?.() ?? false,
+      runningSince: () => config.runningSince?.(),
       onSilent: () => { if (watches.every(each => each.isSilent)) noteAnswering(false); },
       onAnswer: () => noteAnswering(true),
     });
@@ -323,13 +332,13 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               let attemptTimedOut = false;
               let failure: unknown;
               const waitOver = watch.questionSent(() => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); });
-              const answersBefore = watch.answers;
+              const restartsBefore = watch.timesRestarted;
               let stopAttemptTimer: (() => void) | undefined;
               const giveUpAfter = (ms: number): void => {
                 stopAttemptTimer = startAttemptTimer(Math.max(1, Math.ceil(ms)), () => {
-                  const leftMs = timeoutMs - (performance.now() - attemptStarted);
-                  // The model answered other questions meanwhile, so this one gets its whole time.
-                  if (watch.answers !== answersBefore && leftMs >= 1) giveUpAfter(leftMs);
+                  const leftMs = timeoutMs - Math.max(performance.now() - attemptStarted, watch.waitedMs);
+                  // The model answered other questions meanwhile, or the user stopped one, so this one has more time.
+                  if (watch.timesRestarted !== restartsBefore && leftMs >= 1) giveUpAfter(leftMs);
                   else watch.gaveNoAnswer();
                 });
               };
@@ -397,7 +406,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 failure = controller.signal.aborted ? controller.signal.reason : attemptController.signal.aborted ? attemptController.signal.reason : error;
                 // Another part failed first and stopped this one: what happens to the target is decided by that one.
                 const stopped = stop.signal.aborted;
-                const last = toJudgmentError(failure);
+                const last = withKeyReason(toJudgmentError(failure), target.endpoint);
                 requestId = last.kind === 'internal' ? undefined : safeId(last.requestId) ?? requestId;
                 const attempt: JudgmentAttempt = {
                   attempt: attemptNumber, endpointIndex, endpointKind: target.endpoint.kind, requestedModel: targetModel, dispatched,
@@ -425,7 +434,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   attemptController.abort(failure);
                 }
                 stopAttemptTimer?.();
-                waitOver();
+                waitOver(controller.signal.aborted && controller.signal.reason !== missedDeadline);
                 controller.signal.removeEventListener('abort', abortAttempt);
                 stop.signal.removeEventListener('abort', stopAttempt);
               }
@@ -559,6 +568,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           if (lastFailure.kind === 'rejected' && (lastFailure.status === 401 || lastFailure.status === 403)) {
             throw new JudgmentError('rejected', `${lastFailure.message}. ${DECISION_MODELS_UNAVAILABLE_NOTICE}`, {
               status: lastFailure.status,
+              ...(lastFailure.reason === undefined ? {} : { reason: lastFailure.reason }),
               ...(lastFailure.requestId === undefined ? {} : { requestId: lastFailure.requestId }),
             });
           }
@@ -612,6 +622,20 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     model: defaultModel,
     // The extra second lets a target's own timer fire first, so the miss is counted for that target.
     callLimitMs: targets.length * timeoutMs + 1_000,
+    takes: ({ state, questions, sharedContext, withoutSharedContext }) => {
+      const asked = targets.filter(({ endpoint }, index) => !isSkipped(index) && (endpoint.authentication === 'none' || endpoint.apiKey.trim() !== ''));
+      return asked.length === 0 || asked.some((target) => {
+        const serialized = (part: JudgmentPart): SerializedInput => {
+          const without = withoutSharedContext?.filter(name => Object.hasOwn(part.questions, name));
+          const wire = placeSharedContext(sharedContextForm(target.endpoint), part.state, part.questions, sharedContext, without);
+          return serializeInput(wire.state, wire.questions);
+        };
+        // Even at four characters a token, which is less than dense text has, it is more than Jev reads.
+        if (target.endpoint.baseURL === HOSTED_BASE_URL && serialized({ state, questions }).stateChars / 4 > LIMITS.maxLongContextTokens) return false;
+        const limit = requestLimit(target, serialized);
+        return limit.fits(state, questions) || partitionJudgmentInput(state, questions, limit) !== undefined;
+      });
+    },
     health: () => health.map((item, index) => {
       const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
       return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };

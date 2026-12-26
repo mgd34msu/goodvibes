@@ -61,7 +61,7 @@ export interface GitFilterPlan {
   readonly sessionFolder?: string | undefined;
   /** To be told once Git runs. */
   readonly begun: (pid: number) => void;
-  /** Call it once Git has ended: it clears up after the sandboxes the filters ran in. */
+  /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
   readonly finish: () => void;
   /** What Git said, in plain words when it was a filter that failed. */
   readonly explain: (stderr: string) => string;
@@ -332,9 +332,10 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       const command = def[key]?.trim() || (oneWay && key !== 'process' ? 'cat' : '');
       let started = '';
       if (command) {
-        const program = locateProgram(command, env['PATH']);
-        if (program.missing) reasons.set(def.name, `its program ${basename(program.missing)} is not installed on this computer.`);
+        // From the first folder on nothing may leave this function without `finish`.
         try {
+          const program = locateProgram(command, env['PATH']);
+          if (program.missing) reasons.set(def.name, `its program ${basename(program.missing)} is not installed on this computer.`);
           // A Git folder made up of parts from different places could show the filter another repository.
           if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
           ownFolder ??= await PrivateFolder.make('git-filters');
@@ -371,8 +372,11 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       for (const keepFor of keeps) keepFor(pid);
     },
     finish: () => {
-      for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-      ownFolder?.remove();
+      try {
+        for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
+      } finally {
+        ownFolder?.remove();
+      }
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };

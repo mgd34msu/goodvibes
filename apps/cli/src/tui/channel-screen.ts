@@ -17,12 +17,10 @@ import {
   type MessagingChannel,
   type UndeliveredMessage,
 } from '@goodvibes/client-runtime';
-import { showItems, type InspectorModal } from './modal-keys/inspector-items.ts';
+import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,
   channelProjectText,
-  inspectorRefreshTicketMap,
-  loadResourceInspector,
   needsAccount,
   waitingCode,
   type ModalKeyEvent,
@@ -87,16 +85,7 @@ function whileShown(tui: TuiSessionState, list: InspectorModal): () => boolean {
   };
 }
 
-/** Reads the channels again. When they are being read once more by then, that counts and this answers `false`. */
-async function reload(tui: TuiSessionState, list: InspectorModal): Promise<boolean> {
-  const isShown = whileShown(tui, list);
-  const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
-  inspectorRefreshTicketMap.set(list, ticket);
-  const fresh = await loadResourceInspector(tui, 'channels');
-  if (!isShown() || inspectorRefreshTicketMap.get(list) !== ticket) return false;
-  showItems(list, fresh);
-  return true;
-}
+const reload = (tui: TuiSessionState, list: InspectorModal): Promise<boolean> => reloadList(tui, list, whileShown(tui, list));
 
 /** Something about the channels changed, or may have while there was no connection: what is shown of them is read again. */
 export function refreshChannels(tui: TuiSessionState, actions: Actions): void {
@@ -258,6 +247,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
     title: label,
     lines: [
       ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
+      ...(channel.missedProblem ? [{ text: channel.missedProblem, isWarning: true }] : []),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
       { text: `${kind} · ${target}` },

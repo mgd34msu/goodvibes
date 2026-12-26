@@ -6,6 +6,7 @@ import {
   connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  keyLeftLine,
   MAX_CONNECTION_MODELS,
   MAX_CONNECTION_NAME_CHARS,
   type Connection,
@@ -97,15 +98,9 @@ const ChangeSchema = z.object({
   name: NameSchema.optional(),
   address: AddressSchema.optional(),
   format: FormatSchema.optional().describe('Only when it is not recognised'),
-  key: KeySchema.nullable().optional().describe('null removes the key'),
+  key: KeySchema.nullable().optional().describe('For the server at the address alone: another address needs its own. null removes the key'),
   models: ModelsSchema.optional().describe('Only for an address without a list of models'),
 });
-
-/** The host of an address, which may be written without `http://`. */
-function hostOf(address: string): string {
-  const url = URL.parse(/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : `http://${address}`);
-  return url?.hostname ?? address;
-}
 
 /** The agent's own way to the connections. */
 export function connectionTools(connections: Connections): readonly CoreToolDefinition[] {
@@ -146,14 +141,15 @@ export function connectionTools(connections: Connections): readonly CoreToolDefi
         if (id !== undefined && !before) return failed(`There is no connection "${id}".`);
         const to = address ?? before?.address;
         if (!to) return failed('A new connection needs an "address".');
-        // A key is for one server, and no other one is told it because a page or file the agent read says so.
-        if (before && before.key !== 'none' && rest.key === undefined && hostOf(to) !== hostOf(before.address)) {
-          return failed('This address is another server. Give the "key" for it too, or null if it needs none.');
-        }
         // A new address may speak another format.
         const format = rest.format ?? (address === undefined || address === before?.address ? before?.format : undefined);
         const { connection, check } = await connections.save({ ...rest, id, address: to, name: name ?? before?.name ?? connectionNameOf(to), format });
-        return { ok: true, output: `${describe(connection)}\n${connectionCheckLine(check, connection.models)}`, summary: id ? 'Changed' : 'Added' };
+        const said = [
+          describe(connection),
+          connectionCheckLine(check, connection.models),
+          (rest.key === undefined && keyLeftLine(before, connection)) || '',
+        ];
+        return { ok: true, output: said.filter(Boolean).join('\n'), summary: id ? 'Changed' : 'Added' };
       } catch (error) {
         return failed(error instanceof Error ? error.message : String(error));
       }

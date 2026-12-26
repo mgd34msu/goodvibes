@@ -26,7 +26,7 @@ A proxy (LiteLLM and others) or a model server of your own is a connection. In t
 - When you save, GoodVibes reads the list of models of the address and says how many there are, or why it could not read them. Type in the names of the models if there is no list. A connection is also saved when its server does not answer.
 - Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
 - **Test** asks the server whether it answers and takes the key. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
-- The key is stored encrypted, not in the file.
+- The key is stored encrypted, not in the file, and belongs to the server it was given for. When you change the address to another server, the key is not sent there, and the form says so. Change it back, and the key is used again.
 
 The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
 
@@ -118,7 +118,7 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 
 GoodVibes' own agent gives a model every file in the fullest form it reads, whether you attached it, the agent opened it or a tool returned it. Files are read and converted on your machine.
 
-- **Pictures**: PNG and JPEG go as they are. Other formats, such as HEIC, AVIF, TIFF, BMP, GIF and WebP, become a PNG or JPEG when the provider does not take them, with a picture for each page of a TIFF. A photo that says how it is to be turned goes to the model upright. The web app shows all of them in the chat, too, a TIFF page by page.
+- **Pictures**: PNG and JPEG go as they are. Other formats, such as HEIC, AVIF, TIFF, BMP, GIF and WebP, become a PNG or JPEG when the provider does not take them, with a picture for each page of a TIFF. A photo that says how it is to be turned goes to the model upright. The web app shows all of them in the chat, too, a TIFF page by page. A model that reads only text gets the names of pictures. The chat says so, and when a chat goes on with such a model, it names the earlier pictures the model does not see.
 - **PDFs**: A model that reads PDFs gets the file itself. A model that reads pictures gets every page as a picture together with its text. A model that reads only text gets the text page by page, and the chat says which pages are only scans, also of earlier PDFs when a chat goes on with such a model.
 - **PDFs in the web app**: The preview of a PDF in a chat or a mail shows its pages as they look on paper, below each other. Their text can be selected, copied and found with the browser's search.
 - **Long PDFs**: When not all pages fit into the model, the chat says up to which page it went. The agent can read the rest with its `read` tool, which takes a range of pages.

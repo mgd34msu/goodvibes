@@ -32,13 +32,56 @@ export async function* eachListPage<T>(readPage: ReadListPage<T>, idOf: (item: T
   }
 }
 
-/** The page that `cursor` asks for. Without one, the whole list. */
+export interface ShownList<T> {
+  readonly readPage: ReadListPage<T>;
+  readonly idOf: (item: T) => string | number;
+  /** What the list shows now. */
+  readonly shown: () => readonly T[];
+  /** Whether an item, and with it everything behind it, is still as it was shown. For a list that begins with what changed last. */
+  readonly isAsShown?: ((item: T) => boolean) | undefined;
+  /** Shows what there is so far. No more is read once it answers false. */
+  readonly show: (items: readonly T[], isWhole: boolean) => boolean;
+}
+
+/**
+ * Reads a list again and shows it with every page that comes. What was shown before stays behind those pages until the
+ * last one is there, so that a long list doesn't get short for a moment.
+ */
+export async function refreshList<T>({ readPage, idOf, shown, isAsShown, show }: ShownList<T>): Promise<void> {
+  const come: T[] = [];
+  const ids = new Set<string | number>();
+  for await (const { items, nextCursor } of eachListPage(readPage, idOf)) {
+    for (const item of items) {
+      come.push(item);
+      ids.add(idOf(item));
+    }
+    const isLast = nextCursor === undefined;
+    const last = items.at(-1);
+    const isWhole = isLast || (last !== undefined && isAsShown?.(last) === true);
+    const goesOn = show(isLast ? [...come] : [...come, ...shown().filter((item) => !ids.has(idOf(item)))], isWhole);
+    if (!goesOn || isWhole) return;
+  }
+}
+
+/** The page that `cursor` asks for, or the next one with something in it: a service can leave out all that is on a page. */
+async function readFilledPage<T>(cursor: string, readPage: ReadListPage<T>): Promise<ListPage<T>> {
+  const asked = new Set([cursor]);
+  for (;;) {
+    const page = await readPage(cursor);
+    if (page.items.length > 0 || !page.nextCursor) return page;
+    if (asked.has(page.nextCursor)) return { items: [] };
+    cursor = page.nextCursor;
+    asked.add(cursor);
+  }
+}
+
+/** The page that `cursor` asks for; it is empty only when nothing comes after it. Without a cursor, the whole list. */
 export async function readListPage<T>(
   cursor: string | undefined,
   readPage: ReadListPage<T>,
   idOf: (item: T) => string | number,
 ): Promise<ListPage<T>> {
-  if (cursor !== undefined) return readPage(cursor);
+  if (cursor !== undefined) return readFilledPage(cursor, readPage);
   const items: T[] = [];
   for await (const page of eachListPage(readPage, idOf)) items.push(...page.items);
   return { items };

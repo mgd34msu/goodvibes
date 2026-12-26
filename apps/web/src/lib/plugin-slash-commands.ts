@@ -108,6 +108,13 @@ export function useProgramSlashSuggestions(
   return found && found.sessionId === sessionId ? found.commands : NO_SUGGESTIONS;
 }
 
+/** Calls back whenever a plugin has come up, changed or gone, until the returned function is called. */
+export function onPluginChanged(client: GoodVibesClient, changed: () => void): () => void {
+  return client.subscribeEvents?.((env) => {
+    if ((env as { readonly event?: { readonly type?: unknown } | undefined }).event?.type === 'plugin.changed') changed();
+  }) ?? (() => {});
+}
+
 export function usePluginSlashSuggestions(
   client: GoodVibesClient | null,
   connection: ConnectionState,
@@ -138,20 +145,11 @@ export function usePluginSlashSuggestions(
     };
 
     refresh();
-
-    const unsub = typeof client.subscribeEvents === 'function'
-      ? client.subscribeEvents((env) => {
-          const rawEv = (env as { event?: Record<string, unknown> })?.event;
-          if (rawEv && rawEv['type'] === 'plugin.changed') {
-            refresh();
-          }
-        })
-      : undefined;
-
+    const unsub = onPluginChanged(client, refresh);
     return () => {
       cancelled = true;
       gen += 1;
-      unsub?.();
+      unsub();
     };
   }, [client, connection]);
 

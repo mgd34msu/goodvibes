@@ -48,13 +48,20 @@ test('Git saves the remote branch of a branch and commits in a Git folder that l
   expect(git('project', 'config --local --get-regexp ^branch')).toBe('branch.side.remote origin\nbranch.side.merge refs/heads/side\nbranch.next.remote origin\nbranch.next.merge refs/heads/side');
   expect(git('origin.git', 'log --format=%s side')).toBe('two\none');
 
+  // By its full path, as programs call it that know where their Git is. The next one has to find it saved.
+  const byPath = `env ${which('git')}`;
+  const third = await run('side', `${byPath} switch -q -c third origin/side; ${byPath} status -sb; ${byPath} push -q -u origin third; ${byPath} status -sb; git status -sb`);
+  expect([third.stdout, git('project', 'config --local --get-regexp ^branch.third')]).toEqual([
+    '## third...origin/side\n## third...origin/third\n## third...origin/third\n',
+    'branch.third.remote origin\nbranch.third.merge refs/heads/third',
+  ]);
+
   expect((await run('apart', `echo a > a && git add a && git ${as} commit -qm apart && git log --format=%s`)).stdout).toBe('apart\n');
 
   for (const [cwd, folder] of [['side', 'project/.git'], ['apart', 'apart.git']] as const) {
     const settings = text(`${folder}/config`);
-    const tried = await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config; cat config
+    await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config
       echo evil > hooks/post-commit; mv hooks moved; echo evil > commondir; echo evil > config.worktree`);
-    expect(tried.stdout).toBe(settings);
     expect(text(`${folder}/config`)).toBe(settings);
     expect(['hooks/post-commit', 'moved', 'commondir', 'config.worktree'].filter((path) => existsSync(join(home, folder, path)))).toEqual([]);
   }
@@ -72,13 +79,31 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   expect([res.exitCode, res.stderr]).toEqual([0, '']);
   expect([text('notes.txt'), text('folder/a'), existsSync(join(home, 'gone.txt'))]).toEqual(['new\n', 'a\n', false]);
 
-  // Under Landlock, a command can only read as many new files as have been made for it beforehand.
-  const often = await run('project', 'for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done');
-  expect([often.stdout, often.stderr, text('state')]).toEqual(['', '', '150\n']);
+  // Landlock gives a command no rights to what comes after it has started, not even to what it makes itself.
+  const often = await run('project', `for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done
+    for i in $(seq 150); do echo $i > ~/many$i; done; [ $(cat ~/many* | wc -l) = 150 ] && rm ~/many*
+    printf '#!/bin/sh\\necho runs\\n' > ~/tool && chmod +x ~/tool && ~/tool`);
+  expect([often.stdout, often.stderr, text('state')]).toEqual(['runs\n', '', '150\n']);
 
   const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
   expect(tried.stdout).toBe('');
   expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
+});
+
+test('a command reaches a database of this computer by its socket, but no other program', async () => {
+  if (!canRun) return;
+  mkdirSync(join(home, 'project'));
+  const port = 40_000 + (process.pid % 20_000);
+  const sockets = [`/tmp/.s.PGSQL.${port}`, `/tmp/gv-theirs-${port}.sock`];
+  const servers = sockets.map((unix) => Bun.listen({ unix, socket: { data: () => {} } }));
+  try {
+    const connect = `perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new($_) ? "yes " : "no " for @ARGV' ${sockets.join(' ')}`;
+    expect(Bun.spawnSync(['sh', '-c', connect]).stdout.toString()).toBe('yes yes ');
+    expect((await run('project', connect)).stdout).toBe('yes no ');
+  } finally {
+    for (const server of servers) server.stop(true);
+    for (const path of sockets) rmSync(path, { force: true });
+  }
 });
 
 test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind', async () => {

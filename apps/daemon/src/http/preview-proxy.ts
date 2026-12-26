@@ -502,9 +502,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         })))
       : text;
 
-    let rendered: Awaited<ReturnType<typeof daemon.pluginHost.renderPanel>>;
+    let rawUiHtml: string | undefined;
     try {
-      rendered = await daemon.pluginHost.renderPanel(`${pluginId}:${panelId}`);
+      rawUiHtml = await daemon.pluginHost.panelPage(pluginId, panelId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/Unknown plugin panel/i.test(msg)) {
@@ -523,8 +523,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const rawUiHtml = rendered.structured?.uiHtml;
-    if (typeof rawUiHtml !== 'string' || rawUiHtml.trim().length === 0) {
+    if (!rawUiHtml?.trim()) {
       return withPanelHtmlSandbox(
         Response.json(
           { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" does not provide uiHtml.` },

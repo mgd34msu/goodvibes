@@ -4,6 +4,7 @@ import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync,
   rmdirSync, rmSync, type Stats,
 } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -34,9 +35,13 @@ import {
   unsealEncryptedBackupArchive,
   validateKdfN,
   writeFileAtomicPrivateNoFollow,
+  roomForEntry,
   type ParsedTarEntry,
   type TarEntryInput,
 } from './backup-archive.ts';
+import {
+  collectPluginHomes, makePluginHomeLinks, pluginHomesIn, PluginHomesInManifestSchema, type MissingPluginHome,
+} from './backup-plugin-homes.ts';
 import { EncryptedSecretsStore, resolveKeyStorageMode, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
 import {
   createPlatformAsyncOsKeychainBackend,
@@ -55,6 +60,7 @@ export {
   MAX_BACKUP_ENTRIES,
   MAX_BACKUP_HEADER_BYTES,
 };
+export type { MissingPluginHome };
 
 /** The usage history. It holds what the programs used and have since deleted from their own records. */
 const USAGE_DATABASE = 'usage.db';
@@ -120,10 +126,13 @@ const REPLACED_HOME_FILES: readonly string[] = [
   'goodvibes.db', 'decisions.db', 'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
 ];
 
+/** Only there are they GoodVibes' own. A plugin or a skill can have folders of these names that it needs. */
+const FOLDERS_AT_THE_TOP: ReadonlySet<string> = new Set(['locks', 'cache', 'worktrees', 'backups']);
+
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
   'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
   'secrets.lock.sqlite', 'secrets.init.lock.sqlite', 'daemon.json', 'lifecycle.json',
-  'locks', 'cache', 'worktrees', 'backups', ...HOME_REPLACEMENT_NAMES,
+  ...FOLDERS_AT_THE_TOP, ...HOME_REPLACEMENT_NAMES,
 ]);
 
 const OUTBOX_EXPORT_QUARANTINE_ERROR = 'Quarantined during backup export (outcome unknown)';
@@ -173,6 +182,8 @@ export interface ExportEncryptedHomeBackupResult {
   readonly secretsExported: number;
   readonly includedDatabases: readonly string[];
   readonly includedFiles: readonly string[];
+  /** The plugins and hook packs whose home folder the backup doesn't hold. */
+  readonly missingPluginHomes: readonly MissingPluginHome[];
   readonly outboxQuarantined: number;
   readonly createdAt: number;
 }
@@ -204,6 +215,8 @@ export interface ImportEncryptedHomeBackupResult {
   readonly rebuiltFtsTables: readonly string[];
   readonly rotatedClusterNodeId?: string | undefined;
   readonly clearedHostBoundTables: readonly string[];
+  /** The plugins and hook packs whose home folder was not in the backup. */
+  readonly missingPluginHomes: readonly MissingPluginHome[];
 }
 
 function isForbiddenHomePath(relPosixPath: string): boolean {
@@ -451,6 +464,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
   }> = [
     { baseTable: 'mod_memories', ftsTable: 'mod_memories_fts', prefix: 'mod_memories', cols: ['title', 'content', 'tags_json'] },
     { baseTable: 'mod_knowledge_nodes', ftsTable: 'mod_knowledge_fts', prefix: 'mod_knowledge', cols: ['title', 'body', 'slug'] },
+    { baseTable: 'mod_emails', ftsTable: 'mod_emails_fts', prefix: 'mod_emails', cols: ['body'] },
   ];
   for (const spec of externalFtsSpecs) {
     if (!sqlTableExists(db, spec.baseTable)) continue;
@@ -537,7 +551,7 @@ function collectDirectoryFiles(
     for (const name of readdirSync(absDir).sort()) {
       const childAbs = join(absDir, name);
       const childRel = `${relPosix}/${name}`;
-      if (isForbiddenHomePath(childRel) || isForbiddenHomePath(name)) continue;
+      if (isForbiddenHomePath(childRel) || (isForbiddenHomePath(name) && !FOLDERS_AT_THE_TOP.has(name.toLowerCase()))) continue;
 
       let childSt: Stats;
       try { childSt = lstatSync(childAbs); } catch { continue; }
@@ -551,7 +565,7 @@ function collectDirectoryFiles(
         const remaining = MAX_BACKUP_DECOMPRESSED_BYTES - bytesBudget.total;
         const data = readRegularFileNoFollow(childAbs, Math.max(0, remaining));
         bytesBudget.total += data.byteLength;
-        entries.push({ path: `home/${childRel}`, data, mode: 0o600, mtimeSec });
+        entries.push({ path: `home/${childRel}`, data, mode: (childSt.mode & 0o100) !== 0 ? 0o700 : 0o600, mtimeSec });
         includedFiles.push(childRel);
       }
     }
@@ -673,6 +687,14 @@ export async function exportEncryptedHomeBackup(
       collectDirectoryFiles(canonicalDataDir, relDir, entries, includedFiles, mtimeSec, bytesBudget);
     }
 
+    // Incompressible files make the archive a little larger than they are themselves: 1 MiB is more than enough for that.
+    const pluginHomes = await collectPluginHomes(canonicalDataDir, {
+      entries: MAX_BACKUP_ENTRIES - entries.length - 1,
+      bytes: MAX_BACKUP_DECOMPRESSED_BYTES - 1024 * 1024 - entries.reduce((sum, { path, data }) => sum + roomForEntry(path, data.byteLength), 0),
+    }, mtimeSec);
+    entries.push(...pluginHomes.entries);
+    includedFiles.push(...pluginHomes.entries.map(({ path }) => path.slice('home/'.length)));
+
     // 4. Add archive manifest & seal AEAD archive
     const manifestBuf = Buffer.from(
       JSON.stringify({
@@ -682,12 +704,14 @@ export async function exportEncryptedHomeBackup(
         includedDatabases,
         includedFiles,
         includeCodeIndexes: opts.includeCodeIndexes === true,
-      }, null, 2),
+        pluginHomeLinks: pluginHomes.links,
+        missingPluginHomes: pluginHomes.missing,
+      }),
       'utf8',
     );
     entries.unshift({ path: 'manifest.json', data: manifestBuf, mode: 0o600, mtimeSec });
 
-    const archiveBytes = sealEncryptedBackupArchive(entries, opts.passphrase, kdfN, createdAt);
+    const archiveBytes = await sealEncryptedBackupArchive(entries, opts.passphrase, kdfN, createdAt);
     writeFileAtomicPrivateNoFollow(resolvedOutFile, archiveBytes, 0o600);
 
     return {
@@ -697,6 +721,7 @@ export async function exportEncryptedHomeBackup(
       secretsExported: vaultEntries.length,
       includedDatabases,
       includedFiles,
+      missingPluginHomes: pluginHomes.missing,
       outboxQuarantined,
       createdAt,
     };
@@ -705,6 +730,22 @@ export async function exportEncryptedHomeBackup(
     try { rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
     if (releaseLock) releaseLock();
   }
+}
+
+function pluginHomesInManifest(entries: readonly ParsedTarEntry[]): z.infer<typeof PluginHomesInManifestSchema> {
+  const manifest = entries.find(({ path }) => path === 'manifest.json');
+  if (!manifest) return PluginHomesInManifestSchema.parse({});
+  try {
+    return PluginHomesInManifestSchema.parse(JSON.parse(manifest.data.toString('utf8')));
+  } catch (err) {
+    throw new Error(`Invalid manifest inside backup archive: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Opens a backup file and says which home folders of plugins it was made without. */
+export function readMissingPluginHomes(inFile: string, passphrase: string): readonly MissingPluginHome[] {
+  const raw = readRegularFileNoFollow(resolve(inFile), MAX_BACKUP_DECOMPRESSED_BYTES + MAX_BACKUP_HEADER_BYTES + 1024);
+  return pluginHomesInManifest(unsealEncryptedBackupArchive(raw, passphrase)).missingPluginHomes;
 }
 
 /**
@@ -768,6 +809,7 @@ export async function importEncryptedHomeBackup(
 
     let portableVaultEntries: PortableVaultEntry[] = [];
     const homeEntries: Array<{ readonly relPosix: string; readonly entry: ParsedTarEntry }> = [];
+    const { pluginHomeLinks, missingPluginHomes } = pluginHomesInManifest(parsedEntries);
 
     for (const entry of parsedEntries) {
       if (entry.path === 'manifest.json') continue;
@@ -805,6 +847,7 @@ export async function importEncryptedHomeBackup(
     const restoredDatabases: string[] = [];
     const restoredFiles: string[] = [];
 
+    const filesToWrite: { readonly path: string; readonly entry: ParsedTarEntry }[] = [];
     for (const { relPosix, entry } of homeEntries) {
       const destPath = join(stagedHomeDir, ...relPosix.split('/'));
       const destDir = dirname(destPath);
@@ -815,13 +858,20 @@ export async function importEncryptedHomeBackup(
         ensurePrivateDirectory(destPath);
         continue;
       }
-      writeFileAtomicPrivateNoFollow(destPath, entry.data, 0o600);
+      filesToWrite.push({ path: destPath, entry });
       if (relPosix === 'goodvibes.db' || relPosix === 'decisions.db' || relPosix === USAGE_DATABASE) {
         restoredDatabases.push(relPosix);
       } else {
         restoredFiles.push(relPosix);
       }
     }
+    // Many at once: a disk takes about as long to bring one file to safety as it takes for all that wait for it.
+    for (let i = 0; i < filesToWrite.length; i += 64) {
+      await Promise.all(filesToWrite.slice(i, i + 64).map(async ({ path, entry }) => {
+        await writeFile(path, entry.data, { mode: entry.mode, flag: 'wx', flush: true });
+      }));
+    }
+    makePluginHomeLinks(stagedHomeDir, pluginHomeLinks);
 
     // 3. Verify & sanitize SQLite DBs in staging before touching targetDir
     const now = Date.now();
@@ -911,7 +961,7 @@ export async function importEncryptedHomeBackup(
     const superseded = REPLACED_HOME_FILES.filter((name) => !existsSync(join(stagedHomeDir, name)));
     commitHomeReplacement(resolvedTargetDir, superseded.flatMap(
       (name) => (name.endsWith('.db') ? [name, `${name}-wal`, `${name}-shm`, `${name}-journal`] : [name]),
-    ));
+    ), pluginHomesIn(stagedHomeDir));
 
     if (opts.force === true) {
       // The key of the vault that was replaced is of no more use in the OS keychain.
@@ -938,6 +988,7 @@ export async function importEncryptedHomeBackup(
       rebuiltFtsTables,
       ...(rotatedClusterNodeId !== undefined ? { rotatedClusterNodeId } : {}),
       clearedHostBoundTables,
+      missingPluginHomes,
     };
   } finally {
     for (const buf of buffersToZero) {

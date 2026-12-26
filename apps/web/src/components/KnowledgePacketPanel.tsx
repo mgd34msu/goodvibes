@@ -3,6 +3,7 @@ import { Package, Send } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { LongText } from './LongText.tsx';
 
 interface KnowledgePacketItem {
   readonly id: string;
@@ -87,15 +88,16 @@ export function KnowledgePacketPanel(props: {
 
   return (
     <div className="gv-card">
-      <strong><Package size={14} /> Knowledge Packet Builder</strong>
+      <strong><Package size={14} /> Knowledge for a Task</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>
-        Pack relevant knowledge nodes into a token-budgeted context packet with explicit truncation disclosure.
+        Collects the entries that fit a task, to put into the chat. Not more than the number of tokens you set.
       </div>
       <div className="gv-row-wrap">
         <input
           className="gv-input"
           style={{ flex: 1, minWidth: 160 }}
-          placeholder="Task or topic (e.g. auth architecture)..."
+          placeholder="What it is about"
+          aria-label="What it is about"
           value={task}
           onChange={(e) => setTask(e.target.value)}
         />
@@ -106,13 +108,13 @@ export function KnowledgePacketPanel(props: {
           max={32000}
           step={256}
           style={{ width: 100 }}
-          aria-label="Max token budget"
+          aria-label="Most tokens"
           value={budgetInput}
           onChange={(e) => setBudgetInput(e.target.value)}
           onBlur={() => setBudgetInput(String(clampPacketBudgetTokens(budgetInput)))}
         />
         <button type="button" className="gv-btn gv-btn-accent" disabled={loading} onClick={() => void buildPacket()}>
-          {loading ? 'Packing…' : 'Build Packet'}
+          {loading ? 'Collecting…' : 'Collect'}
         </button>
       </div>
 
@@ -120,11 +122,11 @@ export function KnowledgePacketPanel(props: {
         <div className="gv-dest-stack">
           <div className="gv-row-between" style={{ fontSize: 12 }}>
             <div className="gv-row-wrap">
-              <span className="gv-pill gv-pill-ok">{builtPacket.response.items.length}/{builtPacket.response.totalCandidates} nodes</span>
-              <span className="gv-pill">~{builtPacket.response.estimatedTokens} / {builtPacket.budgetUsed} tokens</span>
-              {builtPacket.response.truncated && (
+              <span className="gv-pill gv-pill-ok">{builtPacket.response.items.length} of {builtPacket.response.totalCandidates} entries</span>
+              <span className="gv-pill">About {builtPacket.response.estimatedTokens} of {builtPacket.budgetUsed} tokens</span>
+              {builtPacket.response.droppedCount > 0 && (
                 <span className="gv-pill gv-pill-warn">
-                  Truncated ({builtPacket.response.droppedCount} candidate{builtPacket.response.droppedCount === 1 ? '' : 's'} omitted by budget)
+                  {builtPacket.response.droppedCount} did not fit
                 </span>
               )}
             </div>
@@ -144,15 +146,15 @@ export function KnowledgePacketPanel(props: {
             )}
           </div>
           {builtPacket.response.items.length === 0 ? (
-            <div className="gv-muted" style={{ fontSize: 12 }}>No matching knowledge nodes fit within this budget.</div>
+            <div className="gv-muted" style={{ fontSize: 12 }}>No entry about this fits into that many tokens.</div>
           ) : (
             builtPacket.response.items.map((node) => (
               <div key={node.id} className="gv-card" style={{ background: 'var(--bg-canvas)' }}>
                 <div className="gv-row-between">
                   <strong>{node.title}</strong>
-                  <span className="gv-pill">~{node.estimatedTokens} tok</span>
+                  <span className="gv-pill">About {node.estimatedTokens} tokens</span>
                 </div>
-                <div className="gv-muted" style={{ fontSize: 12 }}>{node.snippet.slice(0, 260)}</div>
+                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText text={node.snippet} chars={260} /></div>
               </div>
             ))
           )}

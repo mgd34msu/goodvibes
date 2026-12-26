@@ -101,6 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
@@ -152,7 +153,8 @@ import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
-import { KeptDatabases } from './kept-database.ts';
+import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
+import { mainDatabase, otherDatabases } from './known-databases.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -325,6 +327,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     };
     let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
+      const otherVersion = options.checkStartOnly ? undefined : bootRollback.finishCutOffInstallation();
+      if (otherVersion !== undefined) throw new BootRollbackTriggeredError(otherVersion);
       const noted = options.checkStartOnly ? undefined : bootRollback.notedUndo();
       if (!options.checkStartOnly) {
         const undone = await checkout?.goBackFromFailure(dataDir, bootRollback).catch((err) => {
@@ -349,7 +353,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         throw new BootRollbackTriggeredError(bootAttempt.receipt.message);
       }
       if (noted) {
-        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing without the module`);
+        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing with this one`);
         mayGoBack = false;
         try {
           bootRollback.dropNotedUndo();
@@ -358,7 +362,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         }
       }
       // A trial start may be undone, so it leaves them alone.
-      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
+      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -406,6 +410,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       copySession: (fromSessionId, toSessionId) => sink.copySessionExposure(fromSessionId, toSessionId),
       deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
     });
+    if (keptDatabases) {
+      for (const database of otherDatabases(dataDir)) {
+        try {
+          const done = makeReadable(database, bootRollback.laterVersion());
+          if (done) console.warn(`[goodvibes-daemon] ${database.path} is from a later version. ${whatIsKept([done], DAEMON_VERSION)}`);
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] ${database.path} could not be made ready: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
     const decisionsDbPath = join(dataDir, 'decisions.db');
     const decisionLog = new SqliteDecisionLog(decisionsDbPath);
     chmodPrivateFile(decisionsDbPath);
@@ -438,7 +452,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       decisionLog,
       live,
       secretValuesProvider,
-      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
@@ -865,6 +879,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           pluginIds: [...changedPluginIds],
           timestamp: clockNow(),
         });
+      },
+      onPluginSettled: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
       },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
@@ -1534,8 +1551,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
       stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
       cancelMcpReconnect: () => {},
-      whenToolsReady: async (toolNames, limit) => { await started.promise; await mcpManager.whenToolsReady(toolNames, limit); },
-      disposeMcpReconnectTimers: () => {},
+      whenToolsReady: async (toolNames, limit) => {
+        await started.promise;
+        const isPluginAwaited = toolNames.some((name) => !name.startsWith('mcp:') && tools.get(name) === undefined);
+        if (isPluginAwaited) await pluginHost.whenLoaded(['register.tool'], limit);
+        await mcpManager.whenToolsReady(toolNames, limit);
+      },
+      mcpServersInFirstTry: () => [],
+      whenFirstTriesAreOver: async () => {},
+      disposeMcpReconnectTimers: async () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
       narrowSessionCeiling: () => {},
@@ -1551,6 +1575,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     daemonCtx.reconnectMcpServer = mcpManager.reconnectMcpServer;
     daemonCtx.signOutOfMcpServer = mcpManager.signOutOfMcpServer;
     daemonCtx.cancelMcpReconnect = mcpManager.cancelMcpReconnect;
+    daemonCtx.mcpServersInFirstTry = mcpManager.mcpServersInFirstTry;
+    daemonCtx.whenFirstTriesAreOver = mcpManager.whenFirstTriesAreOver;
     daemonCtx.disposeMcpReconnectTimers = mcpManager.disposeMcpReconnectTimers;
     daemonCtx.evictExternalDriverSessionsForMcpChange = mcpManager.evictExternalDriverSessionsForMcpChange;
     daemonCtx.collectDriverMcpSpecs = mcpManager.collectDriverMcpSpecs;
@@ -1675,11 +1701,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // Not every module writes down the updates of its tables.
       keptDatabases?.takeOver(sink.db);
 
-      // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
-      await pluginHost.loadAll();
-
-      // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
-      await mcpManager.restoreSavedMcpServers();
+      // The packs hold rules, which count from the first call. Plugins run code of their own and MCP servers are
+      // other programs, so the service comes up without them; whoever needs one of them waits for it.
+      await pluginHost.loadPacks();
+      void pluginHost.loadAll();
+      mcpManager.restoreSavedMcpServers();
     }
     bootTimer.endPhase('modulesMs');
 
@@ -1767,8 +1793,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     if (!options.checkStartOnly) {
       autoUpdater.start();
 
-      // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
-      // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+      // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, packs and HTTP/WS listener are ready, then drain
+      // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
+      // for the plugins and MCP servers.
       started.resolve();
       channelReplies.start();
       void engine.startOutboxDrain();
@@ -1810,6 +1837,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           formerKeys.removeOthers();
         } catch (err) {
           console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        try {
+          new DecisionModel(sink, secrets).dropFormerKeys();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
         }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;

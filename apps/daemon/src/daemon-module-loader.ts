@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -83,6 +84,7 @@ import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
+import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -669,7 +671,11 @@ export function populateOptInCatalog(deps: {
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
-      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      if (!eng) return;
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      eng.onRefused = ({ sessionId, note }) => {
+        if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
+      };
     },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
@@ -680,6 +686,7 @@ export function populateOptInCatalog(deps: {
         step.timeoutMs ?? context?.timeoutMs,
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+    onWorkflowRunRead: turnPipeline.noteRunRead,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
@@ -1041,6 +1048,9 @@ export function populateOptInCatalog(deps: {
       return mailNotices.arrived(notice);
     },
     onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onMailsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1195,6 +1205,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
+      registerDecisionModelRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1363,6 +1374,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                         safetyCheckpointId: safetyCheckpoint?.id,
                         safetyCheckpoint,
                         leftAlone: group.leftAlone,
+                        notRemoved: group.notRemoved,
                       };
                     };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;

@@ -26,7 +26,6 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
-  wasConnectionLost,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -121,13 +120,10 @@ export {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
   DEFAULT_MAX_MCP_RESOURCE_BYTES,
-  DEFAULT_MAX_SSE_EVENT_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_JSON_RESPONSE_BYTES,
   MAX_MCP_RESOURCE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
-  MAX_STDIO_LINE_BYTES,
   McpHttpClient,
   McpHttpRedirectError,
   McpHttpSseClient,
@@ -1977,8 +1973,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
       } catch (err) {
-        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer within ${(input.timeoutMs ?? 0) / 1000} s` };
-        if (wasConnectionLost(err)) return { ok: false, output: '', error: 'The connection was lost before the whole answer came' };
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
         throw err;
       }
       const origin = new URL(res.finalUrl).origin;

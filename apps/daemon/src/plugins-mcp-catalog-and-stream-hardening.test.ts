@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { NativeAgentDriver } from '@goodvibes/driver-native';
+import { NativeAgentDriver, ProviderHttpError } from '@goodvibes/driver-native';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   buildUstarTar,
@@ -513,7 +513,7 @@ describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () 
         expiresInSec: 600,
       }),
       pollCopilotDeviceAuth: async () => {
-        throw new Error(`Upstream error leaking ${copilotVaultSecret}`);
+        throw new ProviderHttpError(`Upstream error leaking ${copilotVaultSecret}`, { statusCode: 403 });
       },
     });
 

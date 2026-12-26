@@ -35,6 +35,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  isWaitRow,
   modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
@@ -147,7 +148,8 @@ export interface PostHookOutcome {
 export type CutOffFor = 'pause' | 'message';
 
 export interface SessionLifecycleHooks {
-  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  /** `signal` is aborted when the turn is stopped. */
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string; readonly signal: AbortSignal }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
@@ -274,6 +276,7 @@ export class SessionEngine {
     readonly turnId: string;
     readonly controller: AbortController;
     readonly explicitOwnerTurn: boolean;
+    readonly startedAt: number;
   }>();
   private readonly stops = new Map<string, number>();
   /** Turns being stopped for a message that was steered into them. */
@@ -371,8 +374,10 @@ export class SessionEngine {
     return this.activeAbortControllers.has(sessionId);
   }
 
-  hasRunningTurns(): boolean {
-    return this.activeAbortControllers.size > 0;
+  /** When the longest running turn began, by `performance.now()`; undefined while none runs. */
+  runningSince(): number | undefined {
+    const [longest] = this.activeAbortControllers.values();
+    return longest?.startedAt;
   }
 
   /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
@@ -1240,7 +1245,7 @@ export class SessionEngine {
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    this.markTurnExecutedTool(sessionId, turnId);
+    if (!isWaitRow(tool)) this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
     const prev = this.activeToolMeta.get(metaKey);
     this.activeToolMeta.set(metaKey, {
@@ -2593,7 +2598,7 @@ export class SessionEngine {
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
-    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn });
+    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
     if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {
@@ -2607,6 +2612,7 @@ export class SessionEngine {
             turnId,
             prompt,
             cwd: session.worktreePath ?? project?.path ?? '',
+            signal: controller.signal,
           });
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
@@ -2696,7 +2702,7 @@ export class SessionEngine {
       // because repeating the turn would duplicate non-idempotent tool side effects.
       const hasExecutedTools =
         this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
-        || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
+        || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
       const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
@@ -2734,7 +2740,7 @@ export class SessionEngine {
 
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
+  if ('retryable' in error && typeof error.retryable === 'boolean') return error.retryable;
   const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
   return code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN';
 }

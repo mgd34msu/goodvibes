@@ -174,6 +174,8 @@ export function bindDualStackLoopbackCallbackServer(
       const srv = Bun.serve({
         hostname: bindHost,
         port: resolvedPort,
+        // The page waits until the provider has answered.
+        idleTimeout: 255,
         fetch: fetchHandler,
       });
       if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {
@@ -438,6 +440,8 @@ export interface WsData {
   transport?: RequestTransportKind | undefined;
   isRelayed?: boolean | undefined;
   compactWire?: boolean | undefined;
+  /** The client asked for large files to be left out of messages (`files=later`). It loads them by itself. */
+  loadsFilesLater?: boolean | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
@@ -472,6 +476,7 @@ export const PEER_ALLOWED_READ_METHODS = new Set([
   'fleet.list',
   'contracts.list',
   'contracts.detail',
+  'contracts.attempts.list',
   'autonomy.get',
 ]);
 

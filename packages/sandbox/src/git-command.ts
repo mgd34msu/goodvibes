@@ -1,10 +1,12 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { BY_NAME, REPORTS, type GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import { coreSetting } from './worktree-git.ts';
 
 /**
- * Git for a command on macOS and under Landlock, where nothing can be mounted in the place of a repository's settings.
+ * Git for a command on macOS, where nothing can be mounted in the place of a repository's settings, and nobody can do for
+ * the command what it isn't allowed to. The same goes for Landlock on a computer where its helper doesn't run.
  *
  * The settings are closed there, and Git saves which remote branch belongs to a branch in no other place than the folder
  * a repository has its settings in. So for each repository there is a second one of these folders: links to everything in
@@ -12,16 +14,39 @@ import { coreSetting } from './worktree-git.ts';
  * on `PATH` and names that folder in `GIT_COMMON_DIR`, but only where Git reads or saves what belongs to a branch, and
  * only for these repositories: Git takes the variable for whatever repository it works in, so what it starts itself must
  * not get it. That is why hooks are called without it too.
+ *
+ * A Git that is called by its full path comes past all this. Where the text of the command names one, the shell gets a
+ * function of that name. For any other, GoodVibes saves afterwards what it could not (see `git-reports.ts`). So that a
+ * new branch isn't an error for it, which would leave it halfway, it is told not to have a branch follow another one on
+ * its own in these repositories.
  */
 export interface GitCommand {
   /** Comes first on `PATH`. */
   readonly folder: string;
   readonly readable: readonly string[];
   readonly writable: readonly string[];
+  /** For every Git of the command. `GIT_CONFIG_GLOBAL` is always set, the others only where the command has none of its own. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Where every Git says that it starts. */
+  readonly socket?: string | undefined;
+}
+
+/** The text of a command for a shell, with a function for each Git that it names by its full path. */
+export function withNamedGits(argv: readonly string[], { folder }: GitCommand): readonly string[] {
+  const [shell = '', option = '', text = '', ...more] = argv;
+  if (!/^(?:.*\/)?(?:ba)?sh$/.test(shell) || !/^-\w*c$/.test(option)) return argv;
+  const named = [...new Set(text.match(/(?<![\w.~$}/-])(?:\/[\w.+-]+)+\/git(?![\w./-])/g) ?? [])].filter(isProgram);
+  if (named.length === 0) return argv;
+  // Only Bash can name one like that, and not while it follows the standard. On macOS it is what `sh` is.
+  const functions = quoted(named.map((path) => `function ${path} { GV_GIT=${path} ${quoted(join(folder, 'git'))} "$@"; }`).join('; '));
+  const start = `case \${BASH_VERSION+:$SHELLOPTS:} in '') ;; *:posix:*) set +o posix; eval ${functions}; set -o posix ;; *) eval ${functions} ;; esac; `;
+  return [shell, option, start + text, ...more];
 }
 
 /** Where the `git` lies, beside the folders. */
 export const GIT_COMMAND_FOLDER = 'bin';
+/** Beside the `git`: the settings of the person, for a Git that is not called through it. */
+const SETTINGS = 'settings';
 
 /** What Git may make anew in the folder, or put something else in the place of. It follows a link for that. */
 const MAY_COME = ['packed-refs', 'shallow', 'gc.pid'];
@@ -41,7 +66,7 @@ const isProgram = (path: string): boolean => {
 
 /** Calls the repository's own hook as Git would without us. `isElsewhere`: Git was told to look here for it. */
 const hookScript = (hook: string, isElsewhere: boolean): string => `#!/bin/sh
-unset GIT_COMMON_DIR
+unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME
 ${isElsewhere ? 'GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - 1))\n[ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT\n' : ''}[ -x ${quoted(hook)} ] || exit 0
 exec ${quoted(hook)} "$@"
 `;
@@ -161,14 +186,16 @@ function carryOver(folder: string, real: string, never: readonly string[]): read
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
  * the real path of the folder it is in.
  */
-function gitScript(own: string, dir: string, copies: readonly GitFolderCopy[]): string {
+function gitScript(own: string, dir: string, copies: readonly GitFolderCopy[], gitSettings: string, vars: Readonly<Record<string, string>>): string {
   const uses = copies.map(({ real, folder, hooks, hasHooksElsewhere }) => `gv_use ${quoted(real)} ${quoted(folder)} ${hasHooksElsewhere ? quoted(hooks) : "''"}`);
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
+[ "\${GIT_CONFIG_GLOBAL-}" != ${quoted(join(own, SETTINGS))} ] || export GIT_CONFIG_GLOBAL=${quoted(gitSettings)}
 gv_rest=$PATH:
-gv_git=
-while [ -n "$gv_rest" ]; do
+gv_git=\${GV_GIT-}
+unset GV_GIT
+while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
   [ "$gv_git" != ${quoted(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
@@ -213,6 +240,21 @@ for gv_arg do
       ;;
   esac
 done
+case $gv_name in
+  # These start no hook that could call another Git, so nothing has to be known about them.
+  status | log | show | diff | rev-parse | rev-list | config | branch | for-each-ref | ls-files | ls-tree | cat-file | describe | remote | tag | add | blame | \\
+  grep | show-ref | symbolic-ref | merge-base | name-rev | reflog | check-ignore | diff-index | diff-tree | diff-files | hash-object | shortlog | var | version)
+    gv_waits=
+    # Unless they have to wait for what another one could not save.
+    for gv_report in ${quoted(join(dir, REPORTS))}/*; do
+      [ ! -e "$gv_report" ] || gv_waits=1
+      break
+    done
+    if [ -z "$gv_waits" ]; then
+${Object.entries(vars).map(([name, value]) => `      [ "\${${name}-}" != ${quoted(value)} ] || unset ${name}`).join('\n')}
+    fi
+    ;;
+esac
 case $gv_name in
   push | fetch | pull | branch | switch | checkout | status | log | show | diff | merge | cherry | rev-list | for-each-ref) ;;
   rev-parse) case " $* " in *' --git-common-dir '* | *' --git-path'*) exec "$gv_git" "$@" ;; esac ;;
@@ -264,7 +306,7 @@ fi
 
 gv_use() {
   [ "$gv_common" -ef "$1" ] || return 0
-  export GIT_COMMON_DIR="$2"
+  export GIT_COMMON_DIR="$2" GIT_TRACE2_PARENT_NAME=${BY_NAME}
   [ -n "$3" ] || return 0
   gv_count=\${GIT_CONFIG_COUNT:-0}
   export "GIT_CONFIG_KEY_$gv_count=core.hooksPath" "GIT_CONFIG_VALUE_$gv_count=$3" GIT_CONFIG_COUNT=$((gv_count + 1))
@@ -274,14 +316,25 @@ exec "$gv_git" "$@"
 `;
 }
 
-/** Writes the `git` for these repositories into `dir`. */
-export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[]): GitCommand {
+/** Stands for `*` and the like in a condition of Git's settings, and for the quotes around it. */
+const inCondition = (path: string): string => `"gitdir:${path.replace(/[*?[\\]/g, '\\$&').replace(/[\\"]/g, '\\$&')}`;
+
+/** Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. */
+export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string): GitCommand {
   const folder = join(dir, GIT_COMMAND_FOLDER);
   mkdirSync(folder, { mode: 0o700 });
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies), { mode: 0o700 });
+  const { env, writable, socket } = reports.begin();
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, env), { mode: 0o700 });
+  writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
+  writeFileSync(join(folder, SETTINGS), [
+    `[include]\n\tpath = "${gitSettings.replace(/[\\"]/g, '\\$&')}"\n`,
+    ...copies.flatMap(({ real }) => [`[includeIf ${inCondition(real)}"]\n\tpath = alone\n`, `[includeIf ${inCondition(real)}/"]\n\tpath = alone\n`]),
+  ].join(''), { mode: 0o600 });
   return {
     folder,
     readable: [folder, ...copies.map(({ hooks }) => hooks).filter((hooks) => existsSync(hooks))],
-    writable: copies.map((copy) => copy.folder),
+    writable: [...copies.map((copy) => copy.folder), ...writable],
+    env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
+    socket,
   };
 }

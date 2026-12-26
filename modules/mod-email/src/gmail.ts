@@ -34,8 +34,7 @@ export interface GmailAddresses {
 
 function isToOneself(mail: GmailAddresses): boolean {
   const from = extractCanonicalEmailAddress(mail.from);
-  const to: readonly string[] = mail.to.toLowerCase().match(/[^\s<>(),;:"]+@[^\s<>(),;:"]+/g) ?? [];
-  return from !== '' && to.includes(from);
+  return from !== '' && mail.to.toLowerCase().split(/[\s<>(),;:"]+/).includes(from);
 }
 
 /**
@@ -63,9 +62,12 @@ export interface GmailMailChange {
   readonly deleted?: boolean | undefined;
 }
 
+/** A few words about the mailbox; the shortest answer Gmail has. */
+export const GMAIL_PROFILE = 'https://gmail.googleapis.com/gmail/v1/users/me/profile';
+
 /** The address of the mailbox. */
 export async function readGmailAddress(request: GmailRequest): Promise<string | undefined> {
-  const resp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+  const resp = await request(GMAIL_PROFILE);
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
     return undefined;
@@ -158,6 +160,8 @@ export interface GmailMail extends Pick<GmailMessageJson, 'threadId' | 'historyI
   readonly text: string;
   /** False when `text` is not what the mail says but the beginning of it that Gmail lists it with. */
   readonly isTextRead: boolean;
+  /** Whether something of the text is missing that another try can bring. */
+  readonly isIncomplete: boolean;
   /** What it has attached; undefined when only the outside of the mail could be read. */
   readonly attachments?: readonly ReceivedAttachment[] | undefined;
   readonly receivedAt?: number | undefined;
@@ -184,6 +188,7 @@ export async function fetchGmailMail(
   } catch {
     return 'gone';
   }
+  let isIncomplete = false;
   const loadPart = async (attachmentId: string): Promise<string | undefined> => {
     try {
       const url = buildContainedUrl(`${mailUrl}/attachments/`, attachmentId, '', 'Gmail attachmentId');
@@ -194,7 +199,9 @@ export async function fetchGmailMail(
       }
       return ((await readLongTextJson(resp, MAX_BASE64_BYTES)) as { data?: string }).data ?? '';
     } catch (err) {
-      if (options.mayWait && !(err instanceof MailTextError && !err.mayPass)) throw err;
+      const fault = err instanceof MailTextError ? err : undefined;
+      if (options.mayWait && fault?.mayPass !== false) throw err;
+      isIncomplete ||= fault?.missing !== 'too-long';
       return undefined;
     }
   };
@@ -216,6 +223,7 @@ export async function fetchGmailMail(
     // An answer that broke off early, or a mail that can wait for a better moment
     if ((!fault && !mail) || (fault?.mayPass !== false && options.mayWait)) return 'failed';
     missing = fault?.missing ?? 'refused';
+    isIncomplete = missing !== 'too-long';
   }
   if (missing && !mail) {
     try {
@@ -238,6 +246,7 @@ export async function fetchGmailMail(
     labels: gmailFolderLabels(labelIds),
     text: content?.hasText ? content.text : noteMissing(snippet ?? '', missing),
     isTextRead: content?.isUnread === false,
+    isIncomplete,
     ...(content ? { attachments: attachmentsInGmailMail(id, content) } : {}),
     ...(receivedAt > 0 ? { receivedAt } : {}),
     header: (name) => payload?.headers?.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined,

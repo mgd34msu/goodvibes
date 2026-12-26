@@ -4,7 +4,6 @@ import { resolve } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
 import {
   GoodVibesClient,
@@ -416,8 +415,8 @@ class MiniElement extends MiniNode {
   set type(v: string) { this.attrs.set('type', v); }
   get name(): string { return this.attrs.get('name') ?? ''; }
   set name(v: string) { this.attrs.set('name', v); }
-  get srcdoc(): string { return this.attrs.get('srcdoc') ?? ''; }
-  set srcdoc(v: string) { this.attrs.set('srcdoc', v); }
+  /** What the web app gave the frame's own page (`takeFramePage`). */
+  framePage = '';
   get src(): string { return this.attrs.get('src') ?? ''; }
   set src(v: string) { this.attrs.set('src', v); }
   get referrerPolicy(): string { return this.attrs.get('referrerpolicy') ?? ''; }
@@ -581,6 +580,17 @@ function triggerLoad(el: MiniElement): void {
   }
 }
 
+/** Stands in for `public/frame.htm`: says that it is there and takes the page that the web app gives it. */
+async function takeFramePage(win: MiniWindow, iframe: MiniElement): Promise<void> {
+  const frameWindow = { postMessage: (said: { readonly framePage: string }) => { iframe.framePage = said.framePage; } };
+  iframe.contentWindow = frameWindow;
+  await act(async () => {
+    triggerLoad(iframe);
+    win.dispatchEvent(new MiniEvent('message', { origin: 'null', source: frameWindow, data: { framePageReady: true } }));
+    await flushMicrotasks();
+  });
+}
+
 function clickBtnByText(root: MiniElement, label: string): void {
   const target = root.querySelectorAll('button').find((b) => b.textContent.includes(label));
   if (!target) throw new Error(`Button containing "${label}" not found`);
@@ -614,7 +624,7 @@ afterEach(() => {
 });
 
 describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', () => {
-  test('McpAppFrame uses direct opaque-origin src on same-origin cookie hosts, CSP-hardened srcDoc on Bearer hosts, forwards ui/update-model-context, and calls mcp.apps.callTool with serverName/args/approved', async () => {
+  test('McpAppFrame uses direct opaque-origin src on same-origin cookie hosts, a CSP-hardened fetched page on Bearer hosts,forwards ui/update-model-context, and calls mcp.apps.callTool with serverName/args/approved', async () => {
     expect(parseMcpServerNameFromToolName('mcp:github:get_issue')).toBe('github');
     expect(parseMcpServerNameFromToolName('mcp_github_get_issue')).toBe('github');
     expect(parseMcpServerNameFromToolName('mcp__github__get_issue')).toBe('github');
@@ -661,9 +671,8 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     const directSrc = directIframe?.getAttribute('src') ?? '';
     expect(directSrc.startsWith('http://127.0.0.1:4878/api/mcp/apps/github?uri=ui%3A%2F%2Fgithub%2Fpr-viewer&sessionId=sess_1&navToken=')).toBe(true);
     expect(new URL(directSrc).searchParams.get('navToken')).toMatch(/^[0-9a-f]{64}$/);
-    expect(directIframe?.srcdoc).toBe('');
 
-    // 2. Bearer-token client falls back to mcp.apps.readResource -> CSP-hardened srcDoc
+    // 2. Bearer-token client falls back to mcp.apps.readResource -> CSP-hardened page in the frame's own page
     const client = new SchemaValidatingClient(handlers, { token: ['gv', 'bearer', 'mcp', '123'].join('_') });
     await act(async () => {
       root.render(
@@ -685,17 +694,18 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     const iframe = rootEl.querySelector('iframe');
     expect(iframe).not.toBeNull();
     expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts');
-    expect(iframe?.srcdoc).toContain('PR #42');
-    expect(iframe?.srcdoc).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-    expect(iframe?.srcdoc).not.toContain('default-src *');
-    expect(iframe?.srcdoc).not.toContain('https://evil.test/');
-    expect(iframe?.getAttribute('src')).toBeNull();
+    expect(iframe?.getAttribute('src')).toBe('/frame.htm');
+    await takeFramePage(win, iframe!);
+    expect(iframe?.framePage).toContain('PR #42');
+    expect(iframe?.framePage).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(iframe?.framePage).not.toContain('default-src *');
+    expect(iframe?.framePage).not.toContain('https://evil.test/');
 
     const postedToIframe: unknown[] = [];
     const fakeFrameWin = { postMessage: (msg: unknown) => { postedToIframe.push(msg); } };
     iframe!.contentWindow = fakeFrameWin;
-    const srcDocToken = /__gvMcpAlivePort:"([0-9a-f]{64})"/.exec(iframe!.srcdoc)?.[1] ?? '';
-    expect(srcDocToken).toMatch(/^[0-9a-f]{64}$/);
+    const pageToken = /__gvMcpAlivePort:"([0-9a-f]{64})"/.exec(iframe!.framePage)?.[1] ?? '';
+    expect(pageToken).toMatch(/^[0-9a-f]{64}$/);
     const aliveChannel = new MessageChannel();
     aliveChannel.port1.onmessage = (e: MessageEvent) => {
       const data: unknown = e.data;
@@ -720,7 +730,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeFrameWin,
-        data: { __gvMcpAlivePort: srcDocToken },
+        data: { __gvMcpAlivePort: pageToken },
         ports: [aliveChannel.port2],
       }));
       triggerLoad(iframe!);
@@ -1231,7 +1241,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('Ghostty allows Shift+Tab focus exit and guards WASM alloc/free; Inspector preview has no-referrer; PluginPanelRenderer uses authenticated srcDoc on Bearer hosts', async () => {
+  test('Ghostty allows Shift+Tab focus exit and guards WASM alloc/free; Inspector preview has no-referrer; PluginPanelRenderer fetches the page with the key on Bearer hosts', async () => {
     expect(encodeKeyboardEventToVt({ key: 'Tab', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false } as KeyboardEvent)).toBeNull();
     expect(encodeKeyboardEventToVt({ key: 'Tab', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false } as KeyboardEvent)).toBe('\t');
 
@@ -1258,7 +1268,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     expect(previewIframeMatches.length).toBeGreaterThanOrEqual(2);
     expect(inspectorSrc).toContain('src={effectivePreviewUrl}\n                        sandbox="allow-scripts allow-forms"\n                        referrerPolicy="no-referrer"');
 
-    const { rootEl } = installMiniDom();
+    const { win, rootEl } = installMiniDom();
     const prevFetch = globalThis.fetch;
     const seenHeaders: string[] = [];
     globalThis.fetch = Object.assign(
@@ -1290,21 +1300,14 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         await flushMicrotasks();
       });
       expect(seenHeaders).toEqual(['Bearer gv_bearer_test_123']);
-      const iframe = rootEl.querySelector('iframe');
-      expect(iframe?.srcdoc).toContain('Authenticated Plugin HTML');
-      expect(iframe?.getAttribute('src')).toBeNull();
-      expect(iframe?.referrerPolicy).toBe('no-referrer');
+      const iframe = rootEl.querySelector('iframe')!;
+      await takeFramePage(win, iframe);
+      expect(iframe.framePage).toContain('Authenticated Plugin HTML');
+      expect(iframe.getAttribute('src')).toBe('/frame.htm');
+      expect(iframe.referrerPolicy).toBe('no-referrer');
       await act(async () => { root.unmount(); });
     } finally {
       globalThis.fetch = prevFetch;
     }
-
-    const ssrHtml = renderToStaticMarkup(
-      <PluginPanelRenderer
-        panel={{ pluginId: 'ops-suite', id: 'dash', title: 'Ops', hasUiHtml: true }}
-        httpBaseUrl="http://127.0.0.1:4878"
-      />,
-    );
-    expect(ssrHtml).toContain('src="http://127.0.0.1:4878/api/plugins/panel-html/ops-suite/dash"');
   });
 });

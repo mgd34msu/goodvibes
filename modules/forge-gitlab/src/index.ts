@@ -13,8 +13,10 @@ import {
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
+  type FailedJobMeans,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { isRetriedByItself, type GitLabFailedJob } from './job-retries.ts';
 
 export interface GitLabMergeRequest {
   readonly iid: number;
@@ -32,11 +34,18 @@ export interface GitLabPipelineCheck {
   readonly webUrl: string;
   readonly sha?: string | undefined;
   readonly createdAt?: string | undefined;
+  readonly updatedAt?: string | undefined;
 }
 
 /** A pipeline of a branch, or with `mergeRequest` one of that merge request. */
 export interface GitLabWatchedPipeline extends GitLabPipelineCheck {
   readonly mergeRequest?: number | undefined;
+  /** The commit it decides on. A pipeline of a merge request may have run for the result of merging that one. */
+  readonly commit?: string | undefined;
+  /** When it failed. It is another time when it was started again and has failed again. */
+  readonly failedAt?: string | undefined;
+  /** The number of the first pipeline, for one that it or one of those has started. */
+  readonly startedBy?: number | undefined;
 }
 
 export interface GitLabIssue {
@@ -86,6 +95,7 @@ function pipelineOf(row: Record<string, unknown>): GitLabPipelineCheck {
     webUrl: String(row['web_url'] ?? ''),
     ...(typeof row['sha'] === 'string' ? { sha: row['sha'] } : {}),
     ...(typeof row['created_at'] === 'string' ? { createdAt: row['created_at'] } : {}),
+    ...(typeof row['updated_at'] === 'string' ? { updatedAt: row['updated_at'] } : {}),
   };
 }
 
@@ -140,7 +150,15 @@ export interface GitLabForgeServiceOptions {
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
 }
 
+const MAX_KNOWN_ENDS = 500;
+const MAX_KNOWN_CONFIGURATIONS = 20;
+/** GitLab lets a pipeline start others, and those once more. */
+const MAX_STARTED_DEPTH = 2;
+
 export class GitLabForgeService {
+  private readonly pipelineEnds = new Map<string, string>();
+  private readonly configurations = new Map<string, string>();
+
   constructor(
     private readonly fetchImpl: GitLabFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
@@ -333,7 +351,7 @@ export class GitLabForgeService {
   }
 
   /** The newest pipeline of a branch or tag, or of a merge request, whatever commit it ran for. */
-  async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
+  private async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
     if ('ref' in of) return newestOf(await this.listPipelineChecks(projectPath, of.ref, { latestOnly: true }));
     const refs = MERGE_REQUEST_REFS.map((name) => `refs/merge-requests/${of.mergeRequest}/${name}`);
     const found = await Promise.all(refs.map((ref) => this.listPipelineChecks(projectPath, ref, { latestOnly: true })));
@@ -343,9 +361,76 @@ export class GitLabForgeService {
 
   /**
    * The pipelines that decide on a branch: the newest of the branch itself and of each open merge request from it, as
-   * far as they ran for its latest commit. The same for a merge request. Without one for that commit there are none yet.
+   * far as they ran for its latest commit, and what these have started. The same for a merge request. Without one for
+   * that commit there are none yet.
    */
   async decidingPipelines(projectPath: string, of: { readonly ref: string; readonly mergeRequest?: number | undefined }): Promise<GitLabWatchedPipeline[]> {
+    const first = await this.pipelinesFor(projectPath, of);
+    const started = await Promise.all(first.map(async ({ id: startedBy, mergeRequest, ...pipeline }) => {
+      const commit = pipeline.commit ?? pipeline.sha;
+      const own = await this.pipelinesStartedBy(projectPath, { ...pipeline, id: startedBy });
+      return own.map((one): GitLabWatchedPipeline => ({ ...one, commit, mergeRequest, startedBy }));
+    }));
+    return Promise.all([...first, ...started.flat()].map(async (pipeline) => ({
+      ...pipeline,
+      commit: pipeline.commit ?? pipeline.sha,
+      failedAt: ['failed', 'canceled'].includes(pipeline.status) ? await this.endOf(projectPath, pipeline) : undefined,
+    })));
+  }
+
+  /**
+   * The pipelines that one has started in the same project, except those that may fail. Its own result says nothing
+   * about them, unless its configuration asks for that.
+   */
+  private async pipelinesStartedBy(projectPath: string, pipeline: GitLabPipelineCheck, depth = 1): Promise<GitLabPipelineCheck[]> {
+    const rows = rowsOf(await this.unlessMissing(() =>
+      this.request<unknown>(`/projects/${validateProjectPath(projectPath)}/pipelines/${pipeline.id}/bridges?per_page=100`)));
+    const pages = pipeline.webUrl.replace(/\d+$/, '');
+    const started = rows
+      .flatMap((row) => (row['allow_failure'] !== true && isRecord(row['downstream_pipeline']) ? [pipelineOf(row['downstream_pipeline'])] : []))
+      .filter(({ ref, webUrl }) => ref === pipeline.ref && webUrl.startsWith(pages));
+    if (depth === MAX_STARTED_DEPTH) return started;
+    const further = await Promise.all(started.map((one) => this.pipelinesStartedBy(projectPath, one, depth + 1)));
+    return [...started, ...further.flat()];
+  }
+
+  /** When a pipeline has ended, which lists leave out. */
+  private async endOf(projectPath: string, { id, updatedAt }: GitLabPipelineCheck): Promise<string | undefined> {
+    const key = `${projectPath} ${id} ${updatedAt}`;
+    const known = this.pipelineEnds.get(key);
+    if (known !== undefined) return known;
+    const pipeline = await this.unlessMissing(() => this.request<unknown>(`/projects/${validateProjectPath(projectPath)}/pipelines/${id}`));
+    const end = isRecord(pipeline) && typeof pipeline['finished_at'] === 'string' ? pipeline['finished_at'] : undefined;
+    const [oldest] = this.pipelineEnds.keys();
+    if (oldest !== undefined && this.pipelineEnds.size >= MAX_KNOWN_ENDS) this.pipelineEnds.delete(oldest);
+    if (end !== undefined && updatedAt !== undefined) this.pipelineEnds.set(key, end);
+    return end;
+  }
+
+  /**
+   * What a failed job means: GitLab starts it again by itself as often as the configuration of the commit says. Where
+   * that does not tell, the end of the pipeline does.
+   */
+  async meaningOfFailedJob(projectPath: string, commit: string, job: GitLabFailedJob): Promise<FailedJobMeans> {
+    const configuration = await this.configurationOf(projectPath, commit);
+    return configuration !== undefined && isRetriedByItself(configuration, job) === false ? 'failure' : 'open';
+  }
+
+  /** The CI configuration of a commit with its includes resolved, which never changes. */
+  private async configurationOf(projectPath: string, commit: string): Promise<string | undefined> {
+    const key = `${projectPath} ${commit}`;
+    const known = this.configurations.get(key);
+    if (known !== undefined) return known;
+    const lint = await this.unlessMissing(() => this.request<unknown>(
+      `/projects/${validateProjectPath(projectPath)}/ci/lint?content_ref=${encodeURIComponent(commit)}`));
+    const merged = isRecord(lint) && typeof lint['merged_yaml'] === 'string' ? lint['merged_yaml'] : undefined;
+    const [oldest] = this.configurations.keys();
+    if (oldest !== undefined && this.configurations.size >= MAX_KNOWN_CONFIGURATIONS) this.configurations.delete(oldest);
+    if (merged !== undefined) this.configurations.set(key, merged);
+    return merged;
+  }
+
+  private async pipelinesFor(projectPath: string, of: { readonly ref: string; readonly mergeRequest?: number | undefined }): Promise<GitLabWatchedPipeline[]> {
     const project = `/projects/${validateProjectPath(projectPath)}`;
     if (of.mergeRequest !== undefined) {
       const request = await this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests/${of.mergeRequest}`));
@@ -411,7 +496,7 @@ export class GitLabForgeService {
     };
     return [
       ...(ofBranch?.sha === head ? [ofBranch] : []),
-      ...(ofRequest && await isForHead(ofRequest) ? [{ ...ofRequest, mergeRequest }] : []),
+      ...(ofRequest && await isForHead(ofRequest) ? [{ ...ofRequest, mergeRequest, commit: head }] : []),
     ];
   }
 

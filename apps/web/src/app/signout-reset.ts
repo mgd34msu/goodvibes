@@ -4,6 +4,7 @@ import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAllRelayPairings } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage } from '../lib/safe-browser.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
+import { forgetAllUnsentMails } from '../lib/unsent-mail.ts';
 
 export const TURN_FAILURES_STORAGE_KEY = 'gv_last_failure_by_session';
 
@@ -33,6 +34,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
   clearPluginUiState();
   forgetAllDrafts();
+  forgetAllUnsentMails();
   forgetAllRelayPairings();
 
   const clientsToLogout: GoodVibesClient[] = [];

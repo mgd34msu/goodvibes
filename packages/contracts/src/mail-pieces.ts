@@ -20,6 +20,9 @@ export function mailPieces<F extends FileInMail>(text: string, files: readonly F
   }));
 }
 
+/** Stands with an open mail as long as its mail server has not sent all of its text or said what is attached. */
+export const MAIL_IS_INCOMPLETE = 'The mail server has not sent all of this mail yet. Text or attachments can be missing.';
+
 /** The text of a mail with the names of the files that stand between its lines. */
 export function mailTextWithFiles(text: string, files: readonly FileInMail[]): string {
   const pieces = mailPieces(text, files);

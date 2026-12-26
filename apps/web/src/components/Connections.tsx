@@ -1,5 +1,5 @@
 /** The proxies and model servers a person added: their list in the settings, and the form for one of them. */
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
 import {
   checkConnection,
@@ -15,6 +15,7 @@ import {
   connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
   typedModels,
   type Connection,
@@ -23,16 +24,14 @@ import {
   type ConnectionList,
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
+import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { AS_TYPED, COLUMN, Field, KeyField, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
 
 type Notify = (message: string, tone?: 'info' | 'success' | 'error') => void;
-
-const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
-const COLUMN = { display: 'flex', flexDirection: 'column', gap: 4 } as const;
-const WARNING = { color: 'var(--warn)', fontSize: 12 } as const;
 
 interface Draft {
   readonly name: string;
@@ -58,16 +57,6 @@ function draftOf(connection: Connection | undefined): Draft {
   };
 }
 
-function Field(props: { readonly label: string; readonly help?: string | undefined; readonly children: ReactNode }) {
-  return (
-    <label style={COLUMN}>
-      <span>{props.label}</span>
-      {props.children}
-      {props.help && <span className="gv-muted" style={{ fontSize: 12 }}>{props.help}</span>}
-    </label>
-  );
-}
-
 function ConnectionForm(props: {
   readonly client: GoodVibesClient;
   /** Missing for a new one. */
@@ -86,7 +75,13 @@ function ConnectionForm(props: {
   const [isLeaving, setLeaving] = useState(false);
   const isTyped = JSON.stringify(draft) !== JSON.stringify(draftOf(connection));
   const models = typedModels(draft.models);
-  const hasKey = connection?.key === 'stored' || connection?.key === 'variable';
+  /** Where its server sent on to: the key goes there too. */
+  const [movedTo, setMovedTo] = useState<string>();
+  const hasKey = connection !== undefined && (hasKeyFor(connection, draft.address) || isAtServerOf(draft.address, movedTo));
+  const keyHelp = connection && !hasKey && !draft.key.trim() && draft.address.trim() && hasKeyFor(connection, connection.address)
+    ? keyIsForLine(connection.address)
+    : hasKey ? connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined
+    : 'Leave it empty if none is needed.';
 
   const change = (next: Partial<Draft>): void => {
     setDraft((now) => ({ ...now, ...next }));
@@ -112,6 +107,7 @@ function ConnectionForm(props: {
   const read = (): Promise<void> => attempt('check', async () => {
     const found = await checkConnection(call, question);
     setCheck(found);
+    if (hasKey && !isAtServerOf(found.address, draft.address)) setMovedTo(found.address);
     setDraft((now) => ({ ...now, address: found.address, format: found.format }));
   });
   const save = (event: FormEvent): void => {
@@ -156,26 +152,14 @@ function ConnectionForm(props: {
             </button>
           </span>
         </Field>
-        <Field label="Key" help={connection?.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : hasKey ? undefined : 'Leave it empty if none is needed.'}>
-          <span className="gv-row">
-            <input
-              {...AS_TYPED}
-              className="gv-input gv-mono"
-              style={{ flex: 1, minWidth: 0 }}
-              type="password"
-              autoComplete="new-password"
-              placeholder={draft.isKeyRemoved ? 'Removed when you save' : hasKey ? 'Stored. Type a new one to replace it.' : ''}
-              disabled={draft.isKeyRemoved}
-              value={draft.key}
-              onChange={(event) => change({ key: event.target.value })}
-            />
-            {hasKey && (
-              <button type="button" className="gv-btn" onClick={() => change({ key: '', isKeyRemoved: !draft.isKeyRemoved })}>
-                {draft.isKeyRemoved ? 'Keep it' : 'Remove'}
-              </button>
-            )}
-          </span>
-        </Field>
+        <KeyField
+          typed={draft.key}
+          isRemoved={draft.isKeyRemoved}
+          hasKey={hasKey}
+          isRemovable={hasKey}
+          help={keyHelp}
+          onChange={(key, isKeyRemoved) => change({ key, isKeyRemoved })}
+        />
         <Field label="Format">
           <select
             className="gv-select"

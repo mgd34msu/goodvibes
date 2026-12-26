@@ -13,9 +13,10 @@ export {
   isPinnedJudgmentModel,
 } from './config.ts';
 export {
-  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason,
+  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason, isTooLongToRead,
   type JudgmentErrorKind, type JudgmentFailureReason,
 } from './errors.ts';
+export type { ShorterState } from './long-state.ts';
 export { LIMITS, estimateTokens, validateContextBudget, validateQuestions } from './limits.ts';
 export { createModelCatalog, type ModelCatalog } from './models.ts';
 export {
@@ -29,12 +30,17 @@ export {
   placeSharedContext, prefixInstructions, readSharedContext, SHARED_CONTEXT_KEY, SHARED_CONTEXT_POINTER,
   type SharedContextForm, type WireInput,
 } from './shared-context.ts';
+export { isJudgmentAdapterKind } from './model-profiles.ts';
 export { captureJudgmentBackendSettings, type JudgmentBackendSettings } from './backend-settings.ts';
 export * from './types.ts';
 
 export type { JudgmentRetryPolicy } from './retry.ts';
 
 export { matchesJudgmentModel } from './endpoint-validation.ts';
+
+export { testDecisionTarget, type TargetAnswer } from './target-check.ts';
+
+export { APIConnectionError, APIError } from './wire-types.ts';
 
 export { observeJudgmentModel, reuseObservedJudgmentResult, type JudgmentModelObservation } from './model-observation.ts';
 

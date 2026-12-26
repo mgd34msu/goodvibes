@@ -40,12 +40,6 @@ const PROJECT_IN_USE_SQL = `
 /** Before the first message anywhere, it is the project that was opened last. */
 const PROJECT_OPENED_LAST_SQL = 'SELECT id FROM projects WHERE created_at <= ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1';
 
-/**
- * The user's time zone when a cron schedule without one of its own was made: until its first run nothing else says which
- * clock it goes by. Versions up to 4.4.0 leave it empty, and `ScheduleStore.settleClocks` fills it in at the start.
- */
-const MADE_IN_ZONE_SQL = 'ALTER TABLE mod_schedules ADD COLUMN made_in_zone TEXT';
-
 export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -83,14 +77,6 @@ export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
           : inUse.get(schedule.created_at)?.project_id ?? opened.get(schedule.created_at)?.id;
         if (projectId) give.run(projectId, schedule.id);
       }
-    },
-  },
-  {
-    version: 3,
-    name: 'mod_schedules_v3_made_in_zone',
-    checksumSource: MADE_IN_ZONE_SQL,
-    up(db: Database): void {
-      db.exec(MADE_IN_ZONE_SQL);
     },
   },
 ];

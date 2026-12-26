@@ -368,6 +368,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;
+  /** One that was shown as being loaded has come up or has been turned away. */
+  readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
   readonly hostFsRead?: ((pluginId: string, relPath: string) => Promise<string> | string) | undefined;
   readonly hostFsWrite?: ((pluginId: string, relPath: string, content: string) => Promise<void> | void) | undefined;
   readonly hostFsListDir?: ((pluginId: string, relPath?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
@@ -410,7 +412,7 @@ export interface PluginRuntimeHostOptions {
   readonly callbacks: PluginRuntimeHostCallbacks;
 }
 
-export type PluginRuntimeState = 'active' | 'quarantined' | 'error' | 'disabled';
+export type PluginRuntimeState = 'loading' | 'active' | 'quarantined' | 'error' | 'disabled';
 
 export interface PluginRuntimeStatus {
   readonly id: string;

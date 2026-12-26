@@ -5,10 +5,10 @@ import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper
 /** One thing a command sees in its sandbox. */
 export interface Mount {
   /**
-   * `bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where the kernel (before
-   * 5.2) or bubblewrap can't do that, the file itself is there, read-only.
+   * `bind-try` and `ro-bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where
+   * the kernel (before 5.2) or bubblewrap can't do that, the file itself is there, read-only.
    */
-  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink' | 'link';
+  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'ro-bind-try' | 'tmpfs' | 'symlink' | 'link';
   /** The real path, or where a link leads. Empty for `tmpfs`. For `link`, the path of the link. */
   readonly source: string;
   /** Where the command sees it. */
@@ -17,7 +17,7 @@ export interface Mount {
   readonly folder?: boolean | undefined;
 }
 
-const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'tmpfs', 'symlink'];
+const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'ro-bind-try', 'tmpfs', 'symlink'];
 const isKind = (kind: string): kind is Mount['kind'] => KINDS.includes(kind);
 
 /** Bubblewrap's arguments for a mount. */
@@ -86,27 +86,31 @@ interface Calls {
   /** What the kernel calls this kind of processor in a filter. */
   readonly arch: number;
   readonly numbers: Readonly<Record<string, number>>;
+  /** What programs for the 32-bit kind of the same processor use to connect a socket. */
+  readonly older: { readonly connect: number; readonly socket: number; readonly socketcall?: number };
 }
 
 /** The numbers of the system calls that the helper makes, and of the ones it is asked about. */
 const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   x64: {
     arch: 0xc000003e,
+    older: { connect: 362, socket: 359, socketcall: 102 },
     numbers: {
-      read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, umask: 95, setpgid: 109, getppid: 110,
-      capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
+      read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, socket: 41, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, getsockname: 51, socketpair: 53, getsockopt: 55, execve: 59, wait4: 61,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, fchown: 93, umask: 95, setpgid: 109, getppid: 110,
+      capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, clock_gettime: 228, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
-      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, statx: 332,
+      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, execveat: 322, copy_file_range: 326, statx: 332,
     },
   },
   arm64: {
     arch: 0xc00000b7,
+    older: { connect: 283, socket: 281 },
     numbers: {
       llistxattr: 12, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
-      ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
-      capset: 91, exit_group: 94, unshare: 97, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socketpair: 199, bind: 200,
-      connect: 203, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, statx: 291,
+      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
+      connect: 203, getsockname: 204, getsockopt: 209, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, execveat: 281, copy_file_range: 285, statx: 291,
     },
   },
 };
@@ -117,31 +121,59 @@ const NEW_CALLS: Readonly<Record<string, number>> = {
 };
 
 const numbersOf = (calls: Calls): string =>
-  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW }).map(([name, number]) => `${name}=${number}`).join(',');
+  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW, directory: constants.O_DIRECTORY }).map(([name, number]) => `${name}=${number}`).join(',');
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
+/** Opens a path only to refer to it. */
+const O_PATH = 0o10000000;
+const AF_UNIX = 1;
+/** A way to make calls without the kernel asking a filter. */
+const IO_URING_SETUP = 425;
+/** The version of Landlock that has rights for all sockets with a path. */
+export const LANDLOCK_HAS_SOCKETS = 9;
 
 /**
- * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags.
- * Every other call goes on without a detour.
+ * What a filter does about the sockets of other programs. `free`: nothing. `asked`: each connection is asked about, also one
+ * of a 32-bit program, and there is no other way to make one. `none`: nobody answers, so no socket for programs on the same
+ * computer can be made at all. Two that are connected to each other can.
  */
-function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags: number): string {
+type Sockets = 'free' | 'asked' | 'none';
+
+/**
+ * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags, or
+ * every one. Every other call goes on without a detour.
+ */
+function filterFor({ arch, numbers, older }: Calls, names: readonly string[], openFlags: number | 'all', sockets: Sockets = 'free'): string {
   const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
-  const steps: number[][] = [];
-  const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
-  const [ALLOW, ASK] = [0x7fff0000, 0x7fc00000];
-  steps.push([LOAD, 0, 0, 4], [IF_EQUAL, 1, 0, arch], [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]);
+  const [LOAD, IF_EQUAL, IF_AT_LEAST, IF_SET, RETURN] = [0x20, 0x15, 0x35, 0x45, 0x06];
+  // The last two are errors: "Permission denied", and as if the kernel didn't know the call, so that programs do without it.
+  const [ALLOW, ASK, REFUSE, MISSING] = [0x7fff0000, 0x7fc00000, 0x50000 + 13, 0x50000 + 38];
+  const noRing = [[IF_EQUAL, 0, 1, IO_URING_SETUP], [RETURN, 0, 0, MISSING]];
+  const noLocal = (number: number): number[][] => [[IF_EQUAL, 0, 3, number], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, AF_UNIX], [RETURN, 0, 0, REFUSE], [LOAD, 0, 0, 0]];
+  const ofOlder = sockets === 'free' ? [] : [
+    [LOAD, 0, 0, 0],
+    ...noRing,
+    ...(sockets === 'none' ? noLocal(older.socket) : [[IF_EQUAL, 0, 1, older.connect], [RETURN, 0, 0, ASK]]),
+    // The number of the call is the first argument here, and the others are behind the second one.
+    ...(older.socketcall === undefined ? [] : [[IF_EQUAL, 0, 3, older.socketcall], [LOAD, 0, 0, 16], [IF_EQUAL, 0, 1, 3], [RETURN, 0, 0, sockets === 'none' ? REFUSE : ASK]]),
+  ];
+  const steps: number[][] = [[LOAD, 0, 0, 4], [IF_EQUAL, ofOlder.length + 1, 0, arch], ...ofOlder, [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]];
+  // The same calls have a second row of numbers there.
+  if (sockets !== 'free') steps.push([IF_AT_LEAST, 0, 1, 0x40000000], [RETURN, 0, 0, MISSING], ...noRing);
+  if (sockets === 'none') steps.push(...noLocal(all['socket'] ?? -1));
   for (const name of names) {
     const number = all[name];
     if (number !== undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
   }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
-    if (number !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 0, 1, openFlags], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+    if (number === undefined) continue;
+    const isAsked = openFlags === 'all' ? [IF_SET, 0, 0, 0] : [IF_SET, 0, 1, openFlags];
+    steps.push([IF_EQUAL, 0, 5, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 2, 0, O_PATH], isAsked, [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   steps.push([RETURN, 0, 0, ALLOW]);
   const code = Buffer.alloc(steps.length * 8);
@@ -154,12 +186,25 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
   return code.toString('hex');
 }
 
-/** What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. */
-export function callsForLandlock(): { readonly numbers: string; readonly filter: string } | null {
+/**
+ * What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. `reading`
+ * lets a file that is only read go by: for a command that reads many and makes none. `sockets` is for one that has no folder
+ * to look after, and `unanswered` for one without a helper: that is empty where Landlock has rights for all sockets.
+ */
+export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' | 'filter' | 'reading' | 'sockets' | 'unanswered', string>> | null {
   const calls = CALLS[process.arch];
   if (!calls) return null;
-  const more = ['link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'bind', 'connect'];
-  return { numbers: numbersOf(calls), filter: filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...more], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR) };
+  const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
+  const sockets = isFree ? 'free' : 'asked';
+  const names = [...LEAVE_OR_MOVE, ...MAKE, 'link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', 'connect'];
+  const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
+  return {
+    numbers: numbersOf(calls),
+    filter: filterFor(calls, names, 'all', sockets),
+    reading: filterFor(calls, names, changing, sockets),
+    sockets: filterFor(calls, ['bind', 'connect'], 0, sockets),
+    unanswered: isFree ? '' : filterFor(calls, [], 0, 'none'),
+  };
 }
 
 export interface MountHelper {
@@ -281,7 +326,7 @@ export function helperList(
   const fields = mounts.flatMap(({ kind, source, path }) => {
     if (kind === 'symlink') return [kind, source, path];
     if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
-    if (kind !== 'tmpfs') return [kind === 'ro-bind' ? 'ro' : kind, real(source), path];
+    if (kind !== 'tmpfs') return [kind.replace('ro-bind', 'ro'), real(source), path];
     // A `tmpfs` takes five times as long as a bind, so all folders that stay empty are the same one.
     return !aboveOthers.has(path) && toClose.delete(path) ? ['bind', EMPTY_FOLDER, path] : [kind, source, path];
   });

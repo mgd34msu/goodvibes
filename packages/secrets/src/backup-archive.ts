@@ -1,10 +1,11 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync,
-  mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync, type Stats,
+  mkdirSync, openSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeSync, type Stats,
 } from 'node:fs';
-import { dirname, join, posix, resolve } from 'node:path';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { dirname, join, posix, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, gunzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { zeroBuffer } from './os-keychain.ts';
 
@@ -50,6 +51,8 @@ export type BackupHeader = z.infer<typeof BackupHeaderSchema>;
 
 export interface TarEntryInput {
   readonly path: string;
+  /** Without it, the entry is a file. */
+  readonly type?: 'directory' | undefined;
   readonly data: Buffer;
   readonly mode: number;
   readonly mtimeSec: number;
@@ -122,18 +125,28 @@ export function assertNotSymlinkIfExists(filePath: string): Stats | null {
   }
 }
 
-export function readRegularFileNoFollow(filePath: string, maxBytes: number): Buffer {
+/** Throws when the way to an open file has led out of the folder, over a link that something put there just then. */
+function assertOpenedInside(fd: number, filePath: string, folder: string): void {
+  const actual = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`) : realpathSync(filePath);
+  if (!actual.startsWith(`${folder}${sep}`)) throw new Error(`"${filePath}" leads out of its folder`);
+}
+
+/** With `folder`, which has to be a path without links, only a file that lies in there is read. */
+export function readRegularFileNoFollow(filePath: string, maxBytes: number, folder?: string): Buffer {
   const st = assertNotSymlinkIfExists(filePath);
   if (!st || !st.isFile()) {
     throw new Error(`Expected regular file at "${filePath}"`);
   }
-  const flags = constants.O_RDONLY | (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined ? constants.O_NOFOLLOW : 0);
+  // Not waiting: a pipe that has just taken the place of the file would hold up everything.
+  const flags = constants.O_RDONLY
+    | (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined ? constants.O_NOFOLLOW | constants.O_NONBLOCK : 0);
   const fd = openSync(filePath, flags);
   try {
     const fst = fstatSync(fd);
     if (!fst.isFile()) {
       throw new Error(`Expected regular file at "${filePath}"`);
     }
+    if (folder !== undefined) assertOpenedInside(fd, filePath, folder);
     if (fst.size > maxBytes) {
       throw new Error(`File "${filePath}" exceeds maximum allowed size (${fst.size} > ${maxBytes} bytes)`);
     }
@@ -232,7 +245,7 @@ function buildPaxRecord(key: string, value: string): Buffer {
   }
 }
 
-function buildUstarHeader(nameField: string, mode: number, size: number, mtimeSec: number, typeflag: '0' | 'x'): Buffer {
+function buildUstarHeader(nameField: string, mode: number, size: number, mtimeSec: number, typeflag: '0' | '5' | 'x'): Buffer {
   const header = Buffer.alloc(TAR_BLOCK_BYTES, 0);
   header.write(nameField.slice(0, 100), 0, 100, 'utf8');
   writeOctalField(header, 100, 8, mode & 0o777);
@@ -252,8 +265,13 @@ function padTarDataBlocks(data: Buffer): Buffer {
   return rem === 0 ? data : Buffer.concat([data, Buffer.alloc(TAR_BLOCK_BYTES - rem, 0)]);
 }
 
-export function encodePosixTar(entries: readonly TarEntryInput[]): Buffer {
-  const chunks: Buffer[] = [];
+/** More than an entry ever takes up in the archive and in its list of files, so that both fit when this has been counted. */
+export function roomForEntry(path: string, bytes: number): number {
+  return bytes + 4 * TAR_BLOCK_BYTES + 3 * Buffer.byteLength(path, 'utf8');
+}
+
+/** The archive piece by piece. It ends with two empty blocks. */
+function* posixTar(entries: readonly TarEntryInput[]): Generator<Buffer> {
   for (let idx = 0; idx < entries.length; idx += 1) {
     const entry = entries[idx]!;
     const nameBytes = Buffer.byteLength(entry.path, 'utf8');
@@ -264,16 +282,17 @@ export function encodePosixTar(entries: readonly TarEntryInput[]): Buffer {
         paxParts.push(buildPaxRecord('size', String(entry.data.byteLength)));
       }
       const paxPayload = Buffer.concat(paxParts);
-      chunks.push(buildUstarHeader(`PaxHeaders/entry-${idx}`, 0o600, paxPayload.byteLength, entry.mtimeSec, 'x'));
-      chunks.push(padTarDataBlocks(paxPayload));
+      yield buildUstarHeader(`PaxHeaders/entry-${idx}`, 0o600, paxPayload.byteLength, entry.mtimeSec, 'x');
+      yield padTarDataBlocks(paxPayload);
     }
     const shortName = needsPax ? `pax-entry-${idx}` : entry.path;
     const ustarSize = entry.data.byteLength > 0o77777777777 ? 0 : entry.data.byteLength;
-    chunks.push(buildUstarHeader(shortName, entry.mode, ustarSize, entry.mtimeSec, '0'));
-    if (entry.data.byteLength > 0) chunks.push(padTarDataBlocks(entry.data));
+    yield buildUstarHeader(shortName, entry.mode, ustarSize, entry.mtimeSec, entry.type === 'directory' ? '5' : '0');
+    if (entry.data.byteLength > 0) yield entry.data;
+    const rest = entry.data.byteLength % TAR_BLOCK_BYTES;
+    if (rest > 0) yield Buffer.alloc(TAR_BLOCK_BYTES - rest, 0);
   }
-  chunks.push(Buffer.alloc(TAR_BLOCK_BYTES * 2, 0));
-  return Buffer.concat(chunks);
+  yield Buffer.alloc(TAR_BLOCK_BYTES * 2, 0);
 }
 
 function isZeroBlock(block: Buffer): boolean {
@@ -348,7 +367,7 @@ function parsePaxHeader(payload: Buffer): { readonly path?: string | undefined; 
   };
 }
 
-function validateAndNormalizeTarPath(rawPath: string, isDirectory: boolean): string {
+export function validateAndNormalizeTarPath(rawPath: string, isDirectory: boolean): string {
   if (rawPath.length === 0) throw new Error('Refused backup tar entry with empty path');
   if (rawPath.includes('\0')) throw new Error('Refused backup tar entry containing NUL byte');
   if (rawPath.includes('\\')) throw new Error(`Refused backup tar entry with backslash: "${rawPath}"`);
@@ -437,7 +456,7 @@ export function decodeAndValidatePosixTar(tarBuf: Buffer): ParsedTarEntry[] {
       path: normalizedPath,
       type: isDirectory ? 'directory' : 'file',
       data: isDirectory ? Buffer.alloc(0) : Buffer.from(payload),
-      mode: isDirectory ? 0o700 : (mode & 0o600) || 0o600,
+      mode: isDirectory || (mode & 0o100) !== 0 ? 0o700 : 0o600,
     });
   }
 
@@ -448,19 +467,15 @@ export function decodeAndValidatePosixTar(tarBuf: Buffer): ParsedTarEntry[] {
 // AEAD .gvbackup Envelope Seal & Authenticate-Before-Decompress Unseal
 // ---------------------------------------------------------------------------
 
-export function sealEncryptedBackupArchive(
+/** Works piece by piece: a service that makes a backup goes on answering, and holds no second and third copy of all of it. */
+export async function sealEncryptedBackupArchive(
   entries: readonly TarEntryInput[],
   passphrase: string,
   kdfN: number,
   createdAt: number,
-): Buffer {
-  let tarBuf: Buffer | null = null;
-  let gzippedBuf: Buffer | null = null;
+): Promise<Buffer> {
   let derivedKey: Buffer | null = null;
   try {
-    tarBuf = encodePosixTar(entries);
-    gzippedBuf = gzipSync(tarBuf, { level: 6 });
-
     const salt = randomBytes(SALT_BYTES);
     const iv = randomBytes(IV_BYTES);
     const header: BackupHeader = {
@@ -497,13 +512,17 @@ export function sealEncryptedBackupArchive(
 
     const cipher = createCipheriv('aes-256-gcm', derivedKey, iv);
     cipher.setAAD(aad);
-    const ciphertext = Buffer.concat([cipher.update(gzippedBuf), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    return Buffer.concat([aad, ciphertext, authTag]);
+    const sealed: Buffer[] = [aad];
+    await pipeline(posixTar(entries), createGzip({ level: 6 }), async (packed: AsyncIterable<Buffer>) => {
+      for await (const piece of packed) {
+        sealed.push(cipher.update(piece));
+        zeroBuffer(piece);
+      }
+    });
+    sealed.push(cipher.final(), cipher.getAuthTag());
+    return Buffer.concat(sealed);
   } finally {
     zeroBuffer(derivedKey);
-    zeroBuffer(tarBuf);
-    zeroBuffer(gzippedBuf);
   }
 }
 

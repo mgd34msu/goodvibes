@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
+import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
@@ -284,6 +285,7 @@ export class StandInFolders {
   private readonly written = new Map<string, string>();
   private gitSettings: GitSettingsCopy[] = [];
   private gitFolders: GitFolderCopy[] = [];
+  private gitReports: GitReports | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
@@ -354,20 +356,34 @@ export class StandInFolders {
 
   /** The mounts that show the command a copy of its own in place of each of these settings files of Git. */
   showGitSettings(files: readonly string[]): readonly Mount[] {
+    this.setGitSettings(files);
+    return this.gitSettings.flatMap((copy) => copy.begin());
+  }
+
+  private setGitSettings(files: readonly string[]): void {
     const before = this.gitSettings;
     for (const [i, copy] of before.entries()) if (copy.file !== files[i]) copy.remove();
     this.gitSettings = files.map((file, i) => {
       const last = before[i];
       return last?.file === file ? last : new GitSettingsCopy(this.dir, i, file);
     });
-    return this.gitSettings.flatMap((copy) => copy.begin());
+  }
+
+  /** The same for Landlock: for each of these Git folders, the folder with the copy that its helper uses instead. */
+  copyGitSettings(gitFolders: readonly string[]): ReadonlyMap<string, string> {
+    this.setGitSettings(gitFolders.map((folder) => join(folder, 'config')));
+    return new Map(this.gitSettings.flatMap((copy) => (copy.prepare() ? [[dirname(copy.file), copy.folder] as const] : [])));
   }
 
   /**
-   * The same where nothing can be mounted: a `git` for the command that uses these copies. For each repository, its Git
-   * folder, the names in there that a command must not change, and a folder with files of its own.
+   * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
+   * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
+   * `gitSettings` are the settings of the person for the command.
    */
-  makeGitCommand(repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[]): GitCommand | null {
+  makeGitCommand(
+    repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[],
+    gitSettings: string,
+  ): GitCommand | null {
     this.gitFolders = repositories.flatMap(({ real, never, top }, i) => {
       const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never);
       try {
@@ -378,7 +394,9 @@ export class StandInFolders {
       }
     });
     this.gitSettings = this.gitFolders.map(({ settings }) => settings);
-    return this.gitFolders.length > 0 ? writeGitCommand(this.dir, this.gitFolders) : null;
+    if (this.gitFolders.length === 0) return null;
+    this.gitReports = new GitReports(this.dir, this.gitSettings);
+    return writeGitCommand(this.dir, this.gitFolders, this.gitReports, gitSettings);
   }
 
   /**
@@ -517,6 +535,7 @@ export class StandInFolders {
 
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
   look(): void {
+    this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
     if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
@@ -634,7 +653,8 @@ export class StandInFolders {
     this.isLeftToHelper = false;
     rmSync(join(this.dir, USER_NAME), { force: true });
     if (running.delete(this)) this.look();
-    const notes: string[] = [...this.gitFolders, ...this.gitSettings].flatMap((git) => git.finish());
+    const notes: string[] = [...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings].flatMap((git) => git.finish());
+    this.gitReports = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     for (const [i, folder] of this.folders.entries()) {
@@ -783,12 +803,20 @@ export class StandInFolders {
       for (const id of namesIn(root)) {
         if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
+        if (id.endsWith(`-${GATES}`)) {
+          rmSync(dir, { recursive: true, force: true });
+          continue;
+        }
         if (isInUse(dir)) {
           // The next command looks again.
           checkedForAbandoned.delete(root);
           continue;
         }
-        for (const note of [...GitFolderCopy.carryOverAbandoned(dir), ...GitSettingsCopy.finishAbandoned(dir)]) console.warn(`[goodvibes:sandbox] ${note}`);
+        for (const note of [
+          ...new GitReports(dir, GitSettingsCopy.leftIn(dir)).finish(),
+          ...GitFolderCopy.carryOverAbandoned(dir),
+          ...GitSettingsCopy.finishAbandoned(dir),
+        ]) console.warn(`[goodvibes:sandbox] ${note}`);
         let folders: StandInFolder[] = [];
         try {
           folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);

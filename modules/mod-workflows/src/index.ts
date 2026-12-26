@@ -8,6 +8,7 @@ import {
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
+  withoutMiddle,
   type GoodVibesModule,
   type ProjectResolver,
   type StartedFrom,
@@ -1106,7 +1107,7 @@ export class WorkflowEngine {
           attempts: result?.attempts ?? 0,
           ...(result?.startedAt !== undefined ? { startedAt: result.startedAt } : {}),
           ...(result?.finishedAt !== undefined ? { finishedAt: result.finishedAt } : {}),
-          ...(result?.error ? { error: result.error.slice(0, MAX_REPORTED_ERROR_CHARS) } : {}),
+          ...(result?.error ? { error: withoutMiddle(result.error, MAX_REPORTED_ERROR_CHARS) } : {}),
           ...(approval ? { answer: approval.choice ?? (approval.decision === 'approve' ? 'approved' : 'rejected') } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(waitsOn ? { waitsOn } : {}),
@@ -1569,13 +1570,13 @@ export class WorkflowEngine {
     for (const [k, v] of Object.entries(inputs ?? {})) {
       Object.defineProperty(outputs, `__input_${k}`, { value: v, enumerable: true, writable: true, configurable: true });
     }
-    // Hydrate checkpointed outputs for already-completed steps (on resume / approval continuation)
-    for (const step of ordered) {
-      const existing = stepState.get(step.id);
-      if (existing?.status === 'done' && existing.output !== undefined) {
-        Object.defineProperty(outputs, step.id, { value: existing.output, enumerable: true, writable: true, configurable: true });
-      }
-    }
+    /** What the steps after it get to read of a step that is over: its output, or why it failed. */
+    const passOn = (res: WorkflowStepResult | undefined): void => {
+      const value = res?.status === 'done' ? res.output : res?.status === 'failed' ? `This step failed: ${res.error ?? 'nobody knows why'}` : undefined;
+      if (res && value !== undefined) Object.defineProperty(outputs, res.stepId, { value, enumerable: true, writable: true, configurable: true });
+    };
+    // On resume / approval continuation some steps are over already
+    for (const step of ordered) passOn(stepState.get(step.id));
 
     const isTerminal = (status: WorkflowStepResult['status']): boolean =>
       status === 'done' || status === 'failed' || status === 'skipped';
@@ -1620,6 +1621,7 @@ export class WorkflowEngine {
     const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
       if (this.disposed) return;
       stepState.set(res.stepId, res);
+      passOn(res);
       this.persistStepState(runId, res, pendingApproval);
       this.reportSoon(runId, progress);
     };
@@ -1711,7 +1713,6 @@ export class WorkflowEngine {
             lastFencingToken = placed.fencingToken;
             if (this.disposed) return;
             if (controller.signal.aborted) { skipCancelled(); return; }
-            Object.defineProperty(outputs, step.id, { value: placed.output, enumerable: true, writable: true, configurable: true });
             finishStep({ stepId: step.id, status: 'done', attempts: attempt, output: placed.output, startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
             return;
           } catch (err) {
@@ -2480,6 +2481,17 @@ export interface WorkflowsModuleOptions {
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly resolveProject?: ProjectResolver | undefined;
+  /** An agent gets to read what the steps of a run said. */
+  readonly onRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
+}
+
+const MAX_FAILED_STEPS_CHARS = 16_000;
+
+/** What an agent that started a run is told of its failed steps. */
+function failedStepsText(run: WorkflowRunRecord): string {
+  const failed = run.results.flatMap((r) => (r.status === 'failed' && r.error ? [{ id: r.stepId, error: r.error }] : []));
+  const each = Math.max(400, Math.floor(MAX_FAILED_STEPS_CHARS / failed.length));
+  return failed.map((step) => `Step "${step.id}" failed: ${withoutMiddle(step.error, each)}`).join('\n');
 }
 
 export function createWorkflowsModule(
@@ -2756,8 +2768,10 @@ export function createWorkflowsModule(
           });
           assertActive();
           publishWorkflowRunEvent(ctx, run);
+          const why = failedStepsText(run);
+          if (why && toolCtx?.sessionId) options?.onRunRead?.(toolCtx.sessionId, run.runId, why);
           return {
-            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`,
+            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${why ? `\n${why}` : ''}`,
             detail: run.runId,
             isError: run.status === 'failed' || run.status === 'cancelled',
           };

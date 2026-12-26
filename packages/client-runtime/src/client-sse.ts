@@ -11,6 +11,8 @@ import {
   computeReconnectDelayMs,
   decodeIncomingWirePayload,
   detachRelayTunnel,
+  endOldStream,
+  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   type ActiveClientTransport,
   type ClientTransportContext,
 } from './ws-framing.ts';
@@ -171,8 +173,13 @@ export function startSseStreamLoop(
   transportLabel: ActiveClientTransport,
   streamRoute: ClientRoute | null = ctx.activeRoute,
 ): void {
+  endOldStream(ctx);
+  /** Whether the stream is still read, though a socket has taken over from it. */
+  const isOld = (): boolean => ctx.oldStream?.abort === abort;
+  const isRead = (): boolean => !ctx.closed && (ctx.sseAbort === abort || isOld());
   ctx.activeTransport = transportLabel;
   ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined });
+  ctx.seekSocket(abort.signal);
 
   // Consume SSE stream in the background; resolve connect() as soon as the stream headers open.
   const reader = res.body!.getReader();
@@ -182,22 +189,26 @@ export function startSseStreamLoop(
   // Over a relay the line itself is asked (startRelayHeartbeat).
   let lastChunkAt = openedAt;
   const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
-  const silenceTimer = transportLabel === 'sse' && interval > 0
+  const silenceTimer = interval > 0
     ? setInterval(() => {
+        if (transportLabel === 'relay' && !isOld()) return;
         if (Date.now() - lastChunkAt > interval * 2.5) void reader.cancel().catch(() => {});
       }, interval)
     : null;
   unrefTimer(silenceTimer);
   void (async () => {
-    let buffer = '';
+    /** The pieces of a line whose end has not come yet. */
+    let line: string[] = [];
     let eventType = 'message';
+    let eventId = 0;
     let dataLines: string[] = [];
-    let dataChars = 0;
+    /** How long the event is so far. */
+    let eventChars = 0;
+    /** The event can't be taken in. Only its end is still looked for. */
+    let isTooLarge = false;
     let receivedValidFrame = false;
     let streamErrorReason: string | undefined;
     let limitTripped = false;
-    const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
-    const MAX_SSE_DATA_LINES = 4096;
     const markStreamHealthy = (): void => {
       if (receivedValidFrame) return;
       receivedValidFrame = true;
@@ -206,37 +217,40 @@ export function startSseStreamLoop(
         ctx.routeSelector.markHealthy(getRouteKey(streamRoute), ctx.environmentId);
       }
     };
-    const pushDataLine = (val: string): void => {
-      dataChars += val.length + 1;
-      if (dataChars > MAX_SSE_BUFFER_CHARS || dataLines.length >= MAX_SSE_DATA_LINES) {
-        limitTripped = true;
-        throw new Error('SSE event payload exceeded 4 MiB / line-count limit');
-      }
-      dataLines.push(val);
-    };
     const flushBlock = (): void => {
-      if (ctx.closed || ctx.sseAbort !== abort) {
-        dataLines = [];
-        dataChars = 0;
-        eventType = 'message';
-        return;
-      }
-      if (dataLines.length === 0) {
-        eventType = 'message';
-        dataChars = 0;
-        return;
-      }
-      const payload = dataLines.join('\n');
+      const type = eventType;
+      const seq = eventId;
+      const lines = dataLines;
+      const wasTooLarge = isTooLarge;
+      eventType = 'message';
+      eventId = 0;
       dataLines = [];
-      dataChars = 0;
+      eventChars = 0;
+      isTooLarge = false;
+      if (!isRead() || (lines.length === 0 && !wasTooLarge)) return;
+      // The socket that took over from an old stream has everything with a number
+      const canBeSkipped = !isOld() && (type === 'event' || type === 'message');
+      if (wasTooLarge) {
+        if (type === 'snapshot' && !isOld()) {
+          limitTripped = true;
+          throw new Error('The list of sessions is too large to be read');
+        }
+        if (canBeSkipped) ctx.skipEvent(seq);
+        return;
+      }
+      const payload = lines.join('\n');
       try {
         const rawParsed = JSON.parse(payload) as unknown;
         const decoded = decodeIncomingWirePayload(ctx.options.compact, rawParsed, measureUtf8Bytes(payload));
         const parsed = decoded.payload;
-        if (eventType === 'snapshot') {
+        if (isOld()) {
+          const { seq: oldSeq } = parsed as EventEnvelope;
+          if (type !== 'event' || oldSeq > (ctx.oldStream?.afterSeq ?? 0)) endOldStream(ctx);
+          else if (oldSeq === 0) ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope }, decoded.effectiveBytes);
+        } else if (type === 'snapshot') {
           markStreamHealthy();
           ctx.handleFrame({ kind: 'snapshot', snapshot: parsed as ShellSnapshot });
-        } else if (eventType === 'gap') {
+        } else if (type === 'gap') {
           markStreamHealthy();
           const g = parsed as {
             expectedSeq: number;
@@ -248,60 +262,64 @@ export function startSseStreamLoop(
           if (g.requiresResync === true || (typeof g.droppedChunks === 'number' && g.droppedChunks > 0)) {
             ctx.triggerSnapshotResync();
           }
-        } else if (eventType === 'event' || eventType === 'message') {
+        } else if (type === 'event' || type === 'message') {
           markStreamHealthy();
           ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope }, decoded.effectiveBytes);
         }
       } catch {
-        // Ignore malformed, decompression-bomb, or excessively nested SSE payloads
+        // A malformed, decompression-bomb, or excessively nested payload
+        if (canBeSkipped) ctx.skipEvent(seq);
       }
-      eventType = 'message';
+    };
+    const addToLine = (piece: string): void => {
+      eventChars += piece.length;
+      if (!isTooLarge && eventChars > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) {
+        isTooLarge = true;
+        dataLines = [];
+        line = [];
+      }
+      // Of what can't be taken in enough is kept to tell it from the empty line at the end
+      line.push(isTooLarge ? piece.slice(0, 2) : piece);
+    };
+    const endLine = (): void => {
+      const rawLine = line.join('').replace(/\r$/, '');
+      line = [];
+      if (rawLine === '') {
+        flushBlock();
+      } else if (!rawLine.startsWith(':')) {
+        const colon = rawLine.indexOf(':');
+        const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+        const rawVal = colon === -1 ? '' : rawLine.slice(colon + 1);
+        const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+        if (field === 'event') eventType = val;
+        else if (field === 'id') eventId = Number(val) || 0;
+        else if (field === 'data') dataLines.push(val);
+      } else if (ctx.oldStream && isOld()) {
+        ctx.oldStream.signsOfLife += 1;
+        if (ctx.oldStream.signsOfLife === 2) endOldStream(ctx);
+      }
+    };
+    const takeText = (text: string): void => {
+      let from = 0;
+      for (let end = text.indexOf('\n'); end !== -1 && isRead(); end = text.indexOf('\n', from)) {
+        addToLine(text.slice(from, end));
+        endLine();
+        from = end + 1;
+      }
+      if (from < text.length) addToLine(text.slice(from));
     };
 
     try {
-      while (!ctx.closed && ctx.sseAbort === abort) {
+      while (isRead()) {
         const chunk = await reader.read();
         lastChunkAt = Date.now();
         if (chunk.done) {
-          buffer += decoder.decode();
-          if (buffer.length > 0) {
-            const rawLine = buffer.replace(/\r$/, '');
-            buffer = '';
-            if (!rawLine.startsWith(':')) {
-              const colon = rawLine.indexOf(':');
-              const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
-              const rawVal = colon === -1 ? '' : rawLine.slice(colon + 1);
-              const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
-              if (field === 'event') eventType = val;
-              else if (field === 'data') pushDataLine(val);
-            }
-          }
-          if (!ctx.closed && ctx.sseAbort === abort) {
-            flushBlock();
-          }
+          takeText(decoder.decode());
+          if (line.length > 0) endLine();
+          flushBlock();
           break;
         }
-        buffer += decoder.decode(chunk.value, { stream: true });
-        let nl = buffer.indexOf('\n');
-        while (nl !== -1 && !ctx.closed && ctx.sseAbort === abort) {
-          const rawLine = buffer.slice(0, nl).replace(/\r$/, '');
-          buffer = buffer.slice(nl + 1);
-          if (rawLine === '') {
-            flushBlock();
-          } else if (!rawLine.startsWith(':')) {
-            const colon = rawLine.indexOf(':');
-            const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
-            const rawVal = colon === -1 ? '' : rawLine.slice(colon + 1);
-            const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
-            if (field === 'event') eventType = val;
-            else if (field === 'data') pushDataLine(val);
-          }
-          nl = buffer.indexOf('\n');
-        }
-        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-          limitTripped = true;
-          throw new Error('SSE line buffer exceeded 4 MiB limit');
-        }
+        takeText(decoder.decode(chunk.value, { stream: true }));
       }
     } catch (err) {
       streamErrorReason = err instanceof Error ? err.message : String(err);
@@ -312,6 +330,7 @@ export function startSseStreamLoop(
       }
       try { await reader.cancel(); } catch { /* ignore */ }
       try { reader.releaseLock(); } catch { /* ignore */ }
+      if (isOld()) endOldStream(ctx);
       const wasCurrent = ctx.sseAbort === abort;
       if (wasCurrent) {
         ctx.sseAbort = null;

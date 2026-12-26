@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
@@ -32,7 +33,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
-import { refusalText } from './mcp-sign-ins.ts';
+import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
@@ -69,8 +70,6 @@ function constantTimeEqualUtf8(a: string, b: string): boolean {
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
 }
-
-const MCP_OAUTH_PENDING_TTL_MS = 10 * 60_000;
 
 function renderMcpOAuthCallbackHtml(input: {
   readonly status: number;
@@ -258,7 +257,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const isServiceWorker = rel === 'sw.js';
         const isManifest = rel === 'manifest.webmanifest';
         const isImmutableAsset = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i.test(rel);
-        const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest;
+        // The page that the web app shows a panel or an app page in: its scripts run, and it is kept apart from the web app.
+        const isFramePage = rel === 'frame.htm';
+        const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest || isFramePage;
         if (rel === 'index.html') {
           const bootstrapped = tryServeLocalBootstrapHtml(realCandidate);
           if (bootstrapped) return bootstrapped;
@@ -274,6 +275,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(contentType ? { 'content-type': contentType } : {}),
             'content-length': String(file.size),
             ...securityHeaders(),
+            ...(isFramePage ? { 'content-security-policy': PLUGIN_PANEL_HTML_SANDBOX_CSP } : {}),
             ...(isServiceWorker ? { 'service-worker-allowed': '/' } : {}),
             ...(noCacheShell
               ? { 'cache-control': 'no-cache' }
@@ -417,6 +419,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           return flow ? { key: matchedKey, flow } : null;
         };
 
+        endExpiredMcpSignIns(daemon.pendingMcpOAuthFlows);
         const rawError = url.searchParams.get('error')?.trim();
         const rawState = url.searchParams.get('state')?.trim() ?? '';
         if (rawError) {
@@ -448,8 +451,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         }
 
         const matched = findPendingByState(rawState);
-        if (!matched || Date.now() - matched.flow.createdAt > MCP_OAUTH_PENDING_TTL_MS) {
-          if (matched) daemon.pendingMcpOAuthFlows.delete(matched.key);
+        if (!matched) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
             heading: 'Invalid or expired MCP OAuth state',

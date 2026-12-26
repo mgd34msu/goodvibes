@@ -494,7 +494,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
           expect(s3).toHaveLength(1);
           expect(s3[0]!.state).toBe('quarantined');
           expect(s3[0]!.trustTier).toBe('untrusted');
-          expect(s3[0]!.reason).toBe('tampered_files');
+          expect(s3[0]!.reason).toStartWith('Its files have changed');
           expect(s3[0]!.tools).toEqual([]);
           expect(registeredTools.size).toBe(0);
           expect(logs).toEqual(['activated']); // tampered code NEVER ran
@@ -713,7 +713,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
       }
     });
 
-    test('enforces allowThirdPartyPlugins: false by quarantining all plugins with managed_policy_disabled', async () => {
+    test('runs no plugin at all when the managed policy allows none', async () => {
       const dir = makeTempDir('gv-plugin-host-policy-');
       try {
         const ecosystemDir = join(dir, 'ecosystem');
@@ -751,7 +751,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
             name: 'trusted-by-user',
             version: '1.0.0',
             state: 'quarantined',
-            reason: 'managed_policy_disabled',
+            reason: 'The managed policy of this computer allows no plugins.',
             tools: [],
             commands: [],
             hooks: [],

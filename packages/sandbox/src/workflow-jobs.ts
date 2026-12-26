@@ -1,3 +1,12 @@
+/** The run whose result a check tells: by it a new failure is told apart from one that is known. */
+export interface RunOfCheck {
+  readonly id: string;
+  /** Another one with every new try. A number grows. */
+  readonly attempt?: number | string | undefined;
+  /** The job of the run, when the check is about one only. */
+  readonly job?: { readonly name: string; readonly id: number; readonly endedAt?: number | undefined } | undefined;
+}
+
 /** The run of a workflow that a job of GitHub or Gitea belongs to. */
 export interface RunOfJob {
   /** Whether it passed; not known while it still goes on. */

@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
-import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
+import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 

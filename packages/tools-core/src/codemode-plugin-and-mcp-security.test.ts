@@ -483,7 +483,7 @@ describe('Plugin trust, bundle verification, activation, and runtime host harden
       symlinkSync(outside, join(receipt.installDir, 'SKILL.md'));
       const symlinkStatuses = await loader.reload();
       expect(symlinkStatuses[0]?.state).toBe('quarantined');
-      expect(symlinkStatuses[0]?.reason).toContain('snapshot_failed');
+      expect(symlinkStatuses[0]?.reason).toStartWith('Its files could not be read');
 
       loader.dispose();
     } finally {
@@ -1160,7 +1160,7 @@ describe('MCP clients, OAuth refresh/DCR, elicitation, and pinning hardening', (
           fetchImpl: (async () => Response.json({ access_token: 'should-not-run', token_type: 'Bearer' })) as unknown as typeof fetch,
         },
       ),
-    ).rejects.toThrow(/client_secret has expired/i);
+    ).rejects.toThrow(/sign-in .* has ended/i);
   });
 
   test('registerMcpOAuthClient matches echoed redirect_uris against trimmed canonical URIs', async () => {

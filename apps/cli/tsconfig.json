@@ -18,6 +18,7 @@
     { "path": "../../packages/sandbox" },
     { "path": "../../packages/secrets" },
     { "path": "../../packages/tools-core" },
+    { "path": "../../modules/mod-remote-access" },
     { "path": "../daemon" }
   ]
 }

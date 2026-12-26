@@ -204,11 +204,12 @@ sub make_mounts {
       next if $made >= 0 && syscall($n{move_mount}, $made, $itself, -100, $path, 4) == 0;
       ($kind, $source) = ('ro', "$host/real$path");
     }
+    my $may_be_gone = $kind =~ s/-try\z//;
     if (attach($kind, $source, $path) != 0) {
-      $kind eq 'tmpfs' || $kind eq 'bind-try' || -e $source or failed($source);
-      place($path, $kind eq 'tmpfs' || -d $source, $kind eq 'bind-try');
+      $kind eq 'tmpfs' || $may_be_gone || -e $source or failed($source);
+      place($path, $kind eq 'tmpfs' || -d $source, $may_be_gone);
       if (attach($kind, $source, $path) != 0) {
-        $kind eq 'bind-try' or failed($path);
+        $may_be_gone or failed($path);
         # Gone again. If it comes back, it is shown then.
         rmdir $path or unlink $path;
         next;
@@ -232,11 +233,13 @@ sub answer {
   my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
   $asker = $who;
   # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
-  my ($error, $value) = (delete $untold{$who . substr $request, 8});
+  # Perl has made the text longer than what was asked, with whatever was in its memory.
+  my $same = $who . substr $request, 8, 72;
+  my ($error, $value) = (delete $untold{$same});
   ($error, $value) = act($id, $number, @given) unless defined $error;
   return if defined $value && $value < 0;
   my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
-  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$who . substr $request, 8} = $error;
+  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$same} = $error;
 }
 
 sub act {
@@ -258,7 +261,7 @@ sub act {
   }
   elsif ($number == $n{mkdirat}) { $error = make_folder(@given) }
   elsif ($number == $n{mkdir}) { $error = make_folder($here, @given) }
-  else { $error = act_more($number, @given) }
+  else { return act_more($number, @given) }
   return $error;
 }
 
@@ -863,6 +866,7 @@ const statWith = (path, flags) => {
   return {
     disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
     owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000,
+    device: kind === 0o020000 ? all.readUInt32LE(process.arch === "x64" ? 40 : 32) : 0,
     times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96),
   };
 };
@@ -1051,12 +1055,14 @@ const makeMounts = (mounts) => {
       if (made >= 0 && does("move_mount", made, "", -100, path, 4)) continue;
       [kind, source] = ["ro", host + "/real" + path];
     }
+    const mayBeGone = kind.endsWith("-try");
+    if (mayBeGone) kind = kind.slice(0, -4);
     if (!attach(kind, source, path)) {
       const there = kind === "tmpfs" ? null : stat(source);
-      if (!there && kind !== "tmpfs" && kind !== "bind-try") failed(source);
-      place(path, !there || there.isFolder, kind === "bind-try");
+      if (!there && kind !== "tmpfs" && !mayBeGone) failed(source);
+      place(path, !there || there.isFolder, mayBeGone);
       if (!attach(kind, source, path)) {
-        if (kind !== "bind-try") failed(path);
+        if (!mayBeGone) failed(path);
         // Gone again. If it comes back, it is shown then.
         takeMark(path);
         continue;

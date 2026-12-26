@@ -46,6 +46,8 @@ export interface EmailMessageRecord {
   readonly flags?: readonly string[] | undefined;
   readonly triageStatus?: string | undefined;
   readonly attachments?: readonly ListedAttachment[] | undefined;
+  /** Only of a mail that is read: whether its mail server has not sent all of its text or said what is attached. */
+  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface StoredEmailAttachment extends ListedAttachment {
@@ -81,6 +83,8 @@ export interface EmailTransportOptions {
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
   /** Gets the connected accounts at the start, whenever they change, and when the module ends. */
   readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
+  /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
+  readonly onMailsChanged?: (() => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
@@ -91,10 +95,15 @@ export interface EmailTransportOptions {
   readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
+  /** Gives a viewer one page of a picture as PNG or JPEG. */
+  readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
+  /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
+  readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
-export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
+/** The first dot of the host with something in front is found without going back, for others write these headers. */
+export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\][^\s@<>(),;:"\\.]*\.[^\s@<>(),;:"\\]+$/;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_EMAIL = 10;
 export const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -180,42 +189,49 @@ export interface Mailbox {
   readonly header: string;
 }
 
-/** Names in quotes and names written in other letters: no sign in them means anything for the header around them. */
-const WRITTEN_NAME = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=/;
-const WRITTEN_NAMES = new RegExp(WRITTEN_NAME, 'gi');
-const HEADER_PIECES = new RegExp(`${WRITTEN_NAME.source}|\\\\.|[^]`, 'gi');
+/**
+ * What an address header consists of: names in quotes and names written in other letters, in which no sign means anything
+ * for the header around them, and single signs.
+ */
+const HEADER_PIECES = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=|\\.|[^]/gi;
 
 /**
  * The entries of an address header, one per person. `Example, Ann <ann@x.example>` is one, for the comma belongs to the
- * name, and of a group (`Team: a@x.example, b@y.example;`) there is one per member.
+ * name, and of a group (`Team: a@x.example, b@y.example;`) there is one per member. Others write these headers, so an
+ * entry is never looked through a second time.
  */
 function splitAddresses(header: string): string[] {
   const entries: string[] = [];
   let entry = '';
+  let isBlank = true;
+  let hasAddress = false;
   let isInAngles = false;
   let commentDepth = 0;
-  const end = (separator: string): void => {
-    if (!entry.replace(WRITTEN_NAMES, '').includes('@') && separator === ',' && entry.trim()) {
-      entry += separator;
-      return;
-    }
-    if (entry.trim()) entries.push(entry.trim());
+  const begin = (): void => {
     entry = '';
+    isBlank = true;
+    hasAddress = false;
   };
-  for (const piece of header.match(HEADER_PIECES) ?? []) {
+  const end = (): void => {
+    if (!isBlank) entries.push(entry.trim());
+    begin();
+  };
+  for (const [piece] of header.matchAll(HEADER_PIECES)) {
     if (piece === '(') commentDepth += 1;
     else if (commentDepth > 0) commentDepth -= piece === ')' ? 1 : 0;
     else if (piece === '<' || piece === '>') isInAngles = piece === '<';
-    else if (!isInAngles && (piece === ',' || piece === ';')) {
-      end(piece);
+    else if (!isInAngles && (piece === ';' || (piece === ',' && (hasAddress || isBlank)))) {
+      end();
       continue;
     } else if (!isInAngles && piece === ':') {
-      entry = '';
+      begin();
       continue;
     }
     entry += piece;
+    isBlank &&= piece.trim() === '';
+    hasAddress ||= piece === '@' || piece === '\\@';
   }
-  end('');
+  end();
   return entries;
 }
 
@@ -303,7 +319,7 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
 
 export function isImapBufferLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded (?:max length|size limit|buffer limit)/i.test(msg);
+  return /exceeded (?:max length|size limit|buffer limit)|exceeds max buffer limit/i.test(msg);
 }
 
 export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {

@@ -1,5 +1,17 @@
 import type { GoodVibesClient } from './client.ts';
 
+/**
+ * Open a mail: `show` gets it as it is stored, and once more when something of it was missing and its mail server has
+ * been asked for that.
+ */
+export async function openMail<M extends { readonly isIncomplete?: boolean | undefined }>(
+  client: Pick<GoodVibesClient, 'call'>, id: string, show: (mail: M) => void,
+): Promise<void> {
+  const mail = await client.call<M>('email.read', { id });
+  show(mail);
+  if (mail.isIncomplete) show(await client.call<M>('email.read', { id, complete: true }, { timeoutMs: 0 }));
+}
+
 /** A file attached to a mail. The daemon fetches it from the mail account and hands out a very large one in pieces. */
 export async function readMailFile(client: Pick<GoodVibesClient, 'call'>, attachmentId: string): Promise<Uint8Array<ArrayBuffer>> {
   const pieces: Uint8Array<ArrayBuffer>[] = [];

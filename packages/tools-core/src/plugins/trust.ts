@@ -78,10 +78,7 @@ export function parseRuntimeSemver(raw: string): readonly [number, number, numbe
   return [maj, min, pat] as const;
 }
 
-export interface MinRuntimeVersionCheckResult {
-  readonly ok: boolean;
-  readonly reason?: string | undefined;
-}
+export type MinRuntimeVersionCheckResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 /**
  * Resolve the stricter (higher) `minRuntimeVersion` across two sources (e.g.
@@ -125,14 +122,14 @@ export function checkMinRuntimeVersion(
   if (!required) {
     return {
       ok: false,
-      reason: `invalid_min_runtime_version: "${minRuntimeVersion}" is not a valid semver string`,
+      reason: `Its manifest asks for GoodVibes "${minRuntimeVersion}", which is not a version number like 4.5.0.`,
     };
   }
   const current = parseRuntimeSemver(currentRuntimeVersion);
   if (!current) {
     return {
       ok: false,
-      reason: `invalid_runtime_version: "${currentRuntimeVersion}"`,
+      reason: `It needs GoodVibes ${minRuntimeVersion} or newer, and this one calls itself "${currentRuntimeVersion}", which is not a version number.`,
     };
   }
   const [cMaj, cMin, cPat] = current;
@@ -144,7 +141,7 @@ export function checkMinRuntimeVersion(
   if (!satisfied) {
     return {
       ok: false,
-      reason: `min_runtime_version_not_met: requires >=${rMaj}.${rMin}.${rPat}, current runtime is ${cMaj}.${cMin}.${cPat}`,
+      reason: `It needs GoodVibes ${rMaj}.${rMin}.${rPat} or newer, and this is ${cMaj}.${cMin}.${cPat}.`,
     };
   }
   return { ok: true };
@@ -787,7 +784,7 @@ export function validatePluginSignature(
   if (snapshot.manifestDigest !== manifestDigest) {
     return {
       valid: false,
-      reason: 'manifest.json changed between signature verification and directory snapshot (TOCTOU)',
+      reason: 'manifest.json changed while its signature was being checked.',
       codeVerified: false,
     };
   }

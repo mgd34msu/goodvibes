@@ -1,5 +1,6 @@
 import type { ProgramServerRef, ToolOutputInfo } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
+import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
   clampTerminalDimension,
@@ -1142,12 +1143,19 @@ export interface SessionView {
   readonly scroll?: number | undefined;
   /** What was being written. */
   readonly draft?: string | undefined;
+  /** The draft was sent, and nobody here knows whether it arrived. */
+  readonly unanswered?: UnansweredMessage | undefined;
+}
+
+function readUnanswered(value: unknown): UnansweredMessage | undefined {
+  const { key, text, before } = (value ?? {}) as Record<string, unknown>;
+  if (typeof key !== 'string' || typeof text !== 'string') return undefined;
+  return { key, text, ...(Array.isArray(before) ? { before: before.filter((id) => typeof id === 'string') } : {}) };
 }
 
 const MAX_VIEWS = 50;
-/** Longer drafts only stay while the app runs. */
-const MAX_DRAFT_CHARS = 8_000;
-const MAX_FOLD_FILE_BYTES = 2 * 1024 * 1024;
+/** Far more than the longest text that fits into the input. */
+const MAX_FOLD_FILE_BYTES = 128 * 1024 * 1024;
 
 /** Keeps how each session was left on screen: what was folded and opened, how far it was scrolled, and what was being written. */
 export class WorkTreeFoldStore {
@@ -1183,21 +1191,21 @@ export class WorkTreeFoldStore {
   loadView(sessionId: string): SessionView {
     const view: unknown = this.read().views?.[sessionId];
     if (!view || typeof view !== 'object') return {};
-    const { scroll, draft } = view as Record<string, unknown>;
+    const { scroll, draft, unanswered } = view as Record<string, unknown>;
     return {
       ...(typeof scroll === 'number' && Number.isFinite(scroll) ? { scroll } : {}),
       ...(typeof draft === 'string' ? { draft } : {}),
+      unanswered: readUnanswered(unanswered),
     };
   }
 
   /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */
-  saveView(sessionId: string, { scroll = 0, draft = '' }: SessionView): void {
+  saveView(sessionId: string, { scroll = 0, draft = '', unanswered }: SessionView): void {
     const { folds, views = {} } = this.read();
-    const keptDraft = draft.length <= MAX_DRAFT_CHARS ? draft : '';
-    if (scroll === 0 && !keptDraft && !(sessionId in views)) return;
+    if (scroll === 0 && !draft && !(sessionId in views)) return;
     const { [sessionId]: _before, ...others } = views;
-    this.write(folds, scroll > 0 || keptDraft
-      ? { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...(keptDraft ? { draft: keptDraft } : {}) } }
+    this.write(folds, scroll > 0 || draft
+      ? { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...(draft ? { draft, unanswered } : {}) } }
       : others);
   }
 

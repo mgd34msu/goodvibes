@@ -1,10 +1,28 @@
-import { Database } from 'bun:sqlite';
-import { randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import type { Database } from 'bun:sqlite';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
-import { keptDatabaseSince, putDatabaseBack, removeDatabaseBackup, whatIsKept, type PutBack } from './kept-database.ts';
+import { writeFileAtomic } from '@goodvibes/sandbox';
+import { DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
+import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
+import { mainDatabase, otherDatabases } from './known-databases.ts';
+import {
+  asideOf,
+  endInstallation,
+  exchangeWithPrevious,
+  finishInstallation,
+  isRealFolder,
+  isSameAgain,
+  keepAside,
+  normalizeVersion,
+  readPreviousVersionSidecar,
+  RELEASE_FOLDERS,
+  removePreviousVersionSidecarBestEffort,
+  takeExchangeBack,
+  writePreviousVersionSidecar,
+} from './program-places.ts';
+
+export { normalizeVersion, writePreviousVersionSidecar };
 
 /** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
 export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;
@@ -20,10 +38,6 @@ export interface ParsedSemver {
   readonly minor: number;
   readonly patch: number;
   readonly prerelease: readonly (string | number)[];
-}
-
-export function normalizeVersion(raw: string): string {
-  return raw.trim().replace(/^v/i, '');
 }
 
 export function parseSemver(raw: string): ParsedSemver | null {
@@ -90,9 +104,37 @@ export interface UndoReason {
   readonly reason: string;
 }
 
-export function crashedAgain(failedStarts: number): string {
-  return `it crashed ${failedStarts} times in a row after its start`;
+export function updateDone(from: string, to: string, at: number): BootReceipt {
+  return { at, kind: 'update', message: `Updated from ${from} to ${to}.` };
 }
+
+export function updateFailed(version: string, reason: string, stayed: string, at: number): BootReceipt {
+  return { at, kind: 'update-error', message: `The update to ${version} failed: ${reason.replace(/\.$/, '')}.`, failed: { version, reason, stayed } };
+}
+
+export function crashedAgain(version: string, failedStarts: number): UndoReason {
+  const crashed = `crashed ${failedStarts} times in a row after its start`;
+  return { message: `${version} ${crashed}`, reason: `it ${crashed}` };
+}
+
+/** What a start of `version` leaves to the next one: to go back, or to go on with that after a power cut. */
+export interface UndoNote extends UndoReason {
+  readonly version: string;
+  /** Missing until the database is back. Then the programs and folders are exchanged. */
+  readonly begun?: GoingBack | undefined;
+}
+
+interface GoingBack {
+  /** The version that comes back. */
+  readonly to: string;
+  readonly places: readonly string[];
+  /** So many of the places are done. */
+  readonly exchanged: number;
+  readonly restored: readonly string[];
+  readonly receipt: BootReceipt;
+}
+
+type BegunUndo = UndoNote & { readonly begun: GoingBack };
 
 export interface LifecycleMarker {
   readonly version: string;
@@ -103,8 +145,7 @@ export interface LifecycleMarker {
   readonly rejectedVersion?: string | undefined;
   /** The opt-in modules that ran in the version before, until this one has shown that it runs. */
   readonly modulesBefore?: readonly string[] | undefined;
-  /** The next start goes back from this version. */
-  readonly undoNext?: UndoReason | undefined;
+  readonly undoNext?: UndoNote | undefined;
   readonly receipts: readonly BootReceipt[];
 }
 
@@ -178,20 +219,6 @@ export function formatReceiptTimestamp(at: number): string {
   return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
-export function crashLoopRollbackReceipt(input: {
-  readonly failedStarts: number;
-  readonly restoredLabels: readonly string[];
-  readonly rejectedVersion: string;
-  readonly at: number;
-}): string {
-  const files = input.restoredLabels.join(', ');
-  return (
-    `Rolled back to the previously installed version at ${formatReceiptTimestamp(input.at)}: `
-    + `version ${input.rejectedVersion} failed to start ${input.failedStarts} times in a row `
-    + `(${files} restored from kept .previous copy). The failing version is held as rejected until a newer release ships.`
-  );
-}
-
 export interface RollbackTargetFile {
   readonly label: string;
   readonly path: string;
@@ -209,12 +236,6 @@ export interface BootRollbackCoordinatorOptions {
   /** Post-boot uptime (ms) required before `scheduleHealthyBootCommit()` clears failed-start history (default 30s). */
   readonly stabilityWindowMs?: number | undefined;
   readonly now?: (() => number) | undefined;
-}
-
-export interface PreMigrationDbBackupMeta {
-  readonly fromVersion: string;
-  readonly toVersion: string;
-  readonly createdAt: number;
 }
 
 export type BootAttemptResult =
@@ -257,36 +278,6 @@ export class BootRollbackTriggeredError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'BootRollbackTriggeredError';
-  }
-}
-
-const MAX_SIDECAR_VERSION_BYTES = 1_024;
-/** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
-const RELEASE_FOLDERS = ['web-dist', 'sdk'] as const;
-
-function isRealFolder(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
-}
-
-/** Exchanges a folder and the one that was kept of the version before. */
-function exchangeWithPrevious(folder: string): void {
-  const aside = `${folder}.rollback-swap.${process.pid}.${randomBytes(6).toString('hex')}`;
-  renameSync(folder, aside);
-  try {
-    renameSync(`${folder}.previous`, folder);
-  } catch (err) {
-    renameSync(aside, folder);
-    throw err;
-  }
-  renameSync(aside, `${folder}.previous`);
-}
-
-function isRegularNonSymlinkFile(filePath: string): boolean {
-  try {
-    const st = lstatSync(filePath);
-    return !st.isSymbolicLink() && st.isFile();
-  } catch {
-    return false;
   }
 }
 
@@ -350,46 +341,33 @@ function lstatPathState(filePath: string): 'missing' | 'regular-file' | 'invalid
   }
 }
 
-function readPreviousVersionSidecar(targetPath: string): string | undefined {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    const st = lstatSync(sidecarPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SIDECAR_VERSION_BYTES) {
-      return undefined;
-    }
-    const text = readFileSync(sidecarPath, 'utf8').trim();
-    return text || undefined;
-  } catch {
-    return undefined;
-  }
+const isMadeSince = (backup: DatabaseBackup, at: number): boolean => (backup.meta()?.createdAt ?? -1) >= at;
+
+/** Before anything is changed, so that nothing is left half done where it cannot be done. */
+function assertCanBeExchanged(path: string, kept: string): void {
+  assertParentDirCustody(path);
+  accessSync(dirname(path), constants.W_OK);
+  if (!isRegularNonSymlinkFile(kept)) throw new Error(`Refused rollback: ${kept} is not a regular file`);
+  if (lstatPathState(path) === 'invalid') throw new Error(`Refused rollback: ${path} is not a regular file`);
 }
 
-export function writePreviousVersionSidecar(targetPath: string, version: string): void {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    writeFileAtomic(sidecarPath, `${normalizeVersion(version)}\n`, { mode: 0o600, ensurePrivateParent: false });
-  } catch {
-    // Best-effort sidecar; lifecycle.json also records previousVersion
-  }
-}
-
-function removePreviousVersionSidecarBestEffort(targetPath: string): void {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    const st = lstatSync(sidecarPath);
-    if (!st.isSymbolicLink() && st.isFile()) {
-      unlinkSync(sidecarPath);
-    }
-  } catch {
-    // Best-effort cleanup; ignore missing or unwritable sidecar
-  }
+/** The folders first and the program that runs last: a power cut in between leaves one that goes on with it. */
+function placesToExchange(programs: readonly RollbackTargetFile[]): string[] {
+  const paths = programs.map(({ path }) => path);
+  const folders = [...new Set(paths.map((path) => dirname(path)))]
+    .flatMap((place) => RELEASE_FOLDERS.map((name) => join(place, name)))
+    .filter((folder) => isRealFolder(folder) && isRealFolder(`${folder}.previous`));
+  const running = resolveCanonicalTargetPath(process.execPath);
+  return [...folders, ...paths.filter((path) => path !== running), ...paths.filter((path) => path === running)];
 }
 
 export class BootRollbackCoordinator {
   readonly markerPath: string;
   private readonly currentVersion: string;
   private readonly targets: readonly RollbackTargetFile[];
-  private readonly dbPath: string | undefined;
+  /** The copies of the main database and of the ones beside it. */
+  private readonly mainBackup: DatabaseBackup | undefined;
+  private readonly otherBackups: readonly DatabaseBackup[];
   private readonly threshold: number;
   private readonly windowMs: number;
   private readonly stabilityWindowMs: number;
@@ -402,7 +380,9 @@ export class BootRollbackCoordinator {
     this.markerPath = join(options.dataDir, 'lifecycle.json');
     this.currentVersion = options.currentVersion;
     this.targets = options.targets ?? [];
-    this.dbPath = options.dbPath && options.dbPath !== ':memory:' ? resolve(options.dbPath) : undefined;
+    const dbPath = options.dbPath && options.dbPath !== ':memory:' ? resolve(options.dbPath) : undefined;
+    this.mainBackup = dbPath === undefined ? undefined : new DatabaseBackup(mainDatabase(dbPath));
+    this.otherBackups = dbPath === undefined ? [] : otherDatabases(options.dataDir).map((database) => new DatabaseBackup(database));
     this.threshold = Math.max(1, options.threshold ?? CRASH_LOOP_FAILED_START_THRESHOLD);
     this.windowMs = Math.max(1_000, options.windowMs ?? CRASH_LOOP_WINDOW_MS);
     this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
@@ -418,41 +398,20 @@ export class BootRollbackCoordinator {
   }
 
   getDbRollbackBackupPath(): string | undefined {
-    return this.dbPath ? `${this.dbPath}.rollback-backup` : undefined;
+    return this.mainBackup?.path;
   }
 
-  private getDbRollbackBackupMetaPath(): string | undefined {
-    return this.dbPath ? `${this.dbPath}.rollback-backup.json` : undefined;
-  }
-
-  private readDbBackupMeta(): PreMigrationDbBackupMeta | null {
-    const metaPath = this.getDbRollbackBackupMetaPath();
-    if (!metaPath || !isRegularNonSymlinkFile(metaPath)) return null;
-    try {
-      const raw = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<PreMigrationDbBackupMeta>;
-      if (
-        typeof raw.fromVersion === 'string'
-        && typeof raw.toVersion === 'string'
-        && typeof raw.createdAt === 'number'
-      ) {
-        return {
-          fromVersion: normalizeVersion(raw.fromVersion),
-          toVersion: normalizeVersion(raw.toVersion),
-          createdAt: raw.createdAt,
-        };
-      }
-      return null;
-    } catch {
-      return null;
-    }
+  private allBackups(): readonly DatabaseBackup[] {
+    return [...(this.mainBackup ? [this.mainBackup] : []), ...this.otherBackups];
   }
 
   /** What the copy of the database takes that the first start of a new version makes, when it is on the disk of `folder`. */
   dbBackupNeeds(folder: string): number {
     try {
-      if (!this.dbPath) return 0;
-      const { dev, size } = statSync(this.dbPath);
-      return dev === statSync(folder).dev ? size + (statSync(`${this.dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0) : 0;
+      if (!this.mainBackup) return 0;
+      const { path } = this.mainBackup.database;
+      const { dev, size } = statSync(path);
+      return dev === statSync(folder).dev ? size + (statSync(`${path}-wal`, { throwIfNoEntry: false })?.size ?? 0) : 0;
     } catch {
       return 0;
     }
@@ -463,6 +422,7 @@ export class BootRollbackCoordinator {
    * and running schema migrations when upgrading versions or when pending schema migrations exist.
    * Never overwrites an existing pre-upgrade backup already taken for the same target `currentVersion`
    * so crash-loop attempts #2/#3 preserve the original pre-migration database intact.
+   * The databases beside it are only copied when this version changes how they are laid out. Says whether the main one was copied.
    */
   ensurePreMigrationDbBackup(opts?: {
     readonly coreLatestVersion?: number | undefined;
@@ -470,103 +430,41 @@ export class BootRollbackCoordinator {
     /** Also when nothing seems to change: this start may be undone. */
     readonly always?: boolean | undefined;
   }): boolean {
-    const dbPath = this.dbPath;
-    const backupPath = this.getDbRollbackBackupPath();
-    const metaPath = this.getDbRollbackBackupMetaPath();
-    if (!dbPath || !backupPath || !metaPath || !isRegularNonSymlinkFile(dbPath)) {
-      return false;
-    }
-    try {
-      if (statSync(dbPath).size === 0) return false;
-    } catch {
-      return false;
-    }
-
-    const existingMeta = this.readDbBackupMeta();
-    if (
-      existingMeta
-      && !opts?.always
-      && isRegularNonSymlinkFile(backupPath)
-      && normalizeVersion(existingMeta.toVersion) === normalizeVersion(this.currentVersion)
-    ) {
-      return false;
-    }
-
     const marker = this.readMarker();
     const fromCandidate = marker.lastStartedVersion ?? marker.previousVersion;
     const versionUpgraded =
       fromCandidate !== undefined
       && normalizeVersion(fromCandidate) !== normalizeVersion(this.currentVersion);
-
-    let pendingMigrations = false;
-    let probeDb: Database | undefined;
-    try {
-      probeDb = new Database(dbPath);
-      probeDb.exec('PRAGMA busy_timeout = 5000;');
-      const hasMigrationsTable = Boolean(
-        probeDb
-          .query<{ name: string }, []>(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
-          )
-          .get(),
-      );
-      if (hasMigrationsTable) {
-        if (opts?.coreLatestVersion !== undefined) {
-          const coreVer = probeDb
-            .query<{ v: number | null }, []>(
-              "SELECT MAX(version) AS v FROM schema_migrations WHERE namespace = 'core'",
-            )
-            .get()?.v ?? 0;
-          if (coreVer < opts.coreLatestVersion) pendingMigrations = true;
-        }
-        if (opts?.daemonLatestVersion !== undefined) {
-          const daemonVer = probeDb
-            .query<{ v: number | null }, []>(
-              "SELECT MAX(version) AS v FROM schema_migrations WHERE namespace = 'daemon'",
-            )
-            .get()?.v ?? 0;
-          if (daemonVer < opts.daemonLatestVersion) pendingMigrations = true;
-        }
-      } else if (opts?.coreLatestVersion !== undefined || opts?.daemonLatestVersion !== undefined) {
-        pendingMigrations = true;
-      }
-
-      if (!versionUpgraded && !pendingMigrations && !opts?.always) {
-        return false;
-      }
-
-      assertParentDirCustody(dbPath);
-      const tmpPath = `${backupPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-      const escapedTmp = tmpPath.replace(/'/g, "''");
-      try {
-        probeDb.exec(`VACUUM INTO '${escapedTmp}';`);
-      } catch (err) {
-        try { unlinkSync(tmpPath); } catch { /* ignore */ }
-        throw err;
-      }
-      probeDb.close();
-      probeDb = undefined;
-
-      if (process.platform !== 'win32') {
-        try { chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
-      }
-      removeDatabaseBackup(backupPath);
-      renameSync(tmpPath, backupPath);
-      syncDirectoryBestEffort(dirname(backupPath));
-
-      const effectiveFromVersion = normalizeVersion(fromCandidate ?? marker.version);
-      const meta: PreMigrationDbBackupMeta = {
-        fromVersion: effectiveFromVersion,
+    const copy = (backup: DatabaseBackup, isNeeded: (db: Database) => boolean): boolean => {
+      if (!opts?.always && backup.meta()?.toVersion === normalizeVersion(this.currentVersion)) return false;
+      const meta = (): DatabaseBackupMeta => ({
+        fromVersion: normalizeVersion(fromCandidate ?? marker.version),
         toVersion: normalizeVersion(this.currentVersion),
         createdAt: this.now(),
-      };
-      writeFileAtomic(metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, ensurePrivateParent: false });
-      return true;
-    } finally {
-      if (probeDb) {
-        try { probeDb.close(); } catch { /* ignore */ }
+      });
+      return backup.make(meta, (db) => {
+        if (!isNeeded(db)) return false;
+        assertParentDirCustody(backup.database.path);
+        return true;
+      });
+    };
+
+    for (const backup of this.otherBackups) {
+      try {
+        copy(backup, (db) => backup.database.structureOf(db) === 'older');
+      } catch (err) {
+        // The version before makes an empty one then, and takes over what it has a place for.
+        console.warn(`[goodvibes-daemon] ${backup.database.path} could not be copied before the update: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (!this.mainBackup) return false;
+    return copy(this.mainBackup, (db) => {
+      if (versionUpgraded || opts?.always) return true;
+      const hasMigrationsTable = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get() !== null;
+      const latest = [['core', opts?.coreLatestVersion], ['daemon', opts?.daemonLatestVersion]] as const;
+      return latest.some(([namespace, version]) => version !== undefined && (!hasMigrationsTable
+        || (db.query<{ v: number | null }, [string]>('SELECT MAX(version) AS v FROM schema_migrations WHERE namespace = ?').get(namespace)?.v ?? 0) < version));
+    });
   }
 
   readMarker(): LifecycleMarker {
@@ -589,7 +487,7 @@ export class BootRollbackCoordinator {
         ...(typeof raw.autoRollbackAt === 'number' ? { autoRollbackAt: raw.autoRollbackAt } : {}),
         ...(typeof raw.rejectedVersion === 'string' ? { rejectedVersion: raw.rejectedVersion } : {}),
         ...(Array.isArray(raw.modulesBefore) ? { modulesBefore: raw.modulesBefore } : {}),
-        ...(typeof raw.undoNext?.message === 'string' && typeof raw.undoNext.reason === 'string' ? { undoNext: raw.undoNext } : {}),
+        ...(typeof raw.undoNext?.version === 'string' ? { undoNext: raw.undoNext } : {}),
         receipts: Array.isArray(raw.receipts)
           ? raw.receipts.filter(
               (r): r is BootReceipt =>
@@ -634,13 +532,44 @@ export class BootRollbackCoordinator {
   }
 
   /**
+   * Finishes an update that a power cut has stopped while its programs came into their places. To be called before
+   * anything else of them is used. Says so when it is another version that is in place then, and this start has to end.
+   */
+  finishCutOffInstallation(): string | undefined {
+    const [program] = this.targets;
+    if (!program) return undefined;
+    const path = resolveCanonicalTargetPath(program.path);
+    const cutOff = finishInstallation(dirname(path), basename(path), (version) => this.isThisVersion(version));
+    if (!cutOff) return undefined;
+    const { from, to, at, failure, isTakenBack } = cutOff;
+    const { version, previousVersion, receipts } = this.readMarker();
+    try {
+      if (failure !== undefined) {
+        const receipt = updateFailed(to, failure, from, this.now());
+        if (!receipts.some(({ message }) => message === receipt.message)) this.appendReceipt(receipt);
+      } else {
+        if (!isSameAgain(cutOff)) {
+          const isNoted = normalizeVersion(version) === normalizeVersion(to) && previousVersion === normalizeVersion(from);
+          if (!isNoted) this.recordPreviousVersion(from, to);
+          if (!receipts.some((receipt) => receipt.kind === 'update' && receipt.at === at)) this.appendReceipt(updateDone(from, to, at));
+        }
+        endInstallation(dirname(path), cutOff);
+      }
+    } catch {
+      // The next start does it
+    }
+    if (this.isThisVersion(to)) return isTakenBack ? `The update to ${to} failed: ${failure}. ${from} comes back with the next start.` : undefined;
+    return failure === undefined ? `The update to ${to} was cut off and is finished now. ${to} comes with the next start.` : undefined;
+  }
+
+  /**
    * Evaluate whether prior rapid failed starts have already reached the rollback threshold, or the
    * last start wanted this version gone, and if so, restore `.previous` binaries (plus matching
    * pre-migration DB snapshot) WITHOUT recording a new failed start attempt yet. Call BEFORE opening
    * SQLite on boot so rollback can safely swap the DB file before any handle opens it.
    */
   checkAndApplyRollbackOnly(): BootAttemptResult {
-    return this.evaluateBootRollback(false, this.notedUndo());
+    return this.evaluateBootRollback(false);
   }
 
   /**
@@ -690,20 +619,32 @@ export class BootRollbackCoordinator {
    * Has the next start go back from this version, before it opens the database. A start that has had it open cannot:
    * SQLite keeps a connection until every statement made on it is collected.
    */
-  noteUndo(why: UndoReason): void {
-    this.writeMarker({ ...this.readMarker(), version: this.currentVersion, undoNext: why });
+  noteUndo({ message, reason }: UndoReason): void {
+    this.writeMarker({ ...this.readMarker(), undoNext: { version: this.currentVersion, message, reason } });
   }
 
   /** Why the last start of this version wanted it gone. */
-  notedUndo(): UndoReason | undefined {
-    const { version, undoNext } = this.readMarker();
-    return normalizeVersion(version) === normalizeVersion(this.currentVersion) ? undoNext : undefined;
+  notedUndo(): UndoNote | undefined {
+    const { undoNext } = this.readMarker();
+    return undoNext && this.isThisVersion(undoNext.version) ? undoNext : undefined;
   }
 
   /** For when it could not be done: this version stays, and nothing counts against it any more. */
   dropNotedUndo(): void {
     const { undoNext: _notDone, modulesBefore: _noMore, ...rest } = this.readMarker();
     this.writeMarker(rest);
+  }
+
+  /** For an installation: what it has put in place is whole, also when going back was cut off before. */
+  dropCutOffUndo(): void {
+    if (this.readMarker().undoNext?.begun) this.dropNotedUndo();
+  }
+
+  /** Going back that was cut off, when this is one of the two versions. */
+  private cutOffUndo({ undoNext }: LifecycleMarker): BegunUndo | undefined {
+    if (!undoNext?.begun) return undefined;
+    const { version, begun } = undoNext;
+    return this.isThisVersion(version) || this.isThisVersion(begun.to) ? { ...undoNext, begun } : undefined;
   }
 
   /** The version that can come back in place of this one. */
@@ -786,71 +727,114 @@ export class BootRollbackCoordinator {
     return { restorable, previousVersion };
   }
 
-  private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean, why?: UndoReason): BootAttemptResult {
+  private isThisVersion(version: string): boolean {
+    return normalizeVersion(version) === normalizeVersion(this.currentVersion);
+  }
+
+  /** The copies of the databases that `to` left, before `from` changed them, and when they were made. */
+  private backupsOf(to: string | undefined, from: string): readonly { readonly backup: DatabaseBackup; readonly createdAt: number }[] {
+    if (to === undefined) return [];
+    return this.allBackups().flatMap((backup) => {
+      const meta = backup.meta();
+      if (!meta) return [];
+      const isOfThatUpdate = meta.toVersion === normalizeVersion(from) && compareVersions(meta.fromVersion, from) < 0;
+      return meta.fromVersion === normalizeVersion(to) || isOfThatUpdate ? [{ backup, createdAt: meta.createdAt }] : [];
+    });
+  }
+
+  /** Puts the databases back, and writes down what is left to do and what the user is told then. */
+  private beginUndo(prev: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, { message, reason }: UndoReason): BegunUndo {
+    const backups = this.backupsOf(previousVersion, this.currentVersion);
+    for (const path of restorable.map((target) => target.path)) assertCanBeExchanged(path, `${path}.previous`);
+    for (const { backup } of backups) assertCanBeExchanged(backup.database.path, backup.path);
+    // Before the programs: this version can read either database, the one before only its own. So nothing has to be
+    // undone here when a program cannot be exchanged or the power is cut.
+    const databases = backups.map(({ backup, createdAt }) => backup.putBack(this.currentVersion, createdAt));
+    const at = this.now();
+    const to = previousVersion ?? 'the version before';
+    const told = `${message}. ${to} is back.`;
+    const receipt: BootReceipt = {
+      at,
+      kind: 'rollback',
+      message: databases.length > 0 ? `${told} ${whatIsKept(databases, to)}` : told,
+      failed: { version: this.currentVersion, reason, stayed: previousVersion },
+    };
+    const places = placesToExchange(restorable);
+    for (const path of places) rmSync(asideOf(path), { recursive: true, force: true });
+    const undoNext: BegunUndo = {
+      message,
+      reason,
+      version: this.currentVersion,
+      begun: {
+        to,
+        places,
+        exchanged: 0,
+        restored: [...restorable.map(({ label }) => label), ...databases.filter(({ isPutBack }) => isPutBack).map(({ path }) => basename(path))],
+        receipt,
+      },
+    };
+    this.writeMarker({
+      version: previousVersion ?? prev.lastStartedVersion ?? this.currentVersion,
+      ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
+      ...(restorable.some(({ path }) => existsSync(path)) ? { previousVersion: normalizeVersion(this.currentVersion) } : {}),
+      failedStartTimestamps: [],
+      autoRollbackAt: at,
+      rejectedVersion: this.currentVersion,
+      undoNext,
+      receipts: [...prev.receipts.slice(-19), receipt],
+    });
+    return undoNext;
+  }
+
+  /**
+   * Exchanges what is left. After a power cut the next start goes on with it, of whichever of the two versions it is, and
+   * an older one that does not know of it finds everything done but this note. When a place cannot be exchanged, all of
+   * them hold the newer version again.
+   */
+  private putProgramsBack({ begun, ...why }: BegunUndo): void {
+    const { undoNext: _isDoneThen, ...marker } = this.readMarker();
+    let { exchanged } = begun;
+    const places = [...begun.places.entries()];
+    try {
+      for (const [at, path] of places) {
+        if (at < exchanged) {
+          keepAside(path);
+          continue;
+        }
+        exchangeWithPrevious(path, () => {
+          exchanged = at + 1;
+          this.writeMarker({ ...marker, undoNext: { ...why, begun: { ...begun, exchanged } } });
+        });
+      }
+    } catch (err) {
+      for (const [at, path] of places.reverse()) {
+        try { takeExchangeBack(path, at < exchanged); } catch { /* The others count as much */ }
+      }
+      throw err;
+    }
+    for (const { backup } of this.backupsOf(begun.to, why.version)) backup.drop();
+    for (const { path } of deduplicateRollbackTargets(this.targets)) {
+      if (existsSync(`${path}.previous`)) writePreviousVersionSidecar(path, why.version);
+      else removePreviousVersionSidecarBestEffort(path);
+    }
+    try { this.writeMarker(marker); } catch { /* The next start finds that nothing is left to do */ }
+  }
+
+  private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean): BootAttemptResult {
     const ts = this.now();
     const prev = this.readMarker();
-    const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
+    const sameVersion = this.isThisVersion(prev.version);
     const effectiveAutoRollbackAt = this.autoRollbackAtOf(prev);
     // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
     const recentFailures = sameVersion
       ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
       : [];
+    const noted = this.notedUndo();
+    const cutOff = this.cutOffUndo(prev);
     const kept = this.keptPrograms(prev);
-    const { restorable, previousVersion } = kept;
-    const verdict = this.decide(prev, kept, why ? this.threshold : recentFailures.length);
+    const verdict = this.decide(prev, kept, noted ? this.threshold : recentFailures.length);
 
-    if (verdict.rollback) {
-      const swapped: Array<{ readonly target: RollbackTargetFile; readonly hadLive: boolean }> = [];
-      const dbBackupPath = this.getDbRollbackBackupPath();
-      const dbBackupMeta = this.readDbBackupMeta();
-      const shouldRestoreDbBackup = Boolean(
-        this.dbPath
-        && dbBackupPath
-        && isRegularNonSymlinkFile(dbBackupPath)
-        && dbBackupMeta !== null
-        && previousVersion !== undefined
-        && (
-          normalizeVersion(dbBackupMeta.fromVersion) === normalizeVersion(previousVersion)
-          || (
-            normalizeVersion(dbBackupMeta.toVersion) === normalizeVersion(this.currentVersion)
-            && compareVersions(dbBackupMeta.fromVersion, this.currentVersion) < 0
-          )
-        ),
-      );
-      const exchangedFolders: string[] = [];
-      const unwindSwapped = (): void => {
-        for (const folder of exchangedFolders) {
-          try { exchangeWithPrevious(folder); } catch { /* the programs matter more */ }
-        }
-        // Unwind all previously swapped targets in reverse order so install is never half-rolled-back
-        for (let i = swapped.length - 1; i >= 0; i -= 1) {
-          const entry = swapped[i]!;
-          const previousPath = `${entry.target.path}.previous`;
-          const unwindPath = `${entry.target.path}.rollback-unwind.${process.pid}.${randomBytes(6).toString('hex')}`;
-          try {
-            if (entry.hadLive && isRegularNonSymlinkFile(previousPath) && isRegularNonSymlinkFile(entry.target.path)) {
-              renameSync(entry.target.path, unwindPath);
-              renameSync(previousPath, entry.target.path);
-              renameSync(unwindPath, previousPath);
-            } else if (!entry.hadLive && isRegularNonSymlinkFile(entry.target.path)) {
-              renameSync(entry.target.path, previousPath);
-            }
-          } catch {
-            if (isRegularNonSymlinkFile(unwindPath)) {
-              if (lstatPathState(entry.target.path) === 'missing') {
-                try { renameSync(unwindPath, entry.target.path); } catch { /* leave unwindPath intact */ }
-              } else if (lstatPathState(previousPath) === 'missing') {
-                try {
-                  renameSync(entry.target.path, previousPath);
-                  renameSync(unwindPath, entry.target.path);
-                } catch { /* leave unwindPath intact */ }
-              }
-            }
-            // NEVER unconditionally rmSync(unwindPath): if recovery failed, unwindPath holds the preserved binary.
-          }
-        }
-      };
-
+    if (cutOff || verdict.rollback) {
       const recordRollbackFailureAndAllowBoot = (err: unknown): BootAttemptResult => {
         const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -870,7 +854,8 @@ export class BootRollbackCoordinator {
             failedStartTimestamps: [],
             ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
             ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-            receipts: [...prev.receipts.slice(-19), receipt],
+            // Without the one that says that it is done.
+            receipts: [...prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at).slice(-19), receipt],
           });
         } catch {
           // Best-effort marker update; still allow boot to proceed cleanly
@@ -882,147 +867,19 @@ export class BootRollbackCoordinator {
         };
       };
 
-      // Pre-flight writability, parent-directory custody, and regular-file integrity checks across ALL targets so
-      // non-writable/untrusted directories, symlinks, or directories at `.previous`/live paths never perform partial swaps.
-      for (const target of restorable) {
-        try {
-          assertParentDirCustody(target.path);
-          accessSync(dirname(target.path), constants.W_OK);
-          if (!isRegularNonSymlinkFile(`${target.path}.previous`)) {
-            throw new Error(`Refused rollback: ${target.path}.previous is not a regular file`);
-          }
-          if (lstatPathState(target.path) === 'invalid') {
-            throw new Error(`Refused rollback: ${target.path} is not a regular file`);
-          }
-        } catch (preflightErr) {
-          return recordRollbackFailureAndAllowBoot(preflightErr);
-        }
-      }
-      if (shouldRestoreDbBackup && this.dbPath && dbBackupPath) {
-        try {
-          assertParentDirCustody(this.dbPath);
-          accessSync(dirname(this.dbPath), constants.W_OK);
-          if (!isRegularNonSymlinkFile(dbBackupPath)) {
-            throw new Error(`Refused rollback: ${dbBackupPath} is not a regular file`);
-          }
-          if (lstatPathState(this.dbPath) === 'invalid') {
-            throw new Error(`Refused rollback: ${this.dbPath} is not a regular file`);
-          }
-        } catch (preflightErr) {
-          return recordRollbackFailureAndAllowBoot(preflightErr);
-        }
-      }
-
       try {
-        // Before the programs: this version can read either database, the one before only its own. So nothing has to be
-        // undone here when a program cannot be swapped or the power is cut.
-        const database = shouldRestoreDbBackup && this.dbPath && dbBackupPath && dbBackupMeta
-          ? putDatabaseBack(this.dbPath, dbBackupPath, this.currentVersion, dbBackupMeta.createdAt)
-          : undefined;
-        for (const target of restorable) {
-          const previousPath = `${target.path}.previous`;
-          const swapPath = `${target.path}.rollback-swap.${process.pid}.${randomBytes(6).toString('hex')}`;
-          if (!isRegularNonSymlinkFile(previousPath)) {
-            throw new Error(`Refused rollback: ${previousPath} is not a regular file`);
-          }
-          const liveState = lstatPathState(target.path);
-          if (liveState === 'invalid') {
-            throw new Error(`Refused rollback: ${target.path} is not a regular file`);
-          }
-          const hadLive = liveState === 'regular-file';
-          try {
-            if (hadLive) {
-              renameSync(target.path, swapPath);
-              renameSync(previousPath, target.path);
-              renameSync(swapPath, previousPath);
-            } else {
-              renameSync(previousPath, target.path);
-            }
-            swapped.push({ target, hadLive });
-            syncDirectoryBestEffort(dirname(target.path));
-          } catch (err) {
-            if (isRegularNonSymlinkFile(swapPath)) {
-              if (lstatPathState(target.path) === 'missing') {
-                try { renameSync(swapPath, target.path); } catch { /* leave swapPath intact for recovery */ }
-              } else if (lstatPathState(previousPath) === 'missing') {
-                // Step 3 failed after Step 2 moved `.previous` -> live: restore `.previous` first, then live
-                try {
-                  renameSync(target.path, previousPath);
-                  renameSync(swapPath, target.path);
-                } catch { /* leave swapPath intact for recovery */ }
-              }
-            }
-            // NEVER unconditionally rmSync(swapPath): if recovery rename failed, swapPath holds the live binary.
-            throw err;
-          }
+        const undo = cutOff ?? this.beginUndo(prev, kept, noted ?? crashedAgain(this.currentVersion, recentFailures.length));
+        this.putProgramsBack(undo);
+        if (this.isThisVersion(undo.version)) {
+          return {
+            rolledBack: true,
+            failedStarts: recentFailures.length,
+            restored: undo.begun.restored,
+            rejectedVersion: undo.version,
+            receipt: undo.begun.receipt,
+          };
         }
-        for (const place of new Set(restorable.map(({ path }) => dirname(path)))) {
-          for (const name of RELEASE_FOLDERS) {
-            const folder = join(place, name);
-            if (!isRealFolder(folder) || !isRealFolder(`${folder}.previous`)) continue;
-            exchangeWithPrevious(folder);
-            exchangedFolders.push(folder);
-          }
-          syncDirectoryBestEffort(place);
-        }
-
-        const restoredLabels = [
-          ...swapped.map((s) => s.target.label),
-          ...(database?.isPutBack && this.dbPath ? [basename(this.dbPath)] : []),
-        ];
-        const back = previousVersion ?? 'the version before';
-        const told = why ? `${why.message}. ${back} is back.` : crashLoopRollbackReceipt({
-          failedStarts: verdict.failedStarts,
-          restoredLabels,
-          rejectedVersion: this.currentVersion,
-          at: ts,
-        });
-        const receipt: BootReceipt = {
-          at: ts,
-          kind: 'rollback',
-          message: database ? `${told} ${whatIsKept(database, back)}` : told,
-          failed: { version: this.currentVersion, reason: why?.reason ?? crashedAgain(verdict.failedStarts), stayed: previousVersion },
-        };
-
-        const anyHasKeptPrevious = swapped.some((entry) => entry.hadLive);
-        const nextMarker: LifecycleMarker = {
-          version: previousVersion ?? prev.lastStartedVersion ?? this.currentVersion,
-          ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-          ...(anyHasKeptPrevious ? { previousVersion: normalizeVersion(this.currentVersion) } : {}),
-          failedStartTimestamps: [],
-          autoRollbackAt: ts,
-          rejectedVersion: this.currentVersion,
-          receipts: [...prev.receipts.slice(-19), receipt],
-        };
-        // Persist lifecycle marker INSIDE the unwind boundary so a write failure unwinds
-        // the swapped binaries instead of desynchronizing disk state from lifecycle.json.
-        this.writeMarker(nextMarker);
-
-        if (database) this.dropDbBackup();
-
-        // Now `.previous` holds the failing `currentVersion` only for targets that had a live binary;
-        // remove any stale `.previous.version` sidecar where `.previous` was moved into place with no live binary left behind.
-        for (const entry of swapped) {
-          if (entry.hadLive) {
-            writePreviousVersionSidecar(entry.target.path, this.currentVersion);
-          } else {
-            removePreviousVersionSidecarBestEffort(entry.target.path);
-          }
-        }
-
-        return {
-          rolledBack: true,
-          failedStarts: verdict.failedStarts,
-          restored: restoredLabels,
-          rejectedVersion: this.currentVersion,
-          receipt,
-        };
       } catch (err) {
-        unwindSwapped();
-        const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM' || code === 'EXDEV') {
-          return recordRollbackFailureAndAllowBoot(err);
-        }
         return recordRollbackFailureAndAllowBoot(err);
       }
     }
@@ -1043,7 +900,7 @@ export class BootRollbackCoordinator {
 
     return {
       rolledBack: false,
-      reason: verdict.reason,
+      reason: verdict.rollback ? 'healthy' : verdict.reason,
       failedStarts: recentFailures.length,
     };
   }
@@ -1136,28 +993,25 @@ export class BootRollbackCoordinator {
         : {}),
       receipts: prev.receipts,
     });
-    // Current version booted healthy: prune pre-migration DB rollback backup created for this upgrade
-    if (this.dbBackupOfThisUpdate()) this.dropDbBackup();
+    // Current version booted healthy: prune pre-migration DB rollback backups created for this upgrade
+    if (this.dbBackupOfThisUpdate()) this.mainBackup?.drop();
+    for (const backup of this.otherBackups) backup.drop();
+    // An older version that came back in the moment of a power cut has left it.
+    for (const { path } of this.targets) {
+      try { rmSync(asideOf(path), { force: true }); } catch { /* The next update puts it away */ }
+    }
   }
 
   /** The database as it was before the update to this version, while that can still be undone. */
   dbBackupOfThisUpdate(): string | undefined {
-    const backupPath = this.getDbRollbackBackupPath();
-    const meta = this.readDbBackupMeta();
-    return meta && normalizeVersion(meta.toVersion) === normalizeVersion(this.currentVersion) && backupPath && isRegularNonSymlinkFile(backupPath)
-      ? backupPath
-      : undefined;
+    return this.mainBackup?.meta()?.toVersion === normalizeVersion(this.currentVersion) ? this.mainBackup.path : undefined;
   }
 
-  private dropDbBackup(): void {
-    const backupPath = this.getDbRollbackBackupPath();
-    const metaPath = this.getDbRollbackBackupMetaPath();
-    try {
-      if (backupPath) removeDatabaseBackup(backupPath);
-      if (metaPath && isRegularNonSymlinkFile(metaPath)) unlinkSync(metaPath);
-    } catch {
-      // Best-effort: the next update writes over them
-    }
+  /** The version that has left a database which this one cannot read, as far as it is written down. */
+  laterVersion(): string {
+    const { version: lastTried, lastStartedVersion, rejectedVersion } = this.readMarker();
+    return [lastTried, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, this.currentVersion) > 0)
+      ?? 'a later version';
   }
 
   /** How often the version that is in place since `at` has started and ended soon after, once that is too often. */
@@ -1176,39 +1030,25 @@ export class BootRollbackCoordinator {
   }
 
   /**
-   * Puts the database back as a start since `at` has found it, for a start that was only a trial.
-   * Nothing may have the database open.
+   * Puts the databases back as a start since `at` has found them, for a start that was only a trial.
+   * Nothing may have them open.
    */
   restoreDbBackupSince(at: number): void {
-    const { dbPath } = this;
-    const backupPath = this.dbBackupSince(at);
-    if (!dbPath || !backupPath) return;
-    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
-      if (isRegularNonSymlinkFile(sidecar)) unlinkSync(sidecar);
-    }
-    renameSync(backupPath, dbPath);
-    syncDirectoryBestEffort(dirname(dbPath));
-    this.dropDbBackup();
+    for (const backup of this.allBackups()) if (isMadeSince(backup, at)) backup.restore();
   }
 
   /**
-   * Puts the database back in place for the version before, with what was done with `label` since it came at `at`.
-   * Nothing may have the database open.
+   * Puts the databases back in place for the version before, with what was done with `label` since it came at `at`.
+   * Nothing may have them open.
    */
-  putDbBackSince(at: number, label: string): PutBack {
-    const { dbPath } = this;
-    const backupPath = this.dbBackupSince(at);
-    if (!dbPath) return { isPutBack: false };
-    if (!backupPath) return { isPutBack: false, keptFile: keptDatabaseSince(dbPath, label, at) };
-    const done = putDatabaseBack(dbPath, backupPath, label, at);
-    this.dropDbBackup();
-    return done;
-  }
-
-  private dbBackupSince(at: number): string | undefined {
-    const backupPath = this.getDbRollbackBackupPath();
-    const meta = this.readDbBackupMeta();
-    return meta && meta.createdAt >= at && backupPath && isRegularNonSymlinkFile(backupPath) ? backupPath : undefined;
+  putDbBackSince(at: number, label: string): readonly PutBack[] {
+    return this.allBackups().map((backup) => {
+      const { path } = backup.database;
+      if (!isMadeSince(backup, at)) return { path, isPutBack: false, keptFile: keptDatabaseSince(path, label, at) };
+      const done = backup.putBack(label, at);
+      backup.drop();
+      return done;
+    });
   }
 
   appendReceipt(receipt: BootReceipt): void {

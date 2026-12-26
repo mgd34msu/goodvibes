@@ -7,16 +7,16 @@ const PART_SENTENCES = 30;
 /** Speech services take 4,096 characters at once. */
 const LONGEST_WORD = 4_000;
 
-function endOfPart(text: string, maxChars: number): number {
+function endOfPart(text: string, maxChars: number, maxSentences: number): number {
   let sentences = 0;
   let end = 0;
   for (const match of text.matchAll(/[.!?](?=\s)|[。！？]|\n\s*\n/g)) {
     const after = match.index + match[0].length;
-    if (after > maxChars || sentences === PART_SENTENCES) break;
+    if (after > maxChars || sentences === maxSentences) break;
     sentences += 1;
     end = after;
   }
-  if (text.length <= maxChars && sentences < PART_SENTENCES) return text.length;
+  if (text.length <= maxChars && sentences < maxSentences) return text.length;
   if (end > 0) return end;
   // One long sentence ends after a word, and a long word stays whole.
   for (const match of text.matchAll(/\s|[，、；]/g)) {
@@ -28,11 +28,11 @@ function endOfPart(text: string, maxChars: number): number {
 }
 
 /** Takes the words of a message apart at the ends of sentences, for speaking one part after the other. */
-export function splitForSpeech(text: string, maxChars = PART_CHARS): string[] {
+export function splitForSpeech(text: string, maxChars = PART_CHARS, maxSentences = PART_SENTENCES): string[] {
   const parts: string[] = [];
   let rest = spokenText(text).trim();
   while (rest) {
-    const end = endOfPart(rest, maxChars);
+    const end = endOfPart(rest, maxChars, maxSentences);
     parts.push(rest.slice(0, end).trim());
     rest = rest.slice(end).trim();
   }

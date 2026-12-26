@@ -23,6 +23,8 @@ interface FormerKey {
 interface Choice {
   readonly providerId: string;
   readonly slotId: string | null;
+  /** The name its key is stored under. That of a connection says which address it is for, which may change later. */
+  readonly target?: string | undefined;
 }
 
 interface FormerKeysFile {
@@ -36,7 +38,6 @@ const SIGN_INS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']
 
 const nameOf = (providerId: string, slotId: string): string => `provider.pool.${providerId}.${slotId}`;
 
-/** With the name its key is stored under. */
 type ChosenKey = Choice & { readonly target: string };
 
 export class FormerKeys {
@@ -75,8 +76,8 @@ export class FormerKeys {
       const keys = file.slots.filter(({ providerId }) => providerId === id);
       if (!target || keys.length === 0) continue;
       const before = file.choices.find(({ providerId }) => providerId === id);
-      if (before) {
-        this.chosen.set(id, { ...before, target });
+      if (before && (before.slotId === null || stored.has(nameOf(id, before.slotId)))) {
+        this.chosen.set(id, { ...before, target: before.target ?? target });
         continue;
       }
       const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
@@ -94,7 +95,8 @@ export class FormerKeys {
     for (const { providerId, slotId, target } of this.chosen.values()) {
       if (slotId !== null) secrets.answerWith(target, nameOf(providerId, slotId), () => this.keyChanged(providerId));
     }
-    if ([...this.chosen.keys()].some((id) => !file.choices.some(({ providerId }) => providerId === id))) this.writeChoices(file);
+    const isNew = ({ providerId, slotId }: Choice): boolean => !file.choices.some((known) => known.providerId === providerId && known.slotId === slotId);
+    if ([...this.chosen.values()].some(isNew)) this.writeChoices(file);
   }
 
   /** Call when the version before can't come back any more. Stopped in the middle, it does the rest after the next start. */
@@ -102,16 +104,22 @@ export class FormerKeys {
     const { secrets } = this.context;
     const file = this.read();
     if (!file || this.chosen.size === 0) return;
+    const done = new Set<string>();
     for (const { providerId, slotId, target } of [...this.chosen.values()]) {
-      const value = slotId === null ? undefined : secrets.get(nameOf(providerId, slotId));
-      if (value) secrets.set(target, value, 'daemon-needed');
+      if (slotId !== null) {
+        const value = secrets.get(nameOf(providerId, slotId));
+        // The chosen one is gone, so another one is needed: the next start chooses among those that are there then.
+        if (value === undefined) continue;
+        secrets.set(target, value, 'daemon-needed');
+      }
       for (const key of file.slots) if (key.providerId === providerId) secrets.delete(nameOf(providerId, key.slotId));
+      done.add(providerId);
     }
-    const isLeft = ({ providerId }: FormerKey | Choice): boolean => !this.chosen.has(providerId);
+    const isLeft = ({ providerId }: FormerKey | Choice): boolean => !done.has(providerId);
     const slots = file.slots.filter(isLeft);
     if (slots.length > 0) this.write({ slots, choices: file.choices.filter(isLeft) });
     else rmSync(this.path);
-    this.chosen.clear();
+    for (const id of done) this.chosen.delete(id);
   }
 
   /** Somebody set or removed the key of the provider: that counts from now on. */
@@ -138,7 +146,8 @@ export class FormerKeys {
       return {
         slots: slots.filter((slot): slot is FormerKey => typeof slot?.providerId === 'string' && typeof slot.slotId === 'string'),
         choices: (choices ?? []).filter((choice): choice is Choice =>
-          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)),
+          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)
+          && (choice.target === undefined || typeof choice.target === 'string')),
       };
     } catch {
       return undefined;
@@ -150,7 +159,7 @@ export class FormerKeys {
       slots,
       choices: [
         ...choices.filter(({ providerId }) => !this.chosen.has(providerId)),
-        ...[...this.chosen.values()].map(({ providerId, slotId }) => ({ providerId, slotId })),
+        ...this.chosen.values(),
       ],
     });
   }

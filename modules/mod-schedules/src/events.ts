@@ -1,4 +1,4 @@
-import type { ModuleContext } from '@goodvibes/contracts';
+import { SCHEDULE_NODE_PREFIX, type ModuleContext } from '@goodvibes/contracts';
 
 export const MOD_SCHEDULES_OWNED_TABLES = [
   'mod_schedules',
@@ -14,7 +14,7 @@ export function publishScheduleStatusEvent(
     ctx.publishEvent?.({
       type: 'fleet.upserted',
       node: {
-        id: `svc_schedule_${schedule.id}`,
+        id: SCHEDULE_NODE_PREFIX + schedule.id,
         kind: 'background-service',
         label: `Schedule ${schedule.name.slice(0, 120)} (${status})`,
         status,

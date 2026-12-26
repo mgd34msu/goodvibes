@@ -1,14 +1,5 @@
-import { createHash, randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statfsSync,
-} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -16,7 +7,6 @@ import {
   readBoundedJsonStrict,
   readBoundedTextStrict,
   resolveSafePublicDestination,
-  syncDirectoryBestEffort,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS, unpackedSize, unpackReleaseArchive } from './archive-extract.ts';
@@ -26,10 +16,12 @@ import {
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
-  writePreviousVersionSidecar,
+  updateDone,
+  updateFailed,
   type BootReceipt,
 } from './boot-rollback.ts';
 import { reasonIn } from './checkout-update.ts';
+import { endInstallation, isUnfinished, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 
@@ -180,23 +172,6 @@ function freeSpaceIn(folder: string): number | undefined {
     return blocks > 0 ? bavail * bsize : undefined;
   } catch {
     return undefined;
-  }
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-/** What an update that was cut off has left in the folder of the programs. One that another service makes right now stays. */
-function removeLeftovers(folder: string): void {
-  for (const file of readdirSync(folder)) {
-    const pid = Number(/^(?:.+\.staged|\.goodvibes-update-stage)\.(\d+)\.[\da-f]{12}$/.exec(file)?.[1]);
-    if (pid && (pid === process.pid || !isRunning(pid))) rmSync(join(folder, file), { recursive: true, force: true });
   }
 }
 
@@ -793,13 +768,15 @@ export class DaemonAutoUpdater {
 
     this.setState('downloading');
     const binDir = dirname(this.binaryPath);
-    const stagedPath = `${this.binaryPath}.staged.${process.pid}.${randomBytes(6).toString('hex')}`;
-    let stageExtractDir: string | undefined;
-    let swappedOnDisk = false;
+    const work = newWorkFolder();
+    const workDir = join(binDir, work);
+    const downloaded = join(workDir, 'download');
+    let installation: Installation;
     try {
       mkdirSync(binDir, { recursive: true });
       removeLeftovers(binDir);
-      await this.download(manifest, stagedPath);
+      mkdirSync(workDir, { mode: 0o700 });
+      await this.download(manifest, downloaded);
 
       /** The outcome when the swap may not happen now. Nothing of the download stays then. */
       const mayNotSwap = async (): Promise<UpdateCheckOutcome | undefined> => {
@@ -809,232 +786,45 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) {
-          rmSync(stagedPath, { force: true });
-          if (stageExtractDir) rmSync(stageExtractDir, { recursive: true, force: true });
-        }
+        if (outcome) rmSync(workDir, { recursive: true, force: true });
         return outcome;
       };
       // Extracting takes the processor from replies that run.
       const early = await mayNotSwap();
       if (early) return early;
 
-      const assetFormat = manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName);
-
-      if (assetFormat === 'raw') {
-        this.setState('applying');
-        chmodSync(stagedPath, 0o755);
-        await this.expectRunning(stagedPath, basename(this.binaryPath), manifest);
-        const late = await mayNotSwap();
-        if (late) return late;
-        this.setState('applying');
-
-        const previousPath = `${this.binaryPath}.previous`;
-        const hadLive = existsSync(this.binaryPath);
-        if (hadLive) {
-          renameSync(this.binaryPath, previousPath);
-        }
-        try {
-          this.beforeTargetSwap?.(this.binaryPath);
-          renameSync(stagedPath, this.binaryPath);
-          swappedOnDisk = true;
-          this.paused = true;
-        } catch (swapErr) {
-          if (hadLive && existsSync(previousPath) && !existsSync(this.binaryPath)) {
-            try { renameSync(previousPath, this.binaryPath); } catch { /* ignore */ }
-          }
-          throw swapErr;
-        }
-        syncDirectoryBestEffort(binDir);
-        if (hadLive) {
-          try {
-            writePreviousVersionSidecar(this.binaryPath, this.currentVersion);
-          } catch {
-            // Best-effort sidecar write: live binary is already swapped on disk and updater is paused
-          }
-        }
+      this.setState('applying');
+      const stage = stageOf(binDir, work);
+      const primaryBinName = basename(this.binaryPath);
+      let programs: ReadonlyArray<{ readonly name: string; readonly stagedPath: string }>;
+      if ((manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName)) === 'raw') {
+        chmodSync(downloaded, 0o755);
+        mkdirSync(stage, { mode: 0o700 });
+        renameSync(downloaded, join(stage, primaryBinName));
+        programs = [{ name: primaryBinName, stagedPath: join(stage, primaryBinName) }];
       } else {
-        this.setState('applying');
         // The checksum is right, so it is the release as it was published: it may be as big as it is, when there is room for it.
-        this.unpacked = { sha256: manifest.sha256, bytes: unpackedSize(stagedPath) };
+        this.unpacked = { sha256: manifest.sha256, bytes: unpackedSize(downloaded) };
         this.expectRoom(binDir, this.unpacked.bytes, manifest.version);
-        // Beside the programs, so that they only have to be renamed.
-        stageExtractDir = join(binDir, `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`);
-        const staged = await unpackReleaseArchive(stagedPath, stageExtractDir).catch((err: NodeJS.ErrnoException) => {
+        ({ binaries: programs } = await unpackReleaseArchive(downloaded, stage).catch((err: NodeJS.ErrnoException) => {
           // The disk failed, not the archive.
           throw err.code?.startsWith('E') ? err : this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${messageOf(err)}. ${this.currentVersion} stays`);
-        });
-        const primaryBinName = basename(this.binaryPath);
+        }));
         const requiredBinName = RELEASE_PROGRAMS.has(primaryBinName) ? primaryBinName : 'goodvibes-daemon';
-        if (!staged.binaries.some(({ name }) => name === requiredBinName)) {
+        if (!programs.some(({ name }) => name === requiredBinName)) {
           throw this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${requiredBinName} is missing in it. ${this.currentVersion} stays`);
         }
-        for (const { name, stagedPath: path } of staged.binaries) await this.expectRunning(path, name, manifest);
-        const late = await mayNotSwap();
-        if (late) return late;
-        this.setState('applying');
-
-        interface SwapTargetPlan {
-          readonly kind: 'file' | 'dir';
-          readonly stagedPath: string;
-          readonly livePath: string;
-          readonly previousPath: string;
-          readonly oldPreviousBackupPath: string;
-        }
-
-        const swapPlan: SwapTargetPlan[] = [];
-        const txNonce = `${process.pid}.${randomBytes(4).toString('hex')}`;
-        for (const binEntry of staged.binaries) {
-          const livePath = join(binDir, binEntry.name);
-          swapPlan.push({
-            kind: 'file',
-            stagedPath: binEntry.stagedPath,
-            livePath,
-            previousPath: `${livePath}.previous`,
-            oldPreviousBackupPath: join(binDir, `.${binEntry.name}.prev-bak.${txNonce}`),
-          });
-        }
-        if (staged.webDistDir) {
-          const liveWebDist = join(binDir, 'web-dist');
-          swapPlan.push({
-            kind: 'dir',
-            stagedPath: staged.webDistDir,
-            livePath: liveWebDist,
-            previousPath: `${liveWebDist}.previous`,
-            oldPreviousBackupPath: join(binDir, `.web-dist.prev-bak.${txNonce}`),
-          });
-        }
-        if (staged.sdkDir) {
-          const liveSdk = join(binDir, 'sdk');
-          swapPlan.push({
-            kind: 'dir',
-            stagedPath: staged.sdkDir,
-            livePath: liveSdk,
-            previousPath: `${liveSdk}.previous`,
-            oldPreviousBackupPath: join(binDir, `.sdk.prev-bak.${txNonce}`),
-          });
-        }
-
-        // Pre-flight check: refuse symlinks (including dangling symlinks) or mismatched types before mutating disk
-        const lstatOrNull = (targetPath: string): ReturnType<typeof lstatSync> | null => {
-          try {
-            return lstatSync(targetPath);
-          } catch (statErr) {
-            if ((statErr as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
-              return null;
-            }
-            throw statErr;
-          }
-        };
-        for (const plan of swapPlan) {
-          const liveSt = lstatOrNull(plan.livePath);
-          if (liveSt) {
-            const validType = plan.kind === 'file' ? liveSt.isFile() : liveSt.isDirectory();
-            if (liveSt.isSymbolicLink() || !validType) {
-              throw new Error(`Refused update swap: "${plan.livePath}" is a symlink or unexpected file type`);
-            }
-          }
-          const prevSt = lstatOrNull(plan.previousPath);
-          if (prevSt) {
-            const validType = plan.kind === 'file' ? prevSt.isFile() : prevSt.isDirectory();
-            if (prevSt.isSymbolicLink() || !validType) {
-              throw new Error(`Refused update swap: "${plan.previousPath}" is a symlink or unexpected file type`);
-            }
-          }
-        }
-
-        interface AppliedSwapStep {
-          readonly plan: SwapTargetPlan;
-          readonly hadLive: boolean;
-          readonly hadOldPrevious: boolean;
-          oldPreviousBackedUp: boolean;
-          liveMovedToPrevious: boolean;
-          stagedMovedToLive: boolean;
-        }
-
-        const appliedSteps: AppliedSwapStep[] = [];
-        try {
-          for (const plan of swapPlan) {
-            const hadLive = existsSync(plan.livePath);
-            const hadOldPrevious = existsSync(plan.previousPath);
-            const step: AppliedSwapStep = {
-              plan,
-              hadLive,
-              hadOldPrevious,
-              oldPreviousBackedUp: false,
-              liveMovedToPrevious: false,
-              stagedMovedToLive: false,
-            };
-            appliedSteps.push(step);
-
-            if (hadOldPrevious) {
-              renameSync(plan.previousPath, plan.oldPreviousBackupPath);
-              step.oldPreviousBackedUp = true;
-            }
-            if (hadLive) {
-              renameSync(plan.livePath, plan.previousPath);
-              step.liveMovedToPrevious = true;
-            }
-            this.beforeTargetSwap?.(plan.livePath);
-            renameSync(plan.stagedPath, plan.livePath);
-            step.stagedMovedToLive = true;
-          }
-          swappedOnDisk = true;
-          this.paused = true;
-        } catch (swapErr) {
-          // Transactional reverse-order rollback of all already-swapped targets
-          for (let i = appliedSteps.length - 1; i >= 0; i -= 1) {
-            const step = appliedSteps[i]!;
-            const { plan } = step;
-            try {
-              if (step.stagedMovedToLive && existsSync(plan.livePath)) {
-                try {
-                  renameSync(plan.livePath, plan.stagedPath);
-                } catch {
-                  rmSync(plan.livePath, { recursive: true, force: true });
-                }
-              }
-              if (step.liveMovedToPrevious && existsSync(plan.previousPath) && !existsSync(plan.livePath)) {
-                renameSync(plan.previousPath, plan.livePath);
-              }
-              if (step.oldPreviousBackedUp && existsSync(plan.oldPreviousBackupPath) && !existsSync(plan.previousPath)) {
-                renameSync(plan.oldPreviousBackupPath, plan.previousPath);
-              }
-            } catch {
-              // Best-effort unwind for remaining steps
-            }
-          }
-          throw swapErr;
-        }
-
-        syncDirectoryBestEffort(binDir);
-        for (const step of appliedSteps) {
-          if (step.oldPreviousBackedUp) {
-            try {
-              rmSync(step.plan.oldPreviousBackupPath, { recursive: true, force: true });
-            } catch {
-              // Best-effort cleanup of replaced backup
-            }
-          }
-          if (step.plan.kind === 'file' && step.hadLive) {
-            try {
-              writePreviousVersionSidecar(step.plan.livePath, this.currentVersion);
-            } catch {
-              // Best-effort sidecar write: live binaries are already swapped on disk and updater is paused
-            }
-          }
-        }
-        try { rmSync(stageExtractDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        try { rmSync(stagedPath, { force: true }); } catch { /* ignore */ }
       }
+      for (const { name, stagedPath } of programs) await this.expectRunning(stagedPath, name, manifest);
+      const late = await mayNotSwap();
+      if (late) return late;
+      this.setState('applying');
+      installation = { from: this.currentVersion, to: manifest.version, at: this.now(), work };
+      putInPlace(binDir, primaryBinName, installation, this.beforeTargetSwap);
+      this.paused = true;
     } catch (err) {
-      rmSync(stagedPath, { force: true });
-      if (stageExtractDir) {
-        rmSync(stageExtractDir, { recursive: true, force: true });
-      }
-      if (swappedOnDisk) {
-        this.paused = true;
-      }
+      // What could not be taken back is for the next start.
+      if (!isUnfinished(binDir, work)) rmSync(workDir, { recursive: true, force: true });
       if (this.stopped) {
         return { status: 'disabled' };
       }
@@ -1043,22 +833,13 @@ export class DaemonAutoUpdater {
 
     // Post-swap hooks are strictly best-effort: the live binary is already swapped on disk and
     // `this.paused` remains `true` for the rest of this process so `<binary>.previous` can never be overwritten.
+    const receipt = updateDone(this.currentVersion, manifest.version, installation.at);
     try {
       this.onInstalled?.(this.currentVersion, manifest.version);
-    } catch {
-      // Best-effort notification hook: never abort restart handover or unpause after live swap
-    }
-
-    const ts = this.now();
-    const receipt: BootReceipt = {
-      at: ts,
-      kind: 'update',
-      message: `Updated from ${this.currentVersion} to ${manifest.version}.`,
-    };
-    try {
       this.emitReceipt(receipt);
+      endInstallation(binDir, installation);
     } catch {
-      // Best-effort receipt hook: never abort restart handover after live swap
+      // Best-effort: never abort restart handover after live swap. The next start writes down what is missing
     }
     try {
       this.recordRecoveryIfNeeded();
@@ -1140,13 +921,9 @@ export class DaemonAutoUpdater {
     if (!withinQuietWindow) {
       this.lastAlertedError = message;
       this.lastAlertedAt = ts;
-      this.emitReceipt({
-        at: ts,
-        kind: 'update-error',
-        ...(version === undefined
-          ? { message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
-          : { message: `The update to ${version} failed: ${message.replace(/\.$/, '')}.`, failed: { version, reason: message, stayed: this.currentVersion } }),
-      });
+      this.emitReceipt(version === undefined
+        ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+        : updateFailed(version, message, this.currentVersion, ts));
       return { status: 'error', error: message, alerted: true };
     }
     return { status: 'error', error: message, alerted: false };

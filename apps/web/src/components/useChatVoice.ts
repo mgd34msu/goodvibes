@@ -243,7 +243,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
         onTranscript: (text) => {
           if (disposed) return;
           setComposerRef.current((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
-          onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
+          onNotify('What you said is in your message now', 'success');
         },
         takeCommand: async (stream, onRecorded) => {
           const { dictateFrom } = await import('../lib/voice/dictation.ts');
@@ -367,7 +367,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           if (!isCurrent()) return [];
           continue;
         }
-        say('Playing speech via mod-voice TTS', 'info');
+        say('Reading the message aloud', 'info');
         const isPlayed = await playSound(audio, piece);
         if (!isCurrent()) return [];
         if (!isPlayed) {
@@ -389,7 +389,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       isCurrent,
       onSpeak: (utterance) => {
         utteranceRef.current = utterance;
-        say('Speaking message via browser TTS', 'info');
+        say('Reading the message aloud with a voice of this browser', 'info');
       },
       onNoVoice: (language) => say(noVoiceNotice(language), 'error'),
     });

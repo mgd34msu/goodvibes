@@ -38,7 +38,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-schedules` | `@goodvibes/mod-schedules` | Work that starts by itself: once at a date and time, every so many minutes, hours or days, or by a cron line. Cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own. One that is turned on again goes on with its next time: what came while it was off is left out |
-| `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
+| `mod-workflows` | `@goodvibes/mod-workflows` | Workflows of several steps, one after another or at the same time, in which the agent works, a tool runs or you decide how it goes on |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
 | `mod-browser` | `@goodvibes/mod-browser` | Sandboxed headless/CDP browser automation with SSRF & exposure guards |

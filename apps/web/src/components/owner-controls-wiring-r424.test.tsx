@@ -1074,7 +1074,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Click Rollback -> confirm dialog -> calls skills.rollback and refreshes
       await act(async () => {
-        findByAriaLabel(doc.body, 'Rollback skill Release Checklist to entry sled_002').click();
+        findByAriaLabel(doc.body, 'Go back to before change 2 of Release Checklist').click();
         await flushMicrotasks();
       });
       const rollbackDialog = doc.body.querySelector('[role="alertdialog"]');

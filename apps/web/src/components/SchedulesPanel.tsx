@@ -18,7 +18,7 @@ import {
   type ScheduleDraft,
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
-import { isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -195,7 +195,7 @@ export function SchedulesPanel(props: {
           })}
         />
         <div className="gv-card">
-          <strong>Schedules ({schedules.length})</strong>
+          <strong>Schedules{countOf(schedules.length)}</strong>
           <ReadingLine reading={reading} what="The schedules" onLoad={() => void load()} />
           {isRead(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
           {schedules.map((s) => {

@@ -287,8 +287,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <button
           type="button"
           className="gv-icon-btn"
-          title="Speak message"
-          aria-label="Speak message"
+          title="Read aloud"
+          aria-label="Read aloud"
           onClick={() => onSpeak(displayContent)}
         >
           <Volume2 size={13} />
@@ -424,7 +424,6 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           content={m.content}
           turnInjection={turnInjection}
           tools={m.tools}
-          onNotify={onNotify}
         />
       )}
     </>

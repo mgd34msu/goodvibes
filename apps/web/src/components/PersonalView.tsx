@@ -15,7 +15,7 @@ import {
   type PurchasePage,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
-import { insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
@@ -42,6 +42,15 @@ const PARTS: Readonly<Record<PersonalTab, { readonly moduleId: string; readonly 
   payments: { moduleId: 'mod-payments', what: 'The cards and addresses', whenOff: 'Cards and purchases are switched off.' },
   home: { moduleId: 'mod-homeassistant', what: 'The devices', whenOff: 'Home Assistant is switched off.' },
   profile: { moduleId: 'mod-owner-profile', what: 'Your details', whenOff: 'Your profile is switched off.' },
+};
+
+const NOTE_ABOUT: Readonly<Record<string, string>> = {
+  preferences: 'What you like',
+  work: 'Work',
+  routines: 'Habits',
+  relationships: 'People',
+  addresses: 'Addresses',
+  general: 'Something else',
 };
 
 /** These read what they show themselves. */
@@ -340,7 +349,7 @@ export function PersonalView(props: {
             ['checkins', 'Check-ins', Heart],
             ['payments', 'Payments', CreditCard],
             ['home', 'Home Assistant', Home],
-            ['profile', 'Owner Profile', User],
+            ['profile', 'About You', User],
           ] as const).map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
@@ -366,7 +375,7 @@ export function PersonalView(props: {
           {tab === 'calendar' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Schedule Event</strong>
+                <strong>New Event</strong>
                 <EventForm client={client} unsaved={unsavedEventRef} onNotify={onNotify} onSaved={() => setCalendarChanges((n) => n + 1)} />
                 <CalendarSources client={client} {...calendars} unsaved={unsavedSourceRef} onNotify={onNotify} onChanged={calendarChanged} />
               </div>
@@ -407,9 +416,9 @@ export function PersonalView(props: {
           {tab === 'checkins' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Log Operator Check-In</strong>
-                <input className="gv-input" placeholder="Mood (focused, energized, tired...)" value={ciMood} onChange={(e) => setCiMood(e.target.value)} />
-                <textarea className="gv-input" rows={3} placeholder="Daily status or focus note..." value={ciNote} onChange={(e) => setCiNote(e.target.value)} />
+                <strong>How Are You Today?</strong>
+                <input className="gv-input" aria-label="Mood" placeholder="Mood, such as rested or tired" value={ciMood} onChange={(e) => setCiMood(e.target.value)} />
+                <textarea className="gv-input" rows={3} aria-label="Note" placeholder="What today is about" value={ciNote} onChange={(e) => setCiNote(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -422,7 +431,7 @@ export function PersonalView(props: {
                     async () => {
                       setCiNote('');
                       await loadTab();
-                      onNotify('Recorded check-in', 'success');
+                      onNotify('Saved the check-in', 'success');
                     },
                   )}
                 >
@@ -430,7 +439,7 @@ export function PersonalView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Recent Check-Ins ({checkins.length})</strong>
+                <strong>Recent Check-Ins{countOf(checkins.length)}</strong>
                 {checkins.map((c) => (
                   <div key={c.id} className="gv-card">
                     <div className="gv-row-between">
@@ -443,7 +452,7 @@ export function PersonalView(props: {
                           aria-label="Delete check-in"
                           onClick={() => setConfirmAction({
                             title: 'Delete Check-In?',
-                            message: 'Permanently delete this operator check-in entry?',
+                            message: 'Permanently delete this check-in?',
                             confirmLabel: 'Delete',
                             danger: true,
                             run: () => runGuardedMutation((reqClient) => reqClient.call('checkins.delete', { id: c.id }), () => loadTab()),
@@ -463,9 +472,9 @@ export function PersonalView(props: {
           {tab === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Register a Card</strong>
+                <strong>Add a Card</strong>
                 <p className="gv-muted" style={{ fontSize: 12 }}>First its name, last four digits, expiry date and spending limit. The full number and the CVV come after that.</p>
-                <input className="gv-input" placeholder="Profile label (e.g. Ops Card)" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
+                <input className="gv-input" placeholder="Name, such as Household" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input" placeholder="Brand (Visa)" value={payBrand} onChange={(e) => setPayBrand(e.target.value)} />
                   <input className="gv-input" placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
@@ -497,7 +506,7 @@ export function PersonalView(props: {
                     );
                   }}
                 >
-                  Register Profile
+                  Add Card
                 </button>
                 {cards.length > 0 && (
                   <>
@@ -513,13 +522,13 @@ export function PersonalView(props: {
                         setCardVaultExpiry(card ? { expMonth: card.expMonth, expYear: card.expYear } : NO_EXPIRY);
                       }}
                     >
-                      <option value="">Select profile…</option>
+                      <option value="">Choose the card…</option>
                       {cards.map((c) => (
                         <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>
                       ))}
                     </select>
-                    <input className="gv-input" placeholder="Cardholder name" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
-                    <input className="gv-input" type="password" autoComplete="off" placeholder="Card number (12–19 digits, matching last4)" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
+                    <input className="gv-input" placeholder="Name on the card" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
+                    <input className="gv-input" type="password" autoComplete="off" placeholder="Card number" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
                     <CardExpiryFields cardName="the card to store" value={cardVaultExpiry} onChange={setCardVaultExpiry} />
                     <div className="gv-row">
                       <input className="gv-input" type="password" autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
@@ -548,14 +557,14 @@ export function PersonalView(props: {
                             async () => {
                               setCardVaultNumber(''); setCardVaultCvv('');
                               setCardVaultHolder(''); setCardVaultPostal('');
-                              setCardVaultStatus(`Stored encrypted card material for ${targetCard.label}`);
+                              setCardVaultStatus(`The number of ${targetCard.label} is stored`);
                               await loadTab('payments');
-                              onNotify(`Vaulted encrypted card for ${targetCard.label}`, 'success');
+                              onNotify(`Stored the number of ${targetCard.label}`, 'success');
                             },
                           );
                         }}
                       >
-                        Vault Card Material
+                        Store Number
                       </button>
                       <button
                         type="button"
@@ -565,12 +574,12 @@ export function PersonalView(props: {
                           (c) => c.call<{ hasStoredCard: boolean; hasSecurityCode: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
                           (res) => {
                             setCardVaultStatus(res.hasStoredCard
-                              ? `Encrypted card stored (•••• ${res.last4 ?? '****'}), ${res.hasSecurityCode ? 'with its CVV' : 'the CVV is missing'}`
-                              : 'No encrypted card material stored');
+                              ? `The number is stored (•••• ${res.last4 ?? '****'}), ${res.hasSecurityCode ? 'with its CVV' : 'the CVV is missing'}`
+                              : 'The number is not stored');
                           },
                         )}
                       >
-                        Check Vault Status
+                        Is It Stored?
                       </button>
                       <button
                         type="button"
@@ -579,13 +588,13 @@ export function PersonalView(props: {
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('payments.card.delete', { profileId: cardVaultProfileId }),
                           async () => {
-                            setCardVaultStatus('Deleted vaulted card material');
+                            setCardVaultStatus('The number and the CVV are deleted');
                             await loadTab('payments');
-                            onNotify('Deleted vaulted card material', 'info');
+                            onNotify('Deleted the stored number and CVV', 'info');
                           },
                         )}
                       >
-                        Delete Vaulted Card
+                        Delete Number and CVV
                       </button>
                     </div>
                     {cardVaultStatus && <div className="gv-muted" style={{ fontSize: 12 }}>{cardVaultStatus}</div>}
@@ -644,17 +653,17 @@ export function PersonalView(props: {
                   <button type="button" className="gv-btn" onClick={() => void loadPurchases({ isByPerson: true }, () => purchaseList.readOlder())}>Show older</button>
                 )}
 
-                <div className="gv-section-label">Cards ({cards.length})</div>
+                <div className="gv-section-label">Cards{countOf(cards.length)}</div>
                 <div className="gv-row">
-                  <input className="gv-input" type="number" min={1} style={{ width: 100 }} value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
-                  <span className="gv-muted" style={{ fontSize: 12 }}>Test spend-cap amount</span>
+                  <input className="gv-input" type="number" min={1} style={{ width: 100 }} aria-label="Amount to check in dollars" value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
+                  <span className="gv-muted" style={{ fontSize: 12 }}>dollars, to see whether a card's limit allows them</span>
                 </div>
                 {cards.some((c) => c.hasStoredCard && !c.hasSecurityCode) && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. Enter it once; it is stored encrypted with the card.</div>
                 )}
                 {cards.map((c) => (
                   <div key={c.id} className="gv-row-between" style={{ flexWrap: 'wrap' }}>
-                    <span>{c.label} · •••• {c.last4} · expires {formatExpiry(c)} <span className="gv-pill">Cap ${c.spendLimitUsd}</span></span>
+                    <span>{c.label} · •••• {c.last4} · expires {formatExpiry(c)} <span className="gv-pill">limit ${c.spendLimitUsd}</span></span>
                     <div className="gv-row">
                       <button
                         type="button"
@@ -671,14 +680,14 @@ export function PersonalView(props: {
                               amountUsd: parsedPayCheckAmt,
                             });
                             if (reqGen === payCheckGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
-                              setPayCheckResult(`${c.label}: ${res.allowed ? 'ALLOWED' : 'BLOCKED'} — ${res.reason}`);
+                              setPayCheckResult(`${c.label}: ${res.allowed ? 'allowed' : 'not allowed'}. ${res.reason}`);
                             }
                           } catch (err) {
                             if (reqGen === payCheckGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           }
                         }}
                       >
-                        Check Cap
+                        Check Limit
                       </button>
                       <button
                         type="button"
@@ -690,11 +699,11 @@ export function PersonalView(props: {
                       <button
                         type="button"
                         className="gv-icon-btn"
-                        aria-label={`Delete payment profile ${c.label}`}
+                        aria-label={`Delete card ${c.label}`}
                         onClick={() => setConfirmAction({
-                          title: 'Delete Payment Profile?',
+                          title: 'Delete Card?',
                           message: `Permanently delete the card "${c.label}" (•••• ${c.last4})${c.hasStoredCard ? ', with its stored number and CVV' : ''}?`,
-                          confirmLabel: 'Delete Profile',
+                          confirmLabel: 'Delete Card',
                           danger: true,
                           run: () => runGuardedMutation(
                             (reqClient) => reqClient.call('payments.deleteProfile', { id: c.id }),
@@ -704,7 +713,7 @@ export function PersonalView(props: {
                               setPayCheckResult('');
                               setRuleProfileId((prev) => (prev === c.id ? '' : prev));
                               await loadTab();
-                              onNotify(`Deleted payment profile ${c.label}`, 'info');
+                              onNotify(`Deleted the card ${c.label}`, 'info');
                             },
                           ),
                         })}
@@ -771,14 +780,14 @@ export function PersonalView(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>You're asked about every purchase. Without an answer, the agent buys by itself after this time at Max and YOLO, within the card's limit and your rule for the shop. At the other levels it buys only what you confirm.</div>
                 </form>
 
-                <div className="gv-section-label">Shipping Addresses ({addresses.length})</div>
+                <div className="gv-section-label">Shipping Addresses{countOf(addresses.length)}</div>
                 <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Label (Home)" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} />
-                  <input className="gv-input" placeholder="Recipient" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} />
+                  <input className="gv-input" placeholder="Name, such as Home" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} />
+                  <input className="gv-input" placeholder="Who receives it" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} />
                   <input className="gv-input" placeholder="Street" value={addrStreet} onChange={(e) => setAddrStreet(e.target.value)} />
                   <input className="gv-input" placeholder="City" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} />
-                  <input className="gv-input" placeholder="State/Region" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} />
-                  <input className="gv-input" placeholder="Postal" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} />
+                  <input className="gv-input" placeholder="State or region" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} />
+                  <input className="gv-input" placeholder="Postal code" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} />
                   <input className="gv-input" placeholder="Country" value={addrCountry} onChange={(e) => setAddrCountry(e.target.value)} />
                 </div>
                 <button
@@ -810,13 +819,13 @@ export function PersonalView(props: {
                   </div>
                 ))}
 
-                <div className="gv-section-label">Standing Merchant Rules ({standingRules.length})</div>
+                <div className="gv-section-label">Limits for Shops{countOf(standingRules.length)}</div>
                 <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
                 <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Shop domain (e.g. shop.example.com)"value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
+                  <input className="gv-input" placeholder="Address of the shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
                   <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
                   <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
-                    <option value="">Select card...</option>
+                    <option value="">Choose the card…</option>
                     {cards.map((c) => <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>)}
                   </select>
                   <button
@@ -826,7 +835,7 @@ export function PersonalView(props: {
                     onClick={() => {
                       const maxAmountUsd = Number(ruleMaxAmt);
                       if (!Number.isFinite(maxAmountUsd) || maxAmountUsd <= 0) {
-                        onNotify('Standing rule max amount must be a positive number', 'error');
+                        onNotify('The amount has to be more than 0', 'error');
                         return;
                       }
                       void runGuardedMutation(
@@ -838,12 +847,12 @@ export function PersonalView(props: {
                         async () => {
                           setRuleMerchant('');
                           await loadTab();
-                          onNotify('Added standing merchant rule', 'success');
+                          onNotify('Added the limit', 'success');
                         },
                       );
                     }}
                   >
-                    Add Rule
+                    Add Limit
                   </button>
                 </div>
                 {standingRules.map((r) => (
@@ -867,10 +876,13 @@ export function PersonalView(props: {
           {tab === 'profile' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Owner Profile (Local Only — Anonymized on Export)</strong>
-                <input className="gv-input" placeholder="Display Name (required)" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
+                <strong>You</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>
+                  The agent is told only your time zone. In exported chats and support bundles your name and address are left out.
+                </div>
+                <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
-                <input className="gv-input" placeholder="Timezone (e.g. America/Chicago)" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -883,16 +895,16 @@ export function PersonalView(props: {
                     }),
                     (saved) => {
                       setStoredOwner(saved);
-                      onNotify('Saved owner profile', 'success');
+                      onNotify('Saved', 'success');
                     },
                   )}
                 >
-                  Save Owner Profile
+                  Save
                 </button>
               </div>
               <div className="gv-card" data-testid="owner-notes-panel">
                 <div className="gv-row-between">
-                  <strong>Owner Notes ({ownerNotes.length})</strong>
+                  <strong>Notes About You{countOf(ownerNotes.length)}</strong>
                   <button
                     type="button"
                     className="gv-btn"
@@ -900,10 +912,7 @@ export function PersonalView(props: {
                       (c) => c.call<{ undoneId?: string | null }>('owner.undo', {}),
                       async (res) => {
                         await reloadOwnerNotes();
-                        onNotify(
-                          res?.undoneId ? `Undid owner note ${res.undoneId}` : 'No owner notes to undo',
-                          res?.undoneId ? 'info' : 'info',
-                        );
+                        onNotify(res.undoneId ? 'Took back the last change' : 'There is nothing to take back', 'info');
                       },
                     )}
                   >
@@ -913,34 +922,29 @@ export function PersonalView(props: {
                 <div className="gv-row" style={{ gap: 6 }}>
                   <select
                     className="gv-select"
-                    aria-label="Owner note section"
+                    aria-label="What the note is about"
                     value={ownerNoteSection}
                     onChange={(e) => setOwnerNoteSection(e.target.value as typeof ownerNoteSection)}
                   >
-                    <option value="preferences">preferences</option>
-                    <option value="work">work</option>
-                    <option value="routines">routines</option>
-                    <option value="relationships">relationships</option>
-                    <option value="addresses">addresses</option>
-                    <option value="general">general</option>
+                    {Object.entries(NOTE_ABOUT).map(([id, about]) => <option key={id} value={id}>{about}</option>)}
                   </select>
                   <select
                     className="gv-select"
-                    aria-label="Owner note disclosure"
+                    aria-label="Whether the agent is told"
                     value={ownerNoteDisclosure}
                     onChange={(e) => setOwnerNoteDisclosure(e.target.value as typeof ownerNoteDisclosure)}
                   >
-                    <option value="auto">disclosure: auto</option>
-                    <option value="open">open</option>
-                    <option value="closed">closed</option>
+                    <option value="auto">The agent is told what you like, and nothing else</option>
+                    <option value="open">The agent is told this note</option>
+                    <option value="closed">The agent is not told this note</option>
                   </select>
                 </div>
                 <div className="gv-row" style={{ gap: 6 }}>
                   <input
                     className="gv-input"
                     style={{ flex: 1 }}
-                    aria-label="Owner note text"
-                    placeholder="Add preference, routine, or private note..."
+                    aria-label="Note"
+                    placeholder="Something about you"
                     value={ownerNoteText}
                     onChange={(e) => setOwnerNoteText(e.target.value)}
                   />
@@ -957,7 +961,7 @@ export function PersonalView(props: {
                       async () => {
                         setOwnerNoteText((typed) => (typed === ownerNoteText ? '' : typed));
                         await reloadOwnerNotes();
-                        onNotify('Added owner note', 'success');
+                        onNotify('Added the note', 'success');
                       },
                     )}
                   >
@@ -965,28 +969,28 @@ export function PersonalView(props: {
                   </button>
                 </div>
                 {ownerNotes.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No owner notes saved yet.</div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
                 ) : (
                   ownerNotes.map((n) => (
                     <div key={n.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
                       <div style={{ minWidth: 0 }}>
-                        <span className="gv-pill">{n.section}</span>{' '}
-                        <span className="gv-pill">{n.disclosure}</span>{' '}
+                        <span className="gv-pill">{NOTE_ABOUT[n.section] ?? n.section}</span>{' '}
+                        <span className="gv-pill">{n.disclosure === 'open' ? 'the agent is told' : 'the agent is not told'}</span>{' '}
                         <span>{n.text}</span>
                       </div>
                       <button
                         type="button"
                         className="gv-btn"
-                        aria-label={`Undo owner note ${n.id}`}
+                        aria-label={`Delete note ${n.text}`}
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('owner.undo', { noteId: n.id }),
                           async () => {
                             await reloadOwnerNotes();
-                            onNotify('Removed owner note', 'info');
+                            onNotify('Deleted the note', 'info');
                           },
                         )}
                       >
-                        Undo
+                        Delete
                       </button>
                     </div>
                   ))

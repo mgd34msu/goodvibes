@@ -9,6 +9,7 @@ import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
 import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
+import { microphoneProblem } from './microphone-problem.ts';
 import { SentRecording, callUntilAnswered, recordInto } from './recording.ts';
 
 export interface DictationTask {
@@ -31,7 +32,15 @@ export interface DictationTask {
 }
 
 /** False when nothing could be recorded this way, so that the next one takes over. */
-type Way = (task: DictationTask) => Promise<boolean>;
+type Way = (task: BegunDictation) => Promise<boolean>;
+
+interface BegunDictation extends DictationTask {
+  /** Called whenever the microphone is on for sure. */
+  readonly onRecording: () => void;
+}
+
+const WRITTEN_DOWN = 'What you said is in your message now';
+const NOTHING_HEARD = 'No speech was heard';
 
 const isStopped = ({ stop }: DictationTask): boolean => stop.aborted;
 
@@ -49,6 +58,7 @@ function sayError({ onNotice }: DictationTask, err: unknown): void {
 const withDesktop: Way = async (task) => {
   if (!isDesktopShell()) return false;
   task.onStart();
+  task.onRecording();
   const end = (): void => { void endDesktopSpeech().catch((err: unknown) => task.onNotice(errMsg(err), 'error')); };
   task.stop.addEventListener('abort', end, { once: true });
   const result = await transcribeDesktopSpeech(task.language);
@@ -58,9 +68,10 @@ const withDesktop: Way = async (task) => {
   if (!isStopped(task)) sayWhy(task, result?.endedBecause);
   if (result?.text) {
     task.onText(result.text);
+    task.onNotice(WRITTEN_DOWN, 'success');
     if (result.kept) await discardDesktopDictation(result.kept).catch(() => {});
   } else if (result?.available && !result.reason) {
-    task.onNotice('No speech detected', 'info');
+    task.onNotice(NOTHING_HEARD, 'info');
   } else {
     sayError(task, new Error(result?.reason ?? 'The microphone could not be recorded'));
   }
@@ -111,7 +122,7 @@ const withService: Way = async (task) => {
   }
   task.onKept(started.captureId);
   task.onStart();
-  task.onNotice(`Recording via ${started.spec.backend} push-to-talk (click Mic again to transcribe)...`, 'info');
+  task.onRecording();
   await untilCaptureEnds(client, started.captureId, stop);
   task.onEnd();
   try {
@@ -121,14 +132,11 @@ const withService: Way = async (task) => {
     });
     if (text) {
       task.onText(text);
-      task.onNotice(
-        capture?.noiseSuppressed ? 'Transcribed push-to-talk audio (SpeexDSP noise-suppressed)' : 'Transcribed push-to-talk audio via mod-voice',
-        'success',
-      );
+      task.onNotice(WRITTEN_DOWN, 'success');
     } else if (capture?.diagnosis?.summary) {
       task.onNotice(capture.diagnosis.summary, 'error');
     } else {
-      task.onNotice('No speech detected during push-to-talk capture', 'info');
+      task.onNotice(NOTHING_HEARD, 'info');
     }
     if (capture?.recordingId) void callUntilAnswered(client, 'voice.recordings.discard', { recordingId: capture.recordingId }).catch(() => {});
   } catch (err) {
@@ -146,6 +154,7 @@ type RecognitionConstructor = new () => {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  onstart: (() => void) | null;
   onresult: ((event: RecognitionEvent) => void) | null;
   onerror: ((event: { readonly error?: string }) => void) | null;
   onend: (() => void) | null;
@@ -178,7 +187,7 @@ const withRecognition: Way = async (task) => {
       if (isOver) return;
       isOver = true;
       say(unfinished);
-      if (recognition) Object.assign(recognition, { onresult: null, onerror: null, onend: null });
+      if (recognition) Object.assign(recognition, { onstart: null, onresult: null, onerror: null, onend: null });
       if (isDone) task.onEnd();
       resolve(isDone);
     };
@@ -195,6 +204,7 @@ const withRecognition: Way = async (task) => {
       one.lang = task.language;
       one.continuous = !isAndroid;
       one.interimResults = !isAndroid;
+      one.onstart = task.onRecording;
       one.onresult = ({ results }) => {
         emptyStarts = 0;
         unfinished = '';
@@ -282,9 +292,9 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
     const text = await sent.text(isStopped(task) || (untilQuiet && reason === undefined));
     if (text) {
       task.onText(text);
-      task.onNotice('Transcribed microphone audio via mod-voice', 'success');
+      task.onNotice(WRITTEN_DOWN, 'success');
     } else if (reason === undefined) {
-      task.onNotice('No speech detected', 'info');
+      task.onNotice(NOTHING_HEARD, 'info');
     }
     sent.drop();
   } catch (err) {
@@ -298,7 +308,7 @@ const withRecorder: Way = async (task) => {
   const { client } = task;
   if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
     task.onEnd();
-    task.onNotice('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
+    task.onNotice('This browser can\'t record what you say', 'error');
     return true;
   }
   let stream: MediaStream;
@@ -306,7 +316,7 @@ const withRecorder: Way = async (task) => {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (err) {
     task.onEnd();
-    task.onNotice(`Microphone access denied: ${errMsg(err)}`, 'error');
+    task.onNotice(microphoneProblem(err), 'error');
     return true;
   }
   if (isStopped(task)) {
@@ -314,7 +324,7 @@ const withRecorder: Way = async (task) => {
     return true;
   }
   task.onStart();
-  task.onNotice('Recording microphone (click Mic again to transcribe via mod-voice)...', 'info');
+  task.onRecording();
   await dictateFrom(stream, client, task);
   return true;
 };
@@ -327,7 +337,15 @@ const withoutMicrophone: Way = async (task) => {
   return true;
 };
 
-export async function dictate(task: DictationTask): Promise<void> {
+export async function dictate(asked: DictationTask): Promise<void> {
+  let isTold = false;
+  const task: BegunDictation = {
+    ...asked,
+    onRecording: () => {
+      if (!isTold) asked.onNotice('Recording. Click the microphone again when you are done.', 'info');
+      isTold = true;
+    },
+  };
   for (const way of [withDesktop, withService, withoutMicrophone, withRecognition, withRecorder]) {
     if (await way(task)) break;
     if (isStopped(task)) break;

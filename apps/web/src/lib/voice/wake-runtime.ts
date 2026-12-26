@@ -1,3 +1,4 @@
+import { microphoneProblem } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
@@ -250,7 +251,7 @@ export class WakeWordController {
       ? this.options.isSecureContext
       : (typeof window === 'undefined' || Boolean(window.isSecureContext));
     if (!secure) {
-      this.options.onStateChange('unsupported', 'Wake word requires HTTPS or localhost');
+      this.options.onStateChange('unsupported', 'This browser listens for the wake word only when you open GoodVibes over https');
       return;
     }
 
@@ -292,7 +293,7 @@ export class WakeWordController {
           if (!lock) {
             if (this.runGen === gen) {
               this.running = false;
-              this.options.onStateChange('blocked-other-tab', 'Wake word active in another tab');
+              this.options.onStateChange('blocked-other-tab', 'GoodVibes already listens for the wake word in another tab');
             }
             return;
           }
@@ -307,7 +308,7 @@ export class WakeWordController {
         })
         .catch((err: unknown) => {
           if (this.running && this.runGen === gen) {
-            this.failFatally(err instanceof Error ? err.message : 'Wake lock failed');
+            this.failFatally(err instanceof Error ? err.message : String(err));
           }
         })
         .finally(() => {
@@ -403,11 +404,11 @@ export class WakeWordController {
         if (!this.running || this.runGen !== gen) return;
         sessionError = ev.error ?? 'unknown';
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          this.failFatally('Microphone permission denied');
+          this.failFatally('The browser doesn\'t let GoodVibes use the microphone');
           return;
         }
         if (ev.error === 'audio-capture') {
-          this.failFatally('No microphone available for wake word');
+          this.failFatally('No microphone was found');
           return;
         }
         // Transient errors are accounted for once in `onend` (never double-counted here).
@@ -433,7 +434,7 @@ export class WakeWordController {
           const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
           this.consecutiveRestarts += 1;
           if (this.consecutiveRestarts > maxRestarts) {
-            this.failFatally('Wake recognition stopped after repeated restarts');
+            this.failFatally('The speech recognition of this browser keeps stopping, so GoodVibes no longer listens for the wake word');
             return;
           }
           delayMs = Math.min(
@@ -453,7 +454,7 @@ export class WakeWordController {
       rec.start();
     } catch (err) {
       if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : 'Wake start failed');
+        this.failFatally(err instanceof Error ? err.message : String(err));
       }
     }
   }
@@ -468,7 +469,7 @@ export class WakeWordController {
     }
     this.detachRecognition();
     playWakeChime();
-    this.options.onStateChange('capturing', 'Listening for command…');
+    this.options.onStateChange('capturing');
 
     const resumeListening = (): void => {
       if (this.runGen !== gen) return;
@@ -480,24 +481,23 @@ export class WakeWordController {
       const getUserMedia =
         this.options.getUserMedia ??
         ((c: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(c));
-      const stream = await getUserMedia({ audio: true });
+      const stream = await getUserMedia({ audio: true }).catch((err: unknown) => {
+        throw new Error(microphoneProblem(err), { cause: err });
+      });
       if (!this.running || this.runGen !== gen) {
         if (this.runGen === gen) this.capturing = false;
         for (const t of stream.getTracks()) t.stop();
         return;
       }
       await takeCommand(stream, () => {
-        if (this.running && this.runGen === gen) this.options.onStateChange('transcribing', 'Transcribing…');
+        if (this.running && this.runGen === gen) this.options.onStateChange('transcribing');
       });
       resumeListening();
     } catch (err) {
       if (this.runGen !== gen) return;
       this.capturing = false;
       // Always release the Web Lock on fatal capture errors so wake-word is never permanently wedged across tabs
-      const msg = err instanceof Error ? err.message : 'Capture failed';
-      if (this.running) {
-        this.failFatally(msg);
-      }
+      if (this.running) this.failFatally(err instanceof Error ? err.message : String(err));
     }
   }
 

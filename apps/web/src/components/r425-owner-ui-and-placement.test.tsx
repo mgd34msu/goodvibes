@@ -673,16 +673,16 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
 
       // 1. Owner Profile tab: owner.notes.list, owner.notes.add, owner.undo
       await act(async () => {
-        findButtonByText(rootEl, 'Owner Profile').click();
+        findButtonByText(rootEl, 'About You').click();
         await flushMicrotasks();
       });
       expect(client.calls.some((c) => c.method === 'owner.notes.list')).toBe(true);
       expect(rootEl.textContent).toContain('Prefers concise diffs');
 
       await act(async () => {
-        fireChange(findByAriaLabel(rootEl, 'Owner note section'), 'work');
-        fireChange(findByAriaLabel(rootEl, 'Owner note disclosure'), 'closed');
-        fireChange(findByAriaLabel(rootEl, 'Owner note text'), 'On-call on Tuesdays');
+        fireChange(findByAriaLabel(rootEl, 'What the note is about'), 'work');
+        fireChange(findByAriaLabel(rootEl, 'Whether the agent is told'), 'closed');
+        fireChange(findByAriaLabel(rootEl, 'Note'), 'On-call on Tuesdays');
       });
       await act(async () => {
         findButtonByText(rootEl, 'Add Note').click();
@@ -745,12 +745,12 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       expect(client.calls.some((c) => c.method === 'email.expectations.list')).toBe(true);
 
       await act(async () => {
-        fireChange(findByAriaLabel(rootEl, 'Email expectation label'), 'Invoice Reply');
-        fireChange(findByAriaLabel(rootEl, 'Email expectation from pattern'), 'billing.acme.test');
-        fireChange(findByAriaLabel(rootEl, 'Email expectation subject pattern'), 'invoice');
+        fireChange(findByAriaLabel(rootEl, 'Name of the mail you wait for'), 'Invoice Reply');
+        fireChange(findByAriaLabel(rootEl, 'Its sender'), 'billing.acme.test');
+        fireChange(findByAriaLabel(rootEl, 'Words in its subject'), 'invoice');
       });
       await act(async () => {
-        findButtonByText(rootEl, 'Add Expectation').click();
+        findButtonByText(rootEl, 'Wait for It').click();
         await flushMicrotasks();
       });
       const addExpCall = client.calls.find((c) => c.method === 'email.expectations.add');
@@ -926,14 +926,16 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       });
 
       await act(async () => {
-        fireChange(rootEl.querySelector('input[placeholder="Workflow ID (e.g. release-check)"]')!, 'wf-gpu');
-        fireChange(rootEl.querySelector('input[placeholder="Display name"]')!, 'GPU Pipeline');
+        fireChange(findByAriaLabel(rootEl, 'Short name of the workflow'), 'wf-gpu');
+        fireChange(findByAriaLabel(rootEl, 'Title of the workflow'), 'GPU Pipeline');
         fireChange(findByAriaLabel(rootEl, 'Step 1 name'), 'Train');
         fireChange(findByAriaLabel(rootEl, 'Step 1 prompt'), 'Run training');
-        fireChange(findByAriaLabel(rootEl, 'Step 1 target node ID'), 'worker-a100');
-        fireChange(findByAriaLabel(rootEl, 'Step 1 required capabilities'), 'gpu, high-mem');
-        fireChange(findByAriaLabel(rootEl, 'Step 1 placement affinity'), 'require-remote');
-        fireCheckbox(findByAriaLabel(rootEl, 'Step 1 fallback local'), false);
+        fireChange(findByAriaLabel(rootEl, 'Machine of step 1'), 'worker-a100');
+        fireChange(findByAriaLabel(rootEl, 'What the machine of step 1 needs'), 'gpu, high-mem');
+        fireChange(findByAriaLabel(rootEl, 'Where step 1 runs'), 'prefer-remote');
+      });
+      await act(async () => {
+        fireCheckbox(findByAriaLabel(rootEl, 'Step 1 runs here if no such machine is free'), false);
       });
       await act(async () => {
         findButtonByText(rootEl, 'Save Workflow').click();
@@ -954,7 +956,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
             placement: {
               nodeId: 'worker-a100',
               requiredCapabilities: ['gpu', 'high-mem'],
-              affinity: 'require-remote',
+              affinity: 'prefer-remote',
               fallbackLocal: false,
             },
           },

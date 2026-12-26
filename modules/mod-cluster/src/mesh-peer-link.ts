@@ -1615,6 +1615,18 @@ export class WsMeshTransport implements ClusterTransport {
     return [...ids].sort();
   }
 
+  waitingBytes(peerId: string | '*'): number | undefined {
+    const waiting: number[] = [];
+    for (const [id, state] of this.outboundSockets) {
+      if (state.authenticated && (peerId === '*' || id === peerId)) waiting.push(state.ws.bufferedAmount ?? 0);
+    }
+    for (const ws of this.inboundSockets.values()) {
+      const id = ws.data.authenticated ? ws.data.verifiedPeerId : null;
+      if (id !== null && (peerId === '*' || id === peerId)) waiting.push(ws.getBufferedAmount());
+    }
+    return waiting.length > 0 ? Math.max(...waiting) : undefined;
+  }
+
   async connectPeer(
     peer: WsMeshPeerConfig,
     options?: { readonly localNodeId?: string | undefined; readonly waitForOpenMs?: number | undefined },

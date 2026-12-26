@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -598,6 +600,26 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(webDistDir, { recursive: true, force: true });
+    }
+  });
+
+  test('an open connection is closed at the end, so that nobody gets the ended service on it while its process stays', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-end-'));
+    const daemon = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false });
+    const connection = connect(Number(new URL(daemon.url).port), '127.0.0.1').on('error', () => {});
+    const ask = (): Promise<string> => {
+      connection.write('GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+      return once(connection, 'data').then(([answer]) => String(answer).slice(0, 12));
+    };
+    try {
+      const closed = once(connection, 'close').then(() => 'closed');
+      expect(await ask()).toBe('HTTP/1.1 200');
+      await daemon.stop();
+      expect(await Promise.race([closed, ask()])).toBe('closed');
+    } finally {
+      connection.destroy();
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 

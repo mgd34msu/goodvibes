@@ -541,6 +541,8 @@ export async function handleExtendedSubcommand(input: {
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  /** Where these two write to, for what isn't text. */
+  readonly streams?: readonly [NodeJS.WriteStream, NodeJS.WriteStream] | undefined;
 }): Promise<number | null> {
   const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, yes, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
@@ -1400,9 +1402,9 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes ssh exec <hostId> <command>', output, out, errOut);
       }
-      const ran = await ensureModuleRpc<{ exitCode?: number }>(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') });
-      printVal(ran);
-      return ran.exitCode === 0 ? 0 : 1;
+      await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
+      const { runSshHostCommand } = await import('./ssh-host-command.ts');
+      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

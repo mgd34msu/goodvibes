@@ -559,21 +559,6 @@ async function readResourceInspector(
         })),
       };
     }
-    case 'ssh': {
-      const res = await callAutoEnableRpc<{ hosts?: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(tui, 'mod-ssh', 'ssh.hosts.list', {}).catch(otherwise({ hosts: [] }));
-      const list = Array.isArray(res?.hosts) ? res.hosts : [];
-      return {
-        title: 'SSH Hosts',
-        emptyMessage: 'No SSH hosts registered.',
-        items: list.map((h) => ({
-          id: h.id,
-          label: h.label || h.id,
-          desc: `${h.username}@${h.host}:${h.port}`,
-          status: 'ok' as const,
-          detailLines: [`Host: ${h.username}@${h.host}:${h.port}`, `ID: ${h.id}`, '', 'Use /ssh exec <hostId> <command> to run a remote command.'],
-        })),
-      };
-    }
     case 'cluster': {
       const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(otherwise({ nodes: [] }));
       const list = Array.isArray(res?.nodes) ? res.nodes : [];

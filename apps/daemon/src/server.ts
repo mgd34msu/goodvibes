@@ -297,6 +297,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -1382,7 +1383,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
     const isDaemonIdle = (): boolean => {
       if (live.daemonStopped || sink.isClosed()) return false;
-      if (live.activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
+      if (live.activeTurnCount > 0 || live.areSshCommandsRunning || engine.getOutboxWorkerStats().activeEffects > 0) return false;
       if (sink.getNextOutboxDelayMs() !== null) return false;
       // A card asked after a reply leaves its session idle, and a restart would drop it.
       if (sink.listApprovals(true).length > 0) return false;

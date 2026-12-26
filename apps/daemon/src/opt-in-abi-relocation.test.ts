@@ -465,7 +465,7 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
         sessionId: 'sess-forged',
       });
       expect(chRes.ok).toBe(false);
-      if (!chRes.ok) expect(chRes.message).toMatch(/unknown or closed sessionId/i);
+      if (!chRes.ok) expect(chRes.message).toMatch(/closed or no longer exists/);
 
       // Valid sessionId passes injected isKnownSession check
       const savedRes = await registry.invoke('templates.save', {

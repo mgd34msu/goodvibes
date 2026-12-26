@@ -4,6 +4,7 @@ import {
   approvalChoices,
   approvedText,
   nameOfProgram,
+  scopeText,
   SECRET_WANTED,
   secretEndText,
   secretPromptIn,
@@ -502,7 +503,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
     } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
-      writeInline(`\n${ansiWrap(theme.muted, 'Switched to another branch of this session.')}\n`);
+      writeInline(`\n${ansiWrap(theme.muted, 'This is another branch of the chat now.')}\n`);
       repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
@@ -951,7 +952,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
         items: programModelItems(program, answered, list, isStarting, loadError),
-        placeholder: 'Filter models...',
+        placeholder: 'Search the models',
         theme: getEffectiveTheme(),
         out: writeInline,
         accessible: inlineAccessible,
@@ -970,7 +971,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           pick: (title, items) => invokePicker({
             title,
             items,
-            placeholder: 'Filter options...',
+            placeholder: 'Type to search',
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
@@ -1081,7 +1082,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
       } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
-        writeInline(sessions.length === 0 ? 'There are no chats yet.\n' : `Chats:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
+        writeInline(sessions.length === 0 ? 'There are no chats yet.\n' : `Chats:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(nameOfProgram(s.driverId))}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
         if (parsed.sshTarget) {
           writeInline(`${MODULE_SWITCH_OVER_SSH}\n`);
@@ -1279,10 +1280,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const choice = await runWithModalPaused(async () => {
         writeInline('\n');
         return invokePicker({
-          title: `SSH Policy Ask: ${summary}`,
+          title: `Run This on the Other Computer? ${summary}`,
           items: [
-            { id: 'deny', label: 'Deny — cancel remote SSH command', category: 'Safe' },
-            { id: 'allow', label: 'Allow — run once on remote host', category: 'Confirm' },
+            { id: 'deny', label: "Don't run it", category: 'No' },
+            { id: 'allow', label: 'Run it this once', category: 'Yes' },
           ],
           theme: getEffectiveTheme(),
           out: writeInline,
@@ -1325,7 +1326,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         ];
         writeInline('\n');
         const picked = await invokePicker({
-          title: 'Command Palette',
+          title: 'Search and Actions',
           items: modalItems,
           placeholder: 'Search screens and /commands…',
           theme: getEffectiveTheme(),
@@ -1616,9 +1617,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         const prompts = [...liveHistory];
         const picked = await invokePicker({
-          title: 'Reverse History Search (Ctrl+R)',
+          title: 'What You Wrote Before (Ctrl+R)',
           ...promptsToPick(prompts),
-          placeholder: 'Search previous prompts & commands...',
+          placeholder: 'Search what you wrote',
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
@@ -1681,13 +1682,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             state.activeModeOverride = appliedMode;
           }
           state.activeAutonomyLevel = appliedLevel;
-          const clampedNote = appliedLevel !== nextLevel ? ` (clamped by policy from ${nextLevel})` : '';
-          writeInline(`\n[Autonomy cycled to ${appliedLevel} (${appliedMode})${clampedNote}]\n`);
+          const clampedNote = appliedLevel !== nextLevel ? ` The rules of your organization don't allow ${getAutonomyLevelSpec(nextLevel).label}.` : '';
+          writeInline(`\nAutonomy: ${getAutonomyLevelSpec(appliedLevel).label}.${clampedNote}\n`);
         })
         .catch((err) => {
           state.activeAutonomyLevel = prevAutonomy;
           state.activeModeOverride = prevMode;
-          writeInlineErr(`\nAutonomy switch error: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\nThe autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
         })
         .finally(() => {
           printStatus();
@@ -1753,7 +1754,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
           if (wanted && wanted !== 'once') {
             const targetScope = wanted;
-            const lasting = targetScope === 'always' ? 'lasting' : `persistent ${targetScope}`;
             const confirmNow = Date.now();
             const curConfirm = pendingInlineScopeConfirm;
             const sameArmed =
@@ -1769,7 +1769,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               };
               onePress.spend(PRESS_AGAIN_MS);
               rl.write(null, { ctrl: true, name: 'u' });
-              writeInline(`\nPress "${exactCh}" again within 5s to confirm ${lasting} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
+              writeInline(`\nPress "${exactCh}" again within 5s to approve ${sanitizeDisplayText(candidateApproval.toolName)} ${scopeText(targetScope)} (n to deny it).\n`);
               safePrompt();
               return;
             }
@@ -1783,10 +1783,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             approved: exactCh !== 'n',
             scope: wanted ?? 'once',
           }).then((res) => {
-            writeInline(`\nResolved approval ${candidateApproval.id} (${exactCh === 'n' ? 'denied' : approvedText(res?.scope).toLowerCase()}).\n`);
+            writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
             safePrompt();
           }).catch((err) => {
-            writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
+            writeInlineErr(`\nYour answer didn't arrive: ${err instanceof Error ? err.message : String(err)}\n`);
             safePrompt();
           }).finally(() => {
             spendAgain();
@@ -1820,14 +1820,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (key.ctrl && (key.name === 'k' || key.name === 'p')) {
         void openCommandPaletteModal().catch((err) => {
-          writeInlineErr(`\nPalette error: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\nThat didn't work: ${err instanceof Error ? err.message : String(err)}\n`);
           safePrompt();
         });
         return;
       }
       if (key.ctrl && key.name === 'r') {
         void openHistorySearchModal().catch((err) => {
-          writeInlineErr(`\nHistory search error: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\nWhat you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}\n`);
           safePrompt();
         });
         return;
@@ -1889,7 +1889,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
         void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch(() => {});
         writeInline(cur?.driverId === 'native'
-          ? '\n[Interrupted active turn]\n'
+          ? '\n[Stopping the reply]\n'
           : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
         safePrompt();
       } else if (!stopWaiting(activeClient)) {
@@ -1935,9 +1935,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             promptId: activePrompt.promptId,
             ...(parsedAnswer.cancelled ? { cancelled: true } : { value: parsedAnswer.value, cancelled: false }),
           });
-          writeInline(parsedAnswer.cancelled ? '[Cancelled plugin prompt]\n' : '[Responded to plugin prompt]\n');
+          writeInline(parsedAnswer.cancelled ? '[The plugin got no answer]\n' : '[The plugin has your answer]\n');
         } catch (err) {
-          writeInlineErr(`Plugin prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
         }
         if (pendingPluginPrompts.length > 0) {
           writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
@@ -1968,7 +1968,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             approvalShownAtById.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
-            writeInlineErr(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+            writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
           }
         }
         safePrompt();

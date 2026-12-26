@@ -561,7 +561,7 @@ describe('intake dispatch claims', () => {
         if (stage === 0 && stdoutBuf.includes('gv> ')) {
           stage = 1;
           queueMicrotask(() => { stdin.write('/menu\n'); });
-        } else if (stage === 1 && stdoutBuf.includes('Command Palette') && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
+        } else if (stage === 1 && stdoutBuf.includes('Search and Actions') && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
           stage = 2;
           // Schedule via microtask so `readAccessibleLine()` has already installed `pendingAccessibleLineResolver`
           // Select item 1 (`Models`) -> calls `openInlineWorkspaceSummary('model')`
@@ -665,7 +665,7 @@ describe('intake dispatch claims', () => {
             hasReadLine: typeof opts.readLine === 'function',
             hasStdin: opts.stdin === stdin,
           });
-          if (opts.title === 'Command Palette') {
+          if (opts.title === 'Search and Actions') {
             return opts.items.find((item) => item.id === '__modal:model') ?? null;
           }
           if (opts.title === 'Models') {
@@ -678,7 +678,7 @@ describe('intake dispatch claims', () => {
 
       expect(code).toBe(0);
       expect(pickerCalls).toEqual([
-        { title: 'Command Palette', hasReadLine: true, hasStdin: true },
+        { title: 'Search and Actions', hasReadLine: true, hasStdin: true },
         { title: 'Models', hasReadLine: true, hasStdin: true },
       ]);
       expect(stdoutBuf).toContain('" answers from now on.');

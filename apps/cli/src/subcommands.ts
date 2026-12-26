@@ -752,7 +752,7 @@ export async function handleExtendedSubcommand(input: {
       if (readStdin) {
         val = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
-        errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes auth set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
+        errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
         val = positionalVal;
       } else if (isTty && output === 'text') {
         const entered = await readHiddenSecretFromTty(subArgs[1], out, stdin);
@@ -1033,7 +1033,7 @@ export async function handleExtendedSubcommand(input: {
           const safeSessionId = n.sessionId ? sanitizeDisplayText(n.sessionId) : '';
           out(`${prefix}${safeId.padEnd(20)} ${safeStatus.padEnd(10)} ${safeDriverOrKind.padEnd(14)} ${safeLabel}${wide && safeSessionId ? ` [session:${safeSessionId}]` : ''}\n`);
         }
-        if (sorted.length === 0) out('(no active fleet nodes)\n');
+        if (sorted.length === 0) out('No agent is at work.\n');
         return;
       }
       out(renderAgentCockpitPane(true, sorted, { theme: fleetTheme }));
@@ -1341,15 +1341,11 @@ export async function handleExtendedSubcommand(input: {
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
     } else if (trusted) {
-      const promotedNote = typeof res.promotedSkills === 'number' && res.promotedSkills > 0
-        ? ` (${res.promotedSkills} repo-local skill(s) activated)`
-        : '';
-      out(`Trusted workspace ${sanitizeDisplayText(res.path)}${promotedNote}.\n`);
+      const skills = res.promotedSkills ? ` Its skills are on (${res.promotedSkills}).` : '';
+      out(`GoodVibes trusts this folder now: ${sanitizeDisplayText(res.path)}${skills && `.${skills}`}\n`);
     } else {
-      const demotedNote = typeof res.demotedSkills === 'number' && res.demotedSkills > 0
-        ? ` (${res.demotedSkills} repo-local skill(s) deactivated)`
-        : '';
-      out(`Marked workspace ${sanitizeDisplayText(res.path)} as untrusted${demotedNote}.\n`);
+      const skills = res.demotedSkills ? ` Its skills are off (${res.demotedSkills}).` : '';
+      out(`GoodVibes doesn't trust this folder any more: ${sanitizeDisplayText(res.path)}${skills && `.${skills}`}\n`);
     }
     return 0;
   }

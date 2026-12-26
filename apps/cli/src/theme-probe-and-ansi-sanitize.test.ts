@@ -682,7 +682,7 @@ describe('theme probe and ansi sanitize', () => {
       });
       expect(code).toBe(0);
       const joined = outChunks.join('') + errChunks.join('');
-      expect(joined).toContain('Started fresh session');
+      expect(joined).toContain('This is a new chat.');
       expect(joined).not.toContain(SYNC_OUTPUT_START);
       expect(joined).not.toContain(SYNC_OUTPUT_END);
       expect(joined).not.toContain('\x1b[2J');

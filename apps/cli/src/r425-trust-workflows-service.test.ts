@@ -170,8 +170,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       method: 'workspace.trust.set',
       params: { path: '/tmp/base/subrepo', trusted: true },
     });
-    expect(trustOut).toContain('Trusted workspace /tmp/base/subrepo');
-    expect(trustOut).toContain('2 repo-local skill(s) activated');
+    expect(trustOut).toBe('GoodVibes trusts this folder now: /tmp/base/subrepo. Its skills are on (2).\n');
 
     const parsedUntrust = parseCliArgs(['untrust']);
     expect(parsedUntrust.command).toBe('untrust');
@@ -190,7 +189,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       method: 'workspace.trust.set',
       params: { path: '/tmp/base', trusted: false },
     });
-    expect(untrustOut).toContain('Marked workspace /tmp/base as untrusted');
+    expect(untrustOut).toContain("GoodVibes doesn't trust this folder any more: /tmp/base");
   });
 
   test('prepareSessionAndMaybeRunHeadless honors --trust flag and never hangs without --trust', async () => {
@@ -289,7 +288,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     try {
       // Leaving at the question makes no project, no session and sets no level.
       const left = await startAtQuestion(['--yolo'], '\u0003');
-      expect(left.printed).toContain('Trust workspace /tmp/proj? [Y/n]');
+      expect(left.printed).toContain('Do you trust the folder /tmp/proj? [Y/n]');
       expect(left.result).toEqual({ kind: 'exit', exitCode: 130 });
       expect(left.calls.map((c) => c.method)).toEqual(['workspace.trust.status']);
 
@@ -318,7 +317,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       expect(early.forTheChat).toBe('first\r\x1b[200~two\rlines\x1b[201~third');
 
       const trusted = await startAtQuestion(['--trust'], '');
-      expect(trusted.printed).not.toContain('Trust workspace');
+      expect(trusted.printed).not.toContain('Do you trust');
 
       // With --trust: calls workspace.trust.set({ path: cwd, trusted: true })
       const parsedWithTrust = parseCliArgs(['--trust']);

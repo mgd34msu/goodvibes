@@ -45,6 +45,7 @@ export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
 export { endThread, startThread } from './busy-threads.ts';
+export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
@@ -159,7 +160,7 @@ export {
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
 export { markWhatIsStarted } from './connection-holder.ts';
-export { isUsersConnection } from './holder-thread.ts';
+export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';

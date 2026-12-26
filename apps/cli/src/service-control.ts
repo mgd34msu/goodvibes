@@ -215,7 +215,7 @@ async function start(place: Place): Promise<number> {
 async function stop(place: Place): Promise<number> {
   const { manager, entry, dataDir, say, sayWaiting, whileWaiting } = place;
   const before = await whatRuns(dataDir);
-  if (place.isInstalled) await whileWaiting(manager === 'launchd' ? stopWithLaunchd(entry) : output(['systemctl', '--user', 'stop', SYSTEMD_UNIT]));
+  if (place.isInstalled) await whileWaiting<unknown>(manager === 'launchd' ? stopWithLaunchd(entry) : output(['systemctl', '--user', 'stop', SYSTEMD_UNIT]));
   const running = await whatRuns(dataDir);
   const stays = running && await whyItStays(running, undefined);
   if (running && stays !== undefined) {

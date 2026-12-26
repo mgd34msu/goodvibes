@@ -347,8 +347,8 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     // Real Muse MSP wire schema (terminal:'failed' + object error.quota.resetsAtMs, nested session/tokenUsage.usage, itemId, agentMessage text, userMessage skip)
     let sawNestedTokens = 0;
     let sawAgentText = '';
-    const sawToolIds: string[] = [];
-    const sawResultIds: string[] = [];
+    const sawTools: unknown[] = [];
+    const sawResults: unknown[] = [];
     const realMspDriver = new MuseAgentDriver({
       spawnImpl: () => makeStubMuse((msg, send) => {
         const id = msg['id'] as number | undefined;
@@ -359,8 +359,13 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: { turnId: 't_msp_1' } });
           send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { promptTokens: 80, usage: { inputTokens: 80, outputTokens: 20, cachedTokens: 10 } } });
           send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'u_skip', kind: 'userMessage' } } });
-          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'tool_1', kind: 'toolCall', tool: 'bash', commandText: 'ls' } } });
-          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'tool_1', kind: 'toolCall', status: 'completed', detail: 'ok' } } });
+          const toolItem = { itemId: 'tool_1', kind: 'toolCall', tool: 'shell', callId: 'call_1', args: '{"command":"ls","description":"List the files"}' };
+          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...toolItem, status: 'inProgress' } } });
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: { item: { ...toolItem, status: 'completed', visibleOutput: 'a.ts', truncated: true, outputRef: { id: 'out_1', byteLen: 9, availability: 'available' } } },
+          });
           send({ jsonrpc: '2.0', method: 'item/updated', params: { item: { itemId: 'am_1', kind: 'agentMessage', text: 'Hello' } } });
           send({ jsonrpc: '2.0', method: 'item/updated', params: { item: { itemId: 'am_1', kind: 'agentMessage', text: 'Hello world' } } });
           send({
@@ -372,6 +377,9 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
               error: { message: '429 usage limit exceeded', quota: { resetsAtMs: 1_800_000_000_000 } },
             },
           });
+        } else if (method === 'item/readOutput') {
+          const isFirst = (msg['params'] as Record<string, unknown>)['offsetBytes'] === 0;
+          send({ jsonrpc: '2.0', id, result: { content: isFirst ? 'a.ts\n' : 'b.ts', encoding: 'utf8', byteLen: isFirst ? 5 : 4, eof: !isFirst } });
         }
       }),
     });
@@ -381,8 +389,8 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
         'test',
         {
           onDelta: (d) => { sawAgentText += d; },
-          onToolCall: (t) => sawToolIds.push(t.callId),
-          onToolResult: (cid) => sawResultIds.push(cid),
+          onToolCall: (t) => sawTools.push([t.callId, t.toolName, t.label]),
+          onToolResult: (cid, status, _detail, _error, output) => sawResults.push([cid, status, output?.text]),
           onUsage: (u) => { sawNestedTokens = u.inputTokens + u.outputTokens; },
           onApproval: async () => true,
         },
@@ -391,8 +399,9 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     ).rejects.toThrow(/Muse quota limit reached.*429 usage limit exceeded/i);
     expect(sawNestedTokens).toBe(100);
     expect(sawAgentText).toBe('Hello world');
-    expect(sawToolIds).toEqual(['tool_1']);
-    expect(sawResultIds).toEqual(['tool_1']);
+    expect(sawTools).toEqual([['tool_1', 'shell', 'List the files']]);
+    // Muse sends the beginning of a long output; the rest is read before the turn ends.
+    expect(sawResults).toEqual([['tool_1', 'done', 'a.ts\nb.ts']]);
     await realMspSess.stop();
 
     // probeMuseModels parses real MSP modelId/displayLabel, startSession sends initialize & reasoningEffort, stop() rejects in-flight turn even if stdout stays open
@@ -535,9 +544,9 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
 
     // Muse approval & path handling regression checks:
     // - post-stop() steer/setModel/interrupt reject immediately without hanging (while stop() itself can still send turn/interrupt)
-    // - item/completed with status 'declined' reports 'error'
+    // - item/completed with status 'rejected' reports 'error', with Muse's reason
     // - probeStatus() reads lowercase `home` case-insensitively
-    const museToolResults: Array<{ id: string; status: string }> = [];
+    const museToolResults: Array<{ id: string; status: string; error: string | undefined }> = [];
     let sawStopInterrupt = false;
     const r8MuseDriver = new MuseAgentDriver({
       spawnImpl: () => makeStubMuse((msg, send) => {
@@ -550,7 +559,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: {} });
         } else if (method === 'turn/start') {
           send({ jsonrpc: '2.0', id, result: { turnId: 't_r8' } });
-          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'm_dec', type: 'tool', status: 'declined' } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'm_dec', kind: 'toolCall', tool: 'shell', args: '{"command":"rm x"}', status: 'rejected', failureReason: 'The user declined.' } } });
           send({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'completed' } });
         }
         // Intentionally never reply to turn/steer or session/setModel to prove post-stop() rejects immediately!
@@ -562,12 +571,12 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       {
         onDelta: () => {},
         onToolCall: () => {},
-        onToolResult: (cid, st) => museToolResults.push({ id: cid, status: st }),
+        onToolResult: (cid, st, _detail, error) => museToolResults.push({ id: cid, status: st, error }),
         onApproval: async () => true,
       },
       new AbortController().signal,
     );
-    expect(museToolResults).toEqual([{ id: 'm_dec', status: 'error' }]);
+    expect(museToolResults).toEqual([{ id: 'm_dec', status: 'error', error: 'The user declined.' }]);
     await r8MuseSess.stop();
     expect(sawStopInterrupt).toBe(true);
     await expect(r8MuseSess.steer!('late steer')).rejects.toThrow(/closed/i);
@@ -777,7 +786,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     await expect(sess.setModel!('meta:llama-4-scout')).rejects.toThrow(/closed/i);
   });
 
-  test('Muse isolates commandExecution/reasoning item/delta, allowlists tool kinds, and clears itemRevisions across turns', async () => {
+  test('Muse isolates command and reasoning item/delta,allowlists tool kinds, and clears itemRevisions across turns', async () => {
     let turnNum = 0;
     const driver = new MuseAgentDriver({
       spawnImpl: () => makeStubMuse((msg, send) => {
@@ -793,12 +802,15 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           if (turnNum === 1) {
             // Reasoning item MUST NOT emit onToolCall or leak into assistant prose; deltas route to onThinkingDelta
             send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'r_1', kind: 'reasoning', revision: 1 } } });
-            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r_1', field: 'text', delta: 'Step 1 think' } });
-            send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'r_1', kind: 'reasoning', revision: 2, text: 'Step 1 think' } } });
-            // commandExecution emits tool call/result, but its item/delta MUST NOT leak into assistant prose
-            send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'cmd_1', kind: 'commandExecution', commandText: 'ls -la', revision: 1 } } });
-            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'cmd_1', field: 'text', delta: 'COMMAND_STDOUT_SECRET_LEAK' } });
-            send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'cmd_1', kind: 'commandExecution', status: 'completed', output: 'done', revision: 2 } } });
+            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r_1', field: 'summary.0', delta: 'Step 1 ' } });
+            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r_1', field: 'summary.0', delta: 'think' } });
+            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r_1', field: 'summary.1', delta: 'Step 2' } });
+            send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'r_1', kind: 'reasoning', revision: 2, summary: ['Step 1 think', 'Step 2'] } } });
+            // A command emits tool call/result, but its item/delta MUST NOT leak into assistant prose
+            const command = { itemId: 'cmd_1', kind: 'toolCall', tool: 'shell', args: '{"command":"ls -la"}' };
+            send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...command, status: 'inProgress', revision: 1 } } });
+            send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'cmd_1', field: 'output', delta: 'COMMAND_STDOUT_SECRET_LEAK' } });
+            send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { ...command, status: 'completed', visibleOutput: 'COMMAND_STDOUT_SECRET_LEAK', revision: 2 } } });
             // Non-tool custom kind MUST NOT emit onToolCall or leak into prose
             send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'meta_1', kind: 'plan', revision: 1 } } });
             send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'meta_1', field: 'text', delta: 'PLAN_INTERNAL' } });
@@ -834,7 +846,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     );
     expect(res1.content).toBe('Turn 1 prose');
     expect(turn1Deltas.join('')).toBe('Turn 1 prose');
-    expect(turn1Thinking).toEqual(['Step 1 think']);
+    expect(turn1Thinking.join('')).toBe('Step 1 think\n\nStep 2');
     expect(turn1ToolCalls).toEqual(['cmd_1']);
     expect(turn1ToolResults).toEqual(['cmd_1']);
 

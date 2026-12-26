@@ -22,7 +22,8 @@ interface Packed {
 /** Adds the long texts in `value` to `found`; `path` is where it is. */
 function findLongTexts(value: unknown, path: Key[], found: Found[]): void {
   if (typeof value === 'string') {
-    if (value.length > LONG_TEXT_CHARS) found.push({ path: [...path], text: value });
+    // Half of an emoji only comes back from the database when it is in the JSON, which writes it out.
+    if (value.length > LONG_TEXT_CHARS && value.isWellFormed()) found.push({ path: [...path], text: value });
     return;
   }
   if (!value || typeof value !== 'object') return;

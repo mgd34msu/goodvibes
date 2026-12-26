@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { NotReachedError } from '@goodvibes/client-runtime';
 import {
   StepUpCancelledError,
   callRpcWithStepUp,
@@ -105,7 +106,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   ): Promise<TResult> => {
     const reqClient = rawClient;
     if (!reqClient) {
-      throw new Error('GoodVibes client is not connected');
+      throw new NotReachedError();
     }
     try {
       return await callRpcWithStepUp<TResult>(reqClient, method, params, undefined, options);

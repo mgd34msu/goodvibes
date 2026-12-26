@@ -18,7 +18,7 @@ import {
   type ChangesViewScope,
   type ResourceInspectorItem,
 } from '../modals.ts';
-import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
@@ -192,7 +192,7 @@ function trustFolder(tui: TuiSessionState, actions: ChangesActions, wm: ChangesM
 }
 
 /** Reads the changes again and shows them, unless another reading began in the meantime. Says whether they are shown. */
-async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: ChangesModal): Promise<boolean> {
+export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: ChangesModal): Promise<boolean> {
   const hostGen = tui.hostGen;
   const scope = wm.scope;
   const ticket = ++tui.changesLoadSeq;
@@ -766,13 +766,13 @@ export function handleInspectorModalKey(
         if (inspectorRefreshTicketMap.get(wm) === ticket) showItems(wm, fresh);
         else if (wm.statusNotice !== REFRESHING) return;
         wm.primaryHint = fresh.primaryHint;
-        wm.statusNotice = fresh.problem === undefined ? doneNotice(`Refreshed (${fresh.items.length} items)`) : failure(fresh.problem, 'Refresh failed');
+        wm.statusNotice = fresh.problem === undefined ? doneNotice(`Refreshed (${fresh.items.length} items)`) : listNotLoaded(fresh.problem);
         actions.renderNow();
         if (foundItems(wm)) void searchMemories(tui, actions, wm);
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          wm.statusNotice = failure(err, 'Refresh failed');
+          wm.statusNotice = listNotLoaded(err);
           actions.renderNow();
         }
       });

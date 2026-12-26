@@ -1,3 +1,4 @@
+import { NOT_REACHED, STOPPING_CODE } from './not-reached.ts';
 import { relayBase64UrlEncode } from './relay-client.ts';
 
 export interface GoodVibesRpcErrorFields {
@@ -112,7 +113,8 @@ export function parseStructuredRpcError(
   const details = pick('details');
 
   const message =
-    readNonEmptyString(nestedErrorObj?.['message'])
+    (code === STOPPING_CODE ? NOT_REACHED : undefined)
+    ?? readNonEmptyString(nestedErrorObj?.['message'])
     ?? nestedErrorString
     ?? readNonEmptyString(top?.['message'])
     ?? code

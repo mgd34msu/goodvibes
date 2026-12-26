@@ -10,6 +10,7 @@ import {
   NEW_FALLBACK,
   saveDecisionModel,
   testDecisionModel,
+  whyNotLoaded,
   type DecisionChange,
   type DecisionDraft,
   type GoodVibesClient,
@@ -94,7 +95,7 @@ export function useDecisionModel(input: {
         setSettings(now);
         setProblem(undefined);
       }, (err: unknown) => {
-        if (at === last) setProblem(errMsg(err));
+        if (at === last) setProblem(whyNotLoaded(err));
       });
     };
     read();

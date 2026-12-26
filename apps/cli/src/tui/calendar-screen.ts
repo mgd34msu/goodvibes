@@ -28,6 +28,7 @@ import {
   syncCalendar,
   syncedText,
   syncFeed,
+  whyNotLoaded,
   withStart,
   type CalendarAccount,
   type CalendarAccountDraft,
@@ -156,7 +157,7 @@ class CalendarScreen extends PagesScreen<Page> {
       this.keepingRows(() => { this.month = this.monthOf(first, events); });
       if (isFirstLook) this.toNextEvent();
     } catch (err) {
-      const problem = err instanceof Error ? err.message : String(err);
+      const problem = whyNotLoaded(err);
       if (isShown()) this.keepingRows(() => { this.month = { ...this.month, problem }; });
     }
   }

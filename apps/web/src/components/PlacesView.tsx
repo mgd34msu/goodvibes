@@ -1559,7 +1559,9 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
-                      {missing && <div style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{missing}</span></div>}
+                      {[missing, c.missedProblem].map((problem) => problem && (
+                        <div key={problem} style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span></div>
+                      ))}
                       <div style={{ flexBasis: '100%' }}>
                         <select
                           aria-label={`Target project of ${c.label}`}

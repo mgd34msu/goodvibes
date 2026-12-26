@@ -1,5 +1,6 @@
 import type { ModuleContext } from '@goodvibes/contracts';
 import type { ChannelManager } from './index.ts';
+import { slackMessageId } from './missed-messages.ts';
 import { isDroppedInbound } from './own-accounts.ts';
 import { verifySlackWebhookSignature } from './slack-socket.ts';
 import {
@@ -20,6 +21,9 @@ export const MOD_CHANNELS_OWNED_TABLES = [
 ] as const;
 
 const SLACK_WEBHOOK_ALLOWED_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast']);
+
+/** Slack and WhatsApp send a message again later, as long as they are not told that it has arrived. */
+const NOT_TAKEN_NOW = { status: 503, body: { ok: false, code: 'NOT_TAKEN', message: 'GoodVibes can not take messages at the moment' } };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -125,24 +129,21 @@ export function registerChannelsAbiHandlers(
           const eventId = typeof payload['event_id'] === 'string' ? payload['event_id'].trim() : '';
           // Prioritize client_msg_id -> (channel, ts) -> event_id so dual `message` + `app_mention`
           // deliveries for the same Slack message deduplicate cleanly (matching startSlackSocketMode).
-          const stableExternalId = clientMsgId
-            ? `slack_cmsg_${clientMsgId}`
-            : eventTs
-              ? `slack_ts_${slackChannel}_${eventTs}`
-              : eventId
-                ? `slack_ev_${eventId}`
-                : undefined;
+          const stableExternalId = slackMessageId(slackChannel, { clientMsgId, ts: eventTs })
+            ?? (eventId ? `slack_ev_${eventId}` : undefined);
           const activeChannels = opts.getActiveManager();
-          if (activeChannels) {
-            const profiles = activeChannels
-              .listProfiles()
-              .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
-            const matched = profiles.find((p) => p.target.trim() === slackChannel);
-            try {
-              if (await activeChannels.receiveFromSlack({ slackChannel, sender, content: text, id: stableExternalId }, matched?.id)) accepted += 1;
-            } catch (err) {
-              if (!isDroppedInbound(err)) throw err;
-            }
+          if (!activeChannels) return NOT_TAKEN_NOW;
+          const profiles = activeChannels
+            .listProfiles()
+            .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
+          const matched = profiles.find((p) => p.target.trim() === slackChannel);
+          try {
+            const isTaken = await activeChannels.receiveFromSlack({
+              slackChannel, sender, content: text, event: evType, id: stableExternalId, writtenAt: eventTs || undefined,
+            }, matched?.id);
+            if (isTaken) accepted += 1;
+          } catch (err) {
+            if (!isDroppedInbound(err)) throw err;
           }
         }
       }
@@ -206,39 +207,36 @@ export function registerChannelsAbiHandlers(
       const rawBody = req.rawBody;
       let accepted = 0;
       const activeChannels = opts.getActiveManager();
-      if (activeChannels) {
-        const profiles = activeChannels.listProfiles().filter((p) => p.kind === 'whatsapp' && p.enabled);
-        if (profiles.length > 0) {
-          for (const prof of profiles) {
-            try {
-              const ingested = await activeChannels.ingestWhatsAppWebhookAsync(
-                prof.id,
-                rawBody,
-                sig,
-                undefined,
-                { resolvedAppSecret: appSecret },
-              );
-              accepted += ingested.length;
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              if (/signature/i.test(msg)) {
-                return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: msg } };
-              }
-              if (/json|payload/i.test(msg)) {
-                return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: msg } };
-              }
-              if (/not configured|external secret reference/i.test(msg)) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: msg } };
-              }
-              // Profile-level filter mismatch or duplicate
-            }
+      if (!activeChannels) return NOT_TAKEN_NOW;
+      const profiles = activeChannels.listProfiles().filter((p) => p.kind === 'whatsapp' && p.enabled);
+      if (profiles.length === 0) return { status: 200, body: { ok: true, accepted: parseWhatsAppWebhookMessages(req.body).length } };
+      let hasFailed = false;
+      for (const prof of profiles) {
+        try {
+          const ingested = await activeChannels.ingestWhatsAppWebhookAsync(
+            prof.id,
+            rawBody,
+            sig,
+            undefined,
+            { resolvedAppSecret: appSecret },
+          );
+          accepted += ingested.length;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/signature/i.test(msg)) {
+            return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: msg } };
           }
-        } else {
-          const parsed = parseWhatsAppWebhookMessages(req.body);
-          accepted = parsed.length;
+          if (/json|payload/i.test(msg)) {
+            return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: msg } };
+          }
+          if (/not configured|external secret reference/i.test(msg)) {
+            return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: msg } };
+          }
+          // The channel may have been removed or turned off this moment. Otherwise the message is still wanted.
+          hasFailed ||= activeChannels.getProfile(prof.id)?.enabled === true;
         }
       }
-      return { status: 200, body: { ok: true, accepted } };
+      return hasFailed ? NOT_TAKEN_NOW : { status: 200, body: { ok: true, accepted } };
     },
   });
 

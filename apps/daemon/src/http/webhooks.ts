@@ -29,6 +29,7 @@ import {
   BodyTooLargeError,
   createBoundedPerIpRateLimiter,
   MAX_RPC_BODY_BYTES,
+  MAX_WEBHOOK_BODY_BYTES,
   readBoundedRequestText,
   type HttpRequestHelpers,
 } from './shared.ts';
@@ -565,12 +566,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       let rawBody: string | undefined;
       let parsedBody: unknown;
       if (req.method !== 'GET' && req.method !== 'HEAD') {
-        const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-        if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
-        }
+        // What is open to everyone is there for the webhooks of a service.
+        const maxBodyBytes = matchedModuleRoute.auth === 'public' ? MAX_WEBHOOK_BODY_BYTES : MAX_RPC_BODY_BYTES;
         try {
-          rawBody = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+          rawBody = await readBoundedRequestText(req, maxBodyBytes);
         } catch (err) {
           if (err instanceof BodyTooLargeError) {
             return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
@@ -643,9 +642,6 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           routePrincipal = postBodyAuth.principal;
           routeTransport = classifyRequestTransport(postBodyAuth);
           routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
-        }
-        if (Buffer.byteLength(rawBody, 'utf8') > MAX_RPC_BODY_BYTES) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
         }
         const ct = (req.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json') && rawBody.trim().length > 0) {

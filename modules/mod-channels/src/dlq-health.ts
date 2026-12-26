@@ -168,107 +168,37 @@ export class ChannelDeadLetterStore {
 }
 
 /**
- * Bounded LRU + TTL inbound message deduplicator with optional durable SQLite persistence
- * and explicit `release()` on failure so a transient handler crash never permanently drops
- * an inbound message while restarts/evictions cannot replay already-ingested messages.
+ * The numbers of the messages that were taken, for as long as their channel exists: WhatsApp sends one again for 7 days,
+ * Slack and Discord show it for years, and another machine may have been off for longer. `release()` gives one back
+ * that could not be kept.
  */
 export class InboundMessageDedup {
-  private readonly entries = new Map<string, number>();
-  private writeCount = 0;
-
-  constructor(
-    private readonly ttlMs = 10 * 60_000,
-    private readonly maxEntries = 2_000,
-    private readonly db?: Database,
-    private readonly maxPersistedEntries = 50_000,
-  ) {
-    if (this.db) {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_channel_dedup (
-          dedup_key TEXT PRIMARY KEY,
-          seen_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_channel_dedup_seen_at ON mod_channel_dedup(seen_at);
-      `);
-    }
+  constructor(private readonly db: Database) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_channel_dedup (
+        dedup_key TEXT PRIMARY KEY,
+        seen_at INTEGER NOT NULL
+      );
+    `);
   }
 
-  claim(key: string, nowMs = Date.now()): boolean {
-    const prev = this.entries.get(key);
-    if (prev !== undefined && nowMs - prev < this.ttlMs) {
-      return false;
-    }
-    if (this.db) {
-      const row = this.db.query<{ seen_at: number }, [string]>(
-        'SELECT seen_at FROM mod_channel_dedup WHERE dedup_key = ?',
-      ).get(key);
-      if (row && nowMs - row.seen_at < this.ttlMs) {
-        this.entries.delete(key);
-        this.entries.set(key, row.seen_at);
-        this.trimMemory();
-        return false;
-      }
-      this.db.query(
-        'INSERT OR REPLACE INTO mod_channel_dedup (dedup_key, seen_at) VALUES (?, ?)',
-      ).run(key, nowMs);
-      this.writeCount += 1;
-      if (this.writeCount % 64 === 0) {
-        this.prunePersisted(nowMs);
-      }
-    }
-    this.entries.delete(key);
-    this.entries.set(key, nowMs);
-    this.trimMemory();
-    return true;
+  /** False when it was taken before. */
+  claim(key: string): boolean {
+    return this.db.query('INSERT OR IGNORE INTO mod_channel_dedup (dedup_key, seen_at) VALUES (?, ?)').run(key, Date.now()).changes > 0;
   }
 
-  has(key: string, nowMs = Date.now()): boolean {
-    const seenAt = this.entries.get(key)
-      ?? this.db?.query<{ seen_at: number }, [string]>('SELECT seen_at FROM mod_channel_dedup WHERE dedup_key = ?').get(key)?.seen_at;
-    return seenAt !== undefined && nowMs - seenAt < this.ttlMs;
+  has(key: string): boolean {
+    return this.db.query<{ found: number }, [string]>('SELECT 1 AS found FROM mod_channel_dedup WHERE dedup_key = ?').get(key) !== null;
   }
 
   release(key: string): void {
-    this.entries.delete(key);
-    if (this.db) {
-      this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key = ?').run(key);
-    }
+    this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key = ?').run(key);
   }
 
   deleteByChannel(channelId: string): void {
-    const prefix = `${channelId}:`;
-    for (const k of this.entries.keys()) {
-      if (k.startsWith(prefix)) this.entries.delete(k);
-    }
-    if (this.db) {
-      // Case-sensitive exact prefix range (';' is ASCII ':' + 1) — never use SQLite's
-      // case-insensitive LIKE, which would wipe dedup rows for case-distinct sibling channels.
-      const upperBound = `${channelId};`;
-      this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key >= ? AND dedup_key < ?').run(prefix, upperBound);
-    }
-  }
-
-  private trimMemory(): void {
-    while (this.entries.size > this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
-    }
-  }
-
-  private prunePersisted(nowMs: number): void {
-    if (!this.db) return;
-    const cutoff = nowMs - this.ttlMs;
-    this.db.query('DELETE FROM mod_channel_dedup WHERE seen_at <= ?').run(cutoff);
-    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_channel_dedup').get()?.c ?? 0;
-    if (total > this.maxPersistedEntries) {
-      const excess = total - this.maxPersistedEntries;
-      this.db.query(
-        `DELETE FROM mod_channel_dedup WHERE dedup_key IN (
-           SELECT dedup_key FROM mod_channel_dedup ORDER BY seen_at ASC, rowid ASC LIMIT ?
-         )`,
-      ).run(excess);
-    }
+    // Case-sensitive exact prefix range (';' is ASCII ':' + 1) — never use SQLite's
+    // case-insensitive LIKE, which would wipe dedup rows for case-distinct sibling channels.
+    this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key >= ? AND dedup_key < ?').run(`${channelId}:`, `${channelId};`);
   }
 }
 

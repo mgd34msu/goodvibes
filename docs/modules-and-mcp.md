@@ -62,7 +62,14 @@ A message you send from a chat channel runs at your level, as if you typed it in
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Send it once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels**, and on the channel's page in the terminal app, until you approve or reject them. One you approve is treated as text from outside, and its session is held to reading.
-- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. What you write on ntfy while GoodVibes is off is answered when it starts again, as long as the ntfy server still has it (12 hours on ntfy.sh).
+- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+
+What you write while GoodVibes is off is answered when it starts again, each message once:
+
+- **Slack and Discord**: However long it was off. GoodVibes reads what was written since it last listened, and the replies in the threads of the newest messages before that. For this the Slack app needs the permission `channels:history` (`groups:history` for a private channel, `im:history` for a direct message), and the Discord bot needs **Read Message History**. Without it, the channel says so in **Places** → **Channels**. A Slack app that only gets the messages that mention it is also only answered for those.
+- **WhatsApp**: Meta sends a message again for up to 7 days.
+- **Telegram**: Telegram keeps messages for 24 hours.
+- **ntfy**: As long as the ntfy server still has it (12 hours on ntfy.sh).
 
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 

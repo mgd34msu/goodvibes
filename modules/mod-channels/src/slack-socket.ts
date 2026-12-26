@@ -156,6 +156,8 @@ export class SlackSocketModeClient {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onEvent: (ev: SlackSocketEvent) => void;
+      /** From now on Slack brings what is written, each time the connection begins. */
+      readonly onReady?: (() => void) | undefined;
       readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
@@ -447,6 +449,7 @@ export class SlackSocketModeClient {
     }
     if (env.type === 'hello') {
       this.reconnectAttempts = 0;
+      this.options.onReady?.();
       return;
     }
     if (env.type === 'disconnect') {

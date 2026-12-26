@@ -42,7 +42,7 @@ import {
 } from '@goodvibes/contracts';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
@@ -3340,6 +3340,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    // The first picture doesn't wait for it. After a crash the terminal is free again only once the crash file is written.
+    setImmediate(shortenCrashFile);
     void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({

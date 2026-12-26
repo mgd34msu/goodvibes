@@ -13,15 +13,8 @@ import {
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
-import {
-  isRestrictedHost,
-  pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
-  readBoundedTextStrict,
-  resolveSafePublicDestination,
-  type DnsLookupFn,
-} from '@goodvibes/sandbox';
+import { isRestrictedHost, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { askPushService, lastsSeconds, type PushDelivery, type PushRequestOptions } from './push-service.ts';
 import { base64UrlDecode } from './relay-crypto.ts';
 
 export type PushPlatform = 'webpush' | 'apns' | 'fcm';
@@ -80,6 +73,26 @@ const FCM_TOKEN_RE = /^[A-Za-z0-9:._-]{16,1024}$/;
 const SAFE_TOPIC_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 const SAFE_PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{2,127}$/;
 
+/** What is on its way to a device, one row for each place it is to appear at. */
+const WAITING_PUSHES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_waiting_pushes (
+    id TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    data_json TEXT,
+    about TEXT,
+    scopes_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    not_before INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    is_told INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (id, subscription_id)
+  );
+`;
+
 const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -97,6 +110,14 @@ const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!names.has('topic')) {
         db.exec('ALTER TABLE mod_push_subscriptions ADD COLUMN topic TEXT;');
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_waiting_pushes_v2',
+    checksumSource: WAITING_PUSHES_DDL,
+    up(db: Database): void {
+      db.exec(WAITING_PUSHES_DDL);
     },
   },
 ];
@@ -132,7 +153,18 @@ export interface NativePushDeliveryResult {
   readonly delivered: boolean;
   readonly status: number;
   readonly deadToken?: boolean | undefined;
+  /** What the service says why it refused it. */
   readonly reason?: string | undefined;
+}
+
+/** What a device of Apple's or Firebase's is sent. */
+export interface NativePushInput extends PushDelivery {
+  readonly deviceToken: string;
+  readonly title: string;
+  readonly body: string;
+  readonly data?: Readonly<Record<string, unknown>> | undefined;
+  readonly secrets?: NativePushSecretStorePort | undefined;
+  readonly nowSeconds?: number | undefined;
 }
 
 export function isPushPlatform(raw: string | undefined): raw is PushPlatform {
@@ -225,11 +257,12 @@ export function configureApnsCredentials(
 }
 
 const APPLE_KEY_UNREADABLE = 'The saved key from Apple for notifications can\'t be read. Enter it again.';
+const NO_APPLE_KEY = 'The key from Apple for notifications is not saved yet.';
 
 export function loadApnsCredentials(secrets: NativePushSecretStorePort): ApnsCredentialsConfig {
   const raw = secrets.get(APNS_PRIVATE_KEY_SECRET_KEY);
   if (!raw) {
-    throw new Error('The key from Apple for notifications is not saved yet.');
+    throw new Error(NO_APPLE_KEY);
   }
   let parsed: unknown;
   try {
@@ -272,39 +305,34 @@ export function signApnsProviderJwt(input: {
   return `${signingInput}.${sig}`;
 }
 
-export async function dispatchApnsNotification(input: {
-  readonly deviceToken: string;
-  readonly title: string;
-  readonly body: string;
-  readonly data?: Readonly<Record<string, unknown>> | undefined;
-  readonly topic?: string | undefined;
-  readonly sandbox?: boolean | undefined;
-  readonly secrets?: NativePushSecretStorePort | undefined;
-  readonly credentials?: ApnsCredentialsConfig | undefined;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-  readonly nowSeconds?: number | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-}): Promise<NativePushDeliveryResult> {
-  const creds = input.credentials ?? (input.secrets ? loadApnsCredentials(input.secrets) : undefined);
-  if (!creds) {
-    throw new Error('APNs credentials are required to dispatch APNs notifications');
+/** Apple takes each for an hour, and refuses the notifications of who makes more than one in 20 minutes. */
+const APPLE_TOKEN_LASTS_SECONDS = 45 * 60;
+let appleToken: { readonly of: string; readonly madeAt: number; readonly jwt: string } | undefined;
+
+function appleTokenFor({ teamId, keyId, privateKeyPem }: ApnsCredentialsConfig, now: number): string {
+  const of = createHash('sha256').update(`${teamId}\0${keyId}\0${privateKeyPem}`).digest('hex');
+  if (appleToken?.of !== of || appleToken.madeAt > now || now - appleToken.madeAt > APPLE_TOKEN_LASTS_SECONDS) {
+    appleToken = { of, madeAt: now, jwt: signApnsProviderJwt({ teamId, keyId, privateKeyPem, nowSeconds: now }) };
   }
+  return appleToken.jwt;
+}
+
+/** The form of an ID that Apple takes. */
+const asUuid = (id: string): string => id.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+
+/** Gives nothing back when it was no longer wanted, and throws a `PushLaterError` when it may arrive later. */
+export async function dispatchApnsNotification(input: NativePushInput & {
+  readonly topic?: string | undefined;
+}): Promise<NativePushDeliveryResult | undefined> {
+  if (!input.secrets) throw new Error(NO_APPLE_KEY);
+  const creds = loadApnsCredentials(input.secrets);
   const deviceToken = validateNativePushDeviceToken('apns', input.deviceToken);
   const topic = validateNativePushTopic(input.topic ?? creds.bundleId);
   if (!topic) {
     throw new Error('Apple needs the ID of the app the notification is for, and none is saved.');
   }
-  const useSandbox = input.sandbox ?? creds.sandbox ?? false;
-  const baseUrl = useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PROD_BASE_URL;
-  const targetUrl = `${baseUrl}/3/device/${encodeURIComponent(deviceToken)}`;
-  const dest = await resolveSafePublicDestination(targetUrl, input.dnsLookupFn, { requireHttps: true });
-  const jwt = signApnsProviderJwt({
-    teamId: creds.teamId,
-    keyId: creds.keyId,
-    privateKeyPem: creds.privateKeyPem,
-    nowSeconds: input.nowSeconds,
-  });
+  const now = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const baseUrl = creds.sandbox ? APNS_SANDBOX_BASE_URL : APNS_PROD_BASE_URL;
   const apnsPayload = JSON.stringify({
     aps: {
       alert: { title: input.title, body: input.body },
@@ -312,49 +340,21 @@ export async function dispatchApnsNotification(input: {
     },
     ...(input.data ? { data: input.data } : {}),
   });
-  const requester = input.requestFn ?? pinnedHttpRequestAnyAddress;
-  const resp = await requester(dest.url, dest.addresses, {
-    method: 'POST',
-    headers: {
-      authorization: `bearer ${jwt}`,
-      'apns-topic': topic,
-      'apns-push-type': 'alert',
-      'apns-priority': '10',
-      'content-type': 'application/json',
-    },
-    body: apnsPayload,
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (resp.status >= 300 && resp.status < 400) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`Refused HTTP ${resp.status} redirect from APNs endpoint`);
-  }
-  if (resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return { delivered: true, status: resp.status };
-  }
-  let reason: string | undefined;
-  try {
-    const text = await readBoundedTextStrict(resp, MAX_PUSH_RESPONSE_BYTES, 'APNs error response');
-    if (text.trim()) {
-      const parsed = JSON.parse(text) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const rawReason = (parsed as { reason?: unknown }).reason;
-        if (typeof rawReason === 'string' && rawReason.trim()) {
-          reason = redactLocalText(rawReason.trim(), input.extraSecrets);
-        }
-      }
-    }
-  } catch {
-    // Ignore malformed error body
-  }
-  const deadToken = resp.status === 410 || reason === 'BadDeviceToken' || reason === 'Unregistered';
-  return {
-    delivered: false,
-    status: resp.status,
-    ...(deadToken ? { deadToken: true } : {}),
-    ...(reason ? { reason } : {}),
-  };
+  const answer = await askPushService(`${baseUrl}/3/device/${encodeURIComponent(deviceToken)}`, {
+    authorization: `bearer ${appleTokenFor(creds, now)}`,
+    'apns-topic': topic,
+    'apns-push-type': 'alert',
+    'apns-priority': '10',
+    'apns-expiration': String(now + lastsSeconds(input)),
+    ...(input.id ? { 'apns-id': asUuid(input.id), 'apns-collapse-id': input.id } : {}),
+    'content-type': 'application/json',
+  }, apnsPayload, input);
+  if (!answer) return undefined;
+  const { status } = answer;
+  if (answer.isTaken) return { delivered: true, status };
+  const { words: reason } = answer;
+  const deadToken = status === 410 || reason === 'BadDeviceToken' || reason === 'Unregistered';
+  return { delivered: false, status, ...(deadToken ? { deadToken: true } : {}), ...(reason ? { reason } : {}) };
 }
 
 function parseAndValidateFcmServiceAccount(rawJson: string): FcmServiceAccountConfig {
@@ -426,10 +426,12 @@ export function configureFcmCredentials(
   };
 }
 
+const NO_FIREBASE_FILE = 'The file from Firebase for notifications is not saved yet.';
+
 export function loadFcmCredentials(secrets: NativePushSecretStorePort): FcmServiceAccountConfig {
   const raw = secrets.get(FCM_SERVICE_ACCOUNT_SECRET_KEY);
   if (!raw) {
-    throw new Error('FCM service account credentials are not configured in secret store');
+    throw new Error(NO_FIREBASE_FILE);
   }
   return parseAndValidateFcmServiceAccount(raw);
 }
@@ -457,48 +459,34 @@ export function mintFcmOAuth2Assertion(input: {
   return `${signingInput}.${sig}`;
 }
 
-export async function exchangeFcmOAuth2Token(input: {
-  readonly credentials: FcmServiceAccountConfig;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-  readonly nowSeconds?: number | undefined;
-}): Promise<{ readonly accessToken: string; readonly expiresIn: number }> {
-  const assertion = mintFcmOAuth2Assertion({
-    clientEmail: input.credentials.clientEmail,
-    privateKeyPem: input.credentials.privateKeyPem,
-    tokenUri: input.credentials.tokenUri,
-    nowSeconds: input.nowSeconds,
+/** Signs in with the file from Firebase. Gives nothing back when it was no longer wanted. */
+async function signInAtFirebase(
+  { clientEmail, privateKeyPem, tokenUri }: FcmServiceAccountConfig,
+  nowSeconds: number | undefined,
+  options: PushRequestOptions,
+): Promise<string | undefined> {
+  const { host } = new URL(tokenUri);
+  let accessToken = '';
+  const answer = await askPushService(tokenUri, {
+    'content-type': 'application/x-www-form-urlencoded',
+    accept: 'application/json',
+  }, new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion: mintFcmOAuth2Assertion({ clientEmail, privateKeyPem, tokenUri, nowSeconds }),
+  }).toString(), {
+    ...options,
+    reads: async (resp) => {
+      const said = await readBoundedJsonStrict(resp, MAX_PUSH_RESPONSE_BYTES, `The answer of ${host}`);
+      const token = said && typeof said === 'object' && 'access_token' in said ? said.access_token : undefined;
+      accessToken = typeof token === 'string' ? token.trim() : '';
+      if (!accessToken) throw new Error(`${host} gave no key for sending notifications.`);
+    },
   });
-  const dest = await resolveSafePublicDestination(input.credentials.tokenUri, input.dnsLookupFn, { requireHttps: true });
-  const requester = input.requestFn ?? pinnedHttpRequestAnyAddress;
-  const form = new URLSearchParams();
-  form.set('grant_type', 'urn:ietf:params:oauth:grant-type:jwt-bearer');
-  form.set('assertion', assertion);
-  const resp = await requester(dest.url, dest.addresses, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: form.toString(),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (resp.status >= 300 && resp.status < 400) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`Refused HTTP ${resp.status} redirect from FCM OAuth2 token endpoint`);
+  if (!answer) return undefined;
+  if (!answer.isTaken) {
+    throw new Error(`Firebase does not take the saved file any more (HTTP ${answer.status})${answer.words ? `: ${answer.words}` : '.'}`);
   }
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`FCM OAuth2 token exchange failed: HTTP ${resp.status}`);
-  }
-  const parsed = await readBoundedJsonStrict(resp, MAX_PUSH_RESPONSE_BYTES, 'FCM OAuth2 token response');
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Invalid FCM OAuth2 token response');
-  }
-  const obj = parsed as Record<string, unknown>;
-  const accessToken = typeof obj['access_token'] === 'string' ? obj['access_token'].trim() : '';
-  const expiresIn = typeof obj['expires_in'] === 'number' && Number.isFinite(obj['expires_in']) ? obj['expires_in'] : 3600;
-  if (!accessToken) {
-    throw new Error('FCM OAuth2 token response is missing access_token');
-  }
-  return { accessToken, expiresIn };
+  return accessToken;
 }
 
 function stringifyFcmDataMap(data: Readonly<Record<string, unknown>>): Record<string, string> {
@@ -510,83 +498,32 @@ function stringifyFcmDataMap(data: Readonly<Record<string, unknown>>): Record<st
   return out;
 }
 
-export async function dispatchFcmNotification(input: {
-  readonly deviceToken: string;
-  readonly title: string;
-  readonly body: string;
-  readonly data?: Readonly<Record<string, unknown>> | undefined;
-  readonly secrets?: NativePushSecretStorePort | undefined;
-  readonly credentials?: FcmServiceAccountConfig | undefined;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-  readonly nowSeconds?: number | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-}): Promise<NativePushDeliveryResult> {
-  const creds = input.credentials ?? (input.secrets ? loadFcmCredentials(input.secrets) : undefined);
-  if (!creds) {
-    throw new Error('FCM service account credentials are required to dispatch FCM notifications');
-  }
+/** Gives nothing back when it was no longer wanted, and throws a `PushLaterError` when it may arrive later. */
+export async function dispatchFcmNotification(input: NativePushInput): Promise<NativePushDeliveryResult | undefined> {
+  if (!input.secrets) throw new Error(NO_FIREBASE_FILE);
+  const creds = loadFcmCredentials(input.secrets);
   const deviceToken = validateNativePushDeviceToken('fcm', input.deviceToken);
-  const { accessToken } = await exchangeFcmOAuth2Token({
-    credentials: creds,
-    dnsLookupFn: input.dnsLookupFn,
-    requestFn: input.requestFn,
-    nowSeconds: input.nowSeconds,
-  });
-
-  const targetUrl = `${FCM_API_BASE_URL}/v1/projects/${encodeURIComponent(creds.projectId)}/messages:send`;
-  const dest = await resolveSafePublicDestination(targetUrl, input.dnsLookupFn, { requireHttps: true });
-  const requester = input.requestFn ?? pinnedHttpRequestAnyAddress;
+  const accessToken = await signInAtFirebase(creds, input.nowSeconds, input);
+  if (accessToken === undefined) return undefined;
+  const seconds = lastsSeconds(input);
   const fcmBody = JSON.stringify({
     message: {
       token: deviceToken,
       notification: { title: input.title, body: input.body },
       ...(input.data ? { data: stringifyFcmDataMap(input.data) } : {}),
+      android: { ttl: `${seconds}s`, ...(input.id ? { notification: { tag: input.id } } : {}) },
+      ...(input.id ? { apns: { headers: { 'apns-collapse-id': input.id } } } : {}),
     },
   });
-  const resp = await requester(dest.url, dest.addresses, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${accessToken}`,
-      'content-type': 'application/json',
-    },
-    body: fcmBody,
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (resp.status >= 300 && resp.status < 400) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`Refused HTTP ${resp.status} redirect from FCM endpoint`);
-  }
-  if (resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return { delivered: true, status: resp.status };
-  }
-  let reason: string | undefined;
-  let deadToken = resp.status === 404;
-  try {
-    const text = await readBoundedTextStrict(resp, MAX_PUSH_RESPONSE_BYTES, 'FCM error response');
-    if (text.includes('UNREGISTERED')) deadToken = true;
-    if (text.trim()) {
-      const parsed = JSON.parse(text) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const errObj = (parsed as { error?: unknown }).error;
-        if (errObj && typeof errObj === 'object' && !Array.isArray(errObj)) {
-          const msg = (errObj as { message?: unknown; status?: unknown }).message ?? (errObj as { status?: unknown }).status;
-          if (typeof msg === 'string' && msg.trim()) {
-            reason = redactLocalText(msg.trim(), [...(input.extraSecrets ?? []), accessToken]);
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore malformed error body
-  }
-  return {
-    delivered: false,
-    status: resp.status,
-    ...(deadToken ? { deadToken: true } : {}),
-    ...(reason ? { reason } : {}),
-  };
+  const answer = await askPushService(`${FCM_API_BASE_URL}/v1/projects/${encodeURIComponent(creds.projectId)}/messages:send`, {
+    authorization: `Bearer ${accessToken}`,
+    'content-type': 'application/json',
+  }, fcmBody, { ...input, extraSecrets: [...(input.extraSecrets ?? []), accessToken] });
+  if (!answer) return undefined;
+  const { status } = answer;
+  if (answer.isTaken) return { delivered: true, status };
+  const deadToken = status === 404 || answer.text.includes('UNREGISTERED');
+  return { delivered: false, status, ...(deadToken ? { deadToken: true } : {}), ...(answer.words ? { reason: answer.words } : {}) };
 }
 
 export const DEFAULT_VAPID_SUBJECT = 'mailto:goodvibes-push@goodvibes.invalid';
@@ -715,43 +652,6 @@ export function signVapidJwt(input: { readonly audience: string; readonly subjec
   signer.end();
   const sig = signer.sign({ key: pair.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
   return { jwt: `${signingInput}.${sig}`, publicKeyPem: pair.publicKey };
-}
-
-export function dispatchNativePlatformPush(input: {
-  readonly platform: 'apns' | 'fcm';
-  readonly deviceToken: string;
-  readonly topic?: string | undefined;
-  readonly title: string;
-  readonly body: string;
-  readonly data?: Readonly<Record<string, unknown>> | undefined;
-  readonly secrets?: NativePushSecretStorePort | undefined;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-}): Promise<NativePushDeliveryResult> {
-  if (input.platform === 'apns') {
-    return dispatchApnsNotification({
-      deviceToken: input.deviceToken,
-      topic: input.topic,
-      title: input.title,
-      body: input.body,
-      data: input.data,
-      secrets: input.secrets,
-      dnsLookupFn: input.dnsLookupFn,
-      requestFn: input.requestFn,
-      extraSecrets: input.extraSecrets,
-    });
-  }
-  return dispatchFcmNotification({
-    deviceToken: input.deviceToken,
-    title: input.title,
-    body: input.body,
-    data: input.data,
-    secrets: input.secrets,
-    dnsLookupFn: input.dnsLookupFn,
-    requestFn: input.requestFn,
-    extraSecrets: input.extraSecrets,
-  });
 }
 
 export interface RegisterNativePushConfigRpcDeps {

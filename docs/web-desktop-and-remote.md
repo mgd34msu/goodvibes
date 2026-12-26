@@ -95,6 +95,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
 - Maintains a **6-tier route selector** per host (`MultiRouteSelector`) dynamically updated from cluster membership and reachability probes across direct loopback, LAN, Tailscale, Cloudflare Zero Trust, SSH, and E2EE relay endpoints.
 - Tracks host power states (`online`, `sleeping`, `offline`, `unknown`) and automatically skips sleeping or offline machines during connect and wake/resume cycles.
 - Binds credentials strictly to each host's canonical endpoint identities so tokens and relay keys are never leaked across environments.
+- Calls a computer that is reached over a relay by its own name, unless you saved it under another one.
 
 ---
 

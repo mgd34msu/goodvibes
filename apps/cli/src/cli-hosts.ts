@@ -22,6 +22,7 @@ import {
   removedBy,
   sameEndpointUrl,
   whyNoConnection,
+  withOwnName,
   type HostAccess,
 } from '@goodvibes/client-runtime/hosts';
 import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
@@ -352,6 +353,18 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
   const existing = loadSavedHostProfiles(dataDir);
   const filtered = existing.filter((p) => p.id !== cleanId);
   return saveHostProfiles(dataDir, filtered);
+}
+
+/** A host that was called after its relay so far is stored under the name of its computer once that has told it. */
+export function keepOwnName(dataDir: string, host: SavedHostProfile, { computerName }: Pick<ShellSnapshot, 'computerName'>): SavedHostProfile {
+  const named = withOwnName(host, computerName);
+  if (!named) return host;
+  try {
+    return upsertSavedHostProfile(dataDir, { ...named, updatedAt: Date.now() }).find(({ id }) => id === host.id) ?? named;
+  } catch {
+    // The list can't be written now. It is stored the next time.
+    return named;
+  }
 }
 
 /** A host has removed this computer: its key and what is kept of its chats go. It stays saved, to be paired with again. */
@@ -1177,6 +1190,11 @@ export class CliMultiHostController {
           this.provenanceByEnv.set(targetEnvId, { kind: 'user' });
         }
       } else {
+        const saved = savedAccess && this.savedProfiles.get(targetEnvId);
+        if (saved && this.dataDir) {
+          targetLabel = keepOwnName(this.dataDir, saved, snapshot).label;
+          if (targetLabel !== saved.label) this.readSavedHosts();
+        }
         this.pool.setRoutes(targetEnvId, targetRoutes);
         this.pool.setPowerState(targetEnvId, 'online');
       }

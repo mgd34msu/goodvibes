@@ -218,6 +218,8 @@ export interface EventSinkOptions {
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** What clients are told the service is called. */
   readonly serviceId?: string | undefined;
+  /** And the computer it runs on. */
+  readonly computerName?: string | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -281,6 +283,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
   readonly serviceId: string | undefined;
+  private readonly computerName: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -296,6 +299,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
     this.secretValuesProvider = options?.secretValuesProvider;
     this.serviceId = options?.serviceId;
+    this.computerName = options?.computerName;
     this.retentionPolicy = options?.retentionPolicy
       ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
       : DEFAULT_EVENT_RETENTION_POLICY;
@@ -2727,6 +2731,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return {
       cursor: this.getCurrentSeq(),
       serviceId: this.serviceId,
+      computerName: this.computerName,
       permissionMode,
       autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
@@ -2905,6 +2910,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return {
         ...data,
         serviceId: this.serviceId,
+        computerName: this.computerName,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],

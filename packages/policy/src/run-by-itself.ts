@@ -1,9 +1,10 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { foldCase, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase } from '@goodvibes/sandbox';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
+import { remembered } from './shell-ast/remembered.ts';
 import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
-import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
  * `run-by-itself.ts` lifted from `main@0793f5bee:packages/engine/platform/src/platform/gate/run-by-itself.ts`:
@@ -242,7 +243,7 @@ export function pathRunsByItself(
   if (FOLDERS_LOWER.some((run) => containsRun(inProject, run))) return true;
   const normal = `/${segments.join('/')}`;
   return searchPath.some((folder) => {
-    const at = `/${segmentsOf(folder).map(foldCase).join('/')}`;
+    const at = remembered('compared as', folder, () => `/${segmentsOf(folder).map(foldCase).join('/')}`);
     return at !== '/' && (normal === at || (normal.startsWith(`${at}/`) && !normal.slice(at.length + 1).includes('/')));
   });
 }
@@ -317,18 +318,17 @@ export function writesRunByItself(
   isDirectoryTree = false,
   ownFolders: readonly string[] = [],
 ): string | undefined {
-  const baseFolders = searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder));
-  const folders = [
+  const folders = remembered('folders of', searchPath.join(delimiter), () => [
     ...new Set(
-      baseFolders.flatMap((folder) => {
+      searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder)).flatMap((folder) => {
         try {
-          return [folder, resolvePathThroughSymlinks(folder)];
+          return [folder, realPathOf(folder)];
         } catch {
           return [folder];
         }
       }),
     ),
-  ];
+  ]);
 
   const matchesPath = (candidate: string): boolean =>
     pathRunsByItself(candidate, folders, ownFolders)
@@ -389,7 +389,7 @@ export function writesRunByItself(
       try {
         const followed = resolvePathFollowSymlinks(rawBase, rawUnresolved);
         if (followed !== given && matchesPath(followed)) return raw;
-        const real = resolvePathThroughSymlinks(given);
+        const real = realPathOf(given);
         if (real !== given && real !== followed && matchesPath(real)) return raw;
       } catch {
         // keep lexical check

@@ -245,6 +245,8 @@ const SIMPLE_WRAPPER_WORDS = new Set(['sudo', 'env', 'nohup', 'nice', 'time', 'c
 
 /** Linear-time O(N) wrapper prefix stripper (zero backtracking). */
 function stripShellWrapperPrefixLinear(cmd: string): string {
+  const [first = ''] = /^\s*\S+/.exec(cmd) ?? [];
+  if (!SIMPLE_WRAPPER_WORDS.has(first.trim().toLowerCase())) return cmd.trim().replace(/\s+/g, ' ');
   const tokens = cmd.trim().split(/\s+/).filter(Boolean);
   let i = 0;
   while (i < tokens.length) {
@@ -427,49 +429,38 @@ export const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: st
 ];
 
 /** The folders of browsers that the sandbox closes to commands, as they are named in a command or a path. */
-function browserFolders(): RegExp {
+function browserFolders(): string[] {
   const byFolder = new Map<string, string[]>();
   for (const path of BROWSER_FOLDERS) {
     const folder = path.slice(0, path.lastIndexOf('/') + 1);
     byFolder.set(folder, [...(byFolder.get(folder) ?? []), path.slice(folder.length)]);
   }
-  const names = [...byFolder].map(([folder, inside]) => {
+  return [...byFolder].map(([folder, inside]) => {
     const any = `${folder}(?:${inside.join('|')})`.replaceAll('.', '\\.');
     // A project can have a folder of this name too. Only in the home folder does it hold the data of programs.
     return folder === 'snap/' ? `(?:~|\\$HOME|\\$\\{HOME\\}|/root|/home/[^/\\s]+)/${any}|${any}/(?:common|current|x?\\d+)` : any;
   });
-  return new RegExp(`(?:^|[\\s/"'=<>(\`;|&:])(?:${names.join('|')})(?:/|$|[\\s"';|&><)\`*?[\\]{}])`, 'i');
 }
 
-const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
-  /(?:^|[\s/"'=<>(`;|&:])\.ssh(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.aws(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.gnupg(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.env(?:\.[a-zA-Z0-9_.-]*)?(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.git\/(?:hooks\/|config(?=$|[\s"';|&><)`*?[\]{}]))/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.gitconfig(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/git\/config(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.kube(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.docker(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/gh(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/gcloud(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.azure(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/op(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/hub(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.config\/git\/credentials(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.password-store(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.local\/share\/keyrings(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.cargo\/credentials(?:\.toml)?(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.gem\/credentials(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.yarnrc(?:\.yml)?(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.local\/share\/fish\/fish_history(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])\.(?:npmrc|netrc|pgpass|pypirc|git-credentials|bash_history|zsh_history|python_history|node_repl_history|psql_history|mysql_history)(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])(?:Library\/(?:Keychains|Cookies|Messages|Mail)|Google\/Chrome|BraveSoftware|Mozilla\/Firefox)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  browserFolders(),
-  /(?:^|[\s/"'=<>(`;|&:])\/etc\/(?:shadow|master\.passwd)(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])(?:goodvibes\.db|decisions\.db|daemon\.json|secrets\.enc|secrets\.key|backups)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
-  /\.(?:pem|key|p12|pfx|gvbackup)(?=$|[\s"';|&><)`*?[\]{}])/i,
+/** Folders, and files by their whole name, as patterns. One expression looks for all of them, so that a long text is gone through once. */
+const SENSITIVE_FOLDERS: readonly string[] = [
+  '\\.ssh', '\\.aws', '\\.gnupg', '\\.kube', '\\.docker', '\\.azure', '\\.password-store',
+  '\\.config/(?:gh|gcloud|op)', '\\.local/share/keyrings',
+  'Library/(?:Keychains|Cookies|Messages|Mail)', 'Google/Chrome', 'BraveSoftware', 'Mozilla/Firefox', ...browserFolders(),
+  'goodvibes\\.db', 'decisions\\.db', 'daemon\\.json', 'secrets\\.enc', 'secrets\\.key', 'backups',
 ];
+const SENSITIVE_FILES: readonly string[] = [
+  '\\.env(?:\\.[a-z0-9_.-]*)?', '\\.git/config', '\\.gitconfig', '\\.config/git/(?:config|credentials)', '\\.config/hub',
+  '\\.cargo/credentials(?:\\.toml)?', '\\.gem/credentials', '\\.yarnrc(?:\\.yml)?', '\\.local/share/fish/fish_history',
+  '\\.(?:npmrc|netrc|pgpass|pypirc|git-credentials|bash_history|zsh_history|python_history|node_repl_history|psql_history|mysql_history)',
+  '/etc/(?:shadow|master\\.passwd)',
+];
+const NAME_ENDS = '(?:$|[\\s"\';|&><)`*?[\\]{}])';
+const SENSITIVE_PATH_RE = new RegExp(
+  `(?:^|[\\s/"'=<>(\`;|&:])(?:(?:${SENSITIVE_FOLDERS.join('|')})(?:/|${NAME_ENDS})|(?:${SENSITIVE_FILES.join('|')})${NAME_ENDS}|\\.git/hooks/)`
+  + `|\\.(?:pem|key|p12|pfx|gvbackup)${NAME_ENDS}`,
+  'i',
+);
 
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)(?=$|\s)|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)(?=$|\s))/;
 // Block shell chaining, redirection, subshells, command substitution, escaping, NUL, AND globbing (*, ?, [, ], {, })
@@ -645,8 +636,8 @@ function namesFoundBrowser(text: string): boolean {
 
 export function pathMatchesSensitivePattern(asWritten: string): boolean {
   const rawPath = inPlainLetters(asWritten);
-  const slashPath = rawPath.replace(/\\/g, '/');
-  if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath) || re.test(slashPath)) || namesFoundBrowser(rawPath)) return true;
+  const isSensitive = (path: string): boolean => SENSITIVE_PATH_RE.test(path) || (path.includes('\\') && SENSITIVE_PATH_RE.test(path.replaceAll('\\', '/')));
+  if (isSensitive(rawPath) || namesFoundBrowser(rawPath)) return true;
   const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
   if (braceRes.truncated) {
     // Truncated brace expansion touching dotfiles, extensions, wildcards, or brace-led path segments: fail closed.
@@ -659,10 +650,9 @@ export function pathMatchesSensitivePattern(asWritten: string): boolean {
     }
   }
   for (const variant of braceRes.values) {
-    const slashVariant = variant.replace(/\\/g, '/');
-    if (variant !== rawPath && SENSITIVE_PATH_PATTERNS.some((re) => re.test(variant) || re.test(slashVariant))) return true;
+    if (variant !== rawPath && isSensitive(variant)) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
-      const segs = slashVariant.split('/').filter((s) => s.length > 0 && s !== '.');
+      const segs = variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.');
       for (const seg of segs) {
         if (segmentMatchesSensitiveGlob(seg)) {
           return true;

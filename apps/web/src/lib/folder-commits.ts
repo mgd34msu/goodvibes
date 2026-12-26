@@ -3,7 +3,7 @@ import {
   COMMIT_NOT_BEGUN, commitAndWatch, commitDoneLine, followCommit, parseBegunCommit, splitCommitError, StoppedWaitingError,
   type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import type { CommitOutcome, CommitRun, CommitState } from '@goodvibes/contracts';
+import type { CommitOutcome, CommitRun, CommitState, StageResult } from '@goodvibes/contracts';
 import { keysOf } from './begun-commits.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
@@ -114,8 +114,9 @@ export class FolderCommits {
     this.set({ isCommitting: true, run: null, outcome: null, wasFollowed: false, refusedMessage: '' });
     let outcome: CommitOutcome;
     try {
-      if (stageAll) await this.client.call('git.stage', { cwd: this.cwd, paths: ['.'] });
-      outcome = { id: '', result: await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep) };
+      const staged = stageAll ? await this.client.call<StageResult>('git.stage', { cwd: this.cwd, paths: ['.'] }) : undefined;
+      const result = await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep);
+      outcome = { id: '', result: staged?.leftOut ? { ...result, leftOut: staged.leftOut } : result };
     } catch (err) {
       outcome = { id: '', error: err instanceof StoppedWaitingError ? COMMIT_NOT_BEGUN : errMsg(err) };
     }

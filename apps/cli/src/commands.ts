@@ -56,6 +56,7 @@ import {
   type ProgramRef,
   type ScheduleList,
   type SessionRecord,
+  type StageResult,
   worktreeName,
   type WorktreeLoss,
 } from '@goodvibes/contracts';
@@ -2597,15 +2598,22 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     return;
   }
   try {
-    const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[]; dirty?: boolean }>('git.status', { cwd: ctx.cwd });
-    const files = Array.isArray(status?.files) ? status.files : [];
+    const readFiles = async (): Promise<readonly WriteQuitStatusFile[]> => {
+      const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[] }>('git.status', { cwd: ctx.cwd });
+      return Array.isArray(status?.files) ? status.files : [];
+    };
+    const files = await readFiles();
     if (files.length === 0) {
       ctx.write('Nothing has changed, so there is nothing to commit.\n');
       ctx.exit();
       return;
     }
-    if (files.some((f) => f.worktreeStatus !== ' ')) await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
-    const changes = collectWriteQuitChanges(files);
+    const leftOut = files.some((f) => f.worktreeStatus !== ' ')
+      ? (await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'] })).leftOut
+      : undefined;
+    const toCommit = leftOut ? (await readFiles()).filter((f) => f.indexStatus !== ' ' && f.indexStatus !== '?') : files;
+    if (leftOut && toCommit.length === 0) throw new Error(leftOut);
+    const changes = collectWriteQuitChanges(toCommit);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`Committing ${changes.length} ${changes.length === 1 ? 'file' : 'files'}: ${sanitizeDisplayText(message)}\n`);
     const result = await commitBeforeQuit(ctx, message);
@@ -2616,10 +2624,11 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       return;
     }
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    const done = `${commitDoneLine(result, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
+    const all = leftOut ? { ...result, leftOut: sanitizeDisplayText(leftOut) } : result;
+    const done = `${commitDoneLine(all, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
     if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
     ctx.write(done);
-    ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
+    ctx.exit(leftOut || result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.

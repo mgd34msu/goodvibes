@@ -126,10 +126,10 @@ export function splitCommitError(error: string): { readonly head: string; readon
 }
 
 /** What there is to say about a commit that was made. */
-export function commitDoneLine({ summary, afterwards, hooksLeftOut }: CommitResult, done = `Committed ${summary}`): string {
-  const leftOut = hooksLeftOut?.length
+export function commitDoneLine({ summary, afterwards, hooksLeftOut, leftOut }: CommitResult, done = `Committed ${summary}`): string {
+  const withoutHooks = hooksLeftOut?.length
     ? `This folder isn't trusted, so the ${hooksLeftOut.length === 1 ? 'hook' : 'hooks'} ${hooksLeftOut.join(', ')} did not run.`
     : undefined;
-  const more = [afterwards, leftOut].filter(Boolean).join(' ');
+  const more = [leftOut, afterwards, withoutHooks].filter(Boolean).join(' ');
   return more ? `${done}. ${more}` : done;
 }

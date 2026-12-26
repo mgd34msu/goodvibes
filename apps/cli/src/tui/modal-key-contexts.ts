@@ -260,6 +260,15 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.pages',
+    title: 'Schedule',
+    actions: [
+      { id: 'pages.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'pages.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'pages.back', label: 'Back', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.contract-change',
     title: 'Work Contract',
     actions: [

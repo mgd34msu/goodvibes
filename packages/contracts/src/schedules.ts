@@ -2,13 +2,13 @@
 import type { ProgramSwitch } from './programs.ts';
 import { isTimeZone, momentOfText } from './time-zone.ts';
 
-export const SCHEDULES_AND_WATCHERS: ProgramSwitch = {
+export const SCHEDULES_AND_WATCHERS = {
   key: 'automation.enabled',
   label: 'Let schedules and watchers start',
   description: 'Schedules start at their time, and watchers when a file changes. What comes up while this is off is left out.',
   whenOff: 'Off: no schedule and no watcher starts anything.',
   isOnByDefault: true,
-};
+} as const satisfies ProgramSwitch;
 
 /** A schedule as `schedules.list` gives it. */
 export interface ListedSchedule {

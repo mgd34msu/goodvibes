@@ -3,6 +3,7 @@
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
 import type { ProgramRpcCall } from '@goodvibes/client-runtime';
+import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure } from './modals/notice.ts';
 import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
@@ -18,6 +19,8 @@ export interface PageEditor<Visit> {
   /** What it held when it was opened. */
   readonly before: string;
   text: string;
+  /** What a text of several lines is written in; `text` is the same. Shift+Enter starts a new line in it. */
+  buffer?: ComposerBuffer | undefined;
   /** Esc was pressed once with something typed. */
   isLeaving?: boolean | undefined;
   readonly problemOf?: ((text: string) => string | undefined) | undefined;
@@ -60,6 +63,7 @@ export function pagesOnScreen<Page, Visit>({ selectedIndex, scroll, editor, stat
       isHidden: editor.isHidden === true,
       enter: editor.enter,
       text: editor.text,
+      cursor: editor.buffer?.getCursor(),
       problem: editor.problemOf?.(editor.text),
     },
     notice: statusNotice,
@@ -134,9 +138,18 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.screen.statusNotice = undefined;
   }
 
-  edit(editor: Omit<PageEditor<Visit>, 'text'>, text = editor.before): void {
+  edit(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>, text = editor.before): void {
     this.screen.statusNotice = undefined;
     this.screen.editor = { ...editor, text };
+    this.renderNow();
+  }
+
+  /** The same for a text of several lines. */
+  write(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>): void {
+    this.edit(editor);
+    const buffer = new ComposerBuffer();
+    buffer.setValue(editor.before);
+    if (this.screen.editor) this.screen.editor.buffer = buffer;
     this.renderNow();
   }
 }
@@ -161,11 +174,15 @@ export function escapeOnPage<Page, Visit>(screen: Pages<Page, Visit>): boolean {
 
 /** Typed or pasted text; `false` when nothing takes it. */
 export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string, isSearchable: boolean): boolean {
-  if (screen.editor) {
-    screen.editor.text += text;
-    screen.editor.isLeaving = false;
+  const { editor } = screen;
+  if (editor?.buffer) {
+    editor.buffer.insert(text);
+    wrote(editor, editor.buffer);
+  } else if (editor) {
+    editor.text += onOneLine(text);
+    editor.isLeaving = false;
   } else if (isSearchable) {
-    screen.search += text;
+    screen.search += onOneLine(text);
     screen.selectedIndex = 0;
   } else {
     return false;
@@ -192,14 +209,39 @@ function scrollOnPage<Page, Visit>(screen: Pages<Page, Visit>, view: View<Visit>
   return true;
 }
 
+const onOneLine = (text: string): string => text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' ');
+
+function wrote<Visit>(editor: PageEditor<Visit>, buffer: ComposerBuffer): void {
+  editor.text = buffer.getDisplayText();
+  editor.isLeaving = false;
+}
+
+/** The keys that go through a text of several lines or change it, the same as in the message box; `false` for the others. */
+function pressInText(buffer: ComposerBuffer, { name, ctrl, alt, shift }: ModalKeyEvent): boolean {
+  if ((name === 'return' && (shift || alt)) || (name === 'j' && ctrl)) buffer.insertNewline();
+  else if (name === 'u' && ctrl) buffer.setValue('');
+  else if (name === 'left') (ctrl || alt) ? buffer.moveWordLeft() : buffer.moveLeft();
+  else if (name === 'right') (ctrl || alt) ? buffer.moveWordRight() : buffer.moveRight();
+  else if (name === 'up') buffer.moveUpOrHistory();
+  else if (name === 'down') buffer.moveDownOrHistory();
+  else if (name === 'home') buffer.moveLineStart();
+  else if (name === 'end') buffer.moveLineEnd();
+  else if (name === 'backspace') buffer.backspace();
+  else if (name === 'delete') buffer.deleteForward();
+  else return false;
+  return true;
+}
+
 /** `false` when nothing changes on the screen. */
-export function pressOnPage<Page, Visit extends { readonly tui: TuiSessionState }>(
-  screen: Pages<Page, Visit>, view: View<Visit>, visit: Visit, ev: ModalKeyEvent, nav: ModalNav,
+export function pressOnPage<Page, Visit>(
+  screen: Pages<Page, Visit>, view: View<Visit>, visit: Visit & { readonly tui: TuiSessionState }, ev: ModalKeyEvent, nav: ModalNav,
 ): boolean {
   const { rows, search } = view;
   const { editor } = screen;
   if (editor) {
-    if (ev.name === 'return') {
+    if (editor.buffer && pressInText(editor.buffer, ev)) {
+      wrote(editor, editor.buffer);
+    } else if (ev.name === 'return') {
       if (editor.problemOf?.(editor.text)) return false;
       if (editor.text === editor.before && editor.before) screen.editor = undefined;
       else editor.save(visit, editor.text);
@@ -233,6 +275,93 @@ export function pressOnPage<Page, Visit extends { readonly tui: TuiSessionState 
     return false;
   }
   return true;
+}
+
+/** A screen of pages as one object, which is all the terminal has to know of it. */
+export interface PagesModal {
+  readonly kind: 'pages';
+  /** The title of the whole screen. */
+  readonly name: string;
+  onScreen(): PagesOnScreen;
+  press(ev: ModalKeyEvent, nav: ModalNav): void;
+  type(text: string): void;
+  click(hitId: string): void;
+  /** Esc: out of what is typed in, then a page back. */
+  escape(): void;
+}
+
+/** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
+export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<Page, unknown>> implements PagesModal {
+  readonly kind = 'pages';
+  abstract readonly name: string;
+
+  constructor(tui: TuiSessionState, renderNow: () => void, first: Page) {
+    super(tui, renderNow, { path: [{ page: first, selectedIndex: 0 }], selectedIndex: 0, search: '' });
+  }
+
+  protected abstract view(page: Page): View<unknown>;
+
+  /** Runs after a key has selected another row. */
+  protected selected(_page: Page, _index: number): void {}
+
+  /** Whether something is filled in on a page that is lost when it is left. */
+  protected isFilledIn(_page: Page): boolean {
+    return false;
+  }
+
+  /** Esc was pressed once on a page with something filled in. */
+  private isDropping = false;
+
+  override readonly isOver = (): boolean => {
+    const shown: unknown = this.tui.activeWorkspaceModal;
+    return this.tui.closed || this.tui.hostGen !== this.hostGen || shown !== this;
+  };
+
+  protected get page(): Page {
+    return this.screen.path.at(-1)!.page;
+  }
+
+  show(): void {
+    this.tui.activeWorkspaceModal = this;
+    this.renderNow();
+  }
+
+  onScreen(): PagesOnScreen {
+    return pagesOnScreen(this.screen, this.view(this.page));
+  }
+
+  press(ev: ModalKeyEvent, nav: ModalNav): void {
+    const { page } = this;
+    const view = this.view(page);
+    this.isDropping = false;
+    const before = this.screen.selectedIndex;
+    if (!pressOnPage(this.screen, view, this, ev, nav)) return;
+    if (this.page === page && this.screen.selectedIndex !== before) this.selected(page, this.screen.selectedIndex);
+    this.renderNow();
+  }
+
+  type(text: string): void {
+    if (typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) this.renderNow();
+  }
+
+  click(hitId: string): void {
+    const at = rowOfHit(hitId);
+    if (this.screen.editor || at === undefined) return;
+    this.screen.selectedIndex = at;
+    this.press({ kind: 'key', name: 'return' }, 'choose');
+  }
+
+  escape(): void {
+    if (escapeOnPage(this.screen)) {
+      this.renderNow();
+    } else if (this.isFilledIn(this.page) && !this.isDropping) {
+      this.isDropping = true;
+      this.say('Esc again drops what you filled in.');
+    } else {
+      this.isDropping = false;
+      this.back();
+    }
+  }
 }
 
 /** The row a click is on. */

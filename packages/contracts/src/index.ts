@@ -182,20 +182,6 @@ export interface GoodVibesError {
   readonly details?: Record<string, unknown> | undefined;
 }
 
-export function gvError(
-  code: string,
-  message: string,
-  options?: { readonly status?: number; readonly retryable?: boolean; readonly details?: Record<string, unknown> },
-): GoodVibesError {
-  return {
-    code,
-    message,
-    ...(options?.status !== undefined ? { status: options.status } : {}),
-    ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
-    ...(options?.details !== undefined ? { details: options.details } : {}),
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Single Canonical Event Protocol (Cursor-Resumable Delta Stream)
 // ---------------------------------------------------------------------------
@@ -462,15 +448,6 @@ export const EVENT_DOMAINS = [
 ] as const;
 export const EventDomainSchema = z.enum(EVENT_DOMAINS);
 export type EventDomain = z.infer<typeof EventDomainSchema>;
-
-/** Render-grade session domains: always includes `tools` alongside `turn`/`approval`/`queue`/`session` so tool cards are never silently dropped. */
-export const RENDER_GRADE_SESSION_DOMAINS: readonly EventDomain[] = [
-  'session',
-  'turn',
-  'tools',
-  'approval',
-  'queue',
-];
 
 export function getEventDomain(event: SessionEvent): EventDomain {
   switch (event.type) {
@@ -772,12 +749,6 @@ export const MODULE_STORAGE_IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
 
 /** Strict SQLite table name pattern for owned module tables (`mod_*`). */
 export const MODULE_STORAGE_TABLE_PATTERN = /^mod_[a-z][a-z0-9_]{0,60}$/;
-
-export interface ModuleMigrationSpec {
-  readonly version: number;
-  readonly name: string;
-  readonly upSql: string;
-}
 
 export interface ModuleStorageNamespace {
   readonly moduleId: string;

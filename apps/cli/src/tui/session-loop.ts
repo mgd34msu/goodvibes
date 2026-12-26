@@ -210,6 +210,7 @@ import { loadContextUse } from './context-use.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
+import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -1282,6 +1283,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
+    if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -2498,7 +2500,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'usage', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette',
     ]);
     const items: PickerItem[] = [
       { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: 'Autonomy, models, looks, memory, measurements and all the rest' },
@@ -2529,6 +2531,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'See your plugins, stop and load them, and set their trust' },
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
       { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
+      { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
@@ -2559,6 +2562,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
+    if (picked.id === '__modal:cluster') { await openWorkspaceModal('cluster'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }

@@ -62,7 +62,8 @@ import {
 import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFormFields, type McpForm } from '../mcp-form.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
-import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
+import { sanitizeModalInput } from './layout.ts';
+import { dayOrTime } from './mail.ts';
 import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
@@ -1119,7 +1120,7 @@ export function buildPermissionsModal(input: {
             markFg: tokens.warning,
             label: e.origin,
             desc: e.surface,
-            right: safeIsoTime(e.at),
+            right: dayOrTime(e.at),
             selected: idx === clamped,
             hitId: `perm:${idx}`,
           }));
@@ -1218,7 +1219,7 @@ export function buildPermissionsModal(input: {
       if (e) {
         lines.push(
           { text: e.origin, style: { fg: tokens.warning, bold: true } },
-          { text: `${e.surface}, ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textMuted } },
+          { text: `${e.surface}, ${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`, style: { fg: tokens.textMuted } },
           { text: '' },
           { text: 'Press c to empty this list. The chat itself does not change.', style: { fg: tokens.textFaint } },
         );

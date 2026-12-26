@@ -175,7 +175,6 @@ export type ResourceInspectorModalKind =
   | 'channels'
   | 'templates'
   | 'browser'
-  | 'cluster'
   | 'worktrees'
   | 'work'
   | 'checkpoints';
@@ -209,6 +208,7 @@ export type WorkspaceModalKind =
   | 'home'
   | 'purchases'
   | 'ssh'
+  | 'cluster'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -1268,7 +1268,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },
@@ -2124,7 +2124,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'cluster',
       category: 'modules',
-      summary: 'The machines that share the work: see them, or which one a task would go to',
+      summary: 'Your machines as a group: let one in, connect it, take it out, or see which one a task would go to',
       usage: '/cluster [list|route <capability...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {

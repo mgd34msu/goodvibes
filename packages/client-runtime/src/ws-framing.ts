@@ -206,7 +206,7 @@ export class SocketSender {
 /** A message that isn't long, whole or in chunks. */
 const partsOf = (json: string): readonly string[] => (json.length <= WEBSOCKET_CHUNK_CHARS ? [json] : [...chunksOf([json])]);
 
-export function resetChunkState(chunkState: PendingChunkStream): void {
+function resetChunkState(chunkState: PendingChunkStream): void {
   Object.assign(chunkState, new PendingChunkStream());
 }
 
@@ -322,7 +322,6 @@ export interface ClientTransportContext {
   readonly environmentId: string;
   readonly pendingRpc: Map<string, PendingRpc>;
   readonly pendingPongWaiters: Set<(alive: boolean) => void>;
-  readonly chunkState: PendingChunkStream;
   state: ClientRuntimeState;
   routeSelector: MultiRouteSelector;
   relayOptions: ClientRelayOptions | undefined;

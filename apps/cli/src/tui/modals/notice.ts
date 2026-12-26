@@ -1,4 +1,5 @@
 import { NOT_REACHED, whyNotLoaded } from '@goodvibes/client-runtime';
+import { formatCopyReceipt, type CopyOutcome } from '../selection-clipboard.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 
@@ -16,6 +17,10 @@ export function failure(err: unknown, what?: string): string {
   const reason = err instanceof Error ? err.message : String(err);
   return failedNotice(what === undefined ? reason : `${what}: ${reason}`);
 }
+
+/** The same for what became of copying something. */
+export const copyNotice = (outcome: CopyOutcome, what: string): string =>
+  (outcome === 'copied' || outcome === 'sent' ? doneNotice : failedNotice)(formatCopyReceipt(outcome, what));
 
 /** What a screen asks for when it opens, or the notice that says why it isn't there. */
 export const answered = <T>(

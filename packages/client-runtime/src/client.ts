@@ -86,7 +86,6 @@ import {
   areRoutesEquivalent,
   buildRelativeSsePath,
   detachRelayTunnel,
-  PendingChunkStream,
   SocketSender,
   type ActiveClientTransport,
   type ClientAccess,
@@ -126,7 +125,6 @@ export class GoodVibesClient {
   private readonly eventListeners = new Set<EventListener>();
   private readonly pendingRpc = new Map<string, PendingRpc>();
   private readonly pendingPongWaiters = new Set<(alive: boolean) => void>();
-  private readonly chunkState = new PendingChunkStream();
   private sender: SocketSender | undefined;
   private readonly environmentId: string;
   private authToken: string | undefined;
@@ -228,7 +226,6 @@ export class GoodVibesClient {
       environmentId: this.environmentId,
       pendingRpc: this.pendingRpc,
       pendingPongWaiters: this.pendingPongWaiters,
-      chunkState: this.chunkState,
       state: createInitialClientState(),
       routeSelector,
       relayOptions,

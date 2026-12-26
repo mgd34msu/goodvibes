@@ -714,7 +714,7 @@ describe('inline renderer and paste', () => {
     }
   });
 
-  test('narrow modal width clamp, work-tree wide-glyph right-clip repair, bounded transcriptBlocks, and clipboard timer cleanup', async () => {
+  test('narrow modal width clamp, work-tree wide-glyph right-clip repair, a long chat, and clipboard timer cleanup', async () => {
     // 13a. Narrow terminal (cols = 30) modal never exceeds opts.cols
     const narrowLayer = buildSurfaceModalLayer({
       title: 'Narrow Modal Test',
@@ -745,11 +745,10 @@ describe('inline renderer and paste', () => {
       }
     }
 
-    // 13c. transcriptBlocks pruning keeps history bounded on overflow even across rebuildTranscriptLines
+    // 13c. A chat of any length can be read from its first message on
     const dataDir = makeTmp('gv-r4-13-');
     const sess = makeFakeSession('s-r4-13');
     const { client, state } = createFakeClient(sess, async () => ({}));
-    // Hydrate > 10,000 lines of messages
     const hydratedState: ClientRuntimeState = {
       ...state,
       messagesBySession: {
@@ -800,11 +799,8 @@ describe('inline renderer and paste', () => {
     await readyPromise;
 
     const frame = ctrl!.getLastFrame()!;
-    expect(frame.historyLines.length).toBeLessThanOrEqual(10_000);
-    // Earliest pruned messages must be gone while newest messages remain
-    const historyText = frame.historyLines.map((row) => row.map((c) => c.char).join('')).join('\n');
-    expect(historyText).not.toContain('msg-line-0\n');
-    expect(historyText).toContain('msg-line-5199');
+    const said = new Set(frame.historyLines.map((row) => /msg-line-\d+/.exec(row.map((c) => c.char).join(''))?.[0]));
+    for (let i = 0; i < 5_200; i += 1) expect(said.has(`msg-line-${i}`)).toBe(true);
     ctrl!.exit();
     await loopPromise;
 

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isIgnoredDevWatchPath } from './dev-hot-reload.ts';
 import { PluginRuntimeHost } from './host.ts';
 import { PluginTrustStore } from './trust.ts';
-import { MAX_PLUGIN_STORAGE_VALUE_BYTES } from './validators.ts';
+import type { StoredPluginValue } from './validators.ts';
 import { loadLimitedPluginInWorker } from './worker-proxy.ts';
 
 const tmpDirs: string[] = [];
@@ -84,19 +84,19 @@ function installTestPlugin(
 
 /** Simple disk-backed KV store for PluginRuntimeHost persistence tests. */
 function createFileBackedKv(filePath: string) {
-  const readAll = (): Record<string, Record<string, unknown>> => {
+  const readAll = (): Record<string, Record<string, string>> => {
     if (!existsSync(filePath)) return {};
-    return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, unknown>>;
+    return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, Record<string, string>>;
   };
-  const writeAll = (data: Record<string, Record<string, unknown>>): void => {
+  const writeAll = (data: Record<string, Record<string, string>>): void => {
     writeFileSync(filePath, JSON.stringify(data, null, 2));
   };
   return {
-    get: (pluginId: string, key: string): unknown => readAll()[pluginId]?.[key],
-    set: (pluginId: string, key: string, value: unknown): void => {
+    get: (pluginId: string, key: string): string | undefined => readAll()[pluginId]?.[key],
+    set: (pluginId: string, key: string, value: StoredPluginValue): void => {
       const data = readAll();
       data[pluginId] = data[pluginId] ?? {};
-      data[pluginId]![key] = value;
+      data[pluginId]![key] = typeof value === 'string' ? value : new TextDecoder().decode(value);
       writeAll(data);
     },
     delete: (pluginId: string, key: string): boolean => {
@@ -193,7 +193,7 @@ describe('Worker-isolated QuickJS-WASM plugin runtime (#1)', () => {
 });
 
 describe('Plugin-scoped persistent KV storage (#5.1)', () => {
-  test('persists across host restarts, isolates namespaces across plugins, and enforces quotas', async () => {
+  test('persists across host restarts, isolates namespaces across plugins, and takes large values', async () => {
     const rootDir = makeTempDir('gv-kv-persist-');
     const kvPath = join(rootDir, 'kv.json');
     const ecosystemDir = join(rootDir, 'ecosystem');
@@ -250,7 +250,7 @@ describe('Plugin-scoped persistent KV storage (#5.1)', () => {
         },
       });
 
-    // Boot 1: write from alpha, verify beta isolation, verify quota refusals
+    // Boot 1: write from alpha, verify beta isolation, verify what is refused
     const host1 = makeHost();
     try {
       await host1.loadAll();
@@ -269,9 +269,11 @@ describe('Plugin-scoped persistent KV storage (#5.1)', () => {
       expect(await betaTool!.execute({ op: 'list' })).toEqual([]);
       expect(await betaTool!.execute({ op: 'delete', key: 'state:count' })).toBe(false);
 
-      // Quota enforcement: value > 64 KiB, empty key, and > 256-char key rejected fail-closed
-      const oversized = 'x'.repeat(MAX_PLUGIN_STORAGE_VALUE_BYTES + 128);
-      await expect(alphaTool!.execute({ op: 'set', key: 'too-big', value: oversized })).rejects.toThrow(/exceeds/i);
+      // A large value stays whole. An empty key and one of more than 256 characters are refused.
+      const large = 'ä"\n'.repeat(1_000_000);
+      expect(await alphaTool!.execute({ op: 'set', key: 'large', value: large })).toEqual({ ok: true });
+      expect(await alphaTool!.execute({ op: 'get', key: 'large' }) === large).toBe(true);
+      expect(await alphaTool!.execute({ op: 'delete', key: 'large' })).toBe(true);
       await expect(alphaTool!.execute({ op: 'set', key: '', value: 1 })).rejects.toThrow(/key/i);
       await expect(alphaTool!.execute({ op: 'set', key: 'k'.repeat(300), value: 1 })).rejects.toThrow(/key/i);
     } finally {
@@ -325,6 +327,10 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
               await api.storage.set('note', args.note);
               return { ok: true };
             });
+            module.exports.api = api;
+          },
+          async deactivate() {
+            await module.exports.api.storage.set('at-end', 'saved by v1');
           }
         };
       `,
@@ -392,10 +398,11 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
         join(devDir, 'index.js'),
         `
         module.exports = {
-          activate(api) {
+          async activate(api) {
+            const atEnd = await api.storage.get('at-end');
             api.registerTool('dev_ver', { type: 'object', properties: {} }, async () => {
               const saved = await api.storage.get('note');
-              return { version: 'v2', saved };
+              return { version: 'v2', saved, atEnd };
             });
           }
         };
@@ -410,6 +417,8 @@ describe('Opt-in live dev plugin hot reload (#5.3)', () => {
       expect(await verToolV2!.execute({})).toEqual({
         version: 'v2',
         saved: 'persists-across-hot-reload',
+        // The version before it had saved this before the new one began.
+        atEnd: 'saved by v1',
       });
 
       // Untrusted plugin MUST remain quarantined

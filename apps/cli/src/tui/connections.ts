@@ -24,6 +24,7 @@ import {
   PagesVisit,
   pressOnPage,
   rowOfHit,
+  stillDoing,
   typeOnPage,
   type Pages,
   type PagesOnScreen,
@@ -56,6 +57,8 @@ type View = PagesView<ConnectionVisit>;
 const REMOVED = 'This connection was removed.';
 
 class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, ConnectionScreen> {
+  readonly name = 'Connections';
+
   constructor(tui: TuiSessionState, private readonly actions: Actions, screen: ConnectionScreen) {
     super(tui, actions.renderNow, screen);
   }
@@ -119,7 +122,10 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
   /** The line that is typed in stays open until the service has taken it. */
   save(input: ConnectionInput): void {
     const { screen } = this;
-    if (screen.isSaving) return;
+    if (screen.isSaving) {
+      this.say(stillDoing());
+      return;
+    }
     screen.isSaving = true;
     const before = screen.connection;
     this.attempt(async () => {

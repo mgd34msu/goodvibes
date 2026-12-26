@@ -26,7 +26,7 @@ const SECOND_WAY_MS = 250;
 
 interface Question {
   readonly name: string;
-  readonly answer: PromiseWithResolvers<FoundAddresses>;
+  readonly answer: ReturnType<typeof Promise.withResolvers<FoundAddresses>>;
   readonly secondWay: ReturnType<typeof setTimeout>;
   askers: number;
 }

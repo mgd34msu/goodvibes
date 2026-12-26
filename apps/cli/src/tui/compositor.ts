@@ -52,7 +52,7 @@ import {
 } from './themes.ts';
 import type { GroupLink } from './row-group.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
-import { TranscriptRows, type BlockStart, type FoundRow } from './transcript-rows.ts';
+import { TranscriptRows, type BlockStart, type FoundRow, type Place } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
@@ -1076,6 +1076,8 @@ export interface ScreenFrame {
   readonly scrollOffset: number;
   readonly maxScrollOffset: number;
   readonly searchMatchCount: number;
+  /** Not all of the chat was searched yet. */
+  readonly searchGoesOn?: boolean | undefined;
   /** The row of `historyLines` the search is at. */
   readonly searchRow?: number | undefined;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
@@ -1802,6 +1804,7 @@ export function buildScreenFrame(
   let maxScroll = 0;
   let scrollTop = 0;
   let searchMatchCount = 0;
+  let searchGoesOn = false;
   let searchRow: number | undefined;
   let searchStatusRow = '';
   const hasTranscript = state.transcriptLines.length > 0;
@@ -1829,8 +1832,9 @@ export function buildScreenFrame(
     const qLower = searchQuery.toLowerCase();
     let found: FoundRow | undefined;
     if (searchQuery) {
-      const { count, at } = transcript.search(qLower, isClosedMatch, state.search?.matchIndex ?? 0);
+      const { count, at, goesOn } = transcript.search(qLower, isClosedMatch, state.search?.matchIndex ?? 0);
       searchMatchCount = count;
+      searchGoesOn = goesOn;
       found = at;
     } else {
       transcript.forgetSearch();
@@ -1902,11 +1906,11 @@ export function buildScreenFrame(
   }
 
   if (state.search?.active) {
-    const matchInfo = state.search.query.trim()
-      ? searchMatchCount > 0
-        ? `${((state.search.matchIndex % searchMatchCount) + searchMatchCount) % searchMatchCount + 1}/${searchMatchCount}`
-        : '0/0'
-      : 'type to search';
+    const matchInfo = !state.search.query.trim() ? 'type to search'
+      : searchGoesOn && searchRow === undefined ? 'searching…'
+        : searchMatchCount > 0
+          ? `${((state.search.matchIndex % searchMatchCount) + searchMatchCount) % searchMatchCount + 1}/${searchMatchCount}${searchGoesOn ? '…' : ''}`
+          : '0/0';
     searchStatusRow = fitDisplayWidth(
       `   ${fg(tokens.primary, { bold: true })}Search:${rst} ${fg(tokens.text)}${sanitizeInputPreview(state.search.query)}${rst}  ${fg(tokens.textFaint)}[${matchInfo} · Enter next · Esc close]${rst}`,
       cols,
@@ -2255,6 +2259,7 @@ export function buildScreenFrame(
     scrollOffset: clampedScroll,
     maxScrollOffset: maxScroll,
     searchMatchCount,
+    ...(searchGoesOn ? { searchGoesOn } : {}),
     ...(searchRow !== undefined ? { searchRow } : {}),
     footerTargets,
     modalHitTargets,
@@ -2345,14 +2350,45 @@ export class TuiCompositor {
   /** To be called before all rows between two are read: numbers of rows that were only estimated are put right. */
   settleBetween(from: number, to: number, moved: (from: number, by: number) => void): void {
     const frame = this.lastFrame;
-    let end = frame ? frame.scrollTop + frame.transcriptHeight : 0;
+    const height = frame?.transcriptHeight ?? 0;
+    let shownEnd = frame ? frame.scrollTop + height : 0;
     this.transcript.settleBetween(from, to, (row, by) => {
-      // The screen stays where it is: how far it is from the end changes with the rows below it.
-      if (row < end) end += by;
-      else if (this.scrollOffset > 0) this.scrollOffset += by;
+      // The screen stays where it is, and so does what it was scrolled to since: how far that is from the end changes with the rows below it.
+      if (row < shownEnd) shownEnd += by;
+      else this.transcript.moveEnd(by);
+      const end = this.transcript.length - by - this.scrollOffset;
+      if (this.scrollOffset > 0 && (this.keepsTop ? row > end - height : row >= end)) this.scrollOffset = Math.max(0, this.scrollOffset + by);
       moved(row, by);
     });
-    this.transcript.noteOffset(this.scrollOffset);
+  }
+
+  /** The rows of the transcript on the screen with `around` more above and below, where it was scrolled to since the last frame. */
+  private rowsAround(around: number): { readonly from: number; readonly to: number } {
+    const end = this.transcript.length - this.scrollOffset;
+    return { from: end - (this.lastFrame?.transcriptHeight ?? 0) - around, to: end - 1 + around };
+  }
+
+  /** The same as `settleBetween`, for what stands around the screen. */
+  settleAround(around: number, moved: (from: number, by: number) => void): void {
+    const { from, to } = this.rowsAround(around);
+    this.settleBetween(from, to, moved);
+  }
+
+  /** Which of the lines and groups of the last frame these are, from one up to another. */
+  itemsAround(around: number): { readonly from: number; readonly to: number } {
+    const { from, to } = this.rowsAround(around);
+    return this.transcript.itemsBetween(from, to);
+  }
+
+  /** What stands at the top of the screen. Undefined while it shows the end. */
+  topPlace(): Place | undefined {
+    return this.scrollOffset > 0 ? this.transcript.topPlace() : undefined;
+  }
+
+  /** Go to a place from an earlier `topPlace`, which was `offset` rows above the end then. */
+  goTo(place: Place, offset: number): void {
+    this.setScrollOffset(offset);
+    this.transcript.goTo(place, this.scrollOffset);
   }
 
   /** The number that a row of the transcript has now, or -1. */

@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import type { BundleRuntimeStatusEntry } from './bundle-activation.ts';
 import { validateBundleManifest, type BundleManifestV1 } from './bundles.ts';
 import { DEFAULT_ENTRY_CANDIDATES, isSafeRelativeEntry } from './confinement.ts';
+import { oldOneRuns } from './not-running.ts';
 import type { ActivePluginRecord, PluginRuntimeState, PluginRuntimeStatus } from './schema-zod.ts';
 import {
   MAX_MANIFEST_BYTES,
@@ -165,10 +166,8 @@ export function resolvePluginEntryFileFromSnapshot(
   return { ok: true, entry: 'index.js' };
 }
 
-export function buildActivePluginStatus(
-  record: ActivePluginRecord,
-  override?: { readonly state: PluginRuntimeState; readonly reason?: string },
-): PluginRuntimeStatus {
+/** Of one that runs. When a newer version did not start, the row says that and why. */
+export function buildActivePluginStatus(record: ActivePluginRecord): PluginRuntimeStatus {
   return {
     id: record.id,
     name: record.id,
@@ -176,9 +175,8 @@ export function buildActivePluginStatus(
     kind: 'plugin',
     version: record.version,
     trustTier: record.trustTier,
-    state: override?.state ?? 'active',
-    ...(override?.reason !== undefined ? { reason: override.reason } : {}),
-    ...(override?.state === 'error' ? { olderRuns: true } : {}),
+    state: record.newer ? 'error' : 'active',
+    ...(record.newer ? { reason: oldOneRuns(record.newer.why), olderRuns: true } : {}),
     tools: record.tools.map((t) => t.name),
     commands: record.commands.map((c) => c.name),
     hooks: record.hooks.map((h) => h.pattern),

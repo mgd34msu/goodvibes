@@ -59,7 +59,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { readTurnContinuation, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
+import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyModelConversation } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
@@ -121,6 +121,9 @@ function writtenWith({ driverId, model, options }: SessionRecord): Pick<QueuedMe
 }
 
 const OUTBOX_LINES: readonly OutboxLine[] = ['person', 'work', 'effect'];
+
+/** What a turn can wait for without working: an answer of the user, or work it started that has a place of its own. */
+type EffectWait = 'answer' | 'work';
 
 export interface TurnExecutionContext {
   readonly session: SessionRecord;
@@ -344,8 +347,8 @@ export class SessionEngine {
   /** The rows whose chat says that they wait for a place. */
   private readonly saidToWait = new Set<number>();
   private readonly activeTurnEffectIds = new Map<string, number>();
-  private readonly approvalWaitingEffectIds = new Set<number>();
-  private readonly approvalWaitCountsByEffectId = new Map<number, number>();
+  /** Of the rows at work, those that only wait, with how many answers of the user and how much other work each waits for. */
+  private readonly waitingEffects = new Map<number, Readonly<Record<EffectWait, number>>>();
   private readonly interactiveOwnerSessions = new Set<string>();
   /** The sessions that show the failure of the decision model that lasts now. */
   private readonly modelFailureShown = new Set<string>();
@@ -454,7 +457,7 @@ export class SessionEngine {
     return {
       activeEffects: this.activeEffects.size,
       runningEffects: this.runningOf('work'),
-      waitingApprovalEffects: this.approvalWaitingEffectIds.size,
+      waitingApprovalEffects: [...this.waitingEffects.values()].filter(({ answer }) => answer > 0).length,
       maxConcurrentEffects: this.maxConcurrentEffects,
     };
   }
@@ -485,11 +488,11 @@ export class SessionEngine {
     return this.interactiveOwnerSessions.has(sessionId);
   }
 
-  /** How many of a line are at work, without those that wait for an approval. */
+  /** How many of a line are at work, without those that only wait. */
   private runningOf(line: OutboxLine): number {
     let running = 0;
     for (const [id, from] of this.activeEffects) {
-      if (from === line && !this.approvalWaitingEffectIds.has(id)) running += 1;
+      if (from === line && !this.waitingEffects.has(id)) running += 1;
     }
     return running;
   }
@@ -514,28 +517,35 @@ export class SessionEngine {
     if (row?.status === 'running') this.emitToolCall(sessionId, turnId, { ...row, status, finishedAt: Date.now() });
   }
 
-  private releaseConcurrencySlotForApprovalWait(sessionId: string, turnId: string): number | undefined {
+  /** A turn that only waits has no place among those at work, so that the others go on. */
+  private leavePlaceToWait(sessionId: string, turnId: string, wait: EffectWait): number | undefined {
     const effectId = this.activeTurnEffectIds.get(SessionEngine.turnKey(sessionId, turnId));
     if (effectId === undefined || !this.activeEffects.has(effectId)) return undefined;
-    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
-    this.approvalWaitCountsByEffectId.set(effectId, prev + 1);
-    if (prev === 0) {
-      this.approvalWaitingEffectIds.add(effectId);
-      if (!this.disposed && !this.sink.isClosed()) {
-        void this.drainOutbox();
-      }
-    }
+    const before = this.waitingEffects.get(effectId);
+    this.waitingEffects.set(effectId, { answer: 0, work: 0, ...before, [wait]: (before?.[wait] ?? 0) + 1 });
+    if (!before && !this.disposed && !this.sink.isClosed()) void this.drainOutbox();
     return effectId;
   }
 
-  private restoreConcurrencySlotAfterApprovalWait(effectId: number | undefined): void {
-    if (effectId === undefined) return;
-    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
-    if (prev <= 1) {
-      this.approvalWaitCountsByEffectId.delete(effectId);
-      this.approvalWaitingEffectIds.delete(effectId);
-    } else {
-      this.approvalWaitCountsByEffectId.set(effectId, prev - 1);
+  private takePlaceAfterWait(effectId: number | undefined, wait: EffectWait): void {
+    const before = effectId === undefined ? undefined : this.waitingEffects.get(effectId);
+    if (effectId === undefined || !before) return;
+    const left = { ...before, [wait]: before[wait] - 1 };
+    if (left.answer + left.work > 0) this.waitingEffects.set(effectId, left);
+    else this.waitingEffects.delete(effectId);
+  }
+
+  /**
+   * For what the running turn of a session started and now waits for, such as an agent or a workflow: that needs places of
+   * its own, and the turn has none until it is over.
+   */
+  async whileOthersWork<T>(sessionId: string, wait: () => Promise<T>): Promise<T> {
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    const effectId = turnId ? this.leavePlaceToWait(sessionId, turnId, 'work') : undefined;
+    try {
+      return await wait();
+    } finally {
+      this.takePlaceAfterWait(effectId, 'work');
     }
   }
 
@@ -555,8 +565,7 @@ export class SessionEngine {
     }
     this.activeAbortControllers.clear();
     this.activeTurnEffectIds.clear();
-    this.approvalWaitingEffectIds.clear();
-    this.approvalWaitCountsByEffectId.clear();
+    this.waitingEffects.clear();
     this.interactiveOwnerSessions.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
@@ -907,6 +916,8 @@ export class SessionEngine {
       readonly attachments?: readonly AttachmentRecord[] | undefined;
       /** Its id, where whoever sends it has to find it again. */
       readonly messageId?: string | undefined;
+      /** Only in an idle session: the message it comes after, or null for none. All that was there since is taken out in the same step. */
+      readonly after?: string | null | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -920,6 +931,10 @@ export class SessionEngine {
     if (!trimmed) throw new Error('Message content cannot be empty');
     const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
     const beganByItself = options?.beganByItself ?? !explicitOwnerTurn;
+    const after = options?.after;
+    if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
+      throw new Error(`Cannot replace a message while the session is "${session.status}"`);
+    }
 
     // If a turn is running, suspended, or the session is paused, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
@@ -933,7 +948,7 @@ export class SessionEngine {
         position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
         createdAt: Date.now(),
       };
-      this.sink.enqueueQueuedMessage(item, options?.attachments);
+      this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
       // A person who writes here waits only for this chat, so its turn no longer waits for others.
       if (!beganByItself && this.sink.takeOutOfWorkLine(sessionId)) void this.drainOutbox();
       return { queued: true, messageId: item.id };
@@ -949,6 +964,7 @@ export class SessionEngine {
       undefined,
       options?.messageId,
       beganByItself,
+      after,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1081,6 +1097,12 @@ export class SessionEngine {
     return turn !== undefined && (turnId === undefined || turn.turnId === turnId);
   }
 
+  /** Whether what the running turn of a session does is only interrupted: for a message, or by a pause. */
+  isTurnInterrupted(sessionId: string): boolean {
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    return turnId ? this.steeredTurns.has(turnId) || this.pausedTurns.has(sessionId, turnId) : false;
+  }
+
   /**
    * The session was stopped while it was paused: what the pause cut off does not go on, and whoever waits for it hears
    * that. False when there is nothing to say, or when the turn still ends and says it itself.
@@ -1147,6 +1169,7 @@ export class SessionEngine {
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
     continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string, beganByItself = false,
+    after?: string | null,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
@@ -1157,7 +1180,9 @@ export class SessionEngine {
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
     const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
-    const parentMessage = (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
+    const parentMessage = after !== undefined
+      ? (after === null ? undefined : this.sink.getMessage(after))
+      : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
     const activeBranchId = parentMessage?.branchId;
     const userMessage: MessageRecord = {
       id: userMessageId, sessionId: session.id, turnId,
@@ -1168,8 +1193,8 @@ export class SessionEngine {
       ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
+    const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
-    const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
     if (dequeuedItemId) {
       events.push({ event: { type: 'queue.dequeued', sessionId: session.id, itemId: dequeuedItemId, turnId }, sessionId: session.id });
     }
@@ -2215,12 +2240,10 @@ export class SessionEngine {
           return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        // Release this turn's outbox concurrency slot while suspended waiting for human approval
-        // so other sessions are never stalled behind turns awaiting owner input.
-        parkedEffectId = this.releaseConcurrencySlotForApprovalWait(approval.sessionId, approval.turnId);
+        parkedEffectId = this.leavePlaceToWait(approval.sessionId, approval.turnId, 'answer');
       });
     } finally {
-      this.restoreConcurrencySlotAfterApprovalWait(parkedEffectId);
+      this.takePlaceAfterWait(parkedEffectId, 'answer');
     }
   }
 
@@ -2320,7 +2343,8 @@ export class SessionEngine {
     sourceSessionId: string,
     options?: {
       readonly title?: string | undefined;
-      readonly upToMessageId?: string | undefined;
+      /** Null for a copy without any of the messages. */
+      readonly upToMessageId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -2330,7 +2354,9 @@ export class SessionEngine {
     this.sink.flushStreamingDeltas();
     const srcMessages = this.sink.listMessages(sourceSessionId);
     let anchorIdx = srcMessages.length - 1;
-    if (options?.upToMessageId !== undefined) {
+    if (options?.upToMessageId === null) {
+      anchorIdx = -1;
+    } else if (options?.upToMessageId !== undefined) {
       anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
       if (anchorIdx === -1) throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
     }
@@ -2589,8 +2615,7 @@ export class SessionEngine {
           void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
             this.activeEffects.delete(row.id);
             this.saidToWait.delete(row.id);
-            this.approvalWaitingEffectIds.delete(row.id);
-            this.approvalWaitCountsByEffectId.delete(row.id);
+            this.waitingEffects.delete(row.id);
             if (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
               void this.drainOutbox();
             }
@@ -2809,8 +2834,7 @@ export class SessionEngine {
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
       }
-      this.approvalWaitingEffectIds.delete(row.id);
-      this.approvalWaitCountsByEffectId.delete(row.id);
+      this.waitingEffects.delete(row.id);
       this.clearToolMetaForTurn(sessionId, turnId);
       if (this.activeAbortControllers.get(sessionId)?.controller === controller) this.activeAbortControllers.delete(sessionId);
       if (!controller.signal.aborted) {

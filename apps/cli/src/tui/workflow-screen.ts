@@ -130,7 +130,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   private openRun(run: WorkflowRun): void {
     this.opened = run;
     this.open({ at: 'run', runId: run.runId });
-    this.attempt(() => this.readRun(run.runId));
+    this.attemptHere(() => this.readRun(run.runId));
   }
 
   /** What the list says of it last, with what its steps wrote once that is read. */
@@ -165,7 +165,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   private askToDelete(): void {
-    this.attempt(async () => {
+    this.attemptHere(async () => {
       const use = await this.client.call<WorkflowUse>('workflows.usedBy', { id: this.id });
       if (this.isOver() || this.page.at !== 'workflow') return;
       this.use = use;

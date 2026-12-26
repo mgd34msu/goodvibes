@@ -27,8 +27,10 @@ import type {
   PluginHostExecResult,
   PluginHostFetchResponse,
   SandboxedPluginInstance,
+  StoredPluginValue,
 } from './validators.ts';
 import {
+  bytesToHandOver,
   PLUGIN_WORKER_INTERRUPT_RUNNING,
   PLUGIN_WORKER_SYNC_HEADER_BYTES,
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
@@ -61,10 +63,10 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
   return undefined;
 }
 
-function post(msg: WorkerToMainMessage): void {
+function post(msg: WorkerToMainMessage, handedOver: ArrayBuffer[] = []): void {
   const given = toScriptValue(msg) as WorkerToMainMessage;
   // It is a copy only when there are some.
-  self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread);
+  self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread, handedOver);
 }
 
 function serializeError(err: unknown): { readonly error: string; readonly refusal?: SerializedTierRefusal | undefined } {
@@ -169,7 +171,7 @@ function callMainSync(req: SyncBridgeOp): unknown {
   return parsed.value;
 }
 
-function callMainAsync<T>(req: AsyncHostCallPayload): Promise<T> {
+function callMainAsync<T>(req: AsyncHostCallPayload, handedOver?: ArrayBuffer[]): Promise<T> {
   const callId = nextAsyncCallId++;
   const parentCallId = activeVmCallIdStore.getStore();
   const workspaceRoot = resolveWorkerWorkspaceRoot();
@@ -186,7 +188,7 @@ function callMainAsync<T>(req: AsyncHostCallPayload): Promise<T> {
       req,
       ...(parentCallId !== undefined ? { parentCallId } : {}),
       ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
-    });
+    }, handedOver);
   });
 }
 
@@ -325,13 +327,13 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
       ...(opts.hasHostStorageGet
         ? {
             hostStorageGet: (pluginId, key) =>
-              callMainAsync<unknown>({ op: 'hostStorageGet', pluginId, key }),
+              callMainAsync<StoredPluginValue | undefined>({ op: 'hostStorageGet', pluginId, key }),
           }
         : {}),
       ...(opts.hasHostStorageSet
         ? {
             hostStorageSet: (pluginId, key, value) =>
-              callMainAsync<void>({ op: 'hostStorageSet', pluginId, key, value }),
+              callMainAsync<void>({ op: 'hostStorageSet', pluginId, key, value }, bytesToHandOver(value)),
           }
         : {}),
       ...(opts.hasHostStorageDelete
@@ -638,6 +640,8 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
       ...(opts.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: opts.uiPromptWaitTimeoutMs } : {}),
       ...(opts.memoryBytes !== undefined ? { memoryBytes: opts.memoryBytes } : {}),
       ...(opts.snapshot !== undefined ? { snapshot: opts.snapshot } : {}),
+      ...(opts.bundle !== undefined ? { bundle: opts.bundle } : {}),
+      ...(opts.hasBeforeStart ? { beforeStart: () => callMainAsync<void>({ op: 'beforeStart' }) } : {}),
       onStart: () => post({ type: 'started' }),
       interruptBuf: msg.interruptBuf,
       host: hostCallbacks,
@@ -648,10 +652,9 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           type: 'init-res',
           ok: true,
           grantedCapabilities: loaded.grantedCapabilities,
-          css: loaded.css,
-          leftOut: loaded.leftOut,
+          bundle: { script: loaded.script, css: loaded.css, leftOut: loaded.leftOut },
           hasDeactivate: loaded.hasDeactivate,
-        });
+        }, bytesToHandOver(loaded.script));
       })
       .catch((err: unknown) => {
         const ser = serializeError(err);

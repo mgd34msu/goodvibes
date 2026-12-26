@@ -12,8 +12,8 @@ import {
   classifyTurnFailureStopReason,
   parseCliArgs,
   runCli,
-  sanitizeStreamJsonEnvelope,
 } from './cli.ts';
+import { streamJsonLine } from './cli-headless.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
 import {
   exitCodeForStopReason,
@@ -519,9 +519,8 @@ describe('P1 High Fixes', () => {
     expect(classifyTurnFailureStopReason('Missing API key during preflight')).toBe('preflight_failed');
     expect(classifyTurnFailureStopReason('boom')).toBe('error');
 
-    // 4. stream-json sanitization strips args and bounds free text to 1000 chars
-    const hugeDetail = `prefix ${'x'.repeat(2500)} tail`;
-    const fakeEnv = {
+    // 4. stream-json has every event as it came
+    const env = {
       seq: 5,
       eventId: 'ev-1',
       ts: 123,
@@ -532,16 +531,11 @@ describe('P1 High Fixes', () => {
         turnId: 't1',
         callId: 'c1',
         status: 'done',
-        detail: hugeDetail,
-        args: { secret: 'should-be-stripped' },
+        detail: `prefix ${'x'.repeat(2500)} tail`,
         finishedAt: 124,
       },
     } as unknown as EventEnvelope;
-    const sanitized = sanitizeStreamJsonEnvelope(fakeEnv, true);
-    const evObj = sanitized['event'] as Record<string, unknown>;
-    expect(evObj['args']).toBeUndefined();
-    expect(typeof evObj['detail']).toBe('string');
-    expect((evObj['detail'] as string).length).toBeLessThanOrEqual(1003);
+    expect(JSON.parse(streamJsonLine(env, true))).toEqual({ schemaVersion: 1, ...env });
   });
 
   test('plugin CLI blocks --trust-tier/--allow-localhost, supports global --output json, JSON errors, positional validate, and trusted verification', async () => {

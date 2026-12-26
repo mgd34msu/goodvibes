@@ -157,7 +157,7 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
         : ansiWrap(theme.danger, '✗');
   const duration = tool.finishedAt ? ansiWrap(theme.muted, ` (${Math.max(0, tool.finishedAt - tool.startedAt)}ms)`) : '';
   const safeLabel = sanitizeDisplayText(tool.label);
-  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, firstChars(sanitizeDisplayText(tool.detail), 180))}` : '';
+  const detail = tool.detail && tool.detail !== tool.error ? `\n    ${ansiWrap(theme.muted, firstChars(sanitizeDisplayText(tool.detail), 180))}` : '';
   const error = tool.error ? `\n    ${ansiWrap(theme.danger, firstChars(sanitizeDisplayText(tool.error), 180))}` : '';
   return `  ${glyph} ${ansiWrap(theme.code, safeLabel)}${duration}${detail}${error}\n`;
 }

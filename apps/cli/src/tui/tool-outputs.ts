@@ -19,6 +19,8 @@ interface Call {
 /** The most one request asks for. */
 const MAX_CALLS = 64;
 const MAX_LINES = 20_000;
+/** A search goes through all outputs of the chat. So many are on their way for it at once, and the next ones after them. */
+const CALLS_AT_ONCE = 4 * MAX_CALLS;
 
 const isKept = ({ tree, bead }: Call): boolean => !bead.output || tree.bodies.has(bead.id);
 
@@ -90,7 +92,7 @@ async function loadAgents(s: TuiSessionState, agentIds: readonly string[]): Prom
 
 function loadWantedAgents(s: TuiSessionState, renderNow: () => void): void {
   const isSearching = closedQuery(s) !== undefined;
-  const wanted = new Set(transcriptTrees(s).flatMap((tree) => (isSearching ? [...tree.source?.missing.values() ?? []] : tree.wantedAgents)));
+  const wanted = new Set(transcriptTrees(s).flatMap((tree) => (isSearching ? [...tree.source?.missing.values() ?? []] : tree.isFar ? [] : tree.wantedAgents)));
   // Opening one again asks again.
   if (!isSearching) for (const id of s.lostAgents) if (!wanted.has(id)) s.lostAgents.delete(id);
   const ids = [...wanted].filter((id) => !s.agentRuns.has(id) && !s.loadingAgents.has(id) && !s.lostAgents.has(id));
@@ -102,10 +104,11 @@ export function loadWantedOutputs(s: TuiSessionState, renderNow: () => void): vo
   loadWantedAgents(s, renderNow);
   const isSearching = closedQuery(s) !== undefined;
   const beadsOf = (tree: TurnTree): Iterable<Bead> =>
-    (isSearching ? tree.events.filter((ev) => ev.kind === 'bead') : tree.wanted.values());
+    (isSearching ? tree.events.filter((ev) => ev.kind === 'bead') : tree.isFar ? [] : tree.wanted.values());
   const calls = transcriptTrees(s).flatMap((tree) => [...beadsOf(tree)].map((bead) => ({ tree, bead })))
     .filter((call) => !isKept(call) && !call.tree.failed.has(call.bead.id) && !s.loadingOutputs.has(call.bead.id));
-  if (calls.length > 0) void loadOutputs(s, calls).then(renderNow);
+  const next = isSearching ? calls.slice(0, Math.max(0, CALLS_AT_ONCE - s.loadingOutputs.size)) : calls;
+  if (next.length > 0) void loadOutputs(s, next).then(renderNow);
 }
 
 /** Hand over the text copying a row gives, once all of it is here. */

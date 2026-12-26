@@ -112,22 +112,35 @@ function readRates(value: unknown): ModelRates | undefined {
 
 const LONG_CONTEXT_FIELD = /^context_over_(\d+)k$/u;
 
+/** The prices above a certain input. Beside `tiers` the list keeps the older `context_over_200k`, also where the limit is another one. */
+function readLongRequests(cost: Readonly<Record<string, unknown>>): LongRequestRates[] {
+  const above = (size: unknown, value: unknown): LongRequestRates[] => {
+    const rates = readRates(value);
+    return rates && typeof size === 'number' && size > 0 ? [{ ...rates, above: size }] : [];
+  };
+  const tiers = (Array.isArray(cost['tiers']) ? cost['tiers'] : []).flatMap((value) => {
+    const tier = record(record(value)?.['tier']);
+    return tier?.['type'] === 'context' ? above(tier['size'], value) : [];
+  });
+  if (tiers.length > 0) return tiers;
+  return Object.entries(cost).flatMap(([name, value]) => {
+    const thousands = LONG_CONTEXT_FIELD.exec(name)?.[1];
+    return thousands === undefined ? [] : above(Number(thousands) * 1000, value);
+  });
+}
+
 /** The prices in a model's entry of the `models.dev` list. */
 export function readListedPrice(model: Readonly<Record<string, unknown>>): ListedPrice | undefined {
   const cost = record(model['cost']);
   const rates = readRates(cost);
   if (!cost || !rates) return undefined;
-  const longRequests = Object.entries(cost).flatMap(([name, value]): LongRequestRates[] => {
-    const thousands = LONG_CONTEXT_FIELD.exec(name)?.[1];
-    const long = thousands === undefined ? undefined : readRates(value);
-    return long ? [{ ...long, above: Number(thousands) * 1000 }] : [];
-  });
+  const longRequests = readLongRequests(cost);
   const fast = readRates(record(record(record(model['experimental'])?.['modes'])?.['fast'])?.['cost']);
   return { ...rates, ...(longRequests.length > 0 ? { longRequests } : {}), ...(fast ? { fast } : {}) };
 }
 
-/** Who makes a model, by the beginning of its name, as the list names the providers. */
-const MAKERS: ReadonlyArray<readonly [name: RegExp, providers: readonly string[]]> = [
+/** Who makes a model, by the beginning of its `modelKey`, as the list names the providers. */
+export const MAKER_LINES:ReadonlyArray<readonly [name: RegExp, providers: readonly string[]]> = [
   [/^claude-/u, ['anthropic']],
   [/^(?:gpt-|chatgpt-|codex-|o\d)/u, ['openai']],
   [/^(?:gemini-|gemma-)/u, ['google']],
@@ -169,7 +182,7 @@ export function readPriceList(payload: unknown, fetchedAt: number): PriceList {
   }
   const models: Record<string, ListedPrice> = {};
   for (const [key, all] of offers) {
-    const makers = MAKERS.find(([name]) => name.test(key))?.[1] ?? [];
+    const makers = MAKER_LINES.find(([name]) => name.test(key))?.[1] ?? [];
     const own = makers.flatMap((maker) => all.filter(({ provider }) => provider === maker))[0]?.price;
     const first = all[0]!.price;
     const found = own ?? (all.every((offer) => isSame(offer.price, first)) ? first : undefined);

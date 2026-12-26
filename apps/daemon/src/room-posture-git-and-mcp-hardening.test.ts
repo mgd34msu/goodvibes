@@ -16,7 +16,6 @@ import type { EventSink } from '@goodvibes/kernel';
 import {
   ClusterService,
   createEphemeralClusterSecretStore,
-  generateNodeKeyBundle,
 } from '@goodvibes/mod-cluster';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
@@ -702,30 +701,13 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       secretStore: createEphemeralClusterSecretStore(),
     });
     try {
-      const workerKeys = generateNodeKeyBundle();
-      const admitRes = await callRpc<{ ok: boolean; bundle?: Parameters<ClusterService['group']['joinFromAdmissionBundle']>[0]['bundle'] }>(
-        daemon.url,
-        ownerAuth,
-        'cluster.group.admit',
-        {
-          candidateNodeId: 'worker-gpu-posture-1',
-          candidateLabel: 'GPU Worker',
-          candidateVersion: '4.4.0',
-          candidatePublicKeys: {
-            identityPublicPem: workerKeys.identityPublicPem,
-            agreementPublicPem: workerKeys.agreementPublicPem,
-          },
-          joinKey: createdGroupRes.body.result!.joinKey,
-        },
-      );
+      const { joinKey } = createdGroupRes.body.result!;
+      const admitRes = await callRpc<{ text: string }>(daemon.url, ownerAuth, 'cluster.group.admit', {
+        request: workerCluster.joining.request().text,
+        joinKey,
+      });
       expect(admitRes.body.ok).toBe(true);
-      expect(admitRes.body.result?.ok).toBe(true);
-      expect(
-        workerCluster.group.joinFromAdmissionBundle({
-          nodeKeys: workerKeys,
-          bundle: admitRes.body.result!.bundle!,
-        }).ok,
-      ).toBe(true);
+      await workerCluster.joining.join({ answer: admitRes.body.result!.text, joinKey });
       workerCluster.group.onEnvelope(({ kind, senderId, payload }) => {
         if (kind !== 'project.ask') return;
         const { askId } = payload as { readonly askId: string };

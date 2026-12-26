@@ -6,7 +6,6 @@ import {
   ClusterGroupRuntime,
   ClusterService,
   compactAuthority,
-  createClusterModule,
   createEphemeralClusterSecretStore,
   DEFAULT_PRE_AUTH_TIMEOUT_MS,
   ElectionNode,
@@ -27,7 +26,7 @@ import {
   type ElectionMessage,
   type WsLikeSocket,
 } from './index.ts';
-import type { EventEnvelope, ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
+import { NodeKeyBundleSchema } from './schemas.ts';
 
 function waitForPeerAuthenticated(mesh: WsMeshTransport, expectedPeerId: string): Promise<void> {
   if (mesh.authenticatedPeerIds().includes(expectedPeerId)) return Promise.resolve();
@@ -341,11 +340,9 @@ describe('mod-cluster regression suite', () => {
     const clock = new FakeClusterClock(1_766_100_000_000);
     const dbA = new Database(':memory:');
     const dbB = new Database(':memory:');
-    const dbRpc = new Database(':memory:');
     const storeB = createEphemeralClusterSecretStore();
     const nodeA = new ClusterGroupRuntime({ db: dbA, nodeId: 'node-a', secretStore: createEphemeralClusterSecretStore(), clock });
     const nodeB = new ClusterGroupRuntime({ db: dbB, nodeId: 'node-b', secretStore: storeB, clock });
-    const mod = createClusterModule(dbRpc, { nodeId: 'node-rpc', clock });
 
     try {
       const created = await nodeA.createGroup({ name: 'Keypair Validation Group' });
@@ -385,43 +382,15 @@ describe('mod-cluster regression suite', () => {
       expect(nodeB.getStatus().inGroup).toBe(false);
       expect(storeB.get('GOODVIBES_CLUSTER_GROUP_MATERIAL')).toBeNull();
 
-      // RPC NodeKeyBundleSchema must reject mismatched Ed25519 and X25519 keypairs
-      const rpcs = new Map<string, RpcMethodRegistration>();
-      const ctx: ModuleContext = {
-        registerRpc: (def) => {
-          rpcs.set(def.method, def as RpcMethodRegistration);
-        },
-        publishEvent: () => ({ seq: 1, ts: clock.now(), event: { type: 'settings.updated' } }) as unknown as EventEnvelope,
-      };
-      await mod.setup(ctx);
-      const joinRpc = rpcs.get('cluster.group.join');
-      expect(joinRpc).toBeDefined();
-
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: { ...keys1, identityPrivatePem: keys2.identityPrivatePem },
-          bundle: admitB.bundle,
-        }).success,
-      ).toBe(false);
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: { ...keys1, agreementPrivatePem: keys2.agreementPrivatePem },
-          bundle: admitB.bundle,
-        }).success,
-      ).toBe(false);
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: keys1,
-          bundle: admitB.bundle,
-        }).success,
-      ).toBe(true);
+      // NodeKeyBundleSchema must reject mismatched Ed25519 and X25519 keypairs
+      expect(NodeKeyBundleSchema.safeParse({ ...keys1, identityPrivatePem: keys2.identityPrivatePem }).success).toBe(false);
+      expect(NodeKeyBundleSchema.safeParse({ ...keys1, agreementPrivatePem: keys2.agreementPrivatePem }).success).toBe(false);
+      expect(NodeKeyBundleSchema.safeParse(keys1).success).toBe(true);
     } finally {
-      await mod.dispose?.();
       await nodeA.dispose();
       await nodeB.dispose();
       dbA.close();
       dbB.close();
-      dbRpc.close();
     }
   });
 

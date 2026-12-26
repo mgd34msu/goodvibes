@@ -202,6 +202,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'cluster.group.leave': 'internal',
   'cluster.group.members': 'internal',
   'cluster.group.rename': 'internal',
+  'cluster.group.request': 'internal',
   'cluster.group.rotateKeys': 'ui',
   'cluster.heartbeat': 'internal',
   'cluster.listNodes': 'ui',

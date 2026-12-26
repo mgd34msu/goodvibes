@@ -228,6 +228,7 @@ export interface ToolFile {
 export interface FoundTarget {
   readonly label: string;
   readonly targetPaths: readonly string[];
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
 }
 
 export interface ToolExecutionContext {
@@ -343,8 +344,19 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
-  /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
-  describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
+  /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
+  readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
+  /**
+   * Human-readable activity label shown live in WebUI/Desktop/CLI.
+   * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   */
+  describeActivity(input: TInput, context?: ToolActivityContext): {
+    readonly label: string;
+    readonly detail?: string | undefined;
+    readonly command?: string | undefined;
+    readonly targetPaths?: readonly string[] | undefined;
+    readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
@@ -2623,7 +2635,7 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
@@ -2833,7 +2845,9 @@ export class ToolRegistry {
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
-    return repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    const repaired = await repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    await tool.beforeJudging?.(repaired.args, options?.signal).catch(() => { /* the call itself says what is wrong */ });
+    return repaired;
   }
 }
 

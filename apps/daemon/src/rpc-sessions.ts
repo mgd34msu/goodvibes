@@ -1460,9 +1460,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const requireOs = (): boolean => policy.requiresOsContainment();
 
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
-      const sessionFolders = await resolveSessionGitFolders(
+      const sessionFolders = resolveSessionGitFolders(
         [primaryCwd, ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path)],
-        { requireOsContainment: requireOs },
       );
 
       const resolvedEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];

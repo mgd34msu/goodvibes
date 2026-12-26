@@ -320,10 +320,10 @@ class McpVisit extends SignInVisit {
   /** Shows how the servers stand now. Why a sign-in failed stands at its server. */
   private async read(id: string): Promise<void> {
     this.tui.mcpLoadSeq += 1;
-    const servers = await readMcpServers(this.tui);
+    const read = await readMcpServers(this.tui);
     if (this.isOver()) return;
-    showMcpServers(this.mcp, servers);
-    if (servers.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
+    showMcpServers(this.mcp, read);
+    if (read.servers?.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
     this.actions.renderNow();
   }
 
@@ -334,7 +334,6 @@ class McpVisit extends SignInVisit {
     void work()
       .catch((err: unknown) => this.say(failure(err, `${what} failed`)))
       .then(() => this.read(id))
-      .catch(() => {})
       .finally(() => setModalInFlight(this.mcp, opKey, false));
   }
 

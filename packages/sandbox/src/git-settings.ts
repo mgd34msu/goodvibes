@@ -47,12 +47,15 @@ export function askGit(...args: readonly string[]): string | null {
 function settingsIn(file: string): Settings {
   const listed = askGit('config', '--file', file, '--no-includes', '-z', '--list');
   if (listed === null) throw new Error('Git can not read them');
-  const settings: Settings = new Map();
+  const settings = new Map<string, (string | null)[]>();
   for (const entry of listed.split('\0')) {
     if (!entry) continue;
     const cut = entry.indexOf('\n');
     const key = cut < 0 ? entry : entry.slice(0, cut);
-    settings.set(key, [...(settings.get(key) ?? []), cut < 0 ? null : entry.slice(cut + 1)]);
+    const value = cut < 0 ? null : entry.slice(cut + 1);
+    const values = settings.get(key);
+    if (values) values.push(value);
+    else settings.set(key, [value]);
   }
   return settings;
 }
@@ -73,21 +76,95 @@ function isAboutRemoteBranch(name: string, values: readonly (string | null)[]): 
   return name === 'merge' || name === 'rebase';
 }
 
-const remotesIn = (settings: Settings): ReadonlySet<string | undefined> =>
-  new Set([...settings.keys()].map((key) => /^remote\.([^]+)\.[^.]+$/.exec(key)?.[1]));
+const remotesIn = (settings: Settings): ReadonlySet<string> =>
+  new Set([...settings.keys()].flatMap((key) => /^remote\.([^]+)\.[^.]+$/.exec(key)?.[1] ?? []));
+
+const NEW_LINE = 10;
+const PIECE = 64 * 1024;
+/** As Git writes them. A value like `ext::sh -c ...` is none of these. */
+const BRANCH_LINE = /^\[branch "[^"\\\x00-\x1f\x7f]+"\]$/;
+const REMOTE_BRANCH_LINE = /^\t(?:remote|push[Rr]emote|merge|rebase) = [\w./@+][\w./@+-]*$/;
+
+/** Where the line begins that has the byte before `at`. */
+const startOfLine = (text: Buffer, at: number): number => (at <= 0 ? 0 : text.lastIndexOf(NEW_LINE, at - 1) + 1);
+
+/**
+ * Whether two texts of a settings file only differ in lines that say which remote branch belongs to a branch, written as
+ * Git does it. False also when that can't be seen from the lines. To ask Git takes long with a large file.
+ */
+function differInRemoteBranchesOnly(before: Buffer, now: Buffer): boolean {
+  const shorter = Math.min(before.length, now.length);
+  let start = 0;
+  while (start + PIECE <= shorter && before.compare(now, start, start + PIECE, start, start + PIECE) === 0) start += PIECE;
+  while (start < shorter && before[start] === now[start]) start += 1;
+  start = startOfLine(before, start);
+  let same = 0;
+  const most = shorter - start;
+  while (same + PIECE <= most
+    && before.compare(now, now.length - same - PIECE, now.length - same, before.length - same - PIECE, before.length - same) === 0) same += PIECE;
+  while (same < most && before[before.length - same - 1] === now[now.length - same - 1]) same += 1;
+  const isLineStart = (text: Buffer): boolean => text.length - same === start || text[text.length - same - 1] === NEW_LINE;
+  if (!isLineStart(before) || !isLineStart(now)) {
+    const next = now.indexOf(NEW_LINE, now.length - same);
+    same = next < 0 ? 0 : now.length - next - 1;
+  }
+
+  const lineAt = (text: Buffer, from: number): string => {
+    const end = text.indexOf(NEW_LINE, from);
+    return text.toString('latin1', from, end < 0 ? text.length : end);
+  };
+  /** The lines of the part that differs, and those behind it up to the next section. */
+  const linesOf = (text: Buffer): readonly string[] => text.toString('latin1', start, text.length - same).split('\n').slice(0, -1);
+  const [linesBefore, linesNow] = [linesOf(before), linesOf(now)];
+  if ((same === 0 && [before, now].some((text) => text.length > start && text[text.length - 1] !== NEW_LINE))
+    || ![...linesBefore, ...linesNow].every((line) => BRANCH_LINE.test(line) || REMOTE_BRANCH_LINE.test(line))) return false;
+
+  // The section that they are in. A line that ends with a backslash goes on in the next one.
+  let section: string | undefined;
+  for (let end = start, isAtSection = false; end > 0 && !isAtSection;) {
+    const from = startOfLine(before, end - 1);
+    const line = before.toString('latin1', from, end - 1);
+    if (/[\\\r]$/.test(line)) return false;
+    isAtSection = section !== undefined;
+    if (line.trimStart().startsWith('[')) section ??= line;
+    end = from;
+  }
+  const isBranch = section !== undefined && BRANCH_LINE.test(section);
+  if (!isBranch && [linesBefore, linesNow].some((lines) => lines.length > 0 && !BRANCH_LINE.test(lines[0]!))) return false;
+  // The lines behind it may only come from one branch to another, and only if they are of the same kind.
+  const branchAtEnd = (lines: readonly string[]): string | undefined => lines.findLast((line) => line.startsWith('[')) ?? section;
+  if (branchAtEnd(linesBefore) === branchAtEnd(linesNow)) return true;
+  const isBranchAtEnd = isBranch || (linesBefore.length > 0 && linesNow.length > 0);
+  for (let at = now.length - same; at < now.length;) {
+    const line = lineAt(now, at);
+    if (line.startsWith('[')) return true;
+    if (!isBranchAtEnd || !REMOTE_BRANCH_LINE.test(line)) return false;
+    at += line.length + 1;
+  }
+  return true;
+}
 
 /** What of the changes is to be saved, and what not. */
 function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) => boolean): { readonly saved: Settings; readonly refused: string[] } {
   const saved: Settings = new Map();
   const refused: string[] = [];
-  const withSettings = new Set([...now.keys()].map((key) => ofBranch(key)?.[0]));
+  const changed = [...before.keys()].filter((key) => !sameValues(before.get(key), now.get(key)));
+  for (const key of now.keys()) if (!before.has(key)) changed.push(key);
   // A remote that the command has added or renamed isn't saved, so no branch may lead to it either.
-  const [remotes, remotesBefore] = [remotesIn(now), remotesIn(before)];
-  const isOnlyInCopy = (values: readonly (string | null)[]): boolean => values.some((name) => name !== null && remotes.has(name) && !remotesBefore.has(name));
+  let newRemotes: ReadonlySet<string> | undefined;
+  const isOnlyInCopy = (values: readonly (string | null)[]): boolean => {
+    if (!newRemotes) {
+      const known = remotesIn(before);
+      newRemotes = new Set([...remotesIn(now)].filter((name) => !known.has(name)));
+    }
+    return values.some((name) => name !== null && newRemotes?.has(name));
+  };
   // Something else has been written over the file, or it is only half there, or the remote was removed, which isn't saved.
-  const hasLostOthers = [...before.keys()].some((key) => !ofBranch(key) && !now.has(key));
+  const hasLostOthers = changed.some((key) => !ofBranch(key) && !now.has(key));
+  let withSettings: ReadonlySet<string | undefined> | undefined;
   const gone = new Map<string, boolean>();
   const isGone = (branch: string): boolean => {
+    withSettings ??= new Set([...now.keys()].map((key) => ofBranch(key)?.[0]));
     const known = gone.get(branch) ?? (!withSettings.has(branch) && !hasBranch(branch));
     gone.set(branch, known);
     return known;
@@ -108,9 +185,8 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
     }
     return hadIt.get(JSON.stringify([name, values])) ?? [];
   };
-  for (const key of new Set([...before.keys(), ...now.keys()])) {
+  for (const key of changed) {
     const values = now.get(key) ?? [];
-    if (sameValues(before.get(key), values)) continue;
     const [branch, name] = ofBranch(key) ?? [];
     const isSaved = branch !== undefined && name !== undefined && !key.includes('\uFFFD') && !(hasLostOthers && values.length === 0) && (
       (isAboutRemoteBranch(name, values) && !(/remote$/.test(name) && isOnlyInCopy(values)))
@@ -315,6 +391,10 @@ export class GitSettingsCopy {
     const stamp = stampOf(this.copy);
     if (stamp !== null && stamp === this.copyStamp) return;
     const now = readFileAt(this.copy);
+    if (this.storeAsItIs(now.text)) {
+      this.copyStamp = now.stamp;
+      return;
+    }
     const next = `${this.folder}.next`;
     writeFileSync(next, now.text, { mode: 0o600 });
     const known = (this.known ??= settingsIn(`${this.folder}.before`));
@@ -331,6 +411,26 @@ export class GitSettingsCopy {
     }
     this.refused = refused;
     this.copyStamp = now.stamp;
+  }
+
+  /** Without Git, if the copy began as the real file is now and nothing in it has changed but what is saved. */
+  private storeAsItIs(text: Buffer): boolean {
+    if (this.refused.length > 0) return false;
+    const before = readFileSync(`${this.folder}.before`);
+    if (text.equals(before)) return true;
+    if (!differInRemoteBranchesOnly(before, text)) return false;
+    let isStored = false;
+    whileLocked(this.file, () => {
+      if (!readFileAt(this.file).text.equals(before)) return undefined;
+      writeOver(this.file, text, before);
+      isStored = true;
+      return undefined;
+    });
+    if (!isStored) return false;
+    this.realStamp = stampOf(this.file);
+    writeFileSync(`${this.folder}.before`, text);
+    this.known = undefined;
+    return true;
   }
 
   /**

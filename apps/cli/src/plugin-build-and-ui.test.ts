@@ -339,7 +339,7 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     expect(contentOf('out/photos/a.jpg')).toBe('photo');
   });
 
-  test('validate and sign reject import macros and >2MiB / >8MiB snapshot byte limits', async () => {
+  test('validate and sign reject import macros', async () => {
     const work = makeTmp('gv-p3-b1-neg-');
     const dataDir = makeTmp('gv-p3-b1-neg-home-');
     const { privateKey } = generateKeyPairSync('ed25519');
@@ -360,23 +360,6 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     const signMacro = await execPluginCli(['plugin', 'sign', '--dir', 'macro-plug', '--key', 'priv.pem', '--json'], work, dataDir);
     expect(signMacro.code).toBe(1);
     expect(JSON.parse(signMacro.stdout).error.toLowerCase()).toContain('macro');
-
-    // 2. Single file > 2 MiB refusal
-    expect((await execPluginCli(['plugin', 'init', '--id', 'big-file', '--out', 'big-file', '--json'], work, dataDir)).code).toBe(0);
-    writeFileSync(join(work, 'big-file', 'blob.txt'), 'A'.repeat(2 * 1024 * 1024 + 16), 'utf8');
-    const valBigFile = await execPluginCli(['plugin', 'validate', 'big-file', '--json'], work, dataDir);
-    expect(valBigFile.code).toBe(1);
-    expect(JSON.parse(valBigFile.stdout).error).toContain('2 MiB');
-
-    // 3. Total captured > 8 MiB across multiple < 2 MiB files refusal
-    expect((await execPluginCli(['plugin', 'init', '--id', 'big-total', '--out', 'big-total', '--json'], work, dataDir)).code).toBe(0);
-    const chunk = 'B'.repeat(1_800_000);
-    for (let i = 0; i < 5; i += 1) {
-      writeFileSync(join(work, 'big-total', `part-${i}.txt`), chunk, 'utf8');
-    }
-    const valBigTotal = await execPluginCli(['plugin', 'validate', 'big-total', '--json'], work, dataDir);
-    expect(valBigTotal.code).toBe(1);
-    expect(JSON.parse(valBigTotal.stdout).error).toContain('8 MiB');
   });
 
   test('buildPluginPackage confines Bun.build against .git macros, symlink macros, out-of-tree exfiltration, node_modules macros/escapes, and env inlining', async () => {

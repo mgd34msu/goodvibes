@@ -1081,6 +1081,12 @@ export class CloudflareApiClient {
     return dnsRecordOf({ ...body, ...r });
   }
 
+  async getDnsRecord(zoneId: string, recordId: string): Promise<CloudflareDnsRecord> {
+    const zId = assertCloudflareSlug(zoneId, 'zoneId');
+    const rId = assertCloudflareSlug(recordId, 'recordId');
+    return dnsRecordOf(await this.request<RawDnsRecord>(`/zones/${zId}/dns_records/${rId}`));
+  }
+
   /** Changes what `input` names. Everything else of the record, its tags and settings too, stays as it is at Cloudflare. */
   async updateDnsRecord(zoneId: string, recordId: string, input: CloudflareDnsRecordInput): Promise<CloudflareDnsRecord> {
     const zId = assertCloudflareSlug(zoneId, 'zoneId');

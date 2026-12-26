@@ -9,7 +9,6 @@ import { ToolRegistry, type CoreToolDefinition } from './index.ts';
 import { runCodemodeSandbox } from './codemode/index.ts';
 import {
   bm25SearchTools,
-  CODEMODE_MAX_BUFFERED_OUTPUT_CHARS,
   executeCodemodeInQuickJS,
 } from './codemode/sandbox-worker.ts';
 import {
@@ -116,11 +115,11 @@ function installBundleFromEntries(
 }
 
 describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
-  test('readQuickJsStringBounded fails closed on large strings even under QuickJS heap exhaustion', async () => {
+  test('a script with hardly any memory left returns its texts whole, or says that one could not be read', async () => {
     const res = await executeCodemodeInQuickJS({
       jsCode: `(() => {
         const big = 'X'.repeat(3_000_000);
-        const ballast = [];
+        const ballast = globalThis.ballast = [];
         try {
           for (let i = 0; i < 200_000; i += 1) {
             ballast.push({ i, s: 'b'.repeat(256) });
@@ -135,17 +134,22 @@ describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
       callTool: async () => ({}),
     });
     expect(res.ok).toBe(true);
-    expect(Array.isArray(res.returnValue)).toBe(true);
-    for (const item of res.returnValue as unknown[]) {
-      expect(typeof item).toBe('string');
-      const str = item as string;
-      expect(str.length).toBeLessThan(256);
-      expect(str === '[UnserializableString]' || str.startsWith('[StringTooLarge:') || str === '[MaxBytes]').toBe(true);
-    }
+    const whole = 'X'.repeat(3_000_000);
+    const texts = res.returnValue as readonly unknown[];
+    expect(texts).toHaveLength(4);
+    const lost = texts.filter((text) => text !== whole);
+    expect(lost.every((text) => text === '[UnserializableString]')).toBe(true);
+    expect(res.missingOutput).toEqual(lost.length > 0 ? ['The returned value contains a text that could not be read'] : undefined);
   });
 
-  test('console.log shares remaining output budget across variadic args and caps arg count', async () => {
+  test('all that a script prints is passed on in order, however much it is', async () => {
+    let chars = 0;
+    let end = '';
     const res = await executeCodemodeInQuickJS({
+      onPrinted: (piece) => {
+        chars += piece.length;
+        end = `${end}${piece.slice(-10)}`.slice(-10);
+      },
       jsCode: `(() => {
         const chunk = 'A'.repeat(1_000_000);
         const many = new Array(200).fill(chunk);
@@ -153,6 +157,7 @@ describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
         for (let i = 0; i < 10; i += 1) {
           text(chunk);
         }
+        console.warn('the end', { n: 1 });
         return 'done';
       })()`,
       toolDescriptors: [],
@@ -163,10 +168,9 @@ describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
     });
     expect(res.ok).toBe(true);
     expect(res.returnValue).toBe('done');
-    const totalChars =
-      res.consoleLines.reduce((acc, s) => acc + s.length, 0)
-      + res.textOutputs.reduce((acc, s) => acc + s.length, 0);
-    expect(totalChars).toBeLessThanOrEqual(CODEMODE_MAX_BUFFERED_OUTPUT_CHARS);
+    expect(res.missingOutput).toBeUndefined();
+    expect(chars).toBe(210 * 1_000_000 + 200 + 10 + '[warn] the end {"n":1}\n'.length);
+    expect(end).toBe('d {"n":1}\n');
   });
 
   test('bm25SearchTools caps huge queries and deduplicates terms', () => {

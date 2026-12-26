@@ -113,6 +113,8 @@ const CONNECTION_ANSWER_MS = 10_000;
 const CONNECT_AGAIN_MS = 1_000;
 /** How much of a session one answer brings when all of it is wanted, so that no session is too large to be sent. */
 const LARGEST_PART_CHARS = 16 * 1024 * 1024;
+/** What comes in pieces, many of them a second. */
+const PIECES: ReadonlySet<string | undefined> = new Set(['turn.delta', 'turn.thinking_delta', 'turn.delta_ack', 'turn.tool_progress', 'pty.output']);
 
 /** What a route needs is loaded as soon as the route is known. When that fails, the connection over it says so. */
 function prepareFor(routes: readonly ClientRoute[]): void {
@@ -575,6 +577,7 @@ export class GoodVibesClient {
   }
 
   private setState(next: ClientRuntimeState, immediate = false): void {
+    if (next.connection !== this.transport.state.connection) this.options.onBeforeNews?.();
     this.transport.state = next;
     const mode = this.options.stateFlushMode ?? 'sync';
     if (immediate || mode === 'sync') {
@@ -803,6 +806,7 @@ export class GoodVibesClient {
 
   private handleFrame(frame: WsServerFrame, rawByteLength?: number): void {
     const t = this.transport;
+    if (frame.kind !== 'pong' && !(frame.kind === 'event' && PIECES.has(frame.envelope?.event?.type))) this.options.onBeforeNews?.();
     switch (frame.kind) {
       case 'hello':
       case 'subscribed': {
@@ -1158,6 +1162,7 @@ export class GoodVibesClient {
       }, useRelayTransport ? tunnel : null);
       if (useRelayTransport) t.relayCalls.add(posted);
       const res = await posted.finally(() => { t.relayCalls.delete(posted); });
+      this.options.onBeforeNews?.();
       const rawText = res.text;
       let body: Record<string, unknown> | null = null;
       if (rawText.trim()) {

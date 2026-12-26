@@ -774,6 +774,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'triggers.stream.remove': ADMIN_FORBIDDEN,
   'triggers.takeOutWaiting': ADMIN_FORBIDDEN,
   'turn.cancel': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'turn.resend': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'usage.conversation': SCOPED_READ_FORBIDDEN,

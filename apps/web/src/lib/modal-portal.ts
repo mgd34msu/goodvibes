@@ -404,6 +404,27 @@ export function useModalFocusTrap(options: {
     });
   }, [open, portalTarget, layer, backdropRef, dialogRef]);
 
+  // Text is marked by dragging, also past the edge of the dialog. The browser gives such a click to what is around both ends,
+  // so the backdrop only hears of one that was beside the dialog all along.
+  useEffect(() => {
+    const backdrop = backdropRef.current;
+    if (!open || !backdrop?.addEventListener) return undefined;
+    let isBeside = true;
+    const onPress = ({ target, type }: Event): void => { isBeside = target === backdrop && (isBeside || type === 'pointerdown'); };
+    const onClick = (e: Event): void => {
+      if (e.target === backdrop && !isBeside) e.stopPropagation();
+      isBeside = true;
+    };
+    backdrop.addEventListener('pointerdown', onPress, true);
+    backdrop.addEventListener('pointerup', onPress, true);
+    backdrop.addEventListener('click', onClick, true);
+    return () => {
+      backdrop.removeEventListener('pointerdown', onPress, true);
+      backdrop.removeEventListener('pointerup', onPress, true);
+      backdrop.removeEventListener('click', onClick, true);
+    };
+  }, [open, portalTarget, backdropRef]);
+
   // Runs after stack removal & un-inert cleanup above on `open: true -> false` or unmount.
   useEffect(() => {
     if (!open) {

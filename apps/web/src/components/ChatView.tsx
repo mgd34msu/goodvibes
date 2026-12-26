@@ -1063,8 +1063,10 @@ export function ChatView(props: {
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
-    e.preventDefault();
     setDragging(false);
+    // The browser puts text into the field itself
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
     const { files, problems } = droppedFiles(e.dataTransfer);
     if (files.length > 0) void ingestFiles(files);
     if (problems.length > 0) onNotify(problems.join(' '), 'error');
@@ -1425,7 +1427,11 @@ export function ChatView(props: {
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
       data-state={isNewChat ? 'new' : 'active'}
-      onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >

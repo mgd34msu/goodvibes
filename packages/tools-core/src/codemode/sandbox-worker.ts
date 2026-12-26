@@ -1,5 +1,5 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
@@ -12,6 +12,7 @@ import {
 } from '../quickjs-values.ts';
 import { stopsScriptClock } from '../script-clock.ts';
 import { nameForModels, ownToolName } from '../tool-names.ts';
+import { PrintedOutput } from './printed-output.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -30,9 +31,6 @@ export const CODEMODE_INTERRUPT_RUNNING = 0;
 export const CODEMODE_INTERRUPT_ABORTED = 1;
 export const CODEMODE_INTERRUPT_TIMEOUT = 2;
 
-export const CODEMODE_MAX_CONSOLE_LINES = 2_000;
-export const CODEMODE_MAX_TEXT_OUTPUTS = 500;
-export const CODEMODE_MAX_BUFFERED_OUTPUT_CHARS = 4 * 1024 * 1024;
 export const CODEMODE_MAX_IMAGES = 16;
 export const CODEMODE_MAX_IMAGE_DATA_CHARS = 10 * 1024 * 1024;
 export const CODEMODE_MAX_TOTAL_IMAGE_CHARS = 16 * 1024 * 1024;
@@ -42,8 +40,6 @@ export const CODEMODE_MAX_STORE_VALUE_BYTES = 512 * 1024;
 export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
-/** Room for a failed command's output, which comes with its error. */
-export const CODEMODE_MAX_ERROR_CHARS = 48 * 1024;
 export const CODEMODE_JOBS_PER_POLL = 50;
 export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
 export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
@@ -71,8 +67,6 @@ export interface CodemodeImageOutput {
 export interface CodemodeExecutionResult {
   readonly ok: boolean;
   readonly returnValue?: unknown;
-  readonly consoleLines: readonly string[];
-  readonly textOutputs: readonly string[];
   readonly images: readonly CodemodeImageOutput[];
   readonly storeUpdates: Readonly<Record<string, unknown>>;
   /** What of the printed or returned output isn't in it. */
@@ -95,16 +89,17 @@ export interface CodemodeRunParams {
   readonly callTool: CodemodeToolCaller;
   /** Everything the script needs is there, and its time begins. */
   readonly onBegun?: (() => void) | undefined;
+  /** Gets what the script prints, in order and while it runs. */
+  readonly onPrinted?: ((text: string) => void) | undefined;
+  /** The thread with the script waits as long as `interruptBuf` counts too much that was printed and isn't stored yet. */
+  readonly waitsForStorage?: boolean | undefined;
 }
 
-const MAX_PRINTED_STRING_CHARS = 2 * 1024 * 1024;
-/** What a script can store or pass to a tool in one go. */
+/** What a script can store, print, return or pass to a tool in one go. A small value that contains others many times can become very long. */
 const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20 * 1024 * 1024, maxValues: 500_000 };
-
-function clipError(text: string): string {
-  if (text.length <= CODEMODE_MAX_ERROR_CHARS) return text;
-  return `${firstChars(text, CODEMODE_MAX_ERROR_CHARS - 64)}\n[${text.length - CODEMODE_MAX_ERROR_CHARS + 64} more characters]`;
-}
+/** A text by itself is never longer than the memory the script may use. */
+const ANY_LENGTH = { maxStringChars: Infinity, maxTotalChars: Infinity };
+const MAX_MISSING_NOTES = 10;
 
 function formatDumpedError(dumped: unknown): string {
   if (dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string') {
@@ -144,7 +139,6 @@ function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, opts: SafeD
 
 const MAX_BM25_QUERY_CHARS = 2_048;
 const MAX_BM25_TERMS = 32;
-const CODEMODE_MAX_CONSOLE_ARGS = 64;
 
 /**
  * BM25 (`k1=1.5`, `b=0.75`, `+3` substring boost) tool catalog search inside QuickJS codemode.
@@ -264,13 +258,14 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     return false;
   };
 
-  runtime.setInterruptHandler(checkStopped);
+  const printed = new PrintedOutput((text) => params.onPrinted?.(text), checkStopped, params.waitsForStorage ? interruptView : undefined);
+  runtime.setInterruptHandler(() => {
+    printed.sendDue();
+    return checkStopped();
+  });
 
   const ctx = runtime.newContext();
-  const consoleLines: string[] = [];
-  const textOutputs: string[] = [];
   const images: CodemodeImageOutput[] = [];
-  let bufferedChars = 0;
   let totalImageChars = 0;
 
   // Null-prototype branch-scoped KV store mirror with strict byte/count quotas
@@ -309,30 +304,33 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     return toQuickJsValue(ctx, val, intrinsics);
   };
 
-  const missingOutput: string[] = [];
-  let unprinted = 0;
-  const noteMissingOutput = (where: string, what: string): void => {
-    if (missingOutput.length < 5) missingOutput.push(`${where} contains ${what}`);
-  };
-  const output = (): Pick<CodemodeExecutionResult, 'consoleLines' | 'textOutputs' | 'images' | 'missingOutput'> => {
-    const missing = unprinted > 0
-      ? [...missingOutput, `${unprinted} more printed ${unprinted === 1 ? 'line' : 'lines'} did not fit`]
-      : missingOutput;
-    return { consoleLines, textOutputs, images, ...(missing.length > 0 ? { missingOutput: missing } : {}) };
+  const missingOutput = new Set<string>();
+  let missingWithoutNote = 0;
+  const output = (): Pick<CodemodeExecutionResult, 'images' | 'missingOutput'> => {
+    const notes = [...missingOutput, ...(missingWithoutNote > 0 ? [`${missingWithoutNote} more values were not complete`] : [])];
+    return { images, ...(notes.length > 0 ? { missingOutput: notes } : {}) };
   };
 
-  const readReturned = (handle: QuickJSHandle): unknown =>
+  /** Something that is printed or returned. */
+  const readOutput = (handle: QuickJSHandle, where: string): unknown =>
     safeDumpQuickJS(ctx, handle, {
+      ...(ctx.typeof(handle) === 'string' ? ANY_LENGTH : WHOLE_VALUE_LIMITS),
       intrinsics,
       checkStopped,
-      onMissing: (what) => noteMissingOutput('The returned value', what),
+      onMissing: (what) => {
+        const note = `${where} contains ${what}`;
+        if (missingOutput.has(note)) return;
+        if (missingOutput.size < MAX_MISSING_NOTES) missingOutput.add(note);
+        else missingWithoutNote += 1;
+      },
     });
+  const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, 'The returned value');
 
   const makeFailedResult = (error: string): CodemodeExecutionResult => ({
     ok: false,
     ...output(),
     storeUpdates: Object.create(null) as Record<string, unknown>,
-    error: clipError(error),
+    error,
   });
 
   const makeStoppedResult = (): CodemodeExecutionResult => ({
@@ -636,56 +634,17 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 2. Host output functions (`console.*`, `text`, `image`)
-    let consoleCalls = 0;
-    let textCalls = 0;
     const makeConsoleFn = (level: string): QuickJSHandle =>
       ctx.newFunction(level, (...args) => {
         if (hostCallbacksLocked || checkStopped()) return;
-        const prefix = level === 'log' ? '' : `[${level}] `;
-        let remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars - prefix.length;
-        if (consoleCalls >= CODEMODE_MAX_CONSOLE_LINES || remaining <= 0) {
-          unprinted += 1;
-          return;
+        if (level !== 'log') printed.print(`[${level}] `);
+        for (const [i, arg] of args.entries()) {
+          const value = readOutput(arg, 'What was printed');
+          if (checkStopped()) break;
+          if (i > 0) printed.print(' ');
+          printed.print(typeof value === 'string' ? value : (JSON.stringify(value) ?? 'undefined'));
         }
-        consoleCalls += 1;
-
-        const argCount = Math.min(args.length, CODEMODE_MAX_CONSOLE_ARGS);
-        const parts: string[] = [];
-        for (let i = 0; i < argCount; i += 1) {
-          if (checkStopped()) return;
-          const sepCost = i > 0 ? 1 : 0;
-          const argBudget = Math.max(0, remaining - sepCost);
-          let missing: string | undefined;
-          const d = safeDumpQuickJS(ctx, args[i]!, {
-            intrinsics,
-            checkStopped,
-            maxStringChars: Math.min(MAX_PRINTED_STRING_CHARS, argBudget),
-            maxTotalChars: argBudget,
-            onMissing: (what) => { missing ??= what; },
-          });
-          if (checkStopped()) return;
-          const str = typeof d === 'string' ? d : (JSON.stringify(d) ?? 'undefined');
-          if (str.length > argBudget) {
-            unprinted += 1;
-            return;
-          }
-          if (missing !== undefined) noteMissingOutput('A printed line', missing);
-          parts.push(str);
-          remaining -= sepCost + str.length;
-        }
-        if (args.length > CODEMODE_MAX_CONSOLE_ARGS) {
-          const suffix = ` [...+${args.length - CODEMODE_MAX_CONSOLE_ARGS} args]`;
-          if (suffix.length <= remaining) {
-            parts.push(suffix.trimStart());
-          }
-        }
-        const line = `${prefix}${parts.join(' ')}`;
-        if (bufferedChars + line.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
-          consoleLines.push(line);
-          bufferedChars += line.length;
-        } else {
-          unprinted += 1;
-        }
+        printed.print('\n');
       });
     const consoleObj = ctx.newObject();
     try {
@@ -702,31 +661,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       consoleObj.dispose();
     }
 
-    const textFn = ctx.newFunction('text', (valHandle) => {
+    const textFn = ctx.newFunction('text', (valHandle = ctx.undefined) => {
       if (hostCallbacksLocked || checkStopped()) return;
-      const remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars;
-      if (textCalls >= CODEMODE_MAX_TEXT_OUTPUTS || remaining <= 0) {
-        unprinted += 1;
-        return;
-      }
-      textCalls += 1;
-      let missing: string | undefined;
-      const d = safeDumpQuickJS(ctx, valHandle, {
-        intrinsics,
-        checkStopped,
-        maxStringChars: Math.min(MAX_PRINTED_STRING_CHARS, remaining),
-        maxTotalChars: remaining,
-        onMissing: (what) => { missing ??= what; },
-      });
+      const value = readOutput(valHandle, 'What was printed');
       if (checkStopped()) return;
-      const str = typeof d === 'string' ? d : (JSON.stringify(d, null, 2) ?? 'undefined');
-      if (bufferedChars + str.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
-        textOutputs.push(str);
-        bufferedChars += str.length;
-        if (missing !== undefined) noteMissingOutput('A printed text', missing);
-      } else {
-        unprinted += 1;
-      }
+      printed.print(typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? 'undefined'));
+      printed.print('\n');
     });
     try {
       ctx.setProp(ctx.global, 'text', textFn);
@@ -986,7 +926,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
-        const eh = newSafeError(clipError(msg));
+        const eh = newSafeError(msg);
         if (eh) {
           try {
             deferred.reject(eh);
@@ -1167,6 +1107,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
         if (checkStopped() || timedOut || aborted) break;
         if (pendingHostPromises.size === 0) break;
+        printed.send();
         const waitsSince = Date.now();
         const remainingMs = Math.max(1, deadline - waitsSince);
         isClockStopped = clockStoppingCalls > 0;
@@ -1256,6 +1197,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     const msg = err instanceof Error ? err.message : String(err);
     return makeFailedResult(hostOom || /out of bounds|memory/i.test(msg) ? 'codemode execution failed: out of memory' : msg);
   } finally {
+    printed.send();
     disposed = true;
     if (!wasmFault) {
       for (const def of [...pendingDeferreds]) {
@@ -1324,6 +1266,8 @@ if (isWorkerRuntime) {
             workerPostMessage({ type: 'tool-call', callId, name, args });
           }),
         onBegun: () => workerPostMessage({ type: 'begun' }),
+        onPrinted: (text) => workerPostMessage({ type: 'printed', text }),
+        waitsForStorage: true,
       }).then(
         (result) => workerPostMessage({ type: 'done', result }),
         (err: unknown) =>
@@ -1331,8 +1275,6 @@ if (isWorkerRuntime) {
             type: 'done',
             result: {
               ok: false,
-              consoleLines: [],
-              textOutputs: [],
               images: [],
               storeUpdates: {},
               error: err instanceof Error ? err.message : String(err),

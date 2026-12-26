@@ -1,6 +1,5 @@
+import { base64UrlDecode, base64UrlEncode } from './base64url.ts';
 import {
-  base64UrlDecode,
-  base64UrlEncode,
   normalizeDaemonStaticPub,
   normalizeX25519PublicKey,
   toArrayBuffer,

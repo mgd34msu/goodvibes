@@ -32,8 +32,6 @@ import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
-/** A machine with an earlier version never says that it has a result, so it is not sent for ever. */
-const MAX_RESULT_TRIES = 5;
 const RESTARTED = 'GoodVibes was restarted there while it worked on this.';
 const FROM_BACKUP = 'GoodVibes was set up there again from a backup that was made while it worked on this. It may be done in part or in full, so it was not run again.';
 
@@ -83,7 +81,6 @@ interface JobHere {
 
 export class JobsHere {
   private readonly jobs = new Map<string, JobHere>();
-  private readonly resultTries = new Map<string, number>();
 
   /** `link` is the last one there was while the link is off: a job goes on without it, and its result is kept. */
   constructor(
@@ -104,6 +101,7 @@ export class JobsHere {
       for (const job of [...this.jobs.values()]) if (job.isCutOff && !this.isPaused(job)) this.finish(job, false, undefined, FROM_BACKUP);
     });
     link.leases.endWorkerJobs(me, RESTARTED, [...this.jobs.keys()]);
+    link.leases.forgetResultsFor((nodeId) => link.svc.group.isMemberRevoked(nodeId));
     if (this.daemon.cutOffWork.hasStarted) this.goOn();
   }
 
@@ -320,6 +318,7 @@ export class JobsHere {
 
   /** What was sent to this machine from now on may not have arrived. */
   lost(nodeId: string): void {
+    this.leases.linkLost(nodeId);
     for (const job of this.jobs.values()) {
       if (job.frame.ownerNodeId === nodeId) job.isBehind = true;
     }
@@ -334,7 +333,7 @@ export class JobsHere {
       this.beat(job);
       this.sendText(job, 0);
     }
-    for (const result of this.leases.listKeptResults(nodeId, this.svc.group.nodeId)) this.repeatResult(nodeId, result);
+    if (this.svc.isPeerReachableOnMesh(nodeId)) this.leases.repeatResults(this.svc.group, nodeId);
   }
 
   /** The link was turned off, or GoodVibes ends. */
@@ -723,19 +722,12 @@ export class JobsHere {
       finishedAt: this.daemon.clockNow(),
     };
     if (this.isForAnother(frame)) this.leases.keepResult(outcome);
-    this.send(frame.ownerNodeId, outcome);
-  }
-
-  private repeatResult(ownerNodeId: string, result: JobResultFrame): void {
-    if (!this.svc.isPeerReachableOnMesh(ownerNodeId)) return;
-    const tries = (this.resultTries.get(result.jobId) ?? 0) + 1;
-    if (tries > MAX_RESULT_TRIES) {
-      this.resultTries.delete(result.jobId);
-      this.leases.forgetResult(result.jobId);
-      return;
+    if (!this.svc.isPeerReachableOnMesh(frame.ownerNodeId)) return;
+    try {
+      this.leases.sendResult(this.svc.group, frame.ownerNodeId, outcome, frame.takesParts === true);
+    } catch {
+      // It is sent again when that machine can be reached.
     }
-    this.resultTries.set(result.jobId, tries);
-    this.send(ownerNodeId, result);
   }
 
   private send(ownerNodeId: string, frame: MeshExecutionFrame): boolean {

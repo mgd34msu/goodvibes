@@ -19,7 +19,8 @@ const BUNDLED_READER = 'root/packages/documents/src/media-worker-entry.js';
 
 /**
  * What the process runs. It reads every file in a new thread, so that nothing of one file is there for the next, and so that
- * it notices when GoodVibes is gone and ends, whatever it is doing.
+ * it notices when GoodVibes is gone and ends, whatever it is doing. A thread ends by itself after its answer: Bun takes the
+ * whole process down when one is ended that Bun still reads a file for.
  */
 const HOST = `
 process.on('disconnect', () => process.kill(process.pid, 'SIGKILL'));
@@ -34,10 +35,7 @@ process.on('message', (message) => {
     thread = own;
     const answer = (data) => {
       if (thread !== own) return;
-      if (!data.wants) {
-        thread = undefined;
-        own.terminate();
-      }
+      if (!data.wants) thread = undefined;
       process.send(data);
     };
     own.onmessage = ({ data }) => answer(data);
@@ -119,6 +117,8 @@ function readerProgram(): string | Uint8Array {
 }
 
 type Answer = Exclude<MediaAnswer, { readonly wants: string }>;
+/** Hears what came of a file, or undefined when the process ended and a file it had read before may be the reason. */
+type OnAnswer = (answer: Answer | undefined) => void;
 
 class ReadingProcess {
   private static readonly idle: ReadingProcess[] = [];
@@ -128,10 +128,11 @@ class ReadingProcess {
   }
 
   private readonly process: Bun.Subprocess;
-  private onAnswer: ((answer: Answer) => void) | undefined;
+  private files = 0;
+  private onAnswer: OnAnswer | undefined;
   private ending: ReturnType<typeof setTimeout> | undefined;
 
-  private constructor() {
+  constructor() {
     this.process = Bun.spawn([process.execPath, '-e', HOST], {
       // It gets nothing of what GoodVibes knows, only the file. A compiled program is a Bun as well when it is told so.
       env: { BUN_BE_BUN: '1' },
@@ -151,20 +152,26 @@ class ReadingProcess {
         const at = ReadingProcess.idle.indexOf(this);
         if (at >= 0) ReadingProcess.idle.splice(at, 1);
         clearTimeout(this.ending);
-        this.tell({ error: `It could not be read: the program that reads it ended with ${signal ?? exitCode}.` });
+        this.tell(this.files > 1 ? undefined : { error: `It could not be read: the program that reads it ended with ${signal ?? exitCode}.` });
       },
     });
     this.process.send({ reader: readerProgram() });
   }
 
-  read(task: MediaTask, given: MediaTasks[MediaTask]['given'], onAnswer: (answer: Answer) => void): void {
+  read(task: MediaTask, given: MediaTasks[MediaTask]['given'], onAnswer: OnAnswer): void {
     clearTimeout(this.ending);
     this.process.ref();
+    this.files += 1;
     this.onAnswer = onAnswer;
-    this.process.send({ task, given });
+    try {
+      this.process.send({ task, given });
+    } catch (err) {
+      // It has just ended, and `onExit` tells of it in a moment.
+      if (this.files === 1) throw err;
+    }
   }
 
-  private tell(answer: Answer): void {
+  private tell(answer: Answer | undefined): void {
     const { onAnswer } = this;
     if (!onAnswer) return;
     this.onAnswer = undefined;
@@ -191,19 +198,21 @@ export async function inMediaWorker<K extends MediaTask>(task: K, given: MediaTa
   signal?.throwIfAborted();
   const { promise, resolve, reject } = Promise.withResolvers<MediaTasks[K]['result']>();
   let reader: ReadingProcess | undefined;
+  const readIn = (chosen: () => ReadingProcess): void => {
+    try {
+      reader = chosen();
+      reader.read(task, given, (answer) => {
+        reader = undefined;
+        if (!answer) readIn(() => new ReadingProcess());
+        else if ('result' in answer) resolve(answer.result as MediaTasks[K]['result']);
+        else reject(new Error(answer.error));
+      });
+    } catch (err) {
+      reject(err);
+    }
+  };
   const job: Job = {
-    start: () => {
-      try {
-        reader = ReadingProcess.take();
-        reader.read(task, given, (answer) => {
-          reader = undefined;
-          if ('result' in answer) resolve(answer.result as MediaTasks[K]['result']);
-          else reject(new Error(answer.error));
-        });
-      } catch (err) {
-        reject(err);
-      }
-    },
+    start: () => readIn(() => ReadingProcess.take()),
     halt: () => {
       reader?.end();
       reader = undefined;

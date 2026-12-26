@@ -161,31 +161,31 @@ export function wrapLines(text: string, width: number): string[] {
     const rest = para.slice(rawLead.length);
     const words = rest.split(/\s+/);
     let line = lead;
+    let used = lead.length;
     let hasWordOnLine = false;
+    const breakLine = (): void => {
+      out.push(line);
+      line = '';
+      used = 0;
+    };
     for (const word of words) {
       if (!word) continue;
-      if (!hasWordOnLine) {
-        const prefixW = getDisplayWidth(line);
-        const avail = Math.max(1, width - prefixW);
-        if (getDisplayWidth(word) <= avail) {
-          line += word;
-          hasWordOnLine = true;
-        } else if (prefixW > 0 && getDisplayWidth(word) <= width) {
-          out.push(line);
-          line = word;
-          hasWordOnLine = true;
-        } else {
-          out.push(`${line}${truncateDisplay(word, avail)}`);
-          line = '';
-          hasWordOnLine = false;
-        }
-      } else if (getDisplayWidth(line) + 1 + getDisplayWidth(word) <= width) {
-        line += ` ${word}`;
+      const wide = getDisplayWidth(word);
+      const gap = hasWordOnLine ? 1 : 0;
+      if (used + gap + wide <= width) {
+        line += `${' '.repeat(gap)}${word}`;
+        used += gap + wide;
       } else {
-        out.push(line);
-        line = getDisplayWidth(word) <= width ? word : truncateDisplay(word, width);
-        hasWordOnLine = true;
+        if (hasWordOnLine || (used > 0 && wide <= width)) breakLine();
+        // A path or an address that is wider than a line goes on in the next one, so that it can be read whole.
+        for (const cluster of wide <= width ? [word] : segmentGraphemes(word)) {
+          const columns = wide <= width ? wide : graphemeDisplayWidth(cluster);
+          if (used > 0 && used + columns > width) breakLine();
+          line += cluster;
+          used += columns;
+        }
       }
+      hasWordOnLine = true;
     }
     if (hasWordOnLine) out.push(line);
   }

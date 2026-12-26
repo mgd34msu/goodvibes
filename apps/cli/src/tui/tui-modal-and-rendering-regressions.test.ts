@@ -710,6 +710,8 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     const diff = '\x1b[32m+    const limit = 100;\x1b[0m\n-    const limit = 50;\u202e';
     const lines = wrapLines(diff, 60);
     expect(lines).toEqual(['+    const limit = 100;', '-    const limit = 50;']);
+    // A path that is wider than the line can be read whole
+    expect(wrapLines('In: /home/a/日本/b and on', 10)).toEqual(['In:', '/home/a/日', '本/b and', 'on']);
   });
 
   test('L7: appendMarkdownBlock preserves Mermaid OSC 8 click hyperlinks', () => {

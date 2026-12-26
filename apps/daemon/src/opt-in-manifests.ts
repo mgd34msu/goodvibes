@@ -364,7 +364,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Your issues in Linear: finding, adding and changing them',
-    capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
+    capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
   },
   'tracker-jira': {
     id: 'tracker-jira',

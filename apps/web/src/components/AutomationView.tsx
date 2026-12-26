@@ -275,7 +275,10 @@ export function AutomationView(props: {
   // Linear
   const [linTeamKey, setLinTeamKey] = useState('');
   const linIssues = useForgeList<LinearIssueRow>(idOf, client);
+  const [linTeams, setLinTeams] = useState<ReadonlyArray<{ readonly id: string; readonly key: string; readonly name: string }>>([]);
   const [linTeamId, setLinTeamId] = useState('');
+  /** The team of the new issue. The only one there is needs no choice. */
+  const linNewTeam = (linTeams.length === 1 ? linTeams[0] : linTeams.find(({ id }) => id === linTeamId))?.id ?? '';
   const [linTitle, setLinTitle] = useState('');
 
   // Jira
@@ -357,6 +360,7 @@ export function AutomationView(props: {
       setWatcherChanges([]);
       setCiTargets([]);
       setCiChecks({});
+      setLinTeams([]);
     }
   }, [client]);
 
@@ -402,9 +406,12 @@ export function AutomationView(props: {
       await loadMergeRequests(why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
       // Their lists are asked for with a press, which says too when it is switched off
-      await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
-        if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
-      });
+      await Promise.all([
+        read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
+          if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
+        }),
+        ...(tab === 'linear' ? [read<{ teams?: typeof linTeams }>('linearTeams', 'linear.teams.list', {}, (res) => setLinTeams(res.teams ?? []), why)] : []),
+      ]);
     }
   };
 
@@ -1349,7 +1356,10 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Issues on Linear</strong>
                 <div className="gv-row">
-                  <input className="gv-input" placeholder="Only of a team, such as ENG" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)} />
+                  <select className="gv-select" style={{ flex: 1, minWidth: 0 }} aria-label="Whose issues" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)}>
+                    <option value="">Of all teams</option>
+                    {linTeams.map((team) => <option key={team.id} value={team.key}>Only of {team.name} ({team.key})</option>)}
+                  </select>
                   <button
                     type="button"
                     className="gv-btn"
@@ -1358,14 +1368,19 @@ export function AutomationView(props: {
                     Show
                   </button>
                 </div>
-                <input className="gv-input" placeholder="ID of the team for the new issue" value={linTeamId} onChange={(e) => setLinTeamId(e.target.value)} />
+                <ReadingLine reading={readings['linearTeams']} what="The teams" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['linearTeams']) && linTeams.length === 0 && <div className="gv-muted">Linear shows no team for this token.</div>}
+                <select className="gv-select" aria-label="Team of the new issue" value={linNewTeam} disabled={linTeams.length === 0} onChange={(e) => setLinTeamId(e.target.value)}>
+                  {linTeams.length !== 1 && <option value="">Choose the team of the new issue</option>}
+                  {linTeams.map((team) => <option key={team.id} value={team.id}>New issue for {team.name} ({team.key})</option>)}
+                </select>
                 <input className="gv-input" placeholder="Title of the new issue" value={linTitle} onChange={(e) => setLinTitle(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={busyAction !== null || !linTeamId.trim() || !linTitle.trim()}
+                  disabled={busyAction !== null || !linNewTeam || !linTitle.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
+                    (c) => c.call('linear.issues.create', { teamId: linNewTeam, title: linTitle.trim() }),
                     async (_, emptied) => {
                       setLinTitle(emptied(linTitle));
                       await loadLinearIssues({ isChanged: true });

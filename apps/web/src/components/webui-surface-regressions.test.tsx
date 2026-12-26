@@ -1313,7 +1313,11 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
           ],
         };
       }
+      if (method === 'linear.teams.list') {
+        return { teams: [{ id: 'team-eng', key: 'ENG', name: 'Engineering' }] };
+      }
       if (method === 'linear.issues.create') {
+        expect(params?.['teamId']).toBe('team-eng');
         linearIssues.push({
           id: 'lin-1',
           identifier: 'ENG-101',
@@ -1360,7 +1364,6 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       });
 
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'ID of the team'), 'team-eng');
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Ship release notes');
       });
       await act(async () => {

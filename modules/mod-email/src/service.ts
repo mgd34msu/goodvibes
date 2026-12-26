@@ -128,6 +128,7 @@ import {
   EMAIL_ACCOUNTS_DDL,
   EmailAccountRegistry,
   runSingleFlight,
+  SignInOverError,
   type EmailAccountProvider,
   type EmailAccountRecord,
   type SingleFlightEntry,
@@ -276,6 +277,13 @@ type NewMail = Pick<ImapFetchedMessage, 'receivedAt' | 'arrivedAt'>;
 /** A mail that came in while nobody looked can carry an earlier date than the last one that was here. */
 const GAP_MARGIN_MS = 2 * 24 * 3600_000;
 
+/** What came in for the mailbox set up in the settings. */
+interface InboundSync {
+  readonly synced: number;
+  readonly provider: 'imap' | 'gmail' | 'none';
+  readonly goesOn?: boolean | undefined;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
@@ -283,7 +291,16 @@ export class EmailService {
   readonly older: OlderMails;
   private readonly disposeController = new AbortController();
   private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<Awaited<ReturnType<EmailService['syncAccount']>>>>();
-  private readonly accountPollBackoff = new Map<string, { consecutiveFailures: number; nextEligibleAt: number }>();
+  private readonly accountPollBackoff = new Map<string, {
+    readonly consecutiveFailures: number;
+    readonly nextEligibleAt: number;
+    /** Only another sign-in changes that. */
+    readonly isRefused: boolean;
+  }>();
+  /** Why the last sync of a mailbox failed. */
+  private readonly problems = new Map<string, string>();
+  private isPolling = false;
+  private readonly inboundSyncs = new Map<string, SingleFlightEntry<InboundSync>>();
   /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
   private readonly gmailFoldersChecked = new Set<string>();
   /** Accounts for which Gmail could not say what changed since the last sync. */
@@ -394,38 +411,78 @@ export class EmailService {
     this.pollIntervalMs = clampedInterval;
     // Every account goes on for as long as its server answers. Nothing waits for it, and none is asked twice at a time.
     this.supervisor.startPolling(clampedInterval, async () => {
-      const allAccounts = this.accounts.listAccounts();
-      // Clean backoff entries for removed accounts
-      const liveIds = new Set(allAccounts.map((a) => a.id));
-      for (const staleId of this.accountPollBackoff.keys()) {
-        if (!liveIds.has(staleId)) this.accountPollBackoff.delete(staleId);
+      const mailboxes = [...this.accounts.listAccounts().map(({ id }) => id), 'default'];
+      for (const staleId of [...this.accountPollBackoff.keys(), ...this.problems.keys()].filter((id) => !mailboxes.includes(id))) {
+        this.accountPollBackoff.delete(staleId);
+        this.problems.delete(staleId);
       }
       const now = Date.now();
-      const due = allAccounts.filter((acc) => now >= (this.accountPollBackoff.get(acc.id)?.nextEligibleAt ?? 0));
-      for (const { id } of due.length > 0 ? due : allAccounts) {
-        void this.pollAccount(id);
-      }
+      const due = mailboxes.filter((id) => now >= (this.accountPollBackoff.get(id)?.nextEligibleAt ?? 0));
+      // When nothing works it is probably the network, and that can be back at any moment. A refused sign-in stays refused.
+      const isAnyDueAccount = due.some((id) => id !== 'default');
+      const asked = isAnyDueAccount ? due : mailboxes.filter((id) => due.includes(id) || !this.accountPollBackoff.get(id)?.isRefused);
+      for (const id of asked) void this.pollAccount(id);
     });
+    this.isPolling = true;
+  }
+
+  /** Why the last sync of a mailbox failed; `default` is the one set up in the settings. */
+  problemOf(accountId: string): string | undefined {
+    return this.problems.get(accountId);
+  }
+
+  /** A mailbox was connected, or connected again with another sign-in: what went wrong before does not count any more. */
+  mailboxConnected(accountId: string): void {
+    this.accountPollBackoff.delete(accountId);
+    this.problems.delete(accountId);
+    if (this.isPolling) void this.pollAccount(accountId);
+  }
+
+  /** Keeps the reason when a sync fails, for the list of the mailboxes. */
+  private async noting<T>(accountId: string, sync: () => Promise<T>, stop?: AbortSignal): Promise<T> {
+    const gen = this.accounts.getAccountGeneration(accountId);
+    let problem: string | undefined;
+    try {
+      return await sync();
+    } catch (err) {
+      problem = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      const isOver = this.disposed || stop?.aborted || gen !== this.accounts.getAccountGeneration(accountId);
+      if (!isOver && this.problems.get(accountId) !== problem) {
+        if (problem === undefined) this.problems.delete(accountId);
+        else this.problems.set(accountId, problem);
+        this.mailsChanged();
+      }
+    }
   }
 
   /** Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). */
   private async pollAccount(accountId: string): Promise<void> {
     if (this.pollingAccounts.has(accountId)) return;
     this.pollingAccounts.add(accountId);
+    const gen = this.accounts.getAccountGeneration(accountId);
+    const isStillThatOne = (): boolean => gen === this.accounts.getAccountGeneration(accountId);
     try {
       let goesOn: boolean | undefined = true;
       while (goesOn && !this.disposed) {
         ({ goesOn } = accountId === 'default' ? await this.syncInbound(20) : await this.syncAccount(accountId, 20));
       }
       this.accountPollBackoff.delete(accountId);
-    } catch {
+    } catch (err) {
       // Back off repeatedly failing accounts
-      const failures = (this.accountPollBackoff.get(accountId)?.consecutiveFailures ?? 0) + 1;
-      const backoffMs = Math.min(15 * 60_000, this.pollIntervalMs * (2 ** Math.min(failures - 1, 4)));
-      this.accountPollBackoff.set(accountId, { consecutiveFailures: failures, nextEligibleAt: Date.now() + backoffMs });
+      if (isStillThatOne()) {
+        const failures = (this.accountPollBackoff.get(accountId)?.consecutiveFailures ?? 0) + 1;
+        const backoffMs = Math.min(15 * 60_000, this.pollIntervalMs * (2 ** Math.min(failures - 1, 4)));
+        this.accountPollBackoff.set(accountId, {
+          consecutiveFailures: failures, nextEligibleAt: Date.now() + backoffMs, isRefused: err instanceof SignInOverError,
+        });
+      }
     } finally {
       this.pollingAccounts.delete(accountId);
     }
+    // Connected again while it was at it.
+    if (!isStillThatOne() && this.accounts.getAccount(accountId)) await this.pollAccount(accountId);
   }
 
   private mapEmailRow(r: {
@@ -1382,8 +1439,10 @@ export class EmailService {
       async (sharedSignal) => {
         const account = this.accounts.getAccount(accountId);
         if (!account) throw new Error(`Unknown email account: ${accountId}`);
-        const mailbox = await this.mailboxOfAccount(account);
-        return { provider: account.provider, ...(await this.syncMailbox(mailbox, limit, AbortSignal.any([this.disposeController.signal, sharedSignal]))) };
+        return this.noting(accountId, async () => {
+          const mailbox = await this.mailboxOfAccount(account);
+          return { provider: account.provider, ...(await this.syncMailbox(mailbox, limit, AbortSignal.any([this.disposeController.signal, sharedSignal]))) };
+        }, sharedSignal);
       },
       signal,
     );
@@ -1925,24 +1984,36 @@ export class EmailService {
   private async configuredGmail(): Promise<AccountRequest | undefined> {
     const token = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
     if (!token) return undefined;
-    return (url, within, method) => pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
-      method,
-      headers: { authorization: `Bearer ${token}` },
-      signal: within,
+    return (url, within, method) => this.askConfiguredGmail(token, url, { method, signal: within });
+  }
+
+  /** Nothing is known to renew this token with, so the person hears what to do when it has run out. */
+  private async askConfiguredGmail(token: string, url: string, init: {
+    readonly method?: string | undefined;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<Response> {
+    const resp = await pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
+      ...init,
+      headers: { ...init.headers, authorization: `Bearer ${token}` },
     });
+    if (resp.status !== 401) return resp;
+    await resp.body?.cancel().catch(() => {});
+    throw new SignInOverError('The access token of Google stored as GMAIL_ACCESS_TOKEN has run out. Connect the mailbox as an account with a refresh token and its client ID: they keep it signed in.');
   }
 
   /** Fetches what came in for the IMAP or Gmail mailbox set up in the settings. */
-  async syncInbound(limit = 10, signal?: AbortSignal): Promise<{
-    readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none'; readonly goesOn?: boolean | undefined;
-  }> {
+  async syncInbound(limit = 10, signal?: AbortSignal): Promise<InboundSync> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
     }
-    const mailbox = await this.defaultMailbox();
-    if (this.disposed || !mailbox) return { synced: 0, provider: 'none' };
-    const until = AbortSignal.any([this.disposeController.signal, ...(signal ? [signal] : [])]);
-    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, until)) };
+    return runSingleFlight(this.inboundSyncs, 'default', (sharedSignal) => this.noting('default', async (): Promise<InboundSync> => {
+      const mailbox = await this.defaultMailbox();
+      if (this.disposed || !mailbox) return { synced: 0, provider: 'none' };
+      const until = AbortSignal.any([this.disposeController.signal, sharedSignal]);
+      return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, until)) };
+    }, sharedSignal), signal);
   }
 
   /**
@@ -2119,18 +2190,18 @@ export class EmailService {
   }
 
   /** Hand a mail to Gmail, into the conversation it belongs to there. */
-  private async sendViaGmail(accessToken: string, raw: string, threadId: string | undefined): Promise<{ readonly id?: string; readonly threadId?: string }> {
-    const post = (conversation: { readonly threadId?: string }): Promise<Response> => pinnedEmailHttpsFetch(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-      this.transport?.fetchImpl ?? fetch,
-      this.transport?.dnsLookupFn,
-      {
-        method: 'POST',
-        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-        signal: this.disposeController.signal,
-        body: JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation }),
-      },
-    );
+  private async sendViaGmail(
+    from: { readonly accountId: string } | { readonly configuredToken: string },
+    raw: string,
+    threadId: string | undefined,
+  ): Promise<{ readonly id?: string; readonly threadId?: string }> {
+    const url = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
+    const { signal } = this.disposeController;
+    const post = (conversation: { readonly threadId?: string }): Promise<Response> => {
+      const body = JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation });
+      if ('accountId' in from) return this.accounts.postToGmail(from.accountId, url, body, signal);
+      return this.askConfiguredGmail(from.configuredToken, url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal, body });
+    };
     const isGmails = threadId !== undefined && !threadId.startsWith(LOCAL_THREAD);
     let resp = await post(isGmails ? { threadId } : {});
     if (isGmails && (resp.status === 404 || resp.status === 400)) {
@@ -2232,8 +2303,7 @@ export class EmailService {
       });
     } else if (targetAccount) {
       if (targetAccount.provider === 'gmail-oauth') {
-        const accessToken = await this.accounts.resolveFreshAccessToken(targetAccount.id, Date.now(), 'gmail-oauth', this.disposeController.signal);
-        const sentData = await this.sendViaGmail(accessToken, composed.raw, answeredThreadId);
+        const sentData = await this.sendViaGmail({ accountId: targetAccount.id }, composed.raw, answeredThreadId);
         result = { messageId: sentData.id ?? composed.messageId };
         gmailThreadId = sentData.threadId;
         if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
@@ -2270,7 +2340,7 @@ export class EmailService {
       }
     } else {
       if (gmailToken) {
-        const sentData = await this.sendViaGmail(gmailToken, composed.raw, answeredThreadId);
+        const sentData = await this.sendViaGmail({ configuredToken: gmailToken }, composed.raw, answeredThreadId);
         result = { messageId: sentData.id ?? composed.messageId };
         gmailThreadId = sentData.threadId;
         if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;

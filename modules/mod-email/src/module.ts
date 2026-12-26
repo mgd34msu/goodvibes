@@ -477,6 +477,7 @@ export function createEmailModule(
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
           });
           tellAccounts();
+          getService().mailboxConnected(account.id);
           getService().mailsChanged();
           return account;
         },
@@ -484,12 +485,20 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.accounts.list',
         riskClass: 'admin',
-        description: 'List configured email accounts (metadata only; never returns credentials)',
+        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('email.accounts.list');
-          const configuredSender = await getService().configuredSender();
-          return { accounts: getService().accounts.listAccounts(), ...(configuredSender ? { configuredSender } : {}) };
+          const service = getService();
+          const withProblem = <T extends object>(mailbox: T, id: string): T & { readonly problem?: string } => {
+            const problem = service.problemOf(id);
+            return problem === undefined ? mailbox : { ...mailbox, problem };
+          };
+          const configuredSender = await service.configuredSender();
+          return {
+            accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
+            ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),
+          };
         },
       });
       ctx.registerRpc({

@@ -48,6 +48,11 @@ export interface EmailAccountCredentials {
 }
 
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const SIGN_IN_AT = { 'gmail-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as const;
+
+/** A mailbox is not signed in any more, and only the person can change that. The message says how. */
+export class SignInOverError extends Error {}
+
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_GRAPH_ATTACHMENTS_PER_EMAIL = 10;
@@ -686,14 +691,52 @@ export class EmailAccountRegistry {
     if (expectedProvider) {
       this.assertAccountProvider(accountId, expectedProvider);
     }
-    const gen = this.accountGen.get(accountId) ?? 0;
-    const key = `${accountId}:${gen}`;
+    const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
+    if (unresolvedFields.includes('accessToken')) {
+      throw new Error(`Refused OAuth token use for email account "${accountId}": unresolved secret reference for accessToken.`);
+    }
+    const { accessToken, expiresAt } = creds;
+    const canRenew = Boolean(creds.refreshToken && creds.clientId);
+    // Without a known end the token can have run out already. What can't be renewed is tried in any case.
+    if (accessToken && (!canRenew || (expiresAt !== undefined && expiresAt - nowMs > 60_000))) return accessToken;
+    return this.renewAccessToken(accountId, accessToken, nowMs, signal);
+  }
+
+  /** A new access token in place of `spent`. All that need one at the same time share it. */
+  private renewAccessToken(accountId: string, spent: string | undefined, nowMs: number, signal?: AbortSignal): Promise<string> {
     return runSingleFlight(
       this.inflightRefresh,
-      key,
-      (sharedSignal) => this.resolveFreshAccessTokenInner(accountId, nowMs, sharedSignal),
+      `${accountId}:${this.accountGen.get(accountId) ?? 0}`,
+      (sharedSignal) => this.renewOnce(accountId, spent, nowMs, sharedSignal),
       signal,
     );
+  }
+
+  /**
+   * Sends requests in the name of an account. An answer of 401 says that the token is not good any more and that nothing
+   * was done: the token is renewed once, and the same is asked again.
+   */
+  private async signedIn(
+    accountId: string,
+    provider: 'gmail-oauth' | 'msgraph-oauth',
+    signal?: AbortSignal,
+  ): Promise<(url: string, init: { readonly method?: string | undefined; readonly headers?: Record<string, string>; readonly body?: string; readonly signal?: AbortSignal | undefined }) => Promise<Response>> {
+    let token = await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal);
+    return async (url, init) => {
+      const askWith = async (accessToken: string): Promise<Response | null> => {
+        const resp = await this.publicHttpsRequest(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${accessToken}` } });
+        if (resp.status !== 401) return resp;
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      };
+      const used = token;
+      const first = await askWith(used);
+      if (first) return first;
+      token = await this.renewAccessToken(accountId, used, Date.now(), init.signal);
+      const second = await askWith(token);
+      if (second) return second;
+      throw new SignInOverError(`${SIGN_IN_AT[provider]} does not accept the sign-in of this mailbox, not even with a new access token. Sign in again.`);
+    };
   }
 
   private publicHttpsRequest(
@@ -712,24 +755,32 @@ export class EmailAccountRegistry {
     });
   }
 
-  private async resolveFreshAccessTokenInner(accountId: string, nowMs: number, signal?: AbortSignal): Promise<string> {
+  private async readOAuthCredentials(accountId: string): Promise<{
+    readonly provider: 'gmail-oauth' | 'msgraph-oauth';
+    readonly account: EmailAccountRecord;
+    readonly creds: EmailAccountCredentials;
+    readonly unresolvedFields: readonly string[];
+  }> {
     const gen = this.accountGen.get(accountId) ?? 0;
     const account = this.getAccount(accountId);
     if (!account) throw new Error(`Unknown email account: ${accountId}`);
-    if (account.provider !== 'gmail-oauth' && account.provider !== 'msgraph-oauth') {
-      throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${account.provider}")`);
+    const { provider } = account;
+    if (provider !== 'gmail-oauth' && provider !== 'msgraph-oauth') {
+      throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${provider}")`);
     }
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
     }
     if (!creds) throw new Error(`No credentials stored for email account "${accountId}"`);
-    if (unresolvedFields.includes('accessToken')) {
-      throw new Error(`Refused OAuth token use for email account "${accountId}": unresolved secret reference for accessToken.`);
-    }
-    if (creds.accessToken && (creds.expiresAt === undefined || creds.expiresAt - nowMs > 60_000)) {
-      return creds.accessToken;
-    }
+    return { provider, account, creds, unresolvedFields };
+  }
+
+  private async renewOnce(accountId: string, spent: string | undefined, nowMs: number, signal?: AbortSignal): Promise<string> {
+    const gen = this.accountGen.get(accountId) ?? 0;
+    const { provider, account, creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
+    // Renewed meanwhile by another request.
+    if (creds.accessToken && creds.accessToken !== spent) return creds.accessToken;
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
@@ -739,8 +790,7 @@ export class EmailAccountRegistry {
       );
     }
     if (!creds.refreshToken || !creds.clientId) {
-      if (creds.accessToken) return creds.accessToken;
-      throw new Error(`Email account "${accountId}" OAuth token expired and no refresh_token/client_id is configured`);
+      throw new SignInOverError(`The access token of ${SIGN_IN_AT[provider]} for this mailbox has run out. Sign in again with a refresh token and its client ID: they keep it signed in.`);
     }
 
     let tokenUrl: string;
@@ -776,7 +826,10 @@ export class EmailAccountRegistry {
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`OAuth token refresh failed for account "${accountId}": HTTP ${resp.status}`);
+      if (resp.status === 400 || resp.status === 401) {
+        throw new SignInOverError(`${SIGN_IN_AT[provider]} does not accept the refresh token of this mailbox, or its client (HTTP ${resp.status}). Sign in again with a new one.`);
+      }
+      throw new Error(`${SIGN_IN_AT[provider]} did not renew the sign-in of this mailbox: HTTP ${resp.status}`);
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'email OAuth refresh');
     if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
@@ -851,8 +904,14 @@ export class EmailAccountRegistry {
 
   /** Asks a mail service in the name of an account. */
   async accountRequest(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal?: AbortSignal): Promise<AccountRequest> {
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal);
-    return (url, within, method) => this.publicHttpsRequest(url, { method, headers: { authorization: `Bearer ${token}` }, signal: within });
+    const request = await this.signedIn(accountId, provider, signal);
+    return (url, within, method) => request(url, { method, signal: within });
+  }
+
+  /** Hands a mail to Gmail. */
+  async postToGmail(accountId: string, url: string, body: string, signal: AbortSignal): Promise<Response> {
+    const request = await this.signedIn(accountId, 'gmail-oauth', signal);
+    return request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal });
   }
 
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
@@ -918,7 +977,7 @@ export class EmailAccountRegistry {
         contentBytes: cleanB64,
       };
     });
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', params.signal);
+    const request = await this.signedIn(accountId, 'msgraph-oauth', params.signal);
     // Microsoft Graph `/v1.0/me/sendMail` restricts `internetMessageHeaders` strictly to `x-`/`X-` headers;
     // standard RFC 5322 threading headers (`In-Reply-To`, `References`) must use MAPI `singleValueExtendedProperties`.
     const singleValueExtendedProperties: Array<{ readonly id: string; readonly value: string }> = [];
@@ -928,12 +987,9 @@ export class EmailAccountRegistry {
     if (safeReferences && safeReferences.length > 0) {
       singleValueExtendedProperties.push({ id: 'String 0x1039', value: safeReferences.join(' ') });
     }
-    const resp = await this.publicHttpsRequest('https://graph.microsoft.com/v1.0/me/sendMail', {
+    const resp = await request('https://graph.microsoft.com/v1.0/me/sendMail', {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
+      headers: { 'content-type': 'application/json' },
       signal: params.signal,
       body: JSON.stringify({
         message: {

@@ -1,10 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece } from '@goodvibes/contracts';
 import { matchOfWord, type ReadApart, runSchemaMigrations, TableReads, wordsOf } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { doInSteps, Pace, sortedInSteps } from '@goodvibes/sandbox';
 import {
@@ -313,7 +313,6 @@ const READ_AT_ONCE = 1_000;
 const LARGE_WRITE_CHARS = 100_000;
 /** How many merged and deleted memories stay in the list of decisions. */
 const KEPT_DECISIONS = 2_000;
-const REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS = 20_000;
 
 function isTrustedOwnerMemory(rec: Pick<MemoryRecord, 'writtenBy'>): boolean {
   return !rec.writtenBy || rec.writtenBy === 'owner';
@@ -952,24 +951,15 @@ export class MemoryStore {
     if (opts?.signal?.aborted) return [];
     const trimmed = query.trim().slice(0, 16_384);
     if (opts?.judgmentPort && trimmed.length > 0 && hits.length > 1) {
-      const controller = new AbortController();
-      const onExternalAbort = (): void => {
-        controller.abort(opts.signal?.reason ?? new Error('Memory search aborted'));
-      };
-      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new DOMException('Memory rerank timed out', 'TimeoutError')), 8_000);
-      unrefTimer(timer);
+      const port = opts.judgmentPort;
       try {
         const first = new Map(hits.slice(0, 10).map((h) => [h.id, h]));
-        const reranked = await memorySearchRerankBattery.rerank(
-          opts.judgmentPort,
-          trimmed,
-          withRecords([...first.values()], this.getManyByIds([...first.keys()])).map(({ record, closestPiece }) => ({
-            id: record.id,
-            content: `${record.title}: ${partOfEntry(record.content, trimmed, 400, closestPiece)}`,
-          })),
-          { site: 'mod-memory.hybrid-search', signal: controller.signal },
-        );
+        const shown = withRecords([...first.values()], this.getManyByIds([...first.keys()])).map(({ record, closestPiece }) => ({
+          id: record.id,
+          content: `${record.title}: ${partOfEntry(record.content, trimmed, 400, closestPiece)}`,
+        }));
+        const reranked = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) =>
+          memorySearchRerankBattery.rerank(port, trimmed, shown, { site: 'mod-memory.hybrid-search', signal }));
         if (opts.signal?.aborted) return [];
         const reordered: RankedHit[] = [];
         for (const r of reranked.ranked) {
@@ -983,9 +973,6 @@ export class MemoryStore {
       } catch {
         if (opts.signal?.aborted) return [];
         // Fall back to hybrid score ordering
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
 
@@ -1154,28 +1141,16 @@ export class MemoryStore {
       LIMIT ?
     `).all(candidateCap);
     const candidates = rows.map(rowToMemoryRecord);
-    if (!opts?.judgmentPort || candidates.length <= 1) {
+    const port = opts?.judgmentPort;
+    if (!port || candidates.length <= 1) {
       return candidates.slice(0, limit);
     }
-    const scoreCount = Math.min(candidates.length, 16);
     const scored: Array<{ rec: MemoryRecord; priority: number }> = [];
-    const deadlineMs = Date.now() + REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS;
-    let processedCount = 0;
-    for (const rec of candidates.slice(0, scoreCount)) {
+    for (const rec of candidates.slice(0, 16)) {
       if (opts.signal?.aborted) return [];
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs < 250) break;
-      processedCount += 1;
-      const controller = new AbortController();
-      const onExternalAbort = (): void => {
-        controller.abort(opts.signal?.reason ?? new Error('Memory review queue aborted'));
-      };
-      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new DOMException('Memory review priority timed out', 'TimeoutError')), Math.min(8_000, remainingMs));
-      unrefTimer(timer);
       try {
-        const run = await memoryReviewPriorityBattery.run(
-          opts.judgmentPort,
+        const run = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) => memoryReviewPriorityBattery.run(
+          port,
           {
             record: {
               title: rec.title,
@@ -1184,24 +1159,19 @@ export class MemoryStore {
               confidence: rec.confidence,
             },
           },
-          { site: 'mod-memory.review-queue', signal: controller.signal },
-        );
+          { site: 'mod-memory.review-queue', signal },
+        ));
         if (opts.signal?.aborted) return [];
         const needsReview = run.readings.needs_review;
         run.recordAction(`memory:review-priority:${needsReview.outcome}:${needsReview.verdict}`);
         scored.push({ rec, priority: needsReview.probability });
       } catch {
-        if (opts.signal?.aborted) return [];
         scored.push({ rec, priority: rec.reviewState === 'contradicted' ? 0.9 : 0.5 });
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
     if (opts.signal?.aborted) return [];
     scored.sort((a, b) => b.priority - a.priority);
-    const overflow = candidates.slice(processedCount);
-    return [...scored.map((s) => s.rec), ...overflow].slice(0, limit);
+    return [...scored.map((s) => s.rec), ...candidates.slice(scored.length)].slice(0, limit);
   }
 
   /** Memories that nobody changed for 90 days, and those that were given to the agent five times or more and never used. */
@@ -2039,30 +2009,20 @@ export function createMemoryModule(
           if (!port) {
             return { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
           }
-          const controller = new AbortController();
-          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Memory module disposed'));
-          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new DOMException('Memory curation timed out', 'TimeoutError')), 15_000);
-          unrefTimer(timer);
-          try {
-            const [scoreRun, classRun] = await Promise.all([
-              curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
-              memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
-            ]);
-            if (!isActive()) {
-              throw new Error('Memory module disposed');
-            }
-            const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
-            const durability = scoreRun.readings.durability.level;
-            const kind = classRun.readings.kind.choice;
-            const promote = !containsSecret && durability >= 2;
-            scoreRun.recordAction(promote ? 'memory:promote' : 'memory:drop');
-            classRun.recordAction(`memory:class:${kind}`);
-            return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
-          } finally {
-            clearTimeout(timer);
-            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
+          const [scoreRun, classRun] = await withCallLimit(port, CALL_LIMIT_MS, activeDisposeController.signal, (signal) => Promise.all([
+            curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
+            memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
+          ]));
+          if (!isActive()) {
+            throw new Error('Memory module disposed');
           }
+          const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
+          const durability = scoreRun.readings.durability.level;
+          const kind = classRun.readings.kind.choice;
+          const promote = !containsSecret && durability >= 2;
+          scoreRun.recordAction(promote ? 'memory:promote' : 'memory:drop');
+          classRun.recordAction(`memory:class:${kind}`);
+          return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
         },
       });
       ctx.registerTool?.({

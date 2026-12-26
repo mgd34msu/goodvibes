@@ -1,6 +1,6 @@
 export type { AnswerWatches } from './answer-watch.ts';
 export { checkAnswers } from './answers.ts';
-export { withCallLimit, type CallLimitOptions } from './deadline.ts';
+export { CALL_LIMIT_MS, withCallLimit, type CallLimitOptions } from './deadline.ts';
 export {
   HOSTED_BASE_URL,
   DEFAULT_MODEL,

@@ -1,4 +1,3 @@
-import { unrefTimer } from '@goodvibes/contracts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import {
   isPublicSuffix,
@@ -964,21 +963,6 @@ const DESTRUCTIVE_SUBMIT_RE = /\b(delete|remove\s+account|close\s+account|destro
 
 export function isDestructiveSubmitLabel(label: string): boolean {
   return DESTRUCTIVE_SUBMIT_RE.test(stripInvisibleFormatChars(label.normalize('NFKC')));
-}
-
-export async function runWithBatteryTimeout<T>(
-  timeoutMs: number,
-  timeoutMessage: string,
-  fn: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs);
-  unrefTimer(timer);
-  try {
-    return await fn(controller.signal);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 export interface BrowserRefActionInput {

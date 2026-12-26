@@ -1,4 +1,4 @@
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactPaymentCards } from '@goodvibes/redaction';
 import { confirmationBattery, orderListBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
@@ -23,7 +23,7 @@ import {
   type OrderReading,
 } from './order-answer.ts';
 import { readPage } from './page-reading.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 import type { PurchaseWindowRecord } from './checkout-flow.ts';
 
 type SentPurchase = Pick<PurchaseWindowRecord, 'merchantDomain' | 'summary' | 'totalMinor' | 'currency' | 'createdAt'>;
@@ -364,15 +364,10 @@ export class BrowserCheckoutDriver {
   private async decide<T>(ask: (port: JudgmentPort, signal: AbortSignal) => Promise<T | undefined>): Promise<T | undefined> {
     const port = this.judgmentPort?.();
     if (!port) return undefined;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('The decision model did not answer in time', 'TimeoutError')), 15_000);
-    unrefTimer(timer);
     try {
-      return await ask(port, controller.signal);
+      return await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => ask(port, signal));
     } catch {
       return undefined;
-    } finally {
-      clearTimeout(timer);
     }
   }
 

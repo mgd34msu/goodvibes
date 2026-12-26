@@ -1770,6 +1770,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
       // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
       started.resolve();
+      channelReplies.start();
       void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
       for (const s of sink.listSessions()) {
@@ -1840,6 +1841,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       engine,
       activeDriverSessions,
       idleDriverSessions,
+      channelReplies,
       nativeDriver,
       claudeDriver,
       drivers,

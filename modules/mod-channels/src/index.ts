@@ -361,6 +361,10 @@ export class ChannelManager implements MessageTaker {
   readonly haChat: HomeAssistantChatRuntime;
 
   private disposed = false;
+  /** It sends nothing any more, and keeps no message that was not delivered. */
+  get isOver(): boolean {
+    return this.disposed;
+  }
   private readonly slackSockets = new Map<string, SlackSocketModeClient>();
   private readonly discordGateways = new Map<string, DiscordGatewayClient>();
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
@@ -2193,10 +2197,10 @@ export class ChannelManager implements MessageTaker {
   }
 
   /**
-   * Writes to the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken from,
-   * or only to `askedIn` when that is one of them. False when there is none.
+   * The channels of the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken
+   * from, or only `askedIn` when that is one of them.
    */
-  tellOwner(text: string, askedIn?: string): boolean {
+  ownerChats(askedIn?: string): readonly string[] {
     /** One channel for each chat. */
     const chats = new Map<string, string>();
     for (const { id, kind, enabled } of this.listProfiles()) {
@@ -2209,8 +2213,7 @@ export class ChannelManager implements MessageTaker {
       }
     }
     const ids = [...chats.values()];
-    for (const id of ids.filter((each) => each === askedIn || !ids.includes(askedIn ?? ''))) void this.send(id, text).catch(() => {});
-    return ids.length > 0;
+    return askedIn !== undefined && ids.includes(askedIn) ? [askedIn] : ids;
   }
 
   /** A token goes out over https only. */
@@ -2238,6 +2241,8 @@ export class ChannelManager implements MessageTaker {
     opts?: {
       readonly skipDlq?: boolean | undefined;
       readonly throwOnUndelivered?: boolean | undefined;
+      /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
+      readonly onceId?: string | undefined;
     },
   ): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
@@ -2362,7 +2367,7 @@ export class ChannelManager implements MessageTaker {
         const resp = await postPinnedPublic(
           `https://discord.com/api/v10/channels/${safeChan}/messages`,
           { 'content-type': 'application/json', authorization: `Bot ${token}` },
-          JSON.stringify({ content: text }),
+          JSON.stringify({ content: text, ...(opts?.onceId ? { nonce: opts.onceId, enforce_nonce: true } : {}) }),
           true,
         );
         deliveryResult = await record(resp);

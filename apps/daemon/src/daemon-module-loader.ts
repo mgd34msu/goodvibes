@@ -723,7 +723,9 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
-      if (mgr) mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      if (!mgr) return;
+      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      channelReplies.sendWaiting();
     },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },

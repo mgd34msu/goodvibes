@@ -763,9 +763,9 @@ export function createDefaultOptInCatalog(deps: {
         registerRpc: (reg) => {
           ctx.registerRpc({
             ...reg,
-            handler: async (input) => {
+            handler: async (input, call) => {
               await warmExternalSecrets();
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },
@@ -1600,8 +1600,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'peers.revokeLink') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = (await reg.handler(input)) as { readonly revoked: boolean };
+                  handler: async (input, call) => {
+                    const res = (await reg.handler(input, call)) as { readonly revoked: boolean };
                     const p = input as { readonly linkId?: string | undefined };
                     if (res.revoked && p.linkId && deps.secretPort) {
                       for (const key of peerOutboundTokenCandidateKeys({ id: p.linkId })) {
@@ -1706,8 +1706,8 @@ export function createDefaultOptInCatalog(deps: {
             registerRpc: (reg) => {
               ctx.registerRpc({
                 ...reg,
-                handler: async (input) => {
-                  const res = await reg.handler(input);
+                handler: async (input, call) => {
+                  const res = await reg.handler(input, call);
                   if (
                     reg.method.startsWith('cluster.config.')
                     || reg.method.startsWith('cluster.authority.')
@@ -1778,8 +1778,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     try { deps.onDevicePaired?.(); } catch { /* ignore */ }
                     return res;
                   },
@@ -1789,8 +1789,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'pairing.companion.revoke' || reg.method === 'pairing.companion.rotate') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     const rec = input && typeof input === 'object' ? (input as { readonly id?: unknown }) : undefined;
                     if (typeof rec?.id === 'string' && rec.id.trim()) {
                       try { deps.onDeviceRevoked?.(`companion:${rec.id.trim()}`, 'device'); } catch { /* ignore */ }

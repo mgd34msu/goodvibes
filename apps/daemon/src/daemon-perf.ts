@@ -1,4 +1,4 @@
-import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
+import type { ModuleContext, RpcCall, RpcMethodRegistration } from '@goodvibes/contracts';
 import type { ModuleRegistry } from '@goodvibes/kernel';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -226,10 +226,10 @@ export function createDaemonRpcBudgetMonitor(
       }
       ctx.registerRpc({
         ...reg,
-        handler: async (input: TInput): Promise<TOutput> => {
+        handler: async (input: TInput, call?: RpcCall): Promise<TOutput> => {
           const started = perfNow();
           try {
-            return await reg.handler(input);
+            return await reg.handler(input, call);
           } finally {
             recordLatency(reg.method, perfNow() - started);
           }

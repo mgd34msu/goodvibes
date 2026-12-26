@@ -16,6 +16,10 @@ const DEFAULT_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
 const DEFAULT_MAX_VALUES = 100_000;
 /** Marks the places of `fromJson` that hold the digits of a BigInt. */
 const BIG_PLACE = 4;
+/** Marks those that hold the number of a long text, which is passed by itself. */
+const TEXT_PLACE = 5;
+/** Within JSON, a text takes its room in the sandbox twice until it is read. From here on it is passed by itself. */
+const LONG_TEXT_CHARS = 512 * 1024;
 
 /** The sandbox's own functions, fetched before any code of the script can replace them. */
 export interface QuickJsIntrinsics {
@@ -26,7 +30,7 @@ export interface QuickJsIntrinsics {
   readonly look: QuickJSHandle;
   /** Text to JSON text. */
   readonly toJson: QuickJSHandle;
-  /** JSON text to a value, with the places that hold something JSON doesn't have. */
+  /** JSON text to a value, with the places that hold something JSON doesn't have, and the long texts. */
   readonly fromJson: QuickJSHandle;
   readonly dispose: () => void;
 }
@@ -58,7 +62,7 @@ const INTRINSICS = `(() => {
     const all = ['name', 'message'];
     for (let i = 0; i < names.length; i += 1) if (names[i] !== 'name' && names[i] !== 'message') all[all.length] = names[i];
     return all;
-  }, (text) => stringify(text), (text, places) => {
+  }, (text) => stringify(text), (text, places, ...texts) => {
     const value = parse(text);
     const list = parse(places);
     for (let i = 0; i < list.length; i += 1) {
@@ -66,7 +70,7 @@ const INTRINSICS = `(() => {
       let at = value;
       for (let k = 1; k < path.length - 1; k += 1) at = at[path[k]];
       const last = path[path.length - 1];
-      at[last] = path[0] === ${BIG_PLACE} ? Big(at[last]) : odd[path[0]];
+      at[last] = path[0] === ${BIG_PLACE} ? Big(at[last]) : path[0] === ${TEXT_PLACE} ? texts[at[last]] : odd[path[0]];
     }
     return value;
   }];
@@ -102,8 +106,11 @@ export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandl
   return handle;
 }
 
-/** Places of `fromJson`: which value of `odd` belongs there or `BIG_PLACE`, then the way to it. */
+/** Places of `fromJson`: which value of `odd` belongs there, `BIG_PLACE` or `TEXT_PLACE`, then the way to it. */
 type OddPlace = readonly [number, ...(string | number)[]];
+
+/** Passed directly, a text ends at the first NUL, and half characters become other signs. */
+const canGoDirectly = (text: string): boolean => !text.includes('\0') && text.isWellFormed();
 
 /** Makes a value in the script that the script can use and change like one of its own. */
 export function toQuickJsValue(ctx: QuickJSContext, given: unknown, intrinsics: QuickJsIntrinsics): QuickJSHandle {
@@ -115,14 +122,18 @@ export function toQuickJsValue(ctx: QuickJSContext, given: unknown, intrinsics: 
   if (typeof value === 'bigint') return assertQuickJsAllocated(ctx, ctx.newBigInt(value));
   if (typeof value !== 'object') {
     const text = String(value);
-    // The direct way ends at the first NUL.
-    if (!text.includes('\0')) return assertQuickJsAllocated(ctx, ctx.newString(text));
-    return fromJson(ctx, JSON.stringify(text), '[]', intrinsics);
+    if (canGoDirectly(text)) return assertQuickJsAllocated(ctx, ctx.newString(text));
+    return fromJson(ctx, JSON.stringify(text), '[]', [], intrinsics);
   }
   const places: OddPlace[] = [];
+  const longTexts: string[] = [];
   const path: (string | number)[] = [];
   const ancestors = new Set<object>();
   const plain = (v: unknown): unknown => {
+    if (typeof v === 'string' && v.length >= LONG_TEXT_CHARS && canGoDirectly(v)) {
+      places.push([TEXT_PLACE, ...path]);
+      return longTexts.push(v) - 1;
+    }
     if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
     if (v === undefined || (typeof v === 'number' && !Number.isFinite(v))) {
       places.push([v === undefined ? 0 : Number.isNaN(v) ? 1 : v > 0 ? 2 : 3, ...path]);
@@ -157,23 +168,19 @@ export function toQuickJsValue(ctx: QuickJSContext, given: unknown, intrinsics: 
     return copy;
   };
   const text = JSON.stringify(plain(value));
-  return fromJson(ctx, text, places.length > 0 ? JSON.stringify(places) : '[]', intrinsics);
+  return fromJson(ctx, text, places.length > 0 ? JSON.stringify(places) : '[]', longTexts, intrinsics);
 }
 
-function fromJson(ctx: QuickJSContext, text: string, places: string, intrinsics: QuickJsIntrinsics): QuickJSHandle {
-  const textH = assertQuickJsAllocated(ctx, ctx.newString(text));
+function fromJson(ctx: QuickJSContext, text: string, places: string, longTexts: readonly string[], intrinsics: QuickJsIntrinsics): QuickJSHandle {
+  const handles: QuickJSHandle[] = [];
   try {
-    const placesH = assertQuickJsAllocated(ctx, ctx.newString(places));
-    try {
-      const res = ctx.callFunction(intrinsics.fromJson, ctx.undefined, textH, placesH);
-      if (!res.error) return res.value;
-      res.error.dispose();
-      throw new NotPassedOnError('The value could not be passed to the script (out of memory or stopped)');
-    } finally {
-      placesH.dispose();
-    }
+    for (const one of [text, places, ...longTexts]) handles.push(assertQuickJsAllocated(ctx, ctx.newString(one)));
+    const res = ctx.callFunction(intrinsics.fromJson, ctx.undefined, ...handles);
+    if (!res.error) return res.value;
+    res.error.dispose();
+    throw new NotPassedOnError('The value could not be passed to the script (out of memory or stopped)');
   } finally {
-    textH.dispose();
+    for (const handle of handles) handle.dispose();
   }
 }
 

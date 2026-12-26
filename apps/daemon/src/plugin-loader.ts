@@ -9,7 +9,7 @@ import {
   type NativeProviderEndpoint,
   type NativeProviderKind,
 } from '@goodvibes/driver-native';
-import type { PluginKvStore } from '@goodvibes/kernel';
+import type { PluginValueStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -331,8 +331,8 @@ export interface DaemonPluginHostOptions {
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
-  /** Persistent SQLite-backed KV store for plugin `api.storage.*`. */
-  readonly storage?: PluginKvStore | undefined;
+  /** Where plugins keep their values (`api.storage`). */
+  readonly storage?: PluginValueStore | undefined;
   /** Opt-in live file-watch hot reload for local dev plugins (default `false`). */
   readonly devHotReload?: boolean | undefined;
   /** Debounce interval for opt-in dev plugin hot reload (default `250` ms). */
@@ -990,12 +990,10 @@ export class DaemonPluginHost {
         },
         ...(options.storage
           ? {
-              hostStorageGet: (pluginId, key) => options.storage!.get(pluginId, key),
-              hostStorageSet: (pluginId, key, value) => {
-                options.storage!.set(pluginId, key, value);
-              },
+              hostStorageGet: (pluginId, key, takeRoom) => options.storage!.get(pluginId, key, takeRoom),
+              hostStorageSet: (pluginId, key, value) => options.storage!.set(pluginId, key, value),
               hostStorageDelete: (pluginId, key) => options.storage!.delete(pluginId, key),
-              hostStorageList: (pluginId, prefix) => options.storage!.list(pluginId, prefix),
+              hostStorageList: (pluginId, prefix, takeRoom) => options.storage!.list(pluginId, prefix, takeRoom),
             }
           : {}),
         onHotReloaded: (changedPluginIds, statuses) => {
@@ -1022,9 +1020,9 @@ export class DaemonPluginHost {
     return !this.disposed && this.host.devHotReloadEnabled;
   }
 
-  /** Clear all persistent KV storage entries belonging to `pluginId`. */
-  clearPluginStorage(pluginId: string): number {
-    return this.hostOptions.storage ? this.hostOptions.storage.clear(pluginId) : 0;
+  /** Deletes all that a plugin has stored with `api.storage`. */
+  async clearPluginStorage(pluginId: string): Promise<void> {
+    await this.hostOptions.storage?.clear(pluginId);
   }
 
   private handleUiPrompt(request: PluginRuntimeUiPromptRequest): Promise<string | boolean | undefined> {
@@ -1609,15 +1607,17 @@ export class DaemonPluginHost {
     resolve();
   }
 
-  /** Whether `loadAll` is still at a plugin that can have one of these capabilities, or at any. */
+  /** Whether a plugin that can have one of these capabilities, or any, is still being loaded by `loadAll` or replaced by its new version. */
   isLoading(capabilities?: readonly PluginCapability[]): boolean {
-    return this.loading !== undefined && (!capabilities || this.host.isLoadingAnyWith(capabilities));
+    if (this.disposed) return false;
+    return (this.loading !== undefined && (!capabilities || this.host.isLoadingAnyWith(capabilities)))
+      || this.host.isReplacingAnyWith(capabilities);
   }
 
   /** Settles once the plugins that can have one of these capabilities, or all, have come up or failed, or at the limit. */
   async whenLoaded(capabilities?: readonly PluginCapability[], limit?: AbortSignal): Promise<void> {
     while (this.isLoading(capabilities) && !limit?.aborted) {
-      const next = Promise.race([this.loading, this.oneSettled.promise]);
+      const next = this.loading ? Promise.race([this.loading, this.oneSettled.promise]) : this.oneSettled.promise;
       await (limit ? doneOrAborted(next, limit) : next);
     }
   }
@@ -1634,7 +1634,7 @@ export class DaemonPluginHost {
         throw new Error('DaemonPluginHost has been disposed.');
       }
       this.cancelPendingPromptsForPlugin(only);
-      const statuses = await this.host.reload([], only);
+      const statuses = await this.host.reload([], only, wanted);
       this.reconcileStaleSkillBundles();
       this.logWhatDoesNotRun(statuses);
       return statuses;
@@ -2618,6 +2618,7 @@ export class DaemonPluginHost {
 
   private end(): void {
     this.disposed = true;
+    this.noteSettled();
     this.cancelPendingPromptsForPlugin();
     for (const bundleId of [...this.activatedPolicyPackBundles.keys()]) {
       this.handleDeactivatePolicyPackBundle(bundleId);

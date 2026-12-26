@@ -1,9 +1,9 @@
 /** Mails from the inbox of an IMAP server: those that came in since the last time, and those further down. */
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
-import { stripHtmlToText } from './html-text.ts';
 import { parseImapFetchItems, parseImapSelectMetadata, quoteImapString, type ImapSelectMetadata } from './imap-protocol.ts';
 import {
   fetchWholeText,

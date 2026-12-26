@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isSameList, rowsById, withKeptRows, withoutRepeats, withRestOf } from './same-rows.ts';
 
 /** Rows that are read and drawn at a time, so a list of thousands opens as fast as a short one. */
 export const LIST_PAGE_ROWS = 100;
-const MAX_ROWS_PER_CALL = 1_000;
+/** A long list is read again in pieces of this size: a phone takes in one of them without holding up what the person does. */
+const MAX_ROWS_PER_CALL = 200;
 const TYPING_PAUSE_MS = 150;
 
 interface ListPage<T, A> {
@@ -32,11 +34,6 @@ export interface PagedList<T, A = undefined> extends ListPage<T, A> {
   readonly reload: () => Promise<boolean>;
 }
 
-function withoutRepeats<T extends { readonly id: string }>(before: readonly T[], more: readonly T[]): readonly T[] {
-  const known = new Set(before.map((item) => item.id));
-  return [...before, ...more.filter((item) => !known.has(item.id))];
-}
-
 /** A list that the daemon hands out page by page, with a search field that looks through all of it. */
 export function usePagedList<T extends { readonly id: string }, A = undefined>(
   client: GoodVibesClient | null,
@@ -62,7 +59,13 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
   const readingMore = useRef(false);
   const typingPause = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const show = useCallback((next: typeof shown): void => {
+  /** Something else is looked for than what is shown. */
+  const isOther = useRef(false);
+
+  const show = useCallback((read: typeof shown): void => {
+    const { items } = shownRef.current;
+    const next = isSameList(items, read.items) ? { ...read, items } : read;
+    isOther.current = false;
     shownRef.current = next;
     setShown(next);
   }, []);
@@ -74,29 +77,46 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     return generation.current;
   }, []);
 
-  /** The rows that are to be shown, behind those of `before`. Undefined when another list is wanted meanwhile. */
-  const readBehind = useCallback(async (before: typeof shown, gen: number): Promise<typeof shown | undefined> => {
+  /**
+   * The rows that are to be shown, behind those of `before`. Undefined when another list is wanted meanwhile.
+   * @param onBeginning gets what is there after the first call, when it takes more than one.
+   */
+  const readBehind = useCallback(async (
+    before: typeof shown,
+    gen: number,
+    onBeginning?: (beginning: typeof shown) => void,
+  ): Promise<typeof shown | undefined> => {
     const { client: from, readPage: read } = latest.current;
     if (!from) return undefined;
+    const known = rowsById(shownRef.current.items);
     let next = before;
-    do {
+    for (let calls = 1; ; calls += 1) {
       const limit = Math.min(MAX_ROWS_PER_CALL, rowsWanted.current - next.read);
       const page = await read(from, { query: before.query, limit, offset: next.read });
       if (gen !== generation.current) return undefined;
       const rowsRead = next.read + page.items.length;
       next = {
-        items: withoutRepeats(next.items, page.items),
+        items: withoutRepeats(next.items, withKeptRows(known, page.items)),
         total: page.items.length > 0 ? page.total : rowsRead,
         about: page.about,
         query: before.query,
         read: rowsRead,
       };
-    } while (next.read < Math.min(rowsWanted.current, next.total));
-    return next;
+      if (next.read >= Math.min(rowsWanted.current, next.total)) return next;
+      if (calls === 1) onBeginning?.(next);
+    }
   }, []);
 
   const readFromStart = useCallback(async (): Promise<boolean> => {
-    const next = await readBehind({ items: [], total: 0, query: queryRef.current.trim(), read: 0 }, dropPending());
+    const isShown = !isOther.current;
+    const next = await readBehind(
+      { items: [], total: 0, query: queryRef.current.trim(), read: 0 },
+      dropPending(),
+      (beginning) => {
+        const { items, read } = shownRef.current;
+        if (isShown) show({ ...beginning, items: withRestOf(items, beginning.items), read: Math.max(read, beginning.read) });
+      },
+    );
     if (next) show(next);
     return next !== undefined;
   }, [dropPending, readBehind, show]);
@@ -126,23 +146,25 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     return run.done;
   }, [readFromStart]);
 
-  const search = useCallback((next: string): Promise<boolean> => {
+  const lookFor = useCallback((next: string): void => {
     dropPending();
+    isOther.current = true;
     rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = next;
     setQueryText(next);
+  }, [dropPending]);
+
+  const search = useCallback((next: string): Promise<boolean> => {
+    lookFor(next);
     return reload();
-  }, [dropPending, reload]);
+  }, [lookFor, reload]);
 
   const setQuery = useCallback((next: string): void => {
-    dropPending();
-    rowsWanted.current = LIST_PAGE_ROWS;
-    queryRef.current = next;
-    setQueryText(next);
+    lookFor(next);
     typingPause.current = setTimeout(() => {
       readFromStart().catch((err: unknown) => latest.current.onError(err));
     }, TYPING_PAUSE_MS);
-  }, [dropPending, readFromStart]);
+  }, [lookFor, readFromStart]);
 
   const reloadFrom = useCallback(async (row: number): Promise<void> => {
     const before = shownRef.current;

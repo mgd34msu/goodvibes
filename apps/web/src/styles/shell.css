@@ -183,6 +183,11 @@
 
 .gv-session-row {
   position: relative;
+  flex: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+  /* Room for the ring around the button that has the focus */
+  overflow-clip-margin: 4px;
   display: flex;
   align-items: center;
   border-radius: var(--radius-sm);

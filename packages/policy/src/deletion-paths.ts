@@ -92,7 +92,7 @@ function unnamed({ value, word }: Operand): string | undefined {
   const raw = word?.raw || value;
   if (word?.built || (word?.substitutions.length ?? 0) > 0 || /^~[^/]/.test(raw)) return isUnknown(raw);
   if (word?.hasUnquotedGlob || (/[@+!*?]\(/.test(raw) && !/['"\\]/.test(raw))) return isWildcard(raw);
-  if (word?.fromBraceExpansion || word?.hasUnquotedBrace) {
+  if (word?.fromBraceExpansion || word?.hasUnquotedBrace || word?.hasMoreWords) {
     return notRun(`${quoted(value)} comes from a {…} pattern. Write out every path.`);
   }
   return undefined;

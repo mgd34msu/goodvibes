@@ -1182,23 +1182,18 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         }
         const remainingBudget = Math.max(1, MAX_BRACE_EXPANDED_WORDS - expandedWords.length);
         const expanded = expandShellBraces(w.raw, Math.min(64, remainingBudget), { quoteAware: true });
-        if (expanded.truncated) {
-          braceTruncated = true;
-        }
-        if (expanded.values.length === 1 && expanded.values[0] === w.raw) {
-          expandedWords.push({ ...w, hasUnquotedBrace: false });
-        } else {
+        const isAsWritten = expanded.values.length === 1 && expanded.values[0] === w.raw;
+        if (!isAsWritten) {
           for (const rawCand of expanded.values) {
             if (rawCand.length === 0) continue;
-            if (expandedWords.length >= MAX_BRACE_EXPANDED_WORDS) {
-              braceTruncated = true;
-              break;
-            }
             const parsed = parseShellWord(rawCand);
             expandedWords.push({ ...parsed, hasUnquotedBrace: false, fromBraceExpansion: true });
           }
         }
-        if (expandedWords.length >= MAX_BRACE_EXPANDED_WORDS && braceTruncated) break;
+        if (isAsWritten || expanded.truncated) {
+          expandedWords.push({ ...w, hasUnquotedBrace: false, ...(expanded.truncated ? { hasMoreWords: true } : {}) });
+        }
+        braceTruncated ||= expanded.truncated;
       }
       if (braceTruncated) {
         noteUnread(`Brace-expanded command "${firstChars(words.map((w) => w.raw).join(' '), 80)}" exceeded expansion cap`);

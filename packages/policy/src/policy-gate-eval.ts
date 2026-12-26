@@ -110,7 +110,7 @@ export function checkNeverRunWithPatterns(
   isOnAnotherMachine = false,
 ): string | undefined {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
-  const builtIn = checkBuiltInNeverRun(plain, read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
+  const builtIn = checkBuiltInNeverRun(read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
   const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
   if (builtIn !== undefined || own.length === 0) return builtIn;
   const isAsWritten = plain === command && !knownFolders;
@@ -163,11 +163,11 @@ function readForNeverRun(
   return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, readScripts };
 }
 
-function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | undefined {
+function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
   const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
-    if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+    if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
       return neverRunAtAll('deleting the whole system or your home folder');
     }
     const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
@@ -205,7 +205,7 @@ function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | 
       recoveryBudget -= 1;
       const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
       if (
-        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, trimmedSub)
+        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments)
         || hasCatastrophicRm(trimmedSub, baseCwd)
       ) {
         return neverRunAtAll('deleting the whole system or your home folder');
@@ -527,7 +527,7 @@ function checkWithValues(
   }, astUnread !== undefined);
   const check = (text: string, cwd: string): string | undefined => {
     const plain = plainCommand(text, cwd);
-    return checkBuiltInNeverRun(plain, readForNeverRun(plain, cwd, undefined, knownFolders))
+    return checkBuiltInNeverRun(readForNeverRun(plain, cwd, undefined, knownFolders))
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
   };
   for (const { commands, cwd } of found) {

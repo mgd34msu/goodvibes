@@ -97,6 +97,11 @@ export class ChannelReplies {
     return undefined;
   }
 
+  /** Whether what is said in this session by itself is said in a chat. */
+  isInChat(sessionId: string): boolean {
+    return this.chatOf(sessionId, LATER) !== undefined;
+  }
+
   /** A message from this chat reaches no session: the chat is told why. */
   tellNotTaken(chat: Chat, why: string): void {
     this.say(chat, `[GoodVibes] ${why}`, '', '');

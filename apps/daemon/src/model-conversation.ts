@@ -7,6 +7,7 @@ import { partsOf, partTexts, type AttachmentRecord, type MessagePart, type Messa
 import { boundToolImages, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
+  changeModelMessages,
   listContextEdits,
   listModelMessageParts,
   readModelMessages,
@@ -85,6 +86,16 @@ export function keepConversation(
       ...(seen?.length ? { seen, hadImages: true } : {}),
     };
   }), options);
+}
+
+/** What became of a call that failed is only known now: the model reads this as its result, whatever was kept of it. */
+export function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content: string): void {
+  for (const part of listModelMessageParts(sink.db, turn.sessionId).get(turn.turnId) ?? []) {
+    const messages = readPart(sink, turn, part);
+    if (!messages.some((m) => m.toolCallId === callId)) continue;
+    changeModelMessages(sink.db, turn.sessionId, turn.turnId, part.seq,
+      messages.map((m) => (m.toolCallId === callId ? { ...m, content, isError: true } : m)));
+  }
 }
 
 /** What the model has of a session's conversation, without the instructions and without the turn `exceptTurnId`. */

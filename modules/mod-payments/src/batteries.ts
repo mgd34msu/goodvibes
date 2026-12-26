@@ -33,6 +33,30 @@ export const confirmationBattery = defineBattery({
   ],
 });
 
+export const orderListBattery = defineBattery({
+  name: 'engine.payments.order-list',
+  version: 1,
+  description: 'Reads whether a shop\'s list of orders has an order that was sent without an answer.',
+  accuracyFloor: 0.95,
+  items: {
+    order: oneOf(
+      'Does the shop have the order described in "order", going by this page of the shop?',
+      {
+        listed: 'The customer\'s list of orders has it: these goods or this total, from about that day.',
+        not_listed: 'The page is the customer\'s list of orders and does not have it, or only as cancelled or not paid.',
+        unclear: 'The page is no list of orders, asks to sign in, is still loading, or leaves it open.',
+      },
+      STAKES_BANDS.high.confidence,
+    ),
+  },
+  fixtures: [
+    { name: 'in the list', state: { order: '1 x USB-C cable, $12.99, sent 2026-04-14', title: 'Your orders', text: 'Your orders\nOrder #8812, April 14, 2026\nUSB-C cable\n$12.99\nPreparing to ship' }, expect: { order: 'listed' } },
+    { name: 'only an older one', state: { order: '1 x USB-C cable, $12.99, sent 2026-04-14', title: 'Your orders', text: 'Your orders\nOrder #7310, January 3, 2026\nDesk lamp\n$41.50\nDelivered' }, expect: { order: 'not_listed' } },
+    { name: 'no orders at all', state: { order: '1 x USB-C cable, $12.99, sent 2026-04-14', title: 'Order history', text: 'Order history\nYou have not placed any orders yet.' }, expect: { order: 'not_listed' } },
+    { name: 'signed out', state: { order: '1 x USB-C cable, $12.99, sent 2026-04-14', title: 'Sign in', text: 'Sign in to see your orders.\nEmail\nPassword' }, expect: { order: 'unclear' } },
+  ],
+});
+
 export const paymentReplyBattery = defineBattery({
   name: 'engine.payments.payment-reply',
   version: 1,
@@ -81,6 +105,7 @@ export const securityCodeReplyBattery = defineBattery({
 
 export const paymentsDecisionBatteries = [
   confirmationBattery,
+  orderListBattery,
   paymentReplyBattery,
   securityCodeReplyBattery,
 ] as const;

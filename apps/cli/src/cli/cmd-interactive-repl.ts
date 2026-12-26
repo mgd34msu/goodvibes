@@ -542,8 +542,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
       if (!started) writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
     } else if (env.event.type === 'turn.tool_result') {
-      const prev = activeTools.get(env.event.callId);
-      activeTools.delete(env.event.callId);
+      const { callId, turnId } = env.event;
+      // A command that went on after its reply ends later, and then only the reply knows it.
+      const prev = activeTools.get(callId) ?? activeClient.getState().messagesBySession[state.activeSessionId]
+        ?.findLast((m) => m.role === 'assistant' && m.turnId === turnId)?.tools?.find((tool) => tool.callId === callId);
+      activeTools.delete(callId);
+      if (!inlineTurnActive) writeInline('\n');
       writeInline(renderToolCard({
         callId: env.event.callId,
         toolName: env.event.callId,
@@ -568,6 +572,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           emitToolResultImages(imgs, out, { accessible: false });
         }
       }
+      if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
       writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));

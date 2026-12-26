@@ -837,7 +837,7 @@ export function buildPanelsModal(input: {
   } else {
     let curTop = bodyTop;
     if (activePanel && curTop <= frame.bottom) {
-      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
+      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(`${activePanel.title || activePanel.id} (${activePanel.pluginId})`)}`;
       frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
       curTop += 1;
     }

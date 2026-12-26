@@ -1725,8 +1725,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
-      hasCallsAt: (client) => mcpManager.hasCallsAt(client),
-      stopMcpClient: async (client, then) => mcpManager.stopMcpClient(client, then),
+      stopMcpClient: async (client, removed) => mcpManager.stopMcpClient(client, removed),
+      removedMcpServersWithCalls: () => mcpManager.removedMcpServersWithCalls(),
       whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
@@ -2168,12 +2168,10 @@ export {
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
-  relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
-  type RelaunchDaemonDetachedOptions,
-  type RelaunchDaemonDetachedResult,
 } from './relaunch.ts';
 export type { ServiceStart } from './service-start.ts';
+export { relaunchUntilItRuns } from './start-watched.ts';
 export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

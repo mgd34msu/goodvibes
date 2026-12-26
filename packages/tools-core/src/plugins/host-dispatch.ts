@@ -89,44 +89,29 @@ export interface PluginHostDispatchContext {
   readonly getEffectiveWorkspaceRoot: () => string;
 }
 
+const panelKeyOf = ({ pluginId, id }: PluginRuntimePanelRegistration): string => `${pluginId}:${id}`;
+
 /**
- * Resolve a registered panel using strict selector precedence:
- * - Qualified selectors (`pluginId:panelId` containing `:`): match ONLY qualified `pluginId:panelId`
- *   (exact, then case-insensitive) — NEVER fall back to bare `panelId`.
- * - Bare selectors (no `:`): match bare `panelId` (exact, then case-insensitive).
+ * The panel called `plugin:panel`, or only `panel` when a single plugin has one of that name. Capital letters matter
+ * only between two that differ in nothing else.
  */
-export function findRegisteredPanel(
-  ctx: PluginHostDispatchContext,
-  panelId: string,
+export function panelNamed(
+  panels: Iterable<PluginRuntimePanelRegistration>,
+  name: string,
 ): PluginRuntimePanelRegistration | undefined {
-  const trimmed = panelId.trim();
-  if (!trimmed) return undefined;
-  const lower = trimmed.toLowerCase();
-  if (trimmed.includes(':')) {
-    for (const active of ctx.activePlugins.values()) {
-      if (!isLiveActive(active)) continue;
-      const match = active.panels.find((p) => `${p.pluginId}:${p.id}` === trimmed);
-      if (match) return match;
-    }
-    for (const active of ctx.activePlugins.values()) {
-      if (!isLiveActive(active)) continue;
-      const match = active.panels.find((p) => `${p.pluginId}:${p.id}`.toLowerCase() === lower);
-      if (match) return match;
-    }
-    return undefined;
+  const wanted = name.trim();
+  const nameOf = wanted.includes(':') ? panelKeyOf : ({ id }: PluginRuntimePanelRegistration) => id;
+  const alike = [...panels].filter((panel) => nameOf(panel).toLowerCase() === wanted.toLowerCase());
+  const same = alike.filter((panel) => nameOf(panel) === wanted);
+  const [found, ...others] = same.length > 0 ? same : alike;
+  if (found && others.length > 0) {
+    throw new Error(`More than one plugin has a panel called "${wanted}". Name the plugin too: ${[found, ...others].map(panelKeyOf).join(', ')}.`);
   }
-  for (const active of ctx.activePlugins.values()) {
-    if (!isLiveActive(active)) continue;
-    const match = active.panels.find((p) => p.id === trimmed);
-    if (match) return match;
-  }
-  for (const active of ctx.activePlugins.values()) {
-    if (!isLiveActive(active)) continue;
-    const match = active.panels.find((p) => p.id.toLowerCase() === lower);
-    if (match) return match;
-  }
-  return undefined;
+  return found;
 }
+
+const livePanel = (ctx: PluginHostDispatchContext, name: string): PluginRuntimePanelRegistration | undefined =>
+  panelNamed([...ctx.activePlugins.values()].filter(isLiveActive).flatMap(({ panels }) => panels), name);
 
 export async function renderPluginPanel(
   ctx: PluginHostDispatchContext,
@@ -138,7 +123,7 @@ export async function renderPluginPanel(
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
   }
-  const found = findRegisteredPanel(ctx, panelId);
+  const found = livePanel(ctx, panelId);
   if (!found) {
     throw new Error(`Unknown plugin panel "${panelId}".`);
   }
@@ -188,7 +173,7 @@ export async function invokePluginPanelAction(
   if (!trimmedAction) {
     throw new Error('Panel actionId must be a non-empty string.');
   }
-  const found = findRegisteredPanel(ctx, panelId);
+  const found = livePanel(ctx, panelId);
   if (!found) {
     throw new Error(`Unknown plugin panel "${panelId}".`);
   }

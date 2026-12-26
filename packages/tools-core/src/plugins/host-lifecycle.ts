@@ -352,19 +352,6 @@ function findChannelOwner(
   return undefined;
 }
 
-function findPanelOwner(
-  activePlugins: ReadonlyMap<string, ActivePluginRecord>,
-  panelId: string,
-  excludePluginId: string,
-): string | undefined {
-  const lowerPanelId = panelId.toLowerCase();
-  for (const [id, active] of activePlugins.entries()) {
-    if (id === excludePluginId || !isLiveActive(active)) continue;
-    if (active.panels.some((p) => p.id.toLowerCase() === lowerPanelId)) return id;
-  }
-  return undefined;
-}
-
 /** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
 export async function performPluginReload(
   ctx: PluginHostLifecycleContext,
@@ -450,26 +437,29 @@ export async function performPluginReload(
     }
   };
 
+  const isStopped = (receipt: InstalledBundleReceipt): boolean => {
+    if (!ctx.unwanted.has(`plugin:${receipt.id}`)) return false;
+    // One that still runs is ended by the unload itself.
+    if (ctx.activePlugins.has(receipt.id)) return true;
+    const known = ctx.statuses.get(receipt.id);
+    ctx.statuses.set(
+      receipt.id,
+      buildInactivePluginStatus({
+        id: receipt.id,
+        displayName: known?.displayName ?? receipt.name,
+        version: known?.version ?? receipt.version,
+        trustTier: trustStore.getTrust(receipt.id, 'plugin')?.tier ?? 'untrusted',
+        state: 'disabled',
+        reason: UNLOADED,
+      }),
+    );
+    return true;
+  };
+
   for (const receipt of oneAfterTheOther()) {
     if (ctx.isDisposed()) break;
     if (!isMeant(`plugin:${receipt.id}`)) continue;
-    if (ctx.unwanted.has(`plugin:${receipt.id}`)) {
-      // One that still runs is ended by the unload itself.
-      if (ctx.activePlugins.has(receipt.id)) continue;
-      const known = ctx.statuses.get(receipt.id);
-      ctx.statuses.set(
-        receipt.id,
-        buildInactivePluginStatus({
-          id: receipt.id,
-          displayName: known?.displayName ?? receipt.name,
-          version: known?.version ?? receipt.version,
-          trustTier: known?.trustTier ?? 'untrusted',
-          state: 'disabled',
-          reason: UNLOADED,
-        }),
-      );
-      continue;
-    }
+    if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
@@ -610,6 +600,10 @@ export async function performPluginReload(
       await deactivateAndUnloadPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
     }
+    // While the one before it ended, a stop found nothing to end. Nothing waits from here until it can be ended.
+    if (isStopped(receipt)) continue;
+    const end = new AbortController();
+    ctx.beingLoaded.set(manifest.id, end);
 
     // Stage new sandboxed instance BEFORE touching any prior working instance (unless downgraded)
     const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
@@ -647,8 +641,6 @@ export async function performPluginReload(
         }),
       );
     }
-    const end = new AbortController();
-    ctx.beingLoaded.set(manifest.id, end);
     let newInstance: SandboxedPluginInstance | undefined;
     let endedBecause: string | undefined;
     const endedMeanwhile = (): Error => new Error(endedBecause ?? 'It ended while it was starting.');
@@ -1420,10 +1412,6 @@ export async function performPluginReload(
             if (seenPanelIds.has(lowerPanelKey)) {
               throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
             }
-            const panelOwner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-            if (panelOwner) {
-              throw new Error(`Panel "${panel.id}" is already registered by plugin "${panelOwner}".`);
-            }
             seenPanelIds.add(lowerPanelKey);
             const reg: PluginRuntimePanelRegistration = {
               pluginId: manifest.id,
@@ -1640,10 +1628,6 @@ export async function performPluginReload(
         for (const ch of stagedChannels) {
           const owner = findChannelOwner(ctx.activePlugins, ch.id, ch.webhookPath, manifest.id);
           if (owner) throw new Error(`Channel "${ch.id}" (path "${ch.webhookPath}") is already registered by plugin "${owner}".`);
-        }
-        for (const panel of stagedPanels) {
-          const owner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-          if (owner) throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
         }
       };
 

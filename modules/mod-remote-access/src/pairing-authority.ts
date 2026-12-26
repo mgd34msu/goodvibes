@@ -429,8 +429,8 @@ export class PairingAuthorityStore {
           if (existing) {
             if (existing.revoked_at === null && !tombstone && d.revokedAt === undefined) {
               this.db.query(
-                'UPDATE mod_paired_devices SET name = ?, scopes_json = ? WHERE id = ? AND revoked_at IS NULL',
-              ).run(cleanName, JSON.stringify(d.scopes), d.id);
+                'UPDATE mod_paired_devices SET name = ?, scopes_json = ?, minted_by = ? WHERE id = ? AND revoked_at IS NULL',
+              ).run(cleanName, JSON.stringify(d.scopes), d.mintedBy ?? null, d.id);
               devicesMerged += 1;
             }
           } else if (d.tokenHash && !tombstone) {

@@ -69,6 +69,7 @@ export {
 } from './schema-zod.ts';
 
 export { PluginRuntimeHost } from './host.ts';
+export { panelNamed } from './host-dispatch.ts';
 export {
   getActivePluginWorkspaceRoot,
   normalizePluginWorkspaceRoot,

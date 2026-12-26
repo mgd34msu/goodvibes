@@ -32,6 +32,8 @@ interface KeptPairing extends Sealed {
 }
 
 const KEY_ID = 'key';
+/** What a sign-out still has to end in the service is kept under names that begin with this. */
+export const SIGN_OUT = 'sign-out:';
 /** In the tab: its own connection, empty for a direct one. In the browser: the one used last, for new tabs. */
 const LAST_RELAY_KEY = 'gv_relay_env';
 const SIGNED_OUT_KEY = 'gv_relay_signed_out';
@@ -135,10 +137,20 @@ export function forgetSealed(name: string): void {
 /** For one that GoodVibes refuses, as after its device was removed there. */
 export const forgetRelayPairing = (environmentId: string): void => forgetSealed(`pairing:${environmentId}`);
 
-/** For a sign-out. The other tabs of this browser end theirs too. */
+/** For a sign-out. What a tab still has to end in the service stays. */
 export function forgetAllRelayPairings(): void {
-  void inTurn(() => withPairings('readwrite', (store) => store.clear()));
+  void inTurn(async () => {
+    const names = await withPairings('readonly', (store) => store.getAllKeys()) ?? [];
+    const left = names.filter((name) => String(name).startsWith(SIGN_OUT));
+    await Promise.all(names
+      .filter((name) => !left.includes(name) && (left.length === 0 || name !== KEY_ID))
+      .map((name) => withPairings('readwrite', (store) => store.delete(name))));
+  });
   rememberConnection(undefined);
+}
+
+/** The other tabs of this browser sign out too. */
+export function tellOtherTabs(): void {
   safeSetLocalStorage(SIGNED_OUT_KEY, String(Date.now()));
 }
 

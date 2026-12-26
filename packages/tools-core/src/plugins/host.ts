@@ -542,7 +542,7 @@ export class PluginRuntimeHost {
 
   /**
    * Dispatch an interactive panel action to the panel's bridged QuickJS `onAction(actionId, payload)`
-   * handler using 3-tier selector precedence (`pluginId:panelId` -> `panelId` -> case-insensitive).
+   * handler with the panel named as `panelNamed` says.
    */
   async invokePanelAction(
     panelId: string,

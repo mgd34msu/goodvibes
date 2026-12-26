@@ -1209,19 +1209,23 @@ export function createBuiltinCoreTools(options?: {
       const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
       const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
       const progress = ctx.onProgress && paceProgress(ctx.onProgress);
+      const onRead = (url: string, text: string): void => {
+        const { origin } = new URL(url);
+        ctx.exposure?.record(ctx.sessionId, 'web', origin);
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, text);
+      };
+      let answered: string | undefined;
       try {
         return await webPages.show(input, ctx.sessionId, {
-          get: () => openSafePublic(input.url, { signal, fetchImpl, dnsLookupFn, isOpenEnded: true, isPacked: true }),
+          get: () => openSafePublic(input.url, { signal, fetchImpl, dnsLookupFn, isOpenEnded: true, isPacked: true, onAnswer: (url) => { answered = url; } }),
           limit,
           stop: ctx.signal,
           progress,
-          onRead: (url, text) => {
-            const { origin } = new URL(url);
-            ctx.exposure?.record(ctx.sessionId, 'web', origin);
-            ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, text);
-          },
+          onRead,
         });
       } catch (err) {
+        // It can name the address that a server has led to.
+        if (answered) onRead(answered, err instanceof Error ? err.message : String(err));
         if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
         throw err;
       } finally {
@@ -1474,8 +1478,8 @@ export function createBuiltinCoreTools(options?: {
         maxBytes: 256 * 1024,
         fetchImpl,
         dnsLookupFn,
+        onAnswer: () => ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com'),
       });
-      ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com');
       if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
       const extracted = extractDuckDuckGoResultsLinear(ddg.text, limit);
       const hits = extracted.map((r, i) => `${i + 1}. ${r.title}\n   ${r.href}`);

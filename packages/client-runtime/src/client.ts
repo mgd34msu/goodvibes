@@ -81,6 +81,7 @@ import {
   type ClientRuntimeState,
 } from './state-reducer.ts';
 import { shareHeaders } from './share-sign-in.ts';
+import { isWithCookie, relaySignIn, type SignInToEnd } from './sign-out.ts';
 import { seekSocket } from './socket-seek.ts';
 import {
   areRoutesEquivalent,
@@ -1655,12 +1656,25 @@ export class GoodVibesClient {
     this.loadsAgain.clear();
   }
 
-  async logout(): Promise<void> {
+  private signInToEnd(): SignInToEnd | undefined {
     const t = this.transport;
-    const wasRelay = t.activeTransport === 'relay'
-      || (t.ws === null && t.sseAbort === null && t.activeRoute?.kind === 'relay');
-    const logoutBase = wasRelay ? '' : this.resolveCurrentHttpBaseUrl();
-    const logoutToken = wasRelay ? undefined : this.getTokenForRoute(t.activeRoute);
+    if (t.disposed) return undefined;
+    const route = t.activeRoute ?? t.routeSelector.getRoutes(this.environmentId)[0] ?? null;
+    const token = this.getTokenForRoute(route);
+    try {
+      if (route?.kind === 'relay') return token ? relaySignIn(token, resolveRelayDialOptions(t, route)) : undefined;
+      const base = route ? deriveHttpBaseUrl(route.url, route.httpBaseUrl) : this.resolveCurrentHttpBaseUrl();
+      return base && (token || isWithCookie({ base })) ? { base, token, headers: shareHeaders(this.options, base) } : undefined;
+    } catch {
+      // Without a usable address it was never signed in
+      return undefined;
+    }
+  }
+
+  /** Disconnects and wipes what this client holds, at once. Answers what it was signed in with, which `endSignIn` ends in the service. */
+  logout(): SignInToEnd | undefined {
+    const t = this.transport;
+    const signIn = this.signInToEnd();
     this.authToken = undefined;
     t.relayOptions = undefined;
     this.boundEndpointKeys = new Set();
@@ -1670,23 +1684,7 @@ export class GoodVibesClient {
     t.reconnectAttempt = 0;
     t.hasOpenedWsOnce = false;
     this.setState(createInitialClientState(), true);
-    if (wasRelay || !logoutBase || t.disposed) {
-      return;
-    }
-    const fetchFn = resolveFetchImpl(this.options.fetchImpl);
-    try {
-      const headers: Record<string, string> = shareHeaders(this.options, logoutBase);
-      if (logoutToken) headers['Authorization'] = `Bearer ${logoutToken}`;
-      const res = await fetchFn(`${logoutBase}/api/logout`, {
-        method: 'POST',
-        headers,
-        ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
-        signal: AbortSignal.timeout(3_000),
-      });
-      await res.body?.cancel().catch(() => {});
-    } catch {
-      // Best-effort server logout after immediate local disconnect and state wipe
-    }
+    return signIn;
   }
 
   disconnect(): void {

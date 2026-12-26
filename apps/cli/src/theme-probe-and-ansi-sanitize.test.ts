@@ -416,6 +416,7 @@ describe('theme probe and ansi sanitize', () => {
       lines: {
         write: (text) => { slashOut.push(text); },
         ask: async () => undefined,
+        askYesNo: async () => undefined,
         choose: async () => undefined,
         untilStopped: (work) => work(new AbortController().signal),
         isClosed: () => true,

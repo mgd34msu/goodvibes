@@ -211,10 +211,13 @@ export async function buildCodebaseForContext(
     }
     const sum = (count: (report: CodeIndexBuildReport) => number): number => [primary, ...attached].reduce((all, report) => all + count(report), 0);
     const where = attached.length > 0 ? ` across ${allRoots.length} roots` : '';
+    const sent = new Map<string, number>();
+    for (const { sent: some } of [primary, ...attached]) if (some) sent.set(some.to, (sent.get(some.to) ?? 0) + some.files);
+    const sentText = [...sent].map(([to, files]) => `. The text of ${files === 1 ? '1 file' : `${files} files`} was sent to ${to}`).join('');
     return {
       ok: !isStopped,
       report: attached.length > 0 ? { ...primary, attachedRoots: attached } : primary,
-      summary: `${sum(({ indexedFiles }) => indexedFiles)} indexed, ${sum(({ skippedUnchanged }) => skippedUnchanged)} unchanged${where} (${primary.vectorBackend})`,
+      summary: `${sum(({ indexedFiles }) => indexedFiles)} indexed, ${sum(({ skippedUnchanged }) => skippedUnchanged)} unchanged${where} (${primary.vectorBackend})${sentText}`,
       ...(lacks.length > 0 ? { lacks: lacks.join(' ') } : {}),
     };
   } finally {

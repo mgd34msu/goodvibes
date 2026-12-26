@@ -257,6 +257,9 @@ function isSqliteBusyError(err: unknown): boolean {
   );
 }
 
+/** What the last one that took a home folder has said of itself. Only `homeHolder` says whether it still has it. */
+export const claimIn = (dataDir: string): HomeOwnerClaim | null => readAdvisoryClaim(join(resolve(dataDir), 'owner.json'));
+
 /** Only a service that waits for room on the disk has the folder without being able to say so. */
 function unwrittenClaim(dataDir: string, lockPath: string): HomeOwnerClaim {
   const claim = { pid: lockHolder(lockPath) ?? 0, claimedAt: 0 };
@@ -277,7 +280,7 @@ export function homeHolder(dataDir: string): HomeOwnerClaim | null {
     return null;
   } catch (err) {
     // For anything else, whoever claims it says what is wrong.
-    return isSqliteBusyError(err) ? readAdvisoryClaim(join(resolve(dataDir), 'owner.json')) ?? unwrittenClaim(resolve(dataDir), lockPath) : null;
+    return isSqliteBusyError(err) ? claimIn(dataDir) ?? unwrittenClaim(resolve(dataDir), lockPath) : null;
   } finally {
     db?.close();
   }

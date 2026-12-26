@@ -750,16 +750,18 @@ export class MuseAgentDriver implements AgentDriver {
       asRecord(await request('session/read', { sessionId: museSessionId, excludeItems }, SIDE_REQUEST_MS));
 
     /** Undefined when Muse doesn't say, as an older one. */
-    const isMuseAtWork = async (): Promise<boolean | undefined> => {
-      const session = asRecord((await readSession(true))?.['session']);
+    const saysAtWork = (read: Record<string, unknown> | null): boolean | undefined => {
+      const session = asRecord(read?.['session']);
       if (!session) return undefined;
       return typeof session['activeTurnId'] === 'string' || !['idle', 'notLoaded'].includes(String(session['status']));
     };
 
+    const isMuseAtWork = async (): Promise<boolean | undefined> => saysAtWork(await readSession(true));
+
     /** Muse is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
     const endUnsaid = async (turn: ActiveTurn): Promise<void> => {
       const read = await readSession(false).catch(() => null);
-      if (activeTurn !== turn || turn.turnAbort.signal.aborted) return;
+      if (activeTurn !== turn) return;
       const history = asRecord(read?.['history'])?.['items'];
       const items = Array.isArray(history) ? history.map((item) => asRecord(item)).filter((item) => item !== null) : [];
       if (turn.isCompaction) {
@@ -780,6 +782,14 @@ export class MuseAgentDriver implements AgentDriver {
       }
       const lastTurn = asRecord(read?.['lastTurn']);
       handleNotification('turn/completed', lastTurn && lastTurn['turnId'] === turnId ? lastTurn : { ...(turnId ? { turnId } : {}) });
+    };
+
+    /** Stops a turn. One that Muse had ended before, while word of that got lost, ends the way it did then. */
+    const interruptTurn = async (turn: ActiveTurn, turnId: string | undefined): Promise<void> => {
+      await request('turn/interrupt', { sessionId: museSessionId, ...(turnId ? { turnId } : {}) }, 2_000).catch(() => {});
+      if (!turnId || turn.isCompaction || activeTurn !== turn) return;
+      const read = await readSession(true).catch(() => null);
+      if (saysAtWork(read) === false && asRecord(read?.['lastTurn'])?.['turnId'] === turnId) await endUnsaid(turn);
     };
 
     const readModels = async (): Promise<void> => {
@@ -1714,7 +1724,7 @@ export class MuseAgentDriver implements AgentDriver {
           turnAbort.abort('turn-interrupted');
           for (const ac of inflightApprovals.values()) ac.abort('turn-aborted');
           inflightApprovals.clear();
-          void request('turn/interrupt', { sessionId: museSessionId, turnId }, 2_000).catch(() => {});
+          void interruptTurn(myTurn, turnId);
           cancelFallbackTimer = setTimeout(() => {
             if (activeTurn !== myTurn) return;
             endUnseenTurn(turnId);
@@ -1850,12 +1860,7 @@ export class MuseAgentDriver implements AgentDriver {
             }
             for (const ac of inflightApprovals.values()) ac.abort('turn-aborted');
             inflightApprovals.clear();
-            const targetTurnId = activeTurnId;
-            void request(
-              'turn/interrupt',
-              { sessionId: museSessionId, ...(targetTurnId ? { turnId: targetTurnId } : {}) },
-              2_000,
-            ).catch(() => {});
+            void interruptTurn(myTurn, activeTurnId);
             if (!cancelFallbackTimer) {
               cancelFallbackTimer = setTimeout(() => {
                 if (activeTurn === myTurn) {

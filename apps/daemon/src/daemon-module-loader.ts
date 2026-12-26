@@ -677,6 +677,8 @@ export function populateOptInCatalog(deps: {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,
@@ -1320,13 +1322,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
-                    const sessionFolders = await resolveSessionGitFolders(
-                      [
-                        ...(expectedCwd ? [expectedCwd] : []),
-                        ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
-                      ],
-                      gitOptions,
-                    );
+                    const sessionFolders = resolveSessionGitFolders([
+                      ...(expectedCwd ? [expectedCwd] : []),
+                      ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+                    ]);
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
                     if (requestedDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);

@@ -1451,12 +1451,11 @@ export class WsMeshTransport implements ClusterTransport {
                     return;
                   }
                 }
-                if (self.closed || self.inboundSockets.get(ws.data.connId) !== ws) {
-                  if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
-                    self.notifyPeerDisconnected(decision.peerId);
-                  }
-                  return;
+                // What was on its way over the connection before this one is lost.
+                if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
+                  self.notifyPeerDisconnected(decision.peerId);
                 }
+                if (self.closed || self.inboundSockets.get(ws.data.connId) !== ws) return;
                 ws.data.authenticated = true;
                 ws.data.verifiedPeerId = decision.peerId;
                 ws.data.authFailures = 0;

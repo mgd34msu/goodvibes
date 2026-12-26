@@ -60,7 +60,7 @@ import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFor
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { failedNotice, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -112,6 +112,8 @@ export function filterMcpServers(
 export function buildMcpWorkspaceModal(input: {
   readonly mode: 'browse' | 'form' | 'sign-in';
   readonly servers: readonly McpWorkspaceServerEntry[];
+  /** Why they could not be read the last time. */
+  readonly problem?: string | undefined;
   readonly query: string;
   readonly selectedIndex: number;
   readonly confirmRemoveId?: string | undefined;
@@ -247,8 +249,12 @@ export function buildMcpWorkspaceModal(input: {
     if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
     return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
   };
+  const nothing = input.servers.length > 0
+    ? `Nothing matches "${sanitizeModalInput(input.query)}".`
+    : input.problem ? 'Press Ctrl+R to read them again.' : 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.';
+  const notices = [...(input.problem ? [failedNotice(input.problem)] : []), ...(input.statusNotice ? [input.statusNotice] : [])];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
+    ? [{ label: nothing, muted: true }]
     : filtered.map((s, idx) => {
         const isUsable = isMcpServerConnected(s) && mcpServerNeedLabel(s) === undefined;
         return {
@@ -271,7 +277,7 @@ export function buildMcpWorkspaceModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
-    const noticeLines: InsetLine[] = input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : [];
+    const noticeLines: InsetLine[] = notices.flatMap((notice) => [noticeLine(notice, tokens), { text: '' }]);
     const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
@@ -329,9 +335,9 @@ export function buildMcpWorkspaceModal(input: {
       frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
       curTop += 1;
     }
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
+    for (const { text, style } of notices.map((notice) => noticeLine(notice, tokens))) {
+      if (curTop > frame.bottom) break;
+      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
       curTop += 1;
     }
     const say = (text: string, fg: TuiThemeTokens['text']): void => {

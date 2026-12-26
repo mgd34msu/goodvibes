@@ -40,6 +40,7 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
+export * from './error-answers.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
@@ -62,6 +63,7 @@ export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
+export * from './speech-parts.ts';
 export * from './spoken-text.ts';
 export * from './stored-keys.ts';
 export * from './text-piece.ts';
@@ -335,6 +337,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('calendar.updated') }),
   /** Dates to remember, plans or gift ideas changed. A screen that lists them reads its lists again. Not stored. */
   z.object({ type: z.literal('occasions.updated') }),
+  /** A card on the board of a project came, moved or was taken. A screen that shows the board loads it again. Not stored. */
+  z.object({ type: z.literal('board.updated'), projectId: z.string() }),
+  /** A skill was proposed, taken or turned down. A screen that shows the proposals loads them again. Not stored. */
+  z.object({ type: z.literal('skill-proposals.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -476,6 +482,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'mail.updated':
     case 'calendar.updated':
     case 'occasions.updated':
+    case 'board.updated':
+    case 'skill-proposals.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

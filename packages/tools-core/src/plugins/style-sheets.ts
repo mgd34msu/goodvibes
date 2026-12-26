@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
-import { MAX_LIMITED_PLUGIN_FILE_BYTES, MAX_PANEL_UI_HTML_BYTES } from './validators.ts';
+import { MAX_PANEL_UI_HTML_BYTES } from './validators.ts';
 
 /** What a plugin's style sheet can use besides other sheets: pictures and fonts, by the ending of their names. */
 export const STYLE_SHEET_FILE_TYPES: ReadonlyMap<string, string> = new Map([
@@ -137,7 +137,7 @@ export class StyleSheetAddresses {
 
 /** A panel shows a page of 2 MB with its sheet in it. */
 function assertFitsIntoPage(bytes: number): void {
-  const most = MAX_LIMITED_PLUGIN_FILE_BYTES - MAX_PANEL_UI_HTML_BYTES;
+  const most = 2 * 1024 * 1024 - MAX_PANEL_UI_HTML_BYTES;
   if (bytes <= most) return;
   throw new Error(
     `The plugin's style sheets come to more than ${most / 1024} KB with the pictures and fonts written into them. Use smaller files, or fewer.`,

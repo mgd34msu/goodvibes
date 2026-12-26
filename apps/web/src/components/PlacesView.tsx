@@ -1612,8 +1612,8 @@ export function PlacesView(props: {
                 </div>
               </UnknownSenderMessages>
               <UndeliveredMessages {...waitingMessages} />
-              <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
-                <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
+              <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+                <EcosystemOpsPanel client={client} state={state} initialSection="channels" onNotify={onNotify} />
               </Suspense>
               </div>
             );

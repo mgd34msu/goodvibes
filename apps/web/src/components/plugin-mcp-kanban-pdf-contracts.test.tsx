@@ -84,18 +84,24 @@ const STRICT_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   }).strict(),
   'kanban.cards.list': z.object({
     projectId: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+    offset: z.number().int().min(0).optional(),
   }).strict(),
   'kanban.cards.move': z.object({
     cardId: z.string().min(1),
     expectedVersion: z.number().int().min(1),
     status: z.string().min(1),
     leaseToken: z.string().min(1).optional(),
+    forceLeaseOverride: z.boolean().optional(),
+    allowQuarantinedOverride: z.boolean().optional(),
+    wipCap: z.number().int().min(1).optional(),
   }).strict(),
   'kanban.cards.claim': z.object({
     cardId: z.string().min(1),
     workerId: z.string().min(1),
     expectedVersion: z.number().int().min(1),
     leaseToken: z.string().min(1).optional(),
+    wipCap: z.number().int().min(1).optional(),
   }).strict(),
   'kanban.cards.release': z.object({
     cardId: z.string().min(1),
@@ -764,104 +770,66 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     await act(async () => { root.unmount(); });
   });
 
-  test('EcosystemOpsPanel reports error on Kanban CAS { ok: false } and updates local card.version on CAS success', async () => {
+  test('the board loads by itself, says why a card did not move, and shows it where it is after every change', async () => {
     const { rootEl } = installMiniDom();
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
-    let failNextMove = true;
-
+    let card = {
+      id: 'card_1', projectId: 'default', title: 'Fix the login', description: '', status: 'ready', version: 1,
+      leaseOwner: null as string | null, hasActiveLease: false, leaseExpiresAt: null, quarantined: false, quarantineReason: null,
+    };
+    const change = (to: Partial<typeof card>) => {
+      card = { ...card, ...to, version: card.version + 1 };
+      return { ok: true, card };
+    };
     const client = new StrictSchemaClient({
-      'kanban.cards.list': () => ({
-        cards: [{ id: 'card_cas', projectId: 'default', title: 'CAS Card', status: 'ready', version: 1, hasActiveLease: false }],
-      }),
-      'kanban.cards.move': (params) => {
-        if (failNextMove) {
-          failNextMove = false;
-          return {
-            ok: false,
-            code: 'VERSION_CONFLICT',
-            message: 'Version mismatch for "card_cas" (expected 1, actual 2)',
-            currentVersion: 2,
-          };
-        }
-        return {
-          ok: true,
-          card: {
-            id: 'card_cas',
-            projectId: 'default',
-            title: 'CAS Card',
-            status: params?.['status'] ?? 'review',
-            version: Number(params?.['expectedVersion'] ?? 1) + 1,
-            hasActiveLease: false,
-          },
-        };
-      },
-      'kanban.cards.claim': () => ({
-        ok: true,
-        leaseToken: 'lt_keep_me',
-        card: {
-          id: 'card_cas',
-          projectId: 'default',
-          title: 'CAS Card',
-          status: 'in_progress',
-          version: 3,
-          leaseOwner: 'worker-ui',
-          hasActiveLease: true,
-        },
-      }),
-      'kanban.cards.release': () => ({
-        ok: false,
-        code: 'VERSION_CONFLICT',
-        message: 'Release CAS conflict',
-      }),
+      'kanban.cards.list': () => ({ cards: [card], total: 1 }),
+      'kanban.cards.move': (params) => (params?.['expectedVersion'] === card.version
+        ? change({ status: String(params['status']) })
+        : { ok: false, code: 'VERSION_CONFLICT', message: 'Someone changed this card meanwhile.' }),
+      'kanban.cards.claim': (params) => change({ status: 'in_progress', leaseOwner: String(params?.['workerId']), hasActiveLease: true }),
+      'kanban.cards.release': () => change({ status: 'ready', leaseOwner: null, hasActiveLease: false }),
+    });
+    const inColumn = (name: string): boolean =>
+      rootEl.querySelector(`section[aria-label="${name}"]`)?.textContent.includes('Fix the login') ?? false;
+    const press = (label: string) => act(async () => {
+      clickBtnByText(rootEl, label);
+      await flushMicrotasks();
+    });
+    const moveTo = (column: string) => act(async () => {
+      changeInput(rootEl.querySelector('select[aria-label="Column of Fix the login"]')!, column);
+      await flushMicrotasks();
     });
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(<EcosystemOpsPanel client={client} initialSection="kanban" onNotify={(msg, tone) => notices.push({ msg, tone })} />);
+      root.render(
+        <EcosystemOpsPanel
+          client={client}
+          state={{ ...createInitialClientState(), connection: 'connected' }}
+          initialSection="kanban"
+          onNotify={(msg, tone) => notices.push({ msg, tone })}
+        />,
+      );
       await flushMicrotasks();
     });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Load Board');
-      await flushMicrotasks();
-    });
+    expect(inColumn('Ready')).toBe(true);
 
-    await act(async () => {
-      clickBtnByText(rootEl, 'Move → review');
-      await flushMicrotasks();
-    });
-    expect(notices.at(-1)?.tone).toBe('error');
-    expect(notices.at(-1)?.msg).toContain('Version mismatch');
-    expect(notices.some((n) => n.tone === 'success')).toBe(false);
-    expect(rootEl.textContent).toContain('v1');
+    // It was moved elsewhere, and no notice of that came yet
+    change({ status: 'backlog' });
+    await moveTo('review');
+    expect(notices).toEqual([{ msg: 'Someone changed this card meanwhile.', tone: 'error' }]);
+    expect(inColumn('Backlog')).toBe(true);
 
-    await act(async () => {
-      clickBtnByText(rootEl, 'Move → review');
-      await flushMicrotasks();
-    });
+    await moveTo('review');
     expect(notices.at(-1)?.tone).toBe('success');
-    expect(rootEl.textContent).toContain('v2');
+    expect(inColumn('In review')).toBe(true);
 
-    await act(async () => {
-      clickBtnByText(rootEl, 'Claim');
-      await flushMicrotasks();
-    });
-    const claimCall = client.calls.find((c) => c.method === 'kanban.cards.claim');
-    expect(claimCall?.params?.['expectedVersion']).toBe(2);
-    expect(rootEl.textContent).toContain('v3');
-
-    await act(async () => {
-      clickBtnByText(rootEl, 'Release');
-      await flushMicrotasks();
-    });
-    expect(notices.at(-1)?.tone).toBe('error');
-    expect(notices.at(-1)?.msg).toContain('Release CAS conflict');
-    await act(async () => {
-      clickBtnByText(rootEl, 'Release');
-      await flushMicrotasks();
-    });
-    const releaseCalls = client.calls.filter((c) => c.method === 'kanban.cards.release');
-    expect(releaseCalls).toHaveLength(2);
-    expect(releaseCalls[1]?.params?.['leaseToken']).toBe('lt_keep_me');
+    await press('Take');
+    expect(inColumn('In progress')).toBe(true);
+    expect(rootEl.textContent).toContain('Taken by You');
+    await press('Give back');
+    expect(inColumn('Ready')).toBe(true);
+    expect(rootEl.textContent).not.toContain('Taken by You');
 
     await act(async () => { root.unmount(); });
   });

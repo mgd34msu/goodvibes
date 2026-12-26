@@ -2,11 +2,11 @@
  * Following an update of GoodVibes the user has begun on this page to its end. The page is loaded again when the
  * service restarts, and the settings can be closed in the meantime.
  */
-import { followUpdate, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { followUpdate, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { useEffect } from 'react';
 import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
-import { unwrapStepUpRawClient } from './step-up-rpc.ts';
+import { quietly, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 export type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -18,12 +18,6 @@ const left = new WeakSet<GoodVibesClient>();
 
 function addressOf(host: GoodVibesClient): string {
   return host.getActiveRoute()?.url ?? '';
-}
-
-/** For calls nobody pressed a button for: they never ask to confirm a sign-in. */
-export function quietly(host: GoodVibesClient): ProgramRpcCall {
-  const raw = unwrapStepUpRawClient(host);
-  return (method, params, options) => raw.call(method, params, options);
 }
 
 /** Shows each state of an update and tells its end once, also when `onOverview` has nobody to show it to any more. */

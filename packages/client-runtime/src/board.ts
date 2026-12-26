@@ -1,0 +1,84 @@
+/** The board of a project and the skills that were proposed, from a client. What the service refuses is thrown. */
+import type { BoardCard, BoardColumn, IncomingItem, SkillProposal } from '@goodvibes/contracts/board';
+import type { ProgramRpcCall } from './program-models.ts';
+
+const CARDS_PER_CALL = 500;
+/** How many cards are in progress at once is up to the user. Only agents have a cap. */
+const USER_WIP_CAP = Number.MAX_SAFE_INTEGER;
+
+/** The changed card of an answer. */
+function cardOf(answer: unknown): BoardCard {
+  const { ok, card, message } = answer as { readonly ok: boolean; readonly card?: BoardCard; readonly message?: string };
+  if (!ok || !card) throw new Error(message ?? 'The card did not change.');
+  return card;
+}
+
+/** Every card of a project, or of all projects without one. */
+export async function loadBoard(call: ProgramRpcCall, projectId?: string): Promise<readonly BoardCard[]> {
+  const cards = new Map<string, BoardCard>();
+  for (let offset = 0; ;) {
+    const page = await call('kanban.cards.list', {
+      ...(projectId ? { projectId } : {}), limit: CARDS_PER_CALL, offset,
+    }) as { readonly cards: readonly BoardCard[]; readonly total: number };
+    for (const card of page.cards) cards.set(card.id, card);
+    offset += page.cards.length;
+    if (page.cards.length === 0 || offset >= page.total) return [...cards.values()];
+  }
+}
+
+export async function addBoardCard(
+  call: ProgramRpcCall,
+  card: { readonly projectId: string; readonly title: string; readonly description: string; readonly status: BoardColumn },
+): Promise<BoardCard> {
+  return await call('kanban.cards.create', { ...card, wipCap: USER_WIP_CAP }) as BoardCard;
+}
+
+/** Where a card goes is up to the user: also when someone has taken it, and when it was held back. */
+export async function moveBoardCard(call: ProgramRpcCall, card: BoardCard, status: BoardColumn): Promise<BoardCard> {
+  return cardOf(await call('kanban.cards.move', {
+    cardId: card.id,
+    expectedVersion: card.version,
+    status,
+    wipCap: USER_WIP_CAP,
+    ...(card.hasActiveLease ? { forceLeaseOverride: true } : {}),
+    ...(card.quarantined && status !== 'blocked' ? { allowQuarantinedOverride: true } : {}),
+  }));
+}
+
+/** Takes a card for a while, under this name. */
+export async function takeBoardCard(call: ProgramRpcCall, card: BoardCard, name: string): Promise<BoardCard> {
+  return cardOf(await call('kanban.cards.claim', {
+    cardId: card.id, workerId: name, expectedVersion: card.version, wipCap: USER_WIP_CAP,
+  }));
+}
+
+export async function giveBackBoardCard(call: ProgramRpcCall, card: BoardCard): Promise<BoardCard> {
+  return cardOf(await call('kanban.cards.release', {
+    cardId: card.id, expectedVersion: card.version, nextStatus: 'ready', force: true,
+  }));
+}
+
+/** With the chat it is done in, that chat counts as having read the text. */
+export async function putOnBoard(call: ProgramRpcCall, item: IncomingItem, sessionId?: string): Promise<BoardCard> {
+  const { card } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as { readonly card: BoardCard };
+  return card;
+}
+
+/** The proposals that were neither taken nor turned down, the newest first. */
+export async function loadSkillProposals(
+  call: ProgramRpcCall,
+  { limit, offset }: { readonly limit: number; readonly offset: number },
+): Promise<{ readonly items: readonly SkillProposal[]; readonly total: number }> {
+  const { proposals, total } = await call('skills.proposals.list', { status: 'proposed', limit, offset }) as {
+    readonly proposals: readonly SkillProposal[]; readonly total: number;
+  };
+  return { items: proposals, total };
+}
+
+export async function takeSkillProposal(call: ProgramRpcCall, proposalId: string): Promise<void> {
+  await call('skills.promoteProposal', { proposalId, approveAndEnable: true });
+}
+
+export async function rejectSkillProposal(call: ProgramRpcCall, proposalId: string, reason?: string): Promise<void> {
+  await call('skills.rejectProposal', { proposalId, ...(reason ? { reason } : {}) });
+}

@@ -5,7 +5,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState } from '@goodvibes/client-runtime';
 import type { CheckpointRecord, OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
 import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
-import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { buildMcpAppFrameUrl, McpAppFrame } from './McpAppFrame.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionTreeAndWorkspacesPanel } from './SessionTreeAndWorkspacesPanel.tsx';
@@ -163,57 +162,6 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
 
     const src = readComponentSource('components/AcpAgentsPanel.tsx');
     for (const rpc of ['acp.agents.list', 'acp.agents.install', 'acp.agents.remove']) {
-      expect(src).toContain(`'${rpc}'`);
-    }
-  });
-
-  test('EcosystemOpsPanel renders all 4 sections and wires Kanban, Forges, Extended Channels, and Skill Proposals RPCs', () => {
-    const kanbanHtml = renderToStaticMarkup(
-      <EcosystemOpsPanel client={null} activeProjectId="proj_1" initialSection="kanban" onNotify={noop} />,
-    );
-    expect(kanbanHtml).toContain('SQLite CAS Kanban Board');
-    expect(kanbanHtml).toContain('Inbound Forge Triage Ingest');
-
-    const forgesHtml = renderToStaticMarkup(
-      <EcosystemOpsPanel client={null} initialSection="forges" onNotify={noop} />,
-    );
-    expect(forgesHtml).toContain('Bitbucket Cloud / Server');
-    expect(forgesHtml).toContain('Azure DevOps');
-
-    const channelsHtml = renderToStaticMarkup(
-      <EcosystemOpsPanel client={null} initialSection="channels" onNotify={noop} />,
-    );
-    expect(channelsHtml).toContain('Matrix');
-    expect(channelsHtml).toContain('Microsoft Teams');
-    expect(channelsHtml).toContain('Mattermost');
-    expect(channelsHtml).toContain('IRC');
-
-    const proposalsHtml = renderToStaticMarkup(
-      <EcosystemOpsPanel client={null} initialSection="proposals" onNotify={noop} />,
-    );
-    expect(proposalsHtml).toContain('Quarantined Skill Proposals Review Queue');
-
-    const src = readComponentSource('components/EcosystemOpsPanel.tsx');
-    for (const rpc of [
-      'kanban.cards.list',
-      'kanban.cards.create',
-      'kanban.cards.move',
-      'kanban.cards.claim',
-      'kanban.cards.release',
-      'kanban.triage.ingest',
-      'bitbucket.prs.list',
-      'bitbucket.prs.create',
-      'bitbucket.issues.list',
-      'bitbucket.configure',
-      'azdo.prs.list',
-      'azdo.prs.create',
-      'azdo.workItems.list',
-      'azdo.configure',
-      'channels.extended.configure',
-      'skills.proposals.list',
-      'skills.promoteProposal',
-      'skills.rejectProposal',
-    ]) {
       expect(src).toContain(`'${rpc}'`);
     }
   });

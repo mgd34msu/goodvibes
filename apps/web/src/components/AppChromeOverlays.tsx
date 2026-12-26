@@ -1,7 +1,9 @@
-import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useEffect, useState, type ErrorInfo, type MouseEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { stopWaitingLabel, waitingLine, waitingWork } from '@goodvibes/client-runtime';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { NOTICES_ID, renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { useNoticePlace } from '../lib/notice-place.ts';
 
 export interface ToastItem {
   readonly id: string;
@@ -41,8 +43,13 @@ export function ToastStack(props: {
   readonly onDismiss: (id: string) => void;
 }) {
   const store = useActiveClientStore();
-  return (
-    <div className="gv-toast-stack">
+  const above = useNoticePlace();
+  // A click leaves the focus where it is, because a notice that is gone couldn't give it back.
+  const keepFocus = (e: MouseEvent<HTMLElement>): void => {
+    if (e.target instanceof Element && e.target.closest('button')) e.preventDefault();
+  };
+  return renderInModalPortal(
+    <div id={NOTICES_ID} className="gv-toast-stack" style={above > 0 ? { bottom: above + 4 } : undefined} onMouseDown={keepFocus}>
       {store && <WaitingCalls store={store} />}
       <div role="status" aria-live="polite">
         {props.toasts.map((t) => (
@@ -54,7 +61,8 @@ export function ToastStack(props: {
           </div>
         ))}
       </div>
-    </div>
+    </div>,
+    useModalPortalTarget(),
   );
 }
 

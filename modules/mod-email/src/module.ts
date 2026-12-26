@@ -194,6 +194,7 @@ export function createEmailModule(
             contentType: z.string().trim().min(1).max(128),
             contentBase64: z.string().min(1),
           })).max(MAX_ATTACHMENTS_PER_EMAIL).optional(),
+          draftId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('email.send');
@@ -360,8 +361,9 @@ export function createEmailModule(
         description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured)',
         inputSchema: z.object({
           id: z.string().optional(),
-          toAddr: z.string().min(1),
-          subject: z.string().min(1),
+          // Whoever keeps a draft may not know yet who it goes to
+          toAddr: z.string(),
+          subject: z.string(),
           body: z.string(),
           fromAddr: z.string().optional(),
           repliesTo: z.string().trim().min(1).optional(),
@@ -391,11 +393,11 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.delete',
         riskClass: 'admin',
-        description: 'Delete a local email draft',
+        description: 'Delete an email draft, in Gmail as well when it came from there (stillIn says when that failed)',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('email.drafts.delete');
-          return { deleted: getService().deleteDraft(p.id) };
+          return getService().discardDraft(p.id);
         },
       });
       ctx.registerRpc({
@@ -475,6 +477,7 @@ export function createEmailModule(
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
           });
           tellAccounts();
+          getService().mailboxConnected(account.id);
           getService().mailsChanged();
           return account;
         },
@@ -482,12 +485,20 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.accounts.list',
         riskClass: 'admin',
-        description: 'List configured email accounts (metadata only; never returns credentials)',
+        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('email.accounts.list');
-          const configuredSender = await getService().configuredSender();
-          return { accounts: getService().accounts.listAccounts(), ...(configuredSender ? { configuredSender } : {}) };
+          const service = getService();
+          const withProblem = <T extends object>(mailbox: T, id: string): T & { readonly problem?: string } => {
+            const problem = service.problemOf(id);
+            return problem === undefined ? mailbox : { ...mailbox, problem };
+          };
+          const configuredSender = await service.configuredSender();
+          return {
+            accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
+            ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),
+          };
         },
       });
       ctx.registerRpc({

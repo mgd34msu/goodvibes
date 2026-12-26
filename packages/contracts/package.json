@@ -8,6 +8,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./board": {
+      "types": "./src/board.ts",
+      "default": "./src/board.ts"
+    },
     "./connections": {
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"
@@ -67,6 +71,10 @@
     "./speech-language": {
       "types": "./src/speech-language.ts",
       "default": "./src/speech-language.ts"
+    },
+    "./speech-parts": {
+      "types": "./src/speech-parts.ts",
+      "default": "./src/speech-parts.ts"
     },
     "./spoken-text": {
       "types": "./src/spoken-text.ts",

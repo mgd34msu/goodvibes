@@ -198,6 +198,8 @@ export type ActiveWorkspaceModal =
       codeDraft: string;
       programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
+      /** Why the servers could not be read the last time. */
+      problem?: string | undefined;
       query: string;
       selectedIndex: number;
       confirmRemoveId?: string | undefined;

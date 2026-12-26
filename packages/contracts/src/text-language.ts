@@ -177,7 +177,7 @@ const LETTERS: ReadonlyArray<readonly [RegExp, string]> = [
   [/[ةىإأكي]/u, 'ar'], [/[پچژگیک]/u, 'fa ur'], [/[ےہٹڈڑںۂ]/u, 'ur'], [/ळ/u, 'mr'],
 ];
 
-/** Endings and letters in a row that only some languages have. They say half as much as a letter or a word. */
+/** Endings and letters in a row that only some languages have. One alone isn't enough: "update" ends like an Italian word. */
 const PARTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?:ing|ght|ness|ful)$|^th|^wh/u, 'en'], [/(?:ung|ungen|keit|heit|lich|liche|lichen|isch|ische)$/u, 'de'], [/sch|^ge.{3,}(?:t|en)$/u, 'de nl'],
   [/ij/u, 'nl'], [/oe|aar$|heid$/u, 'nl af'], [/aa/u, 'nl af fi et'], [/(?:eau|eux|eaux|oir|ée|ées|és)$/u, 'fr'], [/ment$/u, 'fr ca'], [/^qu/u, 'fr es pt ca'],
@@ -224,7 +224,7 @@ function signs(): ReadonlyMap<string, Signs> {
         else words.set(word, [language]);
       }
     }
-    const parts = [[LETTERS, 1], [PARTS, 0.5]] as const;
+    const parts = [[LETTERS, 1], [PARTS, 0.4]] as const;
     return [script, {
       words,
       parts: parts.flatMap(([list, weight]) => list.map(([part, names]) => [part, names.split(' ').filter((name) => name in languages), weight] as const))

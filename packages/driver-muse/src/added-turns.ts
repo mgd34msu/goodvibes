@@ -15,8 +15,9 @@ import {
   type KnownPosition,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
-import { filesOfMessages } from './stored-files.ts';
-import { putItem, record, records, time, words, type Json } from './stored-items.ts';
+import { record, records, time, words, type Json } from './fields.ts';
+import { sentIn } from './stored-files.ts';
+import { putItem, type ItemSources } from './stored-items.ts';
 
 const DAY_MS = 86_400_000;
 const MARK_CHARS = 12;
@@ -39,12 +40,13 @@ export function positionOf(item: Json | undefined, readAt: number | undefined): 
 }
 
 /** `read` is what Muse answers when it is asked for the whole conversation. */
-export async function addedIn(read: Json, { sessionId, cwd, known, readAt }: {
+export async function addedIn(read: Json, { sessionId, cwd, known, readAt, readOutput }: {
   /** GoodVibes' session. */
   readonly sessionId: string;
   readonly cwd: string;
   readonly known: KnownPosition;
   readonly readAt: number | undefined;
+  readonly readOutput: ItemSources['readOutput'];
 }): Promise<AddedMessages> {
   const items = records(record(read['history'])['items']).filter((item) => words(item['turnId']) !== undefined);
   const isKnown = (item: Json): boolean => {
@@ -54,7 +56,7 @@ export async function addedIn(read: Json, { sessionId, cwd, known, readAt }: {
   const from = items.findLastIndex(isKnown) + 1;
   // What was left out for its size here would never be seen.
   const said = new StoredMessages(Number.POSITIVE_INFINITY);
-  const filesOf = await filesOfMessages(read, items.slice(from).filter(({ kind }) => kind === 'userMessage'));
+  const sent = await sentIn(read, items.slice(from).filter(({ kind }) => kind === 'userMessage'));
   const pace = new Pace();
   let isTheirs = false;
   /** Where the last turn begins that has a message of the user. */
@@ -67,7 +69,7 @@ export async function addedIn(read: Json, { sessionId, cwd, known, readAt }: {
       isTheirs = !isOurs(sessionId, turnId);
       begin = i;
     }
-    if (isTheirs) await putItem(said, item, `plan-${begin}`, filesOf);
+    if (isTheirs) await putItem(said, item, `plan-${begin}`, { sent, readOutput, cwd });
     if (pace.isDue()) await pace.rest();
   }
   const { messages } = said.finish({ cwd });

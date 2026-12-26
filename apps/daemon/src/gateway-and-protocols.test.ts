@@ -1122,9 +1122,10 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       headers: { authorization: `Bearer ${daemon.token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 'req-3', method: 'tasks/cancel', params: { id: taskId } }),
     });
-    expect(a2aCancel.status).toBe(200);
-    const a2aCancelJson = (await a2aCancel.json()) as { result: { status: { state: string } } };
-    expect(a2aCancelJson.result.status.state).toBe('canceled');
+    // A task that has ended stays what it is
+    const a2aCancelJson = (await a2aCancel.json()) as { error: { code: number } };
+    expect(a2aCancelJson.error.code).toBe(-32002);
+    expect(daemon.sink.getExternalProtocolRun(taskId)?.status).toBe('completed');
 
     const a2aSub = await fetch(`${daemon.url}/a2a`, {
       method: 'POST',

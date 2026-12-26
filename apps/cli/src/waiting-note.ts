@@ -1,4 +1,5 @@
 import { StoppedCallError, waitingWork, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { endSignals } from '@goodvibes/sandbox/program-end';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 type WaitingClient = Pick<GoodVibesClient, 'getState' | 'subscribeState' | 'stopCall'>;
@@ -58,7 +59,7 @@ const LONG_MS = 1_000;
 export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, onLong: () => void): Promise<T> {
   const stopped = new AbortController();
   const stop = (): void => stopped.abort(new StoppedCallError());
-  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  const signals = endSignals();
   const timer = setTimeout(onLong, LONG_MS);
   for (const name of signals) process.once(name, stop);
   try {

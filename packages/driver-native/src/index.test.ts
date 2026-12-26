@@ -507,7 +507,7 @@ describe('driver-native', () => {
       const badAdcPath = join(tmpDir, 'bad-adc.json');
       writeFileSync(badAdcPath, 'null', 'utf8');
       const badAdcMgr = new GoogleVertexAuthManager({ adcPath: badAdcPath, dnsLookupFn: publicDns });
-      await expect(badAdcMgr.getAccessToken()).rejects.toThrow(/JSON object/i);
+      await expect(badAdcMgr.getAccessToken()).rejects.toThrow("can't use the sign-in for Google Cloud");
 
       const okAdcPath = join(tmpDir, 'ok-adc.json');
       writeFileSync(okAdcPath, JSON.stringify({
@@ -572,7 +572,7 @@ describe('driver-native', () => {
         user_code: 'UC-1',
         verification_uri: 'https://user:pass@github.com/login/device',
       }),
-    })).rejects.toThrow(/credentials/i);
+    })).rejects.toThrow("the address it names for entering the code can't be right");
     await expect(startCopilotDeviceAuth({
       dnsLookupFn: publicDns,
       fetchImpl: async () => Response.json({
@@ -580,7 +580,7 @@ describe('driver-native', () => {
         user_code: 'UC-1',
         verification_uri: 'https://github.com/login/device',
       }),
-    })).rejects.toThrow(/missing required fields/i);
+    })).rejects.toThrow('there is no sign-in in it');
     const copilotStart = await startCopilotDeviceAuth({
       dnsLookupFn: publicDns,
       fetchImpl: async () => Response.json({
@@ -1056,23 +1056,23 @@ describe('driver-native', () => {
     await expectProviderError(
       runNative(geminiEndpoint, 'google/gemini-2.5-pro', async () => Response.json({ error: 'API key expired' })),
       500,
-      /Gemini stream error: API key expired/,
+      /^Google Gemini answered with an error: API key expired$/,
     );
     await expectProviderError(
       runNative(geminiEndpoint, 'google/gemini-2.5-pro', async () => sseResp([
         `data: ${JSON.stringify({ error: 'API key expired' })}\n\n`,
       ])),
       500,
-      /Gemini stream error: API key expired/,
+      /^Google Gemini answered with an error: API key expired$/,
     );
 
-    // 2. Gemini empty error.message (falls back to status or safeBody, never empty)
+    // 2. Gemini empty error.message (says what else stands there, never empty)
     await expectProviderError(
       runNative(geminiEndpoint, 'google/gemini-2.5-pro', async () => Response.json({
         error: { status: 'RESOURCE_EXHAUSTED', message: '' },
       })),
       429,
-      /Gemini stream error: RESOURCE_EXHAUSTED/,
+      /takes no more requests .*RESOURCE_EXHAUSTED/,
       'RESOURCE_EXHAUSTED',
     );
     await expectProviderError(
@@ -1080,23 +1080,23 @@ describe('driver-native', () => {
         `data: ${JSON.stringify({ error: { code: 429, message: '' } })}\n\n`,
       ])),
       429,
-      /Gemini stream error: .*"code":429/,
+      /takes no more requests at the moment: code: 429$/,
     );
 
-    // 3. Gemini non-string error.message object (falls back cleanly to status or safeBody, never TypeError)
+    // 3. Gemini non-string error.message object (what stands in it, never TypeError)
     await expectProviderError(
       runNative(geminiEndpoint, 'google/gemini-2.5-pro', async () => Response.json({
         error: { code: 400, message: { detail: 'bad payload' } },
       })),
       400,
-      /Gemini stream error: .*bad payload/,
+      /^Google Gemini refused the request: bad payload$/,
     );
     await expectProviderError(
       runNative(geminiEndpoint, 'google/gemini-2.5-pro', async () => sseResp([
         `data: ${JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: { retry: true } } })}\n\n`,
       ])),
       429,
-      /Gemini stream error: RESOURCE_EXHAUSTED/,
+      /takes no more requests .*RESOURCE_EXHAUSTED/,
       'RESOURCE_EXHAUSTED',
     );
 
@@ -1465,7 +1465,11 @@ describe('driver-native', () => {
         if (url.endsWith('/publishers/anthropic/models')) {
           return Response.json({
             publisherModels: [{ name: 'publishers/anthropic/models/claude-sonnet-4@20250514' }],
+            nextPageToken: 'page/2',
           });
+        }
+        if (url.includes('pageToken=')) {
+          return Response.json({ publisherModels: [{ name: 'publishers/anthropic/models/claude-opus-4-6' }] });
         }
         return Response.json({
           stop_reason: 'end_turn',
@@ -1475,7 +1479,7 @@ describe('driver-native', () => {
       },
     });
     const discoveredVertex = await vertexDriver.discoverProviderModels('anthropic-vertex');
-    expect(discoveredVertex).toEqual(['anthropic-vertex/claude-sonnet-4']);
+    expect(discoveredVertex).toEqual(['anthropic-vertex/claude-opus-4-6', 'anthropic-vertex/claude-sonnet-4']);
 
     const vertexSess = await vertexDriver.startSession({
       sessionId: 'r14-vertex-regional',
@@ -1489,7 +1493,8 @@ describe('driver-native', () => {
     );
     expect(vertexRes.content).toBe('vertex-regional-ok');
     expect(vertexUrls).toEqual([
-      'https://us-east5-aiplatform.googleapis.com/v1/publishers/anthropic/models',
+      'https://us-east5-aiplatform.googleapis.com/v1beta1/publishers/anthropic/models',
+      'https://us-east5-aiplatform.googleapis.com/v1beta1/publishers/anthropic/models?pageToken=page%2F2',
       'https://us-east5-aiplatform.googleapis.com/v1/projects/proj-regional-1/locations/us-east5/publishers/anthropic/models/claude-sonnet-4:streamRawPredict',
     ]);
     await vertexSess.stop();

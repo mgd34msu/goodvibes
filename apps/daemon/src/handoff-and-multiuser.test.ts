@@ -146,7 +146,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(scriptSrcMatch?.[1] ?? '').not.toContain("'unsafe-inline'");
   });
 
-  test('4-kind principal matrix enforces key isolation, RPC RBAC, preview tunnel guard, and snapshot/event sanitization', () => {
+  test('4-kind principal matrix enforces key isolation, RPC RBAC, preview tunnel guard, and snapshot/event sanitization', async () => {
     const owner: AuthPrincipal = { kind: 'owner' };
     const deviceRead: AuthPrincipal = { kind: 'device', deviceId: 'dev_1', scopes: ['session:read'] };
     const guestView: AuthPrincipal = { kind: 'guest', shareId: 'share_1', role: 'view', sessionId: 'sess_a', roomId: 'room_1', workspaceId: 'proj_a' };
@@ -236,7 +236,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       ],
     };
 
-    const guestSnap = sanitizeSnapshotForPrincipal(fakeSnap, guestView);
+    const guestSnap = await sanitizeSnapshotForPrincipal(fakeSnap, guestView);
     expect(guestSnap.sessions.map((s) => s.id)).toEqual(['sess_a']);
     expect(guestSnap.sessions[0]?.worktreePath).toBeUndefined();
     expect(guestSnap.projects.map((p) => p.id)).toEqual(['proj_a']);
@@ -246,7 +246,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(guestSnap.fleet.map((f) => f.id)).toEqual(['session:sess_a']);
     expect(guestSnap.drivers[0]?.binaryPath).toBeUndefined();
 
-    const userSnap = sanitizeSnapshotForPrincipal(fakeSnap, userViewer);
+    const userSnap = await sanitizeSnapshotForPrincipal(fakeSnap, userViewer);
     expect(userSnap.sessions.map((s) => s.id)).toEqual(['sess_a']);
     expect(userSnap.projects.map((p) => p.id)).toEqual(['proj_a']);
     expect(userSnap.approvals).toEqual([]);

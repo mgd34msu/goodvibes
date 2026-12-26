@@ -193,7 +193,15 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       engine.configureOutboxWorker({ maxConcurrentEffects: 2, retryBaseMs: 0, retryMaxMs: 0 });
       const proj = engine.upsertProject({ name: 'conc', path: '/tmp/conc' });
 
-      // 1. Bounded concurrency test across 5 sessions with deterministic deferred gates (zero sleeps)
+      // 1. Of the replies nobody typed a message for 2 run at a time; one to a person begins at once, whatever runs or waits
+      const person = engine.createSession({ projectId: proj.id, title: 'Person' });
+      const answered = new Promise<void>((resolve) => {
+        const stop = sink.subscribe(({ event }) => {
+          if (event.type !== 'turn.completed' || event.sessionId !== person.id) return;
+          stop();
+          resolve();
+        });
+      });
       let inFlight = 0;
       let maxObservedInFlight = 0;
       const releases: Array<() => void> = [];
@@ -202,6 +210,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       const allDone = new Promise<void>((r) => { resolveAllDone = r; });
 
       engine.setTurnExecutor(async (ctx) => {
+        if (ctx.session.id === person.id) return;
         inFlight += 1;
         if (inFlight > maxObservedInFlight) maxObservedInFlight = inFlight;
         await new Promise<void>((resolve) => {
@@ -217,12 +226,10 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
 
       for (let i = 0; i < 5; i += 1) {
         const s = engine.createSession({ projectId: proj.id, title: `S${i}` });
-        engine.sendMessage(s.id, `prompt-${i}`);
+        engine.sendMessage(s.id, `prompt-${i}`, { explicitOwnerTurn: false });
       }
-
-      // Let microtasks schedule the first wave
-      await Promise.resolve();
-      await Promise.resolve();
+      engine.sendMessage(person.id, 'And now?');
+      await answered;
       expect(maxObservedInFlight).toBe(2);
       expect(releases.length).toBe(2);
 

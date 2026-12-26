@@ -384,7 +384,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     return true;
   };
 
-  const sanitizeRoomOutput = <T>(value: T, caller: AuthPrincipal | undefined): T =>
+  const sanitizeRoomOutput = <T>(value: T, caller: AuthPrincipal | undefined): Promise<T> =>
     cleanRpcOutputForPrincipal(
       value,
       caller,

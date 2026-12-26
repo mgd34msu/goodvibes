@@ -18,6 +18,7 @@ import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
+import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
@@ -30,7 +31,6 @@ import {
   browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
-  collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
   FORBIDDEN_SYSTEM_PREFIXES,
@@ -46,14 +46,14 @@ import {
   matchesForbiddenSystemPath,
   pathEntryLstat as readPathEntry,
   remembered,
+  rememberedRealPaths,
   resolveRealOrParent as readRealPath,
-  SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
-  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
+import { runLaterPlaces } from './run-later.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
 import {
@@ -66,6 +66,8 @@ import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, 
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
+/** Where a command sees the folder of `gitIdentityFolder`. */
+const GIT_SETTINGS_AT = '/run/goodvibes-git';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -246,13 +248,7 @@ export function wrapContainedCommand(
     carryOverNewFiles();
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = remembered(readPathEntry);
-    const resolveRealOrParent = remembered((path): string => {
-      const name = path.slice(path.lastIndexOf('/') + 1);
-      if (!bwrap || !isAbsolute(path) || name === '' || name === '.' || name === '..') return readRealPath(path);
-      const folder = dirname(path);
-      // Of an entry that is no link, only the folder it lies in can have another real path. (On macOS also its case.)
-      return pathEntryLstat(path)?.isSymbolicLink() ? readRealPath(path) : join(folder === '/' ? folder : resolveRealOrParent(folder), name);
-    });
+    const resolveRealOrParent = seatbelt ? remembered(readRealPath) : rememberedRealPaths(pathEntryLstat);
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
@@ -266,17 +262,12 @@ export function wrapContainedCommand(
       ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
       ...otherBrowserFolders(realHome, [options.cwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
     ];
-    const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
     const closedHomeSubpaths = realHome ? closedInHome(realHome) : [];
     const deniedHomeTargets = [
       ...closedHomeSubpaths.map((s) => join(realHome, s)),
       ...productHomes,
       ...relocatedEnvEntries.map((e) => e.path),
-    ];
-    const writeOnlyDeniedTargets = [
-      ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
-      ...relocatedWriteDeniedEntries.map((e) => e.path),
     ];
     const expandBwrapTargets = (targets: readonly string[]): string[] =>
       targets.flatMap((d) => {
@@ -297,7 +288,11 @@ export function wrapContainedCommand(
       });
     const expandedProductHomes = expandBwrapTargets(productHomes);
     const expandedDeniedTargets = expandBwrapTargets(deniedHomeTargets);
-    const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(writeOnlyDeniedTargets)];
+    // Only the start files that aren't closed as a whole: a cover to read from would open them again.
+    const closed = new Set(expandedDeniedTargets);
+    const isClosed = (path: string): boolean => isInOneOf(path, closed);
+    const runLater = runLaterPlaces(realHome, seatbelt ? 'macos' : 'linux').filter(({ path }) => !isClosed(path));
+    const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(runLater.map(({ path }) => path))];
     const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
       isV4Wt
       && expandedProductHomes.some((ph) => isPathEqual(d, ph))
@@ -350,6 +345,7 @@ export function wrapContainedCommand(
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path), ...pointers],
       };
     }
+    const lfsHooks = options.noOtherPrograms || options.forGit ? undefined : setUpLfsHooks(gitFolders);
     const isInOwnFolder = (path: string): boolean => {
       if (!ownFolders.some((folder) => isPathAtOrInside(path, folder))) return false;
       // A worktree in GoodVibes' own folder, which stays closed.
@@ -721,14 +717,18 @@ export function wrapContainedCommand(
       }
       const sensitiveCovers: string[] = [];
       const seenCovers = new Set<string>();
+      /** Folders that are there and can only be read. Nothing can be made in them, not even something to mount on. */
+      const readOnlyCovers = new Set<string>();
       const addCover = (targetPath: string, isDir: boolean, roBindSource?: string): void => {
         if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
         if (seenCovers.has(targetPath)) return;
         seenCovers.add(targetPath);
         const source = roBindSource === undefined ? undefined : resolveRealOrParent(roBindSource);
         const mayBeRead = source !== undefined && (source === roBindSource || !expandedDeniedTargets.some((denied) => isPathAtOrInside(source, denied)));
-        if (mayBeRead) sensitiveCovers.push('--ro-bind', source, targetPath);
-        else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
+        if (mayBeRead) {
+          sensitiveCovers.push('--ro-bind', source, targetPath);
+          if (isDir) readOnlyCovers.add(targetPath);
+        } else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
         else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
       };
 
@@ -794,14 +794,6 @@ export function wrapContainedCommand(
             alwaysCoverFile: ALWAYS_COVER_HOME_FILES.has(subpath),
           });
         }
-        for (const entry of SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES) {
-          addSpec({
-            target: join(realHome, entry.sub),
-            alwaysCoverDir: entry.kind === 'dir',
-            alwaysCoverFile: entry.kind === 'file',
-            readOnlyCover: true,
-          });
-        }
       }
       for (const envEntry of relocatedEnvEntries) {
         addSpec({
@@ -810,12 +802,18 @@ export function wrapContainedCommand(
           alwaysCoverFile: envEntry.kind === 'file',
         });
       }
-      for (const envEntry of relocatedWriteDeniedEntries) {
+      for (const { path, kind } of runLater) {
+        let leadsToClosed = true;
+        try {
+          leadsToClosed = isClosed(resolveRealOrParent(path));
+        } catch {
+          // A link that leads to itself.
+        }
         addSpec({
-          target: envEntry.path,
-          alwaysCoverDir: envEntry.kind === 'dir',
-          alwaysCoverFile: envEntry.kind === 'file',
-          readOnlyCover: true,
+          target: path,
+          alwaysCoverDir: kind === 'dir',
+          alwaysCoverFile: kind === 'file',
+          readOnlyCover: !leadsToClosed,
         });
       }
       for (const prodHome of productHomes) {
@@ -1137,7 +1135,7 @@ export function wrapContainedCommand(
         const st = pathEntryLstat(target);
         if (!st) {
           if (!isStrictlyInsideAnyRoot(target, writableBoundRoots)) continue;
-          if (isInsideExistingNestedRoDir(target)) continue;
+          if (isInsideExistingNestedRoDir(target) || isInOneOf(target, readOnlyCovers)) continue;
           if (hasUncoveredSymlinkAncestor(target)) continue;
           const parentSt = pathEntryLstat(dirname(target));
           const parentCanHoldChild =
@@ -1159,6 +1157,7 @@ export function wrapContainedCommand(
               realTarget !== target
               && !realTargetIsProtectedOrHomeAncestor
               && isStrictlyInsideAnyRoot(realTarget, writableBoundRoots)
+              && !isInOneOf(realTarget, readOnlyCovers)
               && !pathEntryLstat(realTarget)?.isSymbolicLink()
             ) {
               const realParentSt = pathEntryLstat(dirname(realTarget));
@@ -1232,7 +1231,16 @@ export function wrapContainedCommand(
         }
       }
 
-      const protectedPaths = [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths]
+      const openInCovers = runLater.flatMap(({ path, open }) => open.flatMap((folder): readonly Mount[] => {
+        const source = resolveRealOrParent(folder);
+        if (!isStrictlyInsideAnyRoot(folder, writableBoundRoots) || isInsideExistingNestedRoDir(source)) return [];
+        if (expandedDeniedTargets.some((denied) => isPathAtOrInside(denied, source) || isPathAtOrInside(source, denied))) return [];
+        return [[path, folder], [dirname(source), source]]
+          .flatMap(([cover = '', at = '']) => (seenCovers.has(cover) ? [{ kind: 'bind', source, path: at, folder: true } as const] : []))
+          .filter((mount, i, all) => all.findIndex((other) => other.path === mount.path) === i);
+      }));
+
+      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths]
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canWatch ? boundGitFolders.map(gitFolderView) : [];
@@ -1255,15 +1263,22 @@ export function wrapContainedCommand(
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
-      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
-      const settingsForGit = forGit?.settings ?? (gitIdentity ? '/run/goodvibes-git/0' : null);
+      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
+        realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
+      );
+      const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
-      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => (
-        settingsCover !== null && mount.source === '/dev/null' && closedSettings.has(mount.path) ? { ...mount, source: settingsCover } : mount
-      ));
+      // A device can't be opened there, and a program that finds a file it can't read says so or gives up.
+      const nothingYet = realHome === '' ? null : gitSettingsCover(realHome, null);
+      const readable = new Set(sensitiveSpecs.filter((spec) => spec.readOnlyCover && spec.alwaysCoverFile).map(({ target }) => target));
+      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
+        if (mount.source !== '/dev/null') return mount;
+        const source = closedSettings.has(mount.path) ? settingsCover : readable.has(mount.path) ? nothingYet : null;
+        return source === null ? mount : { ...mount, source };
+      });
       const settingsMounts: readonly Mount[] = [
-        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' } as const] : []),
+        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1271,7 +1286,7 @@ export function wrapContainedCommand(
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings
           ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
-          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
+          : settingsForGit ? ['--setenv', 'GIT_CONFIG_SYSTEM', settingsForGit] : []),
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
 
@@ -1280,7 +1295,7 @@ export function wrapContainedCommand(
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...pointers, ...settingsMounts, ...databases];
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       let sessionArgs: readonly string[] = [];
       if (sessionFolder || helper) {
@@ -1290,6 +1305,7 @@ export function wrapContainedCommand(
           ...gitSettings,
           ...overlayMounts,
           ...covers,
+          ...openInCovers,
           ...pointers,
           ...settingsMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
@@ -1358,11 +1374,11 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns || check
+          ...(standIns || check || lfsHooks
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return (standIns ?? check)?.finish() ?? [];
+                  return [...((standIns ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1404,7 +1420,7 @@ export function wrapContainedCommand(
       );
     }
     const shownFolders = [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around];
-    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders, false) ?? undefined;
+    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders) ?? undefined;
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     const gitSettingsFile = forGit?.settings ?? (gitIdentity ? join(gitIdentity, '0') : '/dev/null');
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
@@ -1441,11 +1457,11 @@ export function wrapContainedCommand(
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
-      ...(gitCopies || shared || check || decided.length > 0
+      ...(gitCopies || shared || check || lfsHooks || decided.length > 0
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...((gitCopies ?? check)?.finish() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...((gitCopies ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             }),
           }
         : {}),

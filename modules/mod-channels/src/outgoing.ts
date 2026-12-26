@@ -62,7 +62,7 @@ export interface DeliveryOptions {
 }
 
 /** How long to wait before a message that did not get through goes out again. */
-const AGAIN_AFTER_MS: readonly number[] = [2_000, 8_000];
+export const AGAIN_AFTER_MS: readonly number[] = [2_000, 8_000];
 /** When a service takes no more for the moment and doesn't say until when. */
 const FIRST_PAUSE_MS = 4_000;
 /** When it wants to be left alone for longer, the user is told and the text is kept. */
@@ -74,7 +74,7 @@ export const LAST_ANSWER_MS = 3_000;
 
 const idOf = (onceId: string, rest: string): string => `gv${createHash('sha256').update(`${onceId}\0${rest}`).digest('hex').slice(0, 22)}`;
 
-function pause(ms: number, signals: readonly (AbortSignal | undefined)[]): Promise<void> {
+export function pause(ms: number, signals: readonly (AbortSignal | undefined)[]): Promise<void> {
   return new Promise((resolve) => {
     const end = (): void => {
       clearTimeout(timer);

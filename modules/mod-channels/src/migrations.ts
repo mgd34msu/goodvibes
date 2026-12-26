@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { MOD_CHANNEL_PROFILES_DDL } from '@goodvibes/contracts';
+import { MOD_CHANNEL_PROFILES_DDL, MOD_CHANNEL_WAITING_MESSAGES_DDL } from '@goodvibes/contracts';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CHANNEL_MESSAGES_V1_DDL = `
@@ -24,14 +24,12 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
-/** What has arrived and no session has yet. */
-const MOD_CHANNEL_WAITING_MESSAGES_DDL = `
-  CREATE TABLE IF NOT EXISTS mod_channel_waiting_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_id TEXT,
-    message_json TEXT NOT NULL
-  );
-`;
+/**
+ * From when on a version after 4.4.0 asks for the messages of a channel. A message takes a moment to arrive, and the clock
+ * of the service may go otherwise than the one here, so one that is missing can have been written before the last one that
+ * is kept. Those that did arrive are known by their numbers.
+ */
+const HEARD_UP_TO = '(MAX(received_at) - 60000)';
 
 export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
@@ -96,7 +94,7 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       // What was written on ntfy since the last message that is kept here is fetched at the first start already.
       db.exec(`
         UPDATE mod_channel_profiles SET heard_json = (
-          SELECT json_object('time', MAX(received_at) / 1000, 'ids', json('[]'))
+          SELECT json_object('time', ${HEARD_UP_TO} / 1000, 'ids', json('[]'))
           FROM mod_channel_messages WHERE channel_id = mod_channel_profiles.id HAVING COUNT(*) > 0
         ) WHERE kind = 'ntfy' AND listener_enabled = 1
       `);
@@ -140,7 +138,7 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: '-- data-v8:heard_json of slack and discord,from_last_message',
     up(db: Database): void {
       // What was written since the last message that is kept here, also during the update, arrives at the first start already.
-      const last = 'SELECT MAX(received_at) AS at, MAX(instr(content, \'<@\') = 0) AS isOpen FROM mod_channel_messages WHERE channel_id = p.id HAVING COUNT(*) > 0';
+      const last = `SELECT ${HEARD_UP_TO} AS at, MAX(instr(content, '<@') = 0) AS isOpen FROM mod_channel_messages WHERE channel_id = p.id HAVING COUNT(*) > 0`;
       db.exec(`
         UPDATE mod_channel_profiles AS p SET heard_json = (SELECT json_object(
           'position', CASE p.kind WHEN 'slack' THEN printf('%d.%03d000', at / 1000, at % 1000) ELSE CAST((at - 1420070400000) << 22 AS TEXT) END,

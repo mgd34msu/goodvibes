@@ -8,6 +8,7 @@ import {
   chatsOf,
   clockTime,
   defineModule,
+  failureInWords,
   firstChars,
   projectAskedOrFrom,
   shortTitle,
@@ -21,7 +22,7 @@ import {
   type WorkflowRunView,
   type WorkflowUse,
 } from '@goodvibes/contracts';
-import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, RunPlaces, runSchemaMigrations, type LeavePlace } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
@@ -492,7 +493,11 @@ export class WorkflowEngine {
   private readonly db?: Database | undefined;
   private readonly defaultToolRunner?: WorkflowToolRunner | undefined;
   private readonly defaultRemoteExecutor?: WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> | undefined;
-  private readonly maxConcurrentRuns: number;
+  private readonly places: RunPlaces;
+  /** The runs that have a place. One they have called goes on on theirs. */
+  private readonly placeOf = new Map<string, LeavePlace>();
+  /** Lets a run that waits for a place go on without one. */
+  private readonly letOn = new Map<string, () => void>();
   private readonly maxRecursionDepth: number;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   private readonly writeLarge: (write: () => void) => void;
@@ -517,7 +522,7 @@ export class WorkflowEngine {
     this.db = db;
     this.defaultToolRunner = options?.toolRunner;
     this.defaultRemoteExecutor = options?.remoteExecutor;
-    this.maxConcurrentRuns = Math.max(1, Math.min(256, Math.floor(options?.maxConcurrentRuns ?? MAX_CONCURRENT_WORKFLOW_RUNS)));
+    this.places = new RunPlaces(Math.max(1, Math.min(256, Math.floor(options?.maxConcurrentRuns ?? MAX_CONCURRENT_WORKFLOW_RUNS))));
     this.maxRecursionDepth = Math.max(1, Math.min(16, Math.floor(options?.maxRecursionDepth ?? MAX_WORKFLOW_RECURSION_DEPTH)));
     this.resolveParentRunId = options?.resolveParentRunId;
     this.writeLarge = options?.writeLarge ?? ((write) => write());
@@ -828,7 +833,7 @@ export class WorkflowEngine {
           status: cp.status as WorkflowStepResult['status'],
           attempts: payload?.attempts ?? 0,
           ...(payload?.output !== undefined ? { output: payload.output } : {}),
-          ...(payload?.error !== undefined ? { error: payload.error } : {}),
+          ...(payload?.error !== undefined ? { error: failureInWords(payload.error) } : {}),
           ...(payload?.approval ? { approval: payload.approval } : {}),
           ...(payload?.executedOnNodeId !== undefined ? { executedOnNodeId: payload.executedOnNodeId } : {}),
           ...(payload?.fencingToken !== undefined ? { fencingToken: payload.fencingToken } : {}),
@@ -847,7 +852,7 @@ export class WorkflowEngine {
         status: s.status as WorkflowStepResult['status'],
         attempts: s.attempts,
         ...(s.output !== null ? { output: s.output } : {}),
-        ...(s.error !== null ? { error: s.error } : {}),
+        ...(s.error !== null ? { error: failureInWords(s.error) } : {}),
         ...(payload?.approval ? { approval: payload.approval } : {}),
         ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
         ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
@@ -1499,11 +1504,6 @@ export class WorkflowEngine {
       readonly selfRunId?: string | undefined;
     },
   ): WorkflowExecutionFrame {
-    if (this.activeRunPromises.size >= this.maxConcurrentRuns) {
-      throw new Error(
-        `Maximum concurrent workflow runs (${this.maxConcurrentRuns}) reached; wait for an active run to finish`,
-      );
-    }
     const explicitCallerSessionId = opts?.callerSessionId?.trim() || undefined;
     const explicitParentRunId = opts?.parentRunId?.trim() || undefined;
     const selfRunId = opts?.selfRunId?.trim() || undefined;
@@ -1629,6 +1629,33 @@ export class WorkflowEngine {
     this.persistRunHeader(initialRecord, true, maxConcurrency, def);
     this.upsertInMemoryRun(initialRecord);
     return { def, ordered, runId, startedAt, initialState, maxConcurrency, frame };
+  }
+
+  /**
+   * Gives a run its place. The answer is there when it has to wait for one, and settles when it can begin or was
+   * cancelled. A called run needs none, or it could wait for a place that only its caller gives back.
+   */
+  private waitForPlace(runId: string, ancestorRunIds: readonly string[], signal: AbortSignal): Promise<void> | undefined {
+    if (signal.aborted || ancestorRunIds.some((id) => this.placeOf.has(id))) return undefined;
+    const { promise, resolve: goOn } = Promise.withResolvers<void>();
+    const leaveLine = this.places.enter((leave) => {
+      this.placeOf.set(runId, leave);
+      goOn();
+    });
+    if (this.placeOf.has(runId)) return undefined;
+    this.letOn.set(runId, goOn);
+    signal.addEventListener('abort', goOn, { once: true });
+    return promise.finally(() => {
+      leaveLine();
+      this.letOn.delete(runId);
+      signal.removeEventListener('abort', goOn);
+    });
+  }
+
+  private leavePlace(runId: string): void {
+    const leave = this.placeOf.get(runId);
+    this.placeOf.delete(runId);
+    leave?.();
   }
 
   private async executeDag(
@@ -1881,6 +1908,15 @@ export class WorkflowEngine {
     let internalFailureError: string | undefined;
 
     try {
+      const next = ordered.find(({ id }) => pendingSteps.has(id))?.id;
+      const place = next === undefined ? undefined : this.waitForPlace(runId, effectiveAncestorRunIds, controller.signal);
+      if (next !== undefined && place) {
+        this.noteStepWait(runId, next, `Waits for a free place: ${this.places.count} workflow runs are going, which is as many as can run at once`);
+        this.report(progress());
+        await place;
+        this.noteStepWait(runId, next, undefined);
+        this.report(progress());
+      }
       while (pendingSteps.size > 0 || inFlight.size > 0) {
         let progressed = false;
 
@@ -2065,6 +2101,7 @@ export class WorkflowEngine {
       if (this.activeControllers.get(runId) === controller) {
         this.activeControllers.delete(runId);
       }
+      this.leavePlace(runId);
       if (opts?.signal) opts.signal.removeEventListener('abort', onExternalAbort);
       for (const cleanupParent of parentSignalCleanups) {
         cleanupParent();
@@ -2617,6 +2654,8 @@ export class WorkflowEngine {
       const calledByStep = opts.parentRunId !== undefined
         || [...this.stepSessions.values()].some((sessions) => [...sessions.values()].includes(opts.callerSessionId!));
       if (run.status === 'completed' && !calledByStep) return undefined;
+      // The place it waits for may be the one of the run that calls it.
+      if (opts.parentRunId !== undefined) this.letOn.get(runId)?.();
       const stop = (): void => { this.cancelRun(runId); };
       if (opts.signal?.aborted) stop();
       opts.signal?.addEventListener('abort', stop, { once: true });

@@ -285,6 +285,9 @@ function firstLeftIn(path: string): string {
 
 const isUnnamed = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === 'EFAULT';
 
+/** Another program has put a file or a link in the place of a folder that was about to be opened. Nothing is deleted through it. */
+const isExchanged = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === 'ENOTDIR';
+
 const isLeft = (path: string | Buffer): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 
 const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`"${firstLeftIn(path.toString())}" could not be deleted`, { cause });
@@ -306,6 +309,7 @@ export function removeTreeSync(path: string | Buffer): void {
     try {
       rmSync(path, { recursive: true, force: true });
     } catch (err) {
+      if (isExchanged(err)) continue;
       if (!isUnnamed(err)) throw err;
       failed = err;
     }
@@ -324,6 +328,7 @@ export async function removeTree(path: string | Buffer): Promise<void> {
     try {
       await rm(path, { recursive: true, force: true });
     } catch (err) {
+      if (isExchanged(err)) continue;
       if (!isUnnamed(err)) throw err;
       failed = err;
     }

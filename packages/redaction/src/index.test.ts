@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactLogText, redactValue, TextCleaner } from './index.ts';
+import { redactExportText, redactLocalText, redactLogText, redactValue, redactValueInSteps, TextCleaner } from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -640,12 +640,12 @@ describe('@goodvibes/redaction tiers', () => {
   test('rejects oversized sparse arrays/objects before iteration, skips prototype lookups on holes, and fails closed on array index getters', () => {
     // 1. Huge sparse array rejected O(1) without allocating/iterating 10M slots
     const hugeSparse = new Array<unknown>(10_000_000);
-    expect(redactValue(hugeSparse, 'local')).toBe('[REDACTED_TRUNCATED]');
+    expect(redactValue(hugeSparse, 'log')).toBe('[REDACTED_TRUNCATED]');
 
     // 2. Huge object with > 10,000 keys rejected O(1) before scanning
     const hugeObj: Record<string, number> = {};
     for (let i = 0; i < 10_050; i += 1) hugeObj[`k${i}`] = i;
-    expect(redactValue(hugeObj, 'local')).toBe('[REDACTED_TRUNCATED]');
+    expect(redactValue(hugeObj, 'log')).toBe('[REDACTED_TRUNCATED]');
 
     // 3. Own getter on array index fails closed to [REDACTED] without invoking getter
     let getterCalled = 0;
@@ -682,7 +682,31 @@ describe('@goodvibes/redaction tiers', () => {
     }
   });
 
-  test('K1-P2: repeated references to fast-path objects and mid-loop truncation stay strictly bounded by MAX_STRUCTURED_REDACTION_NODES', () => {
+  test('a long list and a deeply nested value come out whole for people and apps, with nothing of the owner left in them', () => {
+    const ctx = { homeDirectory: '/home/alice', userName: 'alice', profileValues: ['alice@example.com'], secretValues: ['the-saved-key'] };
+    const chats = Array.from({ length: 5_000 }, (_, n) => ({ id: `c${n}`, title: `Chat ${n}`, cwd: `/home/alice/p${n}` }));
+    let nested: unknown = 'in /home/alice, the-saved-key';
+    for (let depth = 0; depth < 300; depth += 1) nested = { rows: [nested] };
+    // Too deep to be gone through as what it is, so it is cleaned as text.
+    const tooDeep = `${'['.repeat(3_000)}"in /home/alice, the-saved-key"${']'.repeat(3_000)}`;
+    const value = { chats, nested, nestedText: JSON.stringify(nested, null, 2), tooDeep };
+
+    const exported = redactValue(value, 'export', ctx) as typeof value;
+    expect(exported.chats).toHaveLength(5_000);
+    expect(exported.chats[4_999]).toEqual({ id: 'c4999', title: 'Chat 4999', cwd: '/home/[REDACTED]/p4999' });
+    expect(JSON.stringify(exported)).not.toMatch(/alice|\[\.\.\.\]|TRUNCATED/);
+    expect(exported.tooDeep).toBe(tooDeep.replace('alice', '[REDACTED]'));
+    const inSteps = redactValueInSteps(value, ctx);
+    let step = inSteps.next();
+    while (!step.done) step = inSteps.next();
+    expect(step.value).toEqual(exported);
+
+    const local = JSON.stringify(redactValue(value, 'local', ctx));
+    expect(local).toContain('"c4999"');
+    expect(local).not.toMatch(/the-saved-key|\[\.\.\.\]|TRUNCATED/);
+  });
+
+  test('for a log, repeated references to fast-path objects and mid-loop truncation stay strictly bounded', () => {
     const countTotalKeys = (val: unknown): number => {
       if (Array.isArray(val)) {
         let sum = 0;
@@ -713,7 +737,7 @@ describe('@goodvibes/redaction tiers', () => {
       });
     }
     const repeatedGetters = Array.from({ length: 50 }, () => getterObj);
-    const redactedGetters = redactValue(repeatedGetters, 'local') as unknown[];
+    const redactedGetters = redactValue(repeatedGetters, 'log') as unknown[];
     expect(getterInvocations).toBe(0);
     expect(countTotalKeys(redactedGetters)).toBeLessThanOrEqual(10_000);
     expect(redactedGetters.includes('[REDACTED_TRUNCATED]')).toBe(true);
@@ -722,15 +746,15 @@ describe('@goodvibes/redaction tiers', () => {
     const secretObj: Record<string, string> = {};
     for (let i = 0; i < 4_000; i += 1) secretObj[`api_token_${i}`] = `val-${i}`;
     const repeatedSecrets = Array.from({ length: 50 }, () => secretObj);
-    const redactedSecrets = redactValue(repeatedSecrets, 'local') as unknown[];
+    const redactedSecrets = redactValue(repeatedSecrets, 'log') as unknown[];
     expect(countTotalKeys(redactedSecrets)).toBeLessThanOrEqual(10_000);
     expect(redactedSecrets.includes('[REDACTED_TRUNCATED]')).toBe(true);
 
-    // 3. 50 references to a 4,000-profile-key object in export tier (non-recursive profile fast path)
+    // 3. 50 references to a 4,000-profile-key object (non-recursive profile fast path)
     const profileObj: Record<string, string> = {};
     for (let i = 0; i < 4_000; i += 1) profileObj[`email_${i}`] = `user${i}@example.com`;
     const repeatedProfiles = Array.from({ length: 50 }, () => profileObj);
-    const redactedProfiles = redactValue(repeatedProfiles, 'export') as unknown[];
+    const redactedProfiles = redactValue(repeatedProfiles, 'log') as unknown[];
     expect(countTotalKeys(redactedProfiles)).toBeLessThanOrEqual(10_000);
     expect(redactedProfiles.includes('[REDACTED_TRUNCATED]')).toBe(true);
 
@@ -756,7 +780,7 @@ describe('@goodvibes/redaction tiers', () => {
         },
       });
     }
-    const redactedMidLoop = redactValue(midLoopObj, 'local') as Record<string, unknown>;
+    const redactedMidLoop = redactValue(midLoopObj, 'log') as Record<string, unknown>;
     expect(getterInvocations).toBe(0);
     expect(Object.keys(redactedMidLoop).length).toBeLessThan(10);
     expect(redactedMidLoop['[REDACTED_TRUNCATED]']).toBe('[REDACTED_TRUNCATED]');

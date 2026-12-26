@@ -491,8 +491,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     riskClass: 'read',
     description: 'The agents on the public list of ACP, and how each would be started',
     inputSchema: z.object({}).optional(),
-    handler: async (): Promise<{ readonly agents: readonly PublicAgent[] }> => {
-      const { accepted, rejected } = await requireExecution().acpRegistry.fetchRegistryManifest(PUBLIC_AGENTS_URL, { registerAccepted: false });
+    handler: async (_p, call): Promise<{ readonly agents: readonly PublicAgent[] }> => {
+      const { accepted, rejected } = await requireExecution().acpRegistry.fetchRegistryManifest(PUBLIC_AGENTS_URL, {
+        registerAccepted: false,
+        signal: call?.signal,
+      });
       return {
         agents: [
           ...accepted.map(({ id, displayName, description, binary, args }) => ({
@@ -525,11 +528,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       registryUrl: z.string().url().optional(),
       agentId: z.string().trim().min(1).max(64).optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const execution = requireExecution();
       if (p.registryUrl) {
         const fetched = await execution.acpRegistry.fetchRegistryManifest(p.registryUrl, {
           registerAccepted: false,
+          signal: call?.signal,
         });
         const targetId = p.agentId?.trim().toLowerCase();
         const selected = targetId

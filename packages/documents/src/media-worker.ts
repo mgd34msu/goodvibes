@@ -11,7 +11,7 @@ import { isPacked } from './packed-files.ts';
 const MAX_AT_ONCE = 2;
 /**
  * A file is read for as long as it takes. Once others wait, though, one that has been read for so long is counted as slow,
- * and only one of those is read at a time: the other turn stays for the files that come.
+ * and only one of those keeps its turn: the other turn is for the files that come, and lent to a slow one while there are none.
  */
 const TURN_MS = 2_000;
 /** A process that has nothing to do stays for so long: the next page of a PDF comes without waiting for a new one. */
@@ -68,7 +68,8 @@ const running = new Set<Job>();
 let nextLook: ReturnType<typeof setTimeout> | undefined;
 
 const timeLeft = (job: Job): number => job.turnBeganAt + job.turnMs - performance.now();
-const slowRunning = (): Job | undefined => [...running].find((job) => job.isSlow);
+/** The one that has been read the longest first. */
+const slowRunning = (): Job[] => [...running].filter((job) => job.isSlow);
 
 function beginTurn(job: Job): void {
   job.turnBeganAt = performance.now();
@@ -86,16 +87,17 @@ function arrange(): void {
   clearTimeout(nextLook);
   if (running.size === MAX_AT_ONCE && newcomers.length + slowOnes.length > 0) {
     for (const job of [...running].filter((one) => !one.isSlow && timeLeft(one) <= 0)) {
-      const isOnlySlowOne = !slowRunning();
+      const isOnlySlowOne = slowRunning().length === 0;
       job.isSlow = true;
       if (isOnlySlowOne) beginTurn(job);
       else putBack(job);
     }
+    const [, lent] = slowRunning();
+    if (lent && newcomers.length > 0) putBack(lent);
   }
-  const slow = slowRunning();
-  if (slow && slowOnes.length > 0 && timeLeft(slow) <= 0) putBack(slow);
+  for (const slow of slowOnes.length > 0 ? slowRunning() : []) if (timeLeft(slow) <= 0) putBack(slow);
   while (running.size < MAX_AT_ONCE) {
-    const job = (slowRunning() ? undefined : slowOnes.shift()) ?? newcomers.shift();
+    const job = (slowRunning().length > 0 ? undefined : slowOnes.shift()) ?? newcomers.shift() ?? slowOnes.shift();
     if (!job) break;
     running.add(job);
     beginTurn(job);

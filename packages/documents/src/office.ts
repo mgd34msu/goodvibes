@@ -1,9 +1,10 @@
 /** What a Word, Excel or PowerPoint file says, without its looks. Of a long one it comes piece by piece. */
 import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions } from './archive.ts';
 import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './blocks.ts';
-import { dateStyle, shownDate, type DateStyle } from './dates.ts';
 import { drawnIn } from './drawings.ts';
-import { mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
+import { shownTarget, targetOfFormula, withAddress } from './links.ts';
+import { numberStyle, shownNumber, type NumberStyle } from './numbers.ts';
+import { linksOf, mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
 import { attribute, decodeXmlEntities, elementsIn, isOn, readXml, relationId, rootTag, withoutRawTexts, XmlReader } from './xml.ts';
 
 export type OfficeKind = 'docx' | 'xlsx' | 'pptx';
@@ -87,14 +88,14 @@ async function* readOf<T>(archive: Archive, path: string, reader: BlockReader, t
 /** What the paragraphs, tables, charts and so on in a part say that is read as a whole. */
 async function blocksIn(archive: Archive, path: string, relations: ReadonlyMap<string, Relation>, options: BlockOptions = {}): Promise<{ readonly blocks: readonly DocxBlock[]; readonly root: string }> {
   const xml = await archive.text(path);
-  const reader = new BlockReader({ drawn: await drawnIn(archive, relations), ...options });
+  const reader = new BlockReader({ drawn: await drawnIn(archive, relations), links: linksOf(relations), ...options });
   readXml(xml, reader);
   return { blocks: reader.blocks, root: rootTag(xml) };
 }
 
 /** What is noted in a part, such as comments, each in an element with one of these names. */
 async function remarksIn(archive: Archive, path: string, names: readonly string[]): Promise<readonly Remark[]> {
-  const reader = new BlockReader({ remarks: names });
+  const reader = new BlockReader({ remarks: names, links: linksOf(await relationsOf(archive, path)) });
   readXml(await archive.text(path), reader);
   return reader.takeRemarks().filter(({ text }) => text !== '');
 }
@@ -114,7 +115,7 @@ export class WordFile {
     private readonly relations: ReadonlyMap<string, Relation>,
     drawn: Map<string, readonly DocxBlock[]>,
   ) {
-    this.reader = new BlockReader({ drawn });
+    this.reader = new BlockReader({ drawn, links: linksOf(relations), inParts: true });
   }
 
   static async open(archive: Archive, keeps?: Keeps): Promise<WordFile> {
@@ -126,7 +127,7 @@ export class WordFile {
     return new WordFile(archive, main, relations, drawn);
   }
 
-  /** The headings, paragraphs and tables, in their order. */
+  /** The headings, paragraphs and tables, in their order. A long table comes in parts. */
   blocks(): AsyncGenerator<DocxBlock> {
     return readOf(this.archive, this.main, this.reader, () => this.reader.blocks.splice(0));
   }
@@ -148,7 +149,7 @@ export class WordFile {
     for (const kind of ['footnote', 'endnote', 'comment'] as const) {
       const [path] = targetsOf(relations, `${kind}s`);
       if (path === undefined) continue;
-      const reader = new BlockReader({ remarks: [kind] });
+      const reader = new BlockReader({ remarks: [kind], links: linksOf(await relationsOf(archive, path)) });
       for await (const { tag, text } of readOf(archive, path, reader, () => reader.takeRemarks())) {
         // The line above the footnotes is stored as one of them.
         if (text === '' || /separator|continuationNotice/i.test(attribute(tag, 'type') ?? '')) continue;
@@ -166,7 +167,21 @@ export function noteText({ kind, id, author, text }: DocxNote): string {
 export async function parseDocxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedDocxDocument> {
   const { keeps } = options;
   const file = await WordFile.open(await Archive.open(partsOf(bytes), options), keeps);
-  return { kind: 'docx', blocks: await allOf(file.blocks(), keeps), notes: await allOf(file.notes(), keeps) };
+  const blocks: DocxBlock[] = [];
+  /** Those of the last table. */
+  let rows: Array<readonly string[]> = [];
+  for await (const block of file.blocks()) {
+    keeps?.(charsIn(block));
+    if (block.kind === 'table') {
+      if (block.goesOn) {
+        for (const row of block.rows) rows.push(row);
+        continue;
+      }
+      rows = [...block.rows];
+    }
+    blocks.push(block.kind === 'table' ? { kind: 'table', rows } : block);
+  }
+  return { kind: 'docx', blocks, notes: await allOf(file.notes(), keeps) };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------
@@ -189,10 +204,10 @@ function columnOf(cell: string): number | undefined {
   return column === 0 ? undefined : column - 1;
 }
 
-/** How each cell style shows a number, if it shows it as a date. */
-function dateStyles(xml: string): readonly (DateStyle | undefined)[] {
+/** What the numbers in the cells of each style are, where they are more than a number. */
+function numberStyles(xml: string): readonly (NumberStyle | undefined)[] {
   const formats = new Map<number, string>();
-  const styles: Array<DateStyle | undefined> = [];
+  const styles: Array<NumberStyle | undefined> = [];
   let isOfCells = false;
   readXml(xml, {
     wantsText: false,
@@ -201,7 +216,7 @@ function dateStyles(xml: string): readonly (DateStyle | undefined)[] {
       else if (name === 'numFmt') formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
       else if (name === 'xf' && isOfCells) {
         const id = Number(attribute(tag, 'numFmtId') ?? '0');
-        styles.push(dateStyle(id, formats.get(id)));
+        styles.push(numberStyle(id, formats.get(id)));
       }
     },
     close: (name) => { if (name === 'cellXfs') isOfCells = false; },
@@ -250,6 +265,43 @@ function shortAttribute(attributes: string, name: string): string {
   return at <= 0 ? '' : attributes.slice(at + sign.length, attributes.indexOf('"', at + sign.length));
 }
 
+/** Where cells go, by their numbers. `cell`: its name, or those of the first and the last one. */
+type SheetLinks = Map<number, { readonly cell: string; readonly address: string }>;
+
+/** One number for each cell of a sheet. */
+const numberOfCell = (row: number, column: number): number => row * MOST_COLUMNS + column;
+
+/** Where the formula of a cell goes, if it is a link. */
+const linkInFormula = (cell: string): string | undefined => targetOfFormula(decodeXmlEntities(/^<f[^>]*>([^<]*)/.exec(cell)?.[1] ?? ''));
+
+/** Longer than the tag that begins or ends the list of links. */
+const LINKS_TAG = 100;
+
+/** The list of the links in the text of a sheet; empty when it has none. */
+async function linkList(pieces: AsyncIterable<string>): Promise<string> {
+  const closing = /<\/(?:[\w.-]+:)?hyperlinks>/;
+  const list: string[] = [];
+  let seam = '';
+  /** How much came without any rows. Who reads them refuses a sheet that goes on like this. */
+  let without = 0;
+  for await (const piece of pieces) {
+    seam = seam.slice(-LINKS_TAG) + piece;
+    if (list.length > 0) list.push(piece);
+    else {
+      const at = seam.includes('hyperlinks') ? seam.search(/<(?:[\w.-]+:)?hyperlinks[\s>]/) : -1;
+      if (at >= 0) list.push(seam = seam.slice(at));
+    }
+    if (list.length > 0 && closing.test(seam)) {
+      const text = list.join('');
+      const end = closing.exec(text);
+      return end ? text.slice(0, end.index + end[0].length) : '';
+    }
+    without = list.length === 0 && piece.includes('row') ? 0 : without + piece.length;
+    if (without > LONGEST_PART) return '';
+  }
+  return '';
+}
+
 /** What the codes in a printed line stand for. The others are looks. */
 const PRINTED: Readonly<Record<string, string>> = { '&': '&', L: '\n', C: '\n', R: '\n', P: '[page]', N: '[pages]', D: '[date]', T: '[time]', F: '[file]', A: '[sheet]' };
 
@@ -285,13 +337,15 @@ export class Workbook {
   /** A formula was saved without its result, so its cell is missing. Known of what was read so far. */
   hasMissingResults = false;
   private printed: readonly string[] = [];
+  /** Where the cells of the sheet that is being read go, by their numbers, as far as they weren't written yet. */
+  private links: SheetLinks = new Map();
 
   private constructor(
     private readonly archive: Archive,
     private readonly relations: ReadonlyMap<string, Relation>,
     private readonly sheets: ReadonlyArray<{ readonly name: string; readonly path: string }>,
     private readonly shared: readonly string[],
-    private readonly styles: readonly (DateStyle | undefined)[],
+    private readonly styles: readonly (NumberStyle | undefined)[],
     private readonly startsIn1904: boolean,
   ) {}
 
@@ -316,7 +370,7 @@ export class Workbook {
       // As they are, each would keep the whole piece it comes from in memory.
       for (const text of texts.join('\0').split('\0', texts.length)) shared.push(text);
     }
-    const styles = dateStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
+    const styles = numberStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
     return new Workbook(archive, relations, sheets, shared, styles, said.some(({ tag }) => /^(?:1|true|on)$/.test(attribute(tag, 'date1904') ?? '')));
   }
 
@@ -328,8 +382,10 @@ export class Workbook {
   async *rows(sheet: number): AsyncGenerator<readonly SheetRow[]> {
     let last = 0;
     let read = 0;
+    const path = this.sheets[sheet]?.path ?? '';
     this.printed = [];
-    for await (const elements of elementsOf(this.archive.pieces(this.sheets[sheet]?.path ?? ''), 'row', 'sheetData', 'headerFooter')) {
+    this.links = await this.linksOn(path);
+    for await (const elements of elementsOf(this.archive.pieces(path), 'row', 'sheetData', 'headerFooter')) {
       read += elements.length;
       if (read > MOST_ROWS + 1) throw new DamagedDocument('The file is refused: a sheet in it has more rows than Excel allows.');
       const rows: SheetRow[] = [];
@@ -350,7 +406,8 @@ export class Workbook {
   async beside(sheet: number): Promise<readonly string[]> {
     const { archive } = this;
     const relations = await relationsOf(archive, this.sheets[sheet]?.path ?? '');
-    const lines: string[] = [];
+    // Those of empty cells.
+    const lines = [...this.links.values()].map(({ cell, address }) => `Link on ${cell}: ${address}`);
     const threads = targetsOf(relations, 'threadedComment');
     const people = new Map<string, string>();
     if (threads.length > 0) {
@@ -387,11 +444,27 @@ export class Workbook {
     return [...lines, ...this.printed];
   }
 
+  /** Where the cells of a sheet go. It says so behind its rows, so a sheet with links to somewhere else is unpacked twice. */
+  private async linksOn(path: string): Promise<SheetLinks> {
+    const { archive } = this;
+    const links: SheetLinks = new Map();
+    const targets = linksOf(await relationsOf(archive, path));
+    if (targets.size === 0) return links;
+    for (const { tag } of elementsIn(await linkList(archive.pieces(path)), 'hyperlink')) {
+      const cell = attribute(tag, 'ref');
+      const target = targets.get(relationId(tag));
+      const address = target === undefined ? undefined : shownTarget(target, attribute(tag, 'location'));
+      if (cell && address !== undefined) links.set(numberOfCell(Number(/\d+/.exec(cell)?.[0]), columnOf(cell) ?? 0), { cell, address });
+    }
+    return links;
+  }
+
   private row(xml: string, before: number): SheetRow {
     const tagEnd = xml.indexOf('>');
     // Hardly any program writes its attributes in single quotes.
     const isPlain = !xml.includes("'");
     const inDouble = (tag: string): string => (isPlain ? tag : tag.replaceAll("'", '"'));
+    const number = Number(shortAttribute(inDouble(xml.slice(0, tagEnd)), 'r')) || before + 1;
     const columns: number[] = [];
     const texts: string[] = [];
     let next = 0;
@@ -411,13 +484,20 @@ export class Workbook {
       const column = columnOf(shortAttribute(attributes, 'r')) ?? next;
       next = column + 1;
       if (isEmpty || column >= MOST_COLUMNS || column <= last) continue;
-      const text = this.cell(attributes, xml.slice(open + 1, end));
+      const inner = xml.slice(open + 1, end);
+      const text = this.cell(attributes, inner);
       if (text === '') continue;
+      let address: string | undefined;
+      if (this.links.size > 0) {
+        address = this.links.get(numberOfCell(number, column))?.address;
+        this.links.delete(numberOfCell(number, column));
+      }
+      if (inner.startsWith('<f') && inner.includes('HYPERLINK(')) address ??= linkInFormula(inner);
       last = column;
       columns.push(column);
-      texts.push(text);
+      texts.push(address === undefined ? text : withAddress(text, address));
     }
-    return { number: Number(shortAttribute(inDouble(xml.slice(0, tagEnd)), 'r')) || before + 1, columns, texts };
+    return { number, columns, texts };
   }
 
   private cell(attributes: string, inner: string): string {
@@ -433,9 +513,7 @@ export class Workbook {
     if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
     if (type !== '' && type !== 'n') return raw;
-    const style = this.styles[Number(shortAttribute(attributes, 's') || '0')];
-    const serial = Number(raw);
-    return style && Number.isFinite(serial) ? shownDate(serial, style, this.startsIn1904) : raw;
+    return shownNumber(raw, this.styles[Number(shortAttribute(attributes, 's') || '0')], this.startsIn1904);
   }
 }
 
@@ -556,11 +634,13 @@ class Slides {
     const { archive } = this;
     const relations = await relationsOf(archive, path);
     const { blocks, root } = await blocksIn(archive, path, relations);
-    const [title, ...paragraphs] = textsOfBlocks(blocks);
+    const paragraphs = [...textsOfBlocks(blocks)];
+    // Where a picture goes is no title, unless there is nothing else.
+    const [title] = paragraphs.splice(Math.max(0, paragraphs.findIndex((text) => !/^<\S+[.:/@]\S*>$/.test(text))), 1);
     const notes: string[] = [];
     // The page of notes also holds the number of the slide and the date. Not every program marks the notes as such.
     const shape = (all: readonly DocxBlock[], place: string | undefined): readonly DocxBlock[] => (place === 'sldNum' || place === 'dt' ? [] : all);
-    for (const target of targetsOf(relations, 'notesSlide')) notes.push(...textsOfBlocks((await blocksIn(archive, target, new Map(), { shape })).blocks));
+    for (const target of targetsOf(relations, 'notesSlide')) notes.push(...textsOfBlocks((await blocksIn(archive, target, await relationsOf(archive, target), { shape })).blocks));
     const comments: string[] = [];
     for (const target of targetsOf(relations, 'comments')) {
       const authors = await this.authorNames();

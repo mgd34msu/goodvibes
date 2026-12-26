@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   errorInAnswer,
   fetchProviderOnce,
@@ -207,7 +210,7 @@ export async function callOpenAiCompatible(
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = async (): Promise<Response> => {
         try {
           return await fetchProviderOnce(
@@ -215,7 +218,7 @@ export async function callOpenAiCompatible(
             targetUrl,
             buildSignedInit(JSON.stringify(bodyObj)),
             {
-              label: `Provider ${endpoint.kind}`,
+              label: providerName(endpoint),
               secretValues: allSecrets,
               ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
             },
@@ -235,10 +238,8 @@ export async function callOpenAiCompatible(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, `Provider ${endpoint.kind}`);
-        if (!asRecord(rawJson)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned a non-object JSON response`, { statusCode: 502 });
-        }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        if (!asRecord(rawJson)) throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         const json = rawJson as {
           error?: { message?: string; code?: string | number; status?: number };
           choices?: Array<{
@@ -255,19 +256,11 @@ export async function callOpenAiCompatible(
         if (json.error) {
           const errRec = asRecord(json.error);
           const code = nonEmptyString(errRec?.['code']) ?? nonEmptyString(errRec?.['type']);
-          const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactKnownValues(JSON.stringify(json.error) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
-          throw new ProviderHttpError(`Provider ${endpoint.kind} error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: code,
-            body: safeBody,
-          });
+          throw saidError(endpoint, json.error, { statusCode: classifyOpenAiErrorStatus(errRec ?? undefined), errorCode: code, secrets: allSecrets });
         }
         if (!Array.isArray(json.choices)) {
-          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
-          throw new ProviderHttpError(said ? `Provider ${endpoint.kind} error: ${said}` : `Provider ${endpoint.kind} returned missing or malformed choices`, { statusCode: 502 });
+          const said = errorInAnswer(rawJson);
+          throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         }
         const firstChoice = Array.isArray(json.choices) ? asRecord(json.choices[0]) : null;
         const msgRec = asRecord(firstChoice?.['message']);
@@ -276,11 +269,12 @@ export async function callOpenAiCompatible(
           || (typeof msgRec?.['reasoning'] === 'string' && msgRec['reasoning'])
           || undefined;
         if (reasoningText) emitThinkingDelta(reasoningText);
-        const text = typeof msgRec?.['content'] === 'string' ? msgRec['content'] : '';
+        // A model can also say no in words of its own, which come in another place.
+        const text = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
         if (text) emitDelta(text);
         const rawToolCalls = msgRec?.['tool_calls'];
         if (rawToolCalls !== undefined && rawToolCalls !== null && !Array.isArray(rawToolCalls)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned malformed tool_calls`, { statusCode: 502 });
+          throw unreadableAnswer(providerName(endpoint), 'its tool calls are not a list');
         }
         const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
         for (const rawTc of Array.isArray(rawToolCalls) ? rawToolCalls : []) {
@@ -319,19 +313,21 @@ export async function callOpenAiCompatible(
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
-        return {
+        const usage = usageRec
+          ? {
+              inputTokens: promptTokens,
+              outputTokens,
+              cacheReadTokens,
+              ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+            }
+          : undefined;
+        usesNow(() => ({ said: usage, uncounted: text.length }));
+        return endOfAnswer(endpoint, messages, {
           text,
           toolCalls: deduplicateToolCallIds(toolCalls),
           ...(finishReason ? { finishReason } : {}),
-          usage: usageRec
-            ? {
-                inputTokens: promptTokens,
-                outputTokens,
-                cacheReadTokens,
-                ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-              }
-            : undefined,
-        };
+          usage,
+        }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });
       }
 
       let text = '';
@@ -344,6 +340,8 @@ export async function callOpenAiCompatible(
       let lastCacheReadTokens = 0;
       let lastThinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      // Most say it only after the end.
+      usesNow(() => ({ said: usage, uncounted: usage ? 0 : kept.length }));
 
       const { sawDone } = await readSseLines(classified.stream, (data) => {
         let rawChunk: unknown;
@@ -370,18 +368,10 @@ export async function callOpenAiCompatible(
           const errRec = asRecord(chunk.error);
           const errType = nonEmptyString(errRec?.['type']);
           const errCode = nonEmptyString(errRec?.['code']) ?? errType;
-          const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactKnownValues(JSON.stringify(chunk.error) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(chunk.error);
-          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
-          throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errCode,
-            body: safeBody,
-          });
+          throw saidError(endpoint, chunk.error, { statusCode: classifyOpenAiErrorStatus(errRec ?? undefined), errorCode: errCode, secrets: allSecrets });
         }
-        const said = chunk.choices === undefined && chunk.usage === undefined ? errorInAnswer(asRecord(rawChunk) ?? {}, allSecrets) : undefined;
-        if (said) throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${said}`, { statusCode: 502 });
+        const said = chunk.choices === undefined && chunk.usage === undefined ? errorInAnswer(rawChunk) : undefined;
+        if (said) throw saidError(endpoint, said, { statusCode: 502, secrets: allSecrets });
         const chunkUsageRec = asRecord(chunk.usage);
         if (chunkUsageRec) {
           const promptTokens = nonNegativeFiniteNumber(chunkUsageRec['prompt_tokens']);
@@ -411,10 +401,11 @@ export async function callOpenAiCompatible(
           kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
-        if (typeof deltaRec?.['content'] === 'string' && deltaRec['content']) {
-          kept.add(deltaRec['content'].length);
-          text += deltaRec['content'];
-          emitDelta(deltaRec['content']);
+        const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
+        if (deltaText) {
+          kept.add(deltaText.length);
+          text += deltaText;
+          emitDelta(deltaText);
         }
         const rawDeltaToolCalls = deltaRec?.['tool_calls'];
         if (Array.isArray(rawDeltaToolCalls)) {
@@ -463,7 +454,7 @@ export async function callOpenAiCompatible(
       }, { isWhole: () => finishReason !== undefined && pendingTools.size === 0 });
       const hasAnswer = text !== '' || pendingTools.size > 0;
       if (!sawDone && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
-        throw new ProviderHttpError(`Provider ${endpoint.kind} stream ended prematurely before completion`, { statusCode: 502 });
+        throw brokenOffAnswer(endpoint);
       }
 
       const toolCalls = [...pendingTools.entries()]
@@ -484,8 +475,13 @@ export async function callOpenAiCompatible(
         return { id: tc.id || randomUUID(), name: tc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) };
       });
 
-      return { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) };
-    },
+      return endOfAnswer(
+        endpoint,
+        messages,
+        { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) },
+        { secrets: allSecrets, canAskAgain: canRetryAttempt() },
+      );
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

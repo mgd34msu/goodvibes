@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
+import { stoppedByRules, type ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import {
@@ -10,11 +10,14 @@ import {
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { encodeSafePathSegment } from './cloud-auth.ts';
 import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
+import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
@@ -207,8 +210,10 @@ export async function callGemini(
   };
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
 
+  const who = providerName(endpoint);
+
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       let resp: Response;
       try {
         resp = await fetchProviderOnce(
@@ -216,7 +221,7 @@ export async function callGemini(
           url,
           { method: 'POST', redirect: 'error', headers, signal, body: JSON.stringify(buildGeminiBody(activeCachedContentName)) },
           {
-            label: 'Gemini',
+            label: who,
             secretValues: allSecrets,
             ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
           },
@@ -241,7 +246,7 @@ export async function callGemini(
             url,
             { method: 'POST', redirect: 'error', headers, signal, body: JSON.stringify(buildGeminiBody(undefined)) },
             {
-              label: 'Gemini',
+              label: who,
               secretValues: allSecrets,
               ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
             },
@@ -260,30 +265,48 @@ export async function callGemini(
       let lastThoughtsTokens = 0;
       let cacheReadTokens = 0;
       let finishReason: string | undefined;
+      let whyStopped: string | undefined;
       let sawTerminalResponse = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
+      });
+      // Every piece says what was used up to it.
+      usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
       const consumeChunk = (chunk: Record<string, unknown>, strictNonSse: boolean): void => {
         const rawErr = chunk['error'];
         if (rawErr) {
           sawTerminalResponse = true;
           const errRec = asRecord(rawErr);
-          const status = classifyGeminiErrorStatus(errRec ?? undefined);
-          const errStatus = nonEmptyString(errRec?.['status']);
-          const safeBody = redactKnownValues(JSON.stringify(rawErr) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(rawErr) ?? errStatus;
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
-          throw new ProviderHttpError(`Gemini stream error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errStatus,
-            body: safeBody,
+          throw saidError(endpoint, rawErr, {
+            statusCode: classifyGeminiErrorStatus(errRec ?? undefined),
+            errorCode: nonEmptyString(errRec?.['status']),
+            secrets: allSecrets,
           });
+        }
+        const usageMetadata = asRecord(chunk['usageMetadata']);
+        if (usageMetadata) {
+          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
+          if (promptTokens !== undefined) {
+            inputTokens = promptTokens;
+          }
+          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
+          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
+          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
+          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
+          if (candTokens !== undefined || thoughtTokens !== undefined) {
+            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
+          }
+          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
+          if (cachedTokens !== undefined) {
+            cacheReadTokens = cachedTokens;
+          }
         }
         const rawCandidates = chunk['candidates'];
         if (rawCandidates !== undefined && rawCandidates !== null && !Array.isArray(rawCandidates)) {
-          if (strictNonSse) {
-            throw new ProviderHttpError('Gemini returned malformed candidates array', { statusCode: 502 });
-          }
+          if (strictNonSse) throw unreadableAnswer(who, 'there is no reply in it');
           return;
         }
         const promptFeedback = asRecord(chunk['promptFeedback']);
@@ -294,16 +317,13 @@ export async function callGemini(
           && (!Array.isArray(rawCandidates) || rawCandidates.length === 0)
         ) {
           sawTerminalResponse = true;
-          const safeBody = redactKnownValues(JSON.stringify(promptFeedback), allSecrets);
-          const safeMsg = redactKnownValues(
-            typeof promptFeedback?.['blockReasonMessage'] === 'string' ? promptFeedback['blockReasonMessage'] : 'blocked by safety filter',
-            allSecrets,
-          );
-          throw new ProviderHttpError(
-            `Gemini prompt blocked (${blockReason}): ${safeMsg}`,
-            { statusCode: 400, errorCode: blockReason, body: safeBody },
+          const why = nonEmptyString(promptFeedback?.['blockReasonMessage']) ?? reasonInWords(blockReason);
+          throw new StoppedByRules(
+            redactKnownValues(stoppedByRules(who, 'blocked the request', why), allSecrets),
+            { isOfMessage: true, errorCode: blockReason, body: redactKnownValues(JSON.stringify(promptFeedback), allSecrets) },
           );
         }
+        whyStopped = nonEmptyString(asRecord(Array.isArray(rawCandidates) ? rawCandidates[0] : undefined)?.['finishMessage']) ?? whyStopped;
         const firstCandidate = Array.isArray(rawCandidates) ? asRecord(rawCandidates[0]) : null;
         const chunkFinishReason = typeof firstCandidate?.['finishReason'] === 'string' ? firstCandidate['finishReason'] : undefined;
         if (chunkFinishReason && chunkFinishReason !== 'FINISH_REASON_UNSPECIFIED') {
@@ -313,9 +333,7 @@ export async function callGemini(
         const contentRec = asRecord(firstCandidate?.['content']);
         const rawParts = contentRec?.['parts'];
         if (rawParts !== undefined && rawParts !== null && !Array.isArray(rawParts)) {
-          if (strictNonSse) {
-            throw new ProviderHttpError('Gemini returned malformed content parts array', { statusCode: 502 });
-          }
+          if (strictNonSse) throw unreadableAnswer(who, 'the text in it is not a list of parts');
         } else if (Array.isArray(rawParts)) {
           for (const rawPart of rawParts) {
             const partRec = asRecord(rawPart);
@@ -351,24 +369,6 @@ export async function callGemini(
             }
           }
         }
-        const usageMetadata = asRecord(chunk['usageMetadata']);
-        if (usageMetadata) {
-          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
-          if (promptTokens !== undefined) {
-            inputTokens = promptTokens;
-          }
-          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
-          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
-          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
-          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
-          if (candTokens !== undefined || thoughtTokens !== undefined) {
-            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
-          }
-          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
-          if (cachedTokens !== undefined) {
-            cacheReadTokens = cachedTokens;
-          }
-        }
       };
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
@@ -384,52 +384,28 @@ export async function callGemini(
           consumeChunk(parsedRec, false);
         }, { isWhole: () => finishReason !== undefined && toolCalls.length === 0 });
         if (!sawTerminalResponse && !((text !== '' || toolCalls.length > 0) && mayLackFinalEvent(endpoint))) {
-          throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
+          throw brokenOffAnswer(endpoint);
         }
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, 'Gemini response');
-        if (Array.isArray(rawJson)) {
-          if (rawJson.length === 0) {
-            throw new ProviderHttpError('Gemini returned an empty JSON array response', { statusCode: 502 });
-          }
-          let sawPayloadChunk = false;
-          for (const item of rawJson) {
-            const itemRec = asRecord(item);
-            if (!itemRec) {
-              throw new ProviderHttpError('Gemini returned a non-object JSON chunk', { statusCode: 502 });
-            }
-            consumeChunk(itemRec, true);
-            if (Array.isArray(itemRec['candidates']) || asRecord(itemRec['promptFeedback']) !== null) {
-              sawPayloadChunk = true;
-            }
-          }
-          if (!sawPayloadChunk) {
-            throw new ProviderHttpError('Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
-          }
-        } else {
-          const jsonRec = asRecord(rawJson);
-          if (!jsonRec) {
-            throw new ProviderHttpError('Gemini returned a non-object JSON response', { statusCode: 502 });
-          }
-          consumeChunk(jsonRec, true);
-          if (!Array.isArray(jsonRec['candidates']) && asRecord(jsonRec['promptFeedback']) === null) {
-            const said = errorInAnswer(jsonRec, allSecrets);
-            throw new ProviderHttpError(said ? `Gemini error: ${said}` : 'Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
-          }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        // Without streaming it is one object, or a list of what would have come in the stream.
+        const chunks = (Array.isArray(rawJson) ? rawJson : [rawJson]).map(asRecord);
+        for (const chunk of chunks) {
+          if (!chunk) throw unreadableAnswer(who, 'there is no reply in it');
+          consumeChunk(chunk, true);
+        }
+        if (!chunks.some((chunk) => Array.isArray(chunk?.['candidates']) || asRecord(chunk?.['promptFeedback']) !== null)) {
+          const said = errorInAnswer(chunks[0]);
+          throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
         }
       }
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         toolCalls,
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyStopped, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

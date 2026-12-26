@@ -10,11 +10,10 @@ import {
   SENT_PREFIX,
   SERVICE_PREFIX,
   serviceOf,
-  storedIn,
   TEXT_PREFIX,
   withFiles,
 } from './kept-drafts.ts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, storedIn } from './safe-browser.ts';
 
 export interface DraftFile {
   readonly id: string;
@@ -313,16 +312,19 @@ export function noteAnswered(sessionId: string, messageId: string | undefined): 
   if (messageId !== undefined) notShownIn.set(sessionId, [...notShownIn.get(sessionId) ?? [], messageId]);
 }
 
-/** Takes a message out of the box when it is in the conversation although its answer never came, because the page was loaded anew. */
-export function dropArrived(sessionId: string, { messages, queued }: Conversation): void {
+/**
+ * Takes a message out of the box when it is in the conversation although its answer never came, because the page was loaded anew.
+ * @param writtenIn what was written in a message, without what came into it at the service
+ */
+export function dropArrived(sessionId: string, { messages, queued }: Conversation, writtenIn: (message: { readonly content: string }) => string): void {
   const sent = unansweredIn(sessionId);
   if (!sent || sent.after === null || draftOf(sessionId).sending.length > 0) return;
   const from = messages.findIndex(({ id }) => id === sent.after) + 1;
   // Its place isn't there any more, or far up. What is sent now is another message.
   if (from === 0 && sent.after !== undefined) return forgetUnanswered(sessionId);
-  const hasArrived = messages.slice(from).some(({ id, role, content }) => role === 'user' && content === sent.content && !sent.queued.includes(id))
-    || queued.some(({ id, content }) => content === sent.content && !sent.queued.includes(id));
-  if (!hasArrived) return;
+  const written = writtenIn(sent);
+  const isIt = (message: Conversation['queued'][number]): boolean => writtenIn(message) === written && !sent.queued.includes(message.id);
+  if (!messages.slice(from).some((message) => message.role === 'user' && isIt(message)) && !queued.some(isIt)) return;
   forgetUnanswered(sessionId);
   void (loads.get(sessionId) ?? Promise.resolve()).then(() => change(sessionId, ({ text, files, ...rest }) => ({
     ...rest,
@@ -331,7 +333,8 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   })));
 }
 
-alsoForget((sessionId) => {
+alsoForget((sessionId, serviceId) => {
+  if (sessionId === undefined && serviceId !== undefined) return;
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();

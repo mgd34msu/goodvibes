@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { redactPaymentCards } from '@goodvibes/redaction';
 import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
@@ -10,7 +10,7 @@ import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
-import { firstChars, unrefTimer, type ListPage } from '@goodvibes/contracts';
+import { firstChars, type ListPage } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -794,21 +794,11 @@ export class PurchaseWindowManager {
       const port = this.judgmentPort?.();
       if (port) {
         const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new DOMException('Security code reply classification timed out', 'TimeoutError')), 15_000);
-        unrefTimer(timer);
-        let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
-        try {
-          run = await securityCodeReplyBattery.run(
-            port,
-            { reply: scrubbedReply },
-            { site: 'mod-payments.security-code-reply', signal: controller.signal },
-          );
-        } catch {
-          run = null;
-        } finally {
-          clearTimeout(timer);
-        }
+        const run = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => securityCodeReplyBattery.run(
+          port,
+          { reply: scrubbedReply },
+          { site: 'mod-payments.security-code-reply', signal },
+        )).catch(() => null);
         if (run && run.readings.action.outcome === 'act') {
           if (run.readings.action.choice === 'abort') {
             this.claimTransition(active.id, ['awaiting_security_code'], 'denied', STOPPED_AT_BANK);
@@ -865,21 +855,11 @@ export class PurchaseWindowManager {
       const scrubbedReply = scrubReplyForJudgment(cleanedApprovalReply, active.sessionId);
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
       const scrubbedSummary = this.withoutCards(rawSummary, active.sessionId);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new DOMException('Payment reply classification timed out', 'TimeoutError')), 15_000);
-      unrefTimer(timer);
-      let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
-      try {
-        run = await paymentReplyBattery.run(
-          port,
-          { summary: scrubbedSummary, reply: scrubbedReply },
-          { site: 'mod-payments.payment-reply', signal: controller.signal },
-        );
-      } catch {
-        run = null;
-      } finally {
-        clearTimeout(timer);
-      }
+      const run = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => paymentReplyBattery.run(
+        port,
+        { summary: scrubbedSummary, reply: scrubbedReply },
+        { site: 'mod-payments.payment-reply', signal },
+      )).catch(() => null);
       if (run && run.readings.decision.outcome === 'act') {
         if (run.readings.decision.choice === 'approve') {
           this.approvePendingWindow(active.id, CONFIRMED);

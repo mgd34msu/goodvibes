@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
+import { answerBlocks, bindsThinking, bindThinking, isReplayable, isThinkingRefused, readRequest, type AnthropicTurn } from './bound-thinking.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
 import {
   buildVertexAnthropicUrl,
@@ -18,11 +19,14 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
   errorInAnswer,
@@ -47,6 +51,9 @@ import {
   type WirePart,
 } from './wire-shared.ts';
 
+/** What Anthropic charges for also when it refuses before a word of the answer. Any other such refusal is free, though it says how many tokens it had. */
+const PAID_REFUSALS: ReadonlySet<string> = new Set(['bio', 'frontier_llm', 'reasoning_extraction']);
+
 /** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
 const BEARER_ADDRESSES = new Set<string>();
 
@@ -55,6 +62,9 @@ function setKeyHeader(headers: Record<string, string>, key: string, isBearer: bo
   setHeaderCaseInsensitive(headers, isBearer ? 'authorization' : 'x-api-key', isBearer ? `Bearer ${key}` : key);
 }
 
+const BEDROCK = { name: 'Amazon Bedrock', kind: 'anthropic' } as const;
+const brokenPiece = (): ProviderHttpError => unreadableAnswer(BEDROCK.name, 'a piece of it is broken');
+
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
   const headers = new Map<string, string>();
   const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
@@ -62,9 +72,7 @@ function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextD
   while (offset < headerBytes.length) {
     const nameLen = headerBytes[offset]!;
     offset += 1;
-    if (offset + nameLen + 1 > headerBytes.length) {
-      throw new Error('Bedrock EventStream malformed header (truncated name/type)');
-    }
+    if (offset + nameLen + 1 > headerBytes.length) throw brokenPiece();
     const name = decoder.decode(headerBytes.subarray(offset, offset + nameLen));
     offset += nameLen;
     const valueType = headerBytes[offset]!;
@@ -90,32 +98,24 @@ function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextD
         offset += 16;
         break;
       case 6: {
-        if (offset + 2 > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed binary header length');
-        }
+        if (offset + 2 > headerBytes.length) throw brokenPiece();
         const len = view.getUint16(offset, false);
         offset += 2 + len;
         break;
       }
       case 7: {
-        if (offset + 2 > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed string header length');
-        }
+        if (offset + 2 > headerBytes.length) throw brokenPiece();
         const len = view.getUint16(offset, false);
         offset += 2;
-        if (offset + len > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed string header value');
-        }
+        if (offset + len > headerBytes.length) throw brokenPiece();
         headers.set(name, decoder.decode(headerBytes.subarray(offset, offset + len)));
         offset += len;
         break;
       }
       default:
-        throw new Error(`Bedrock EventStream unsupported header type (${valueType})`);
+        throw brokenPiece();
     }
-    if (offset > headerBytes.length) {
-      throw new Error('Bedrock EventStream malformed header (exceeds headers section)');
-    }
+    if (offset > headerBytes.length) throw brokenPiece();
   }
   return headers;
 }
@@ -191,15 +191,11 @@ export async function readBedrockEventStream(
         const view = new DataView(buf.buffer, buf.byteOffset + bufStart, bufEnd - bufStart);
         const totalLength = view.getUint32(0, false);
         const headersLength = view.getUint32(4, false);
-        if (totalLength < 16) {
-          throw new Error(`Bedrock EventStream frame length out of bounds (${totalLength})`);
-        }
+        if (totalLength < 16) throw brokenPiece();
         if (!hasRoom(totalLength)) {
           throw new TooLargeError(`${ONE_EVENT} is too large for the free memory of this computer (${sizeText(totalLength)}).`);
         }
-        if (headersLength > totalLength - 16) {
-          throw new Error(`Bedrock EventStream headers length out of bounds (${headersLength} > ${totalLength - 16})`);
-        }
+        if (headersLength > totalLength - 16) throw brokenPiece();
         if (bufEnd - bufStart < totalLength) break;
         const frameStart = bufStart;
         const headers = headersLength > 0
@@ -230,8 +226,7 @@ export async function readBedrockEventStream(
             || (typeof parsed?.Message === 'string' && parsed.Message)
             || payloadStr
             || exceptionType
-            || errorCode
-            || 'Bedrock EventStream error';
+            || errorCode;
           const errType = mapBedrockExceptionToAnthropicErrorType(exceptionType, errorCode);
           onData(JSON.stringify({ type: 'error', error: { type: errType, message: errMsg } }));
         } else if (parsed) {
@@ -254,9 +249,7 @@ export async function readBedrockEventStream(
         }
       }
       if (done) {
-        if (bufEnd - bufStart > 0) {
-          throw new Error(`Bedrock EventStream ended with truncated trailing frame (${bufEnd - bufStart} bytes)`);
-        }
+        if (bufEnd - bufStart > 0) throw brokenOffAnswer(BEDROCK);
         break;
       }
     }
@@ -307,8 +300,11 @@ export function mergeAnthropicBetaHeader(headers: Record<string, string>, betaTo
   headers['anthropic-beta'] = [...tokens].join(',');
 }
 
+/** From Opus and Sonnet 4.6 on, Claude decides itself how much to think, from the thinking level. */
 const ANTHROPIC_EFFORT_MODEL_RE =
-  /^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[7-9]|[1-9]\d)|[5-9](?:-|$))/;
+  /^claude-(?:mythos-preview|(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[6-9]|[1-9]\d)|[5-9]))(?:-|$)/;
+/** Of those, the ones that think only when a request says so. The later ones think without being told. */
+const THINKS_WHEN_ASKED_RE = /^claude-(?:opus|sonnet|haiku)-4-/;
 const ANTHROPIC_PRE_37_MODEL_RE =
   /^claude(?:$|-(?:3-5(?:$|-)|3-(?:opus|sonnet|haiku)(?:$|-)|2(?:$|-)|v\d+(?:$|-)|instant(?:$|-)))/;
 
@@ -332,10 +328,13 @@ export function resolveAnthropicReasoningParams(
   readonly maxTokens: number;
   readonly thinkingBudget: number;
   readonly outputEffort?: Exclude<ReasoningEffort, 'none'> | undefined;
+  /** Whether the request asks for thinking. Its text comes only when asked for, too: most models leave it empty. */
+  readonly isAdaptive?: boolean | undefined;
 } {
   const modelName = stripProviderPrefix(model, options?.customProviderIds);
   const modelOutputCap = options?.maxOutputTokens ?? documentedMaxOutput(model);
-  const mode = classifyAnthropicReasoningMode(normalizedAnthropicCapKey(modelName));
+  const modelKey = normalizedAnthropicCapKey(modelName);
+  const mode = classifyAnthropicReasoningMode(modelKey);
   const requestedMaxTokens = options?.maxTokensOverride !== undefined
     ? Math.max(1, Math.floor(options.maxTokensOverride))
     : modelOutputCap;
@@ -350,7 +349,9 @@ export function resolveAnthropicReasoningParams(
   const outputEffort = mode === 'effort' && reasoningEffort && reasoningEffort !== 'none'
     ? reasoningEffort
     : undefined;
-  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
+  const isAdaptive = outputEffort !== undefined
+    || (mode === 'effort' && reasoningEffort === undefined && !THINKS_WHEN_ASKED_RE.test(modelKey));
+  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}), ...(isAdaptive ? { isAdaptive } : {}) };
 }
 
 function anthropicPart(part: WirePart): Record<string, unknown> {
@@ -360,29 +361,14 @@ function anthropicPart(part: WirePart): Record<string, unknown> {
     : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
 }
 
-export async function callAnthropic(
-  endpoint: NativeProviderEndpoint,
-  model: string,
+/** The conversation in Anthropic's form, without the `leftOut` oldest blocks of thinking. `thinking` has the others, in their order. */
+function anthropicTurns(
   messages: readonly WireMessage[],
-  tools: readonly CoreToolDefinition[],
-  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
-  signal: AbortSignal,
-  fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
-  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: {
-    readonly config?: CacheStrategyConfig | undefined;
-    readonly recentCacheHitRate?: number | undefined;
-    readonly noCacheWrite?: boolean | undefined;
-    readonly providerId?: string | undefined;
-    readonly maxTokensOverride?: number | undefined;
-    readonly customProviderIds?: ReadonlySet<string> | undefined;
-    readonly maxOutputTokens?: number | undefined;
-  },
-  secretValues?: readonly string[] | undefined,
-): Promise<ParsedLlmResponse> {
-  const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-  const wireMessages: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
+  leftOut: number,
+): { readonly wireMessages: AnthropicTurn[]; readonly thinking: ReadonlyMap<object, ThinkingBlockRecord> } {
+  const wireMessages: AnthropicTurn[] = [];
+  const thinking = new Map<object, ThinkingBlockRecord>();
+  let toLeaveOut = leftOut;
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
@@ -407,51 +393,24 @@ export async function callAnthropic(
         wireMessages.push({ role: 'user', content: [block] });
       }
     } else if (m.role === 'assistant') {
-      const replayableThinking = (m.thinkingBlocks ?? []).filter(
-        (tb) => (tb.redacted && Boolean(tb.data)) || Boolean(tb.signature),
-      );
-      if ((m.toolCalls && m.toolCalls.length > 0) || replayableThinking.length > 0) {
-        const blocks: Array<Record<string, unknown>> = [];
-        // Preserve signed thinking and redacted_thinking blocks verbatim on assistant turns (Anthropic API rejects unsigned thinking blocks with HTTP 400)
-        for (const tb of replayableThinking) {
-          if (tb.redacted && tb.data) {
-            blocks.push({ type: 'redacted_thinking', data: tb.data });
-          } else if (tb.signature) {
-            blocks.push({
-              type: 'thinking',
-              thinking: tb.thinking,
-              signature: tb.signature,
-            });
-          }
-        }
-        if (m.content) blocks.push({ type: 'text', text: m.content });
-        for (const tc of m.toolCalls ?? []) {
+      const signed = (m.thinkingBlocks ?? []).filter(isReplayable);
+      if ((m.toolCalls && m.toolCalls.length > 0) || signed.length > 0) {
+        const calls = (m.toolCalls ?? []).map((tc) => {
           let input: Record<string, unknown> = {};
           try { input = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
-          blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
-        }
-        if (blocks.length > 0) {
-          const prev = wireMessages[wireMessages.length - 1];
-          if (prev && prev.role === 'assistant') {
-            const prevBlocks = Array.isArray(prev.content)
-              ? prev.content
-              : (prev.content ? [{ type: 'text', text: prev.content }] : []);
-            // Anthropic requires all thinking / redacted_thinking blocks to precede non-thinking
-            // (text / tool_use) blocks in an assistant message; keep both groups in relative order.
-            const combined = [...prevBlocks, ...blocks];
-            const thinkingFirst: Array<Record<string, unknown>> = [];
-            const nonThinking: Array<Record<string, unknown>> = [];
-            for (const b of combined) {
-              if (b['type'] === 'thinking' || b['type'] === 'redacted_thinking') {
-                thinkingFirst.push(b);
-              } else {
-                nonThinking.push(b);
-              }
-            }
-            prev.content = [...thinkingFirst, ...nonThinking];
-          } else {
-            wireMessages.push({ role: 'assistant', content: blocks });
-          }
+          return { id: tc.id, name: tc.name, input };
+        });
+        const blocks = answerBlocks(m.content, calls, signed, toLeaveOut, (block, record) => thinking.set(block, record));
+        toLeaveOut = Math.max(0, toLeaveOut - signed.length);
+        if (blocks.length === 0) continue;
+        const prev = wireMessages[wireMessages.length - 1];
+        if (prev && prev.role === 'assistant') {
+          const prevBlocks = Array.isArray(prev.content)
+            ? prev.content
+            : (prev.content ? [{ type: 'text', text: prev.content }] : []);
+          prev.content = [...prevBlocks, ...blocks];
+        } else {
+          wireMessages.push({ role: 'assistant', content: blocks });
         }
       } else if (m.content) {
         const prev = wireMessages[wireMessages.length - 1];
@@ -494,9 +453,68 @@ export async function callAnthropic(
       wireMessages.push({ role: m.role, content: m.content });
     }
   }
+  return { wireMessages, thinking };
+}
+
+const signedBlocks = (messages: readonly WireMessage[]): number =>
+  messages.reduce((sum, m) => sum + (m.thinkingBlocks ?? []).filter(isReplayable).length, 0);
+
+/** Sends a request. When it is refused because of the thinking in it, it goes out once more without any. */
+export async function callAnthropic(...request: Parameters<typeof askAnthropic>): Promise<ParsedLlmResponse> {
+  try {
+    return await askAnthropic(...request);
+  } catch (error) {
+    const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
+    if (!isThinkingRefused(error) || options?.isWithoutThinking || signedBlocks(messages) === 0) throw error;
+    options?.onThinkingRefused?.();
+    return askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, { ...options, isWithoutThinking: true }, secrets);
+  }
+}
+
+async function askAnthropic(
+  endpoint: NativeProviderEndpoint,
+  model: string,
+  messages: readonly WireMessage[],
+  tools: readonly CoreToolDefinition[],
+  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
+  signal: AbortSignal,
+  fetchImpl: FetchLike,
+  reasoningEffort?: ReasoningEffort,
+  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
+  cacheOpts?: {
+    readonly config?: CacheStrategyConfig | undefined;
+    readonly recentCacheHitRate?: number | undefined;
+    readonly noCacheWrite?: boolean | undefined;
+    readonly providerId?: string | undefined;
+    readonly maxTokensOverride?: number | undefined;
+    readonly customProviderIds?: ReadonlySet<string> | undefined;
+    readonly maxOutputTokens?: number | undefined;
+    /** None of the thinking in the messages goes along. */
+    readonly isWithoutThinking?: boolean | undefined;
+    /** The thinking in the messages is of no use any more. */
+    readonly onThinkingRefused?: (() => void) | undefined;
+  },
+  secretValues?: readonly string[] | undefined,
+): Promise<ParsedLlmResponse> {
+  const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const toolPayload: AnthropicToolWire[] = tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: getToolJsonSchema(t),
+  }));
+  const isBound = bindsThinking(model, cacheOpts?.customProviderIds);
+  let leftOut = signedBlocks(cacheOpts?.isWithoutThinking ? messages : messages.slice(0, Math.max(0, messages.findLastIndex((m) => m.isEarlierThinkingRefused))));
+  let { wireMessages, thinking } = anthropicTurns(messages, leftOut);
+  let whole = isBound && thinking.size > 0 ? readRequest(systemText, toolPayload, wireMessages, thinking) : undefined;
+  while (whole && whole.stale > 0) {
+    // An answer that was nothing but thinking goes with it, so what is left is read again.
+    leftOut += whole.stale;
+    ({ wireMessages, thinking } = anthropicTurns(messages, leftOut));
+    whole = readRequest(systemText, toolPayload, wireMessages, thinking);
+  }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
-  const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
+  const { maxTokens, thinkingBudget, outputEffort, isAdaptive } = resolveAnthropicReasoningParams(model, reasoningEffort, {
     maxTokensOverride: cacheOpts?.maxTokensOverride,
     customProviderIds: cacheOpts?.customProviderIds,
     maxOutputTokens: cacheOpts?.maxOutputTokens,
@@ -517,11 +535,6 @@ export async function callAnthropic(
     if (hasImages) headers['Copilot-Vision-Request'] = 'true';
   }
 
-  const toolPayload: AnthropicToolWire[] = tools.map((t) => ({
-    name: t.name,
-    description: t.description,
-    input_schema: getToolJsonSchema(t),
-  }));
   const systemBlocks: AnthropicSystemBlock[] | undefined = systemText
     ? [{ type: 'text', text: systemText }]
     : undefined;
@@ -561,6 +574,7 @@ export async function callAnthropic(
     ...(placement.body.system ? { system: placement.body.system } : {}),
     messages: placement.body.messages,
     ...(placement.body.tools && placement.body.tools.length > 0 ? { tools: placement.body.tools } : {}),
+    ...(isAdaptive ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
     ...(outputEffort ? { output_config: { effort: outputEffort } } : {}),
   };
@@ -587,7 +601,7 @@ export async function callAnthropic(
   if (isVertexAnthropic) {
     if (!endpoint.vertexProjectId) {
       throw new Error(
-        'Anthropic on Google Vertex requires a GCP project ID. Set ANTHROPIC_VERTEX_PROJECT_ID, GOOGLE_CLOUD_PROJECT, or GOOGLE_CLOUD_PROJECT_ID (or configure ADC quota_project_id).',
+        'Google Vertex needs the ID of your Google Cloud project, and the sign-in names none. Run "gcloud auth application-default set-quota-project" with that ID on this computer, or start GoodVibes with the ID in GOOGLE_CLOUD_PROJECT.',
       );
     }
     anthropicUrl = buildVertexAnthropicUrl({
@@ -680,16 +694,16 @@ export async function callAnthropic(
     }
   };
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
-  const anthropicLabel = isBedrockAnthropic ? 'Amazon Bedrock' : isVertexAnthropic ? 'Vertex Anthropic' : 'Anthropic';
+  const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
         buildAnthropicInit,
         {
-          label: anthropicLabel,
+          label: who,
           secretValues: allSecrets,
           ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
         },
@@ -717,8 +731,25 @@ export async function callAnthropic(
       const kept = new KeptInMemory(WHOLE_REPLY);
       const thinkingBlocks: ThinkingBlockRecord[] = [];
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
+      let last: 'thinking' | 'text' | 'call' | undefined;
+      /** Two texts in a row go back as one, and calls after the text. */
+      let isInOtherOrder = false;
+      const textBegins = (): void => {
+        isInOtherOrder ||= last === 'text' || last === 'call';
+        last = 'text';
+      };
+      /** Where a block of thinking that begins now stands in the answer. */
+      const placeOfThinking = (): Pick<ThinkingBlockRecord, 'textBefore' | 'callsBefore' | 'before'> => {
+        last = 'thinking';
+        return {
+          ...(text ? { textBefore: text.length } : {}),
+          ...(toolCalls.length > 0 ? { callsBefore: toolCalls.length } : {}),
+          // No fingerprint is empty: it stays out.
+          ...(isInOtherOrder ? { before: '' } : {}),
+        };
+      };
       type ActiveAnthropicBlock =
-        | { readonly kind: 'thinking'; thinking: string; signature: string }
+        | { readonly kind: 'thinking'; readonly place: ReturnType<typeof placeOfThinking>; thinking: string; signature: string }
         | {
             readonly kind: 'tool_use';
             readonly id: string;
@@ -745,7 +776,7 @@ export async function callAnthropic(
           if (existing?.kind === 'thinking') return existing;
           // Never overwrite an active `tool_use` block from a mismatched thinking/signature delta.
           if (!existing) {
-            const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+            const created: ActiveAnthropicBlock = { kind: 'thinking', place: placeOfThinking(), thinking: '', signature: '' };
             setActiveBlock(explicitIndex, created);
             return created;
           }
@@ -758,7 +789,7 @@ export async function callAnthropic(
         if (latestThinking) return latestThinking;
         const synthIdx = nextSyntheticThinkingIndex;
         nextSyntheticThinkingIndex -= 1;
-        const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+        const created: ActiveAnthropicBlock = { kind: 'thinking', place: placeOfThinking(), thinking: '', signature: '' };
         setActiveBlock(synthIdx, created);
         return created;
       };
@@ -767,6 +798,7 @@ export async function callAnthropic(
           thinkingBlocks.push({
             thinking: block.thinking,
             ...(block.signature ? { signature: block.signature } : {}),
+            ...block.place,
           });
         } else {
           let args: Record<string, unknown> = {};
@@ -796,7 +828,25 @@ export async function callAnthropic(
       let cacheWriteLongTokens = 0;
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      let whyRefused: string | undefined;
+      let refusedFor: string | undefined;
+      const readRefusal = (details: unknown): void => {
+        whyRefused = nonEmptyString(asRecord(details)?.['explanation']) ?? whyRefused;
+        refusedFor = nonEmptyString(asRecord(details)?.['category']) ?? refusedFor;
+      };
       let sawMessageStop = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheWriteLongTokens,
+        ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+      });
+      // The input is said at the start, and the length of the answer only together with its end.
+      usesNow(() => (finishReason === 'refusal' && last === undefined && kept.length === 0 && !PAID_REFUSALS.has(refusedFor ?? '')
+        ? { uncounted: 0 }
+        : { said: usage(), uncounted: finishReason === undefined ? kept.length : 0 }));
 
       type AnthropicUsageWire = {
         input_tokens?: number | null;
@@ -843,17 +893,7 @@ export async function callAnthropic(
         if (ev.type === 'error') {
           const errRec = asRecord(ev.error);
           const errType = nonEmptyString(errRec?.['type']) ?? 'api_error';
-          const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactKnownValues(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(ev.error);
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
-          throw new ProviderHttpError(`Anthropic stream error (${errType}): ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errType,
-            body: safeBody,
-          });
+          throw saidError(endpoint, ev.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         const explicitIdx = finiteNumber(ev.index);
         const idx = explicitIdx ?? 0;
@@ -866,6 +906,7 @@ export async function callAnthropic(
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
           if (stopReason) finishReason = stopReason;
+          readRefusal(deltaRec?.['stop_details']);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
@@ -873,12 +914,14 @@ export async function callAnthropic(
           if (initialSig) kept.add(initialSig.length);
           setActiveBlock(idx, {
             kind: 'thinking',
+            place: placeOfThinking(),
             thinking: initialThinking,
             signature: initialSig,
           });
           if (initialThinking) emitThinkingDelta(initialThinking);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'text') {
           const initialText = typeof blockRec['text'] === 'string' ? blockRec['text'] : '';
+          textBegins();
           if (initialText) {
             kept.add(initialText.length);
             text += initialText;
@@ -888,7 +931,7 @@ export async function callAnthropic(
           const redactedData = nonEmptyString(blockRec['data']);
           if (redactedData) {
             kept.add(redactedData.length);
-            thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData });
+            thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData, ...placeOfThinking() });
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'tool_use') {
           const rawInitialInput = blockRec['input'];
@@ -919,6 +962,7 @@ export async function callAnthropic(
               initialInputMalformed = true;
             }
           }
+          last = 'call';
           setActiveBlock(idx, {
             kind: 'tool_use',
             id: nonEmptyString(blockRec['id']) ?? randomUUID(),
@@ -948,6 +992,7 @@ export async function callAnthropic(
             const textChunk = nonEmptyString(deltaRec['text']);
             if (textChunk) {
               kept.add(textChunk.length);
+              if (last !== 'text') textBegins();
               text += textChunk;
               emitDelta(textChunk);
             }
@@ -978,67 +1023,55 @@ export async function callAnthropic(
       if (classified.kind === 'sse' && classified.stream) {
         await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop, isWhole });
         const hasAnswer = text !== '' || callsTools();
-        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
-          throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
-        }
+        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else if (classified.kind === 'bedrock-eventstream' && classified.stream) {
         await readBedrockEventStream(classified.stream, handleAnthropicEvent, { isWhole });
-        if (!sawMessageStop && finishReason === undefined) {
-          throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
-        }
+        if (!sawMessageStop && finishReason === undefined) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, anthropicLabel);
-        if (!asRecord(rawJson)) {
-          throw new ProviderHttpError(`${anthropicLabel} returned a non-object JSON response`, { statusCode: 502 });
-        }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        if (!asRecord(rawJson)) throw unreadableAnswer(who, 'there is no reply in it');
         const json = rawJson as {
           type?: string;
           error?: { type?: string; message?: string };
           stop_reason?: string;
+          stop_details?: unknown;
           content?: Array<{ type: string; text?: string; thinking?: string; signature?: string; data?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
           usage?: AnthropicUsageWire;
         };
         if (json.type === 'error' || json.error) {
           const errRec = asRecord(json.error);
           const errType = nonEmptyString(errRec?.['type']);
-          const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
-          throw new ProviderHttpError(`Anthropic error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errType,
-            body: safeBody,
-          });
+          throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
+        readRefusal(json.stop_details);
         if (!Array.isArray(json.content)) {
-          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
-          throw new ProviderHttpError(said ? `${anthropicLabel} error: ${said}` : `${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
+          const said = errorInAnswer(rawJson);
+          throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
         }
         for (const rawBlock of Array.isArray(json.content) ? json.content : []) {
           const blockRec = asRecord(rawBlock);
           if (!blockRec) continue;
           const blockType = typeof blockRec['type'] === 'string' ? blockRec['type'] : '';
-          if (blockType === 'thinking' && typeof blockRec['thinking'] === 'string') {
-            const thinkingText = blockRec['thinking'];
+          if (blockType === 'thinking') {
+            const thinkingText = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
             const sig = typeof blockRec['signature'] === 'string' && blockRec['signature'] ? blockRec['signature'] : undefined;
             if (thinkingText || sig) {
               thinkingBlocks.push({
                 thinking: thinkingText,
                 ...(sig ? { signature: sig } : {}),
+                ...placeOfThinking(),
               });
               if (thinkingText) emitThinkingDelta(thinkingText);
             }
           } else if (blockType === 'redacted_thinking' && typeof blockRec['data'] === 'string' && blockRec['data']) {
-            thinkingBlocks.push({ thinking: '', redacted: true, data: blockRec['data'] });
+            thinkingBlocks.push({ thinking: '', redacted: true, data: blockRec['data'], ...placeOfThinking() });
           } else if (blockType === 'text' && typeof blockRec['text'] === 'string' && blockRec['text']) {
+            textBegins();
             text += blockRec['text'];
             emitDelta(blockRec['text']);
           } else if (blockType === 'tool_use' && typeof blockRec['name'] === 'string' && blockRec['name']) {
@@ -1066,6 +1099,7 @@ export async function callAnthropic(
                 malformedArgs = true;
               }
             }
+            last = 'call';
             toolCalls.push({
               id: typeof blockRec['id'] === 'string' && blockRec['id'] ? blockRec['id'] : randomUUID(),
               name: blockRec['name'],
@@ -1077,22 +1111,21 @@ export async function callAnthropic(
         if (json.usage) applyAnthropicUsage(json.usage, false);
       }
 
-      const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
-      return {
+      const bound = (): ThinkingBlockRecord[] => bindThinking(
+        (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
+        [...thinking.values()].at(-1),
         text,
-        ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
+        toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),
+        thinkingBlocks,
+      );
+      return endOfAnswer(endpoint, messages, {
+        text,
+        ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens: totalInputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          cacheWriteLongTokens,
-          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyRefused, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

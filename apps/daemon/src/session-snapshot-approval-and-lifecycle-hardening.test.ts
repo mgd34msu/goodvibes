@@ -424,7 +424,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const currentHome = homedir();
     let currentUser = '';
     try { currentUser = userInfo().username; } catch { /* ignore */ }
-    const directSanitized = sanitizeSnapshotForPrincipal(
+    const directSanitized = await sanitizeSnapshotForPrincipal(
       {
         ...ownerSnap.result!,
         projects: [{ ...ownerSnap.result!.projects[0]!, path: join(currentHome, 'secret-repo') }],
@@ -440,7 +440,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     releaseTurn();
   });
 
-  test('session.update blocks worktreePath/driverId/model during active turn and blocks closed sessions; session.setOverrides rejects nonexistent/closed IDs', async () => {
+  test('session.update keeps the folder during a reply, leaves another program or model to the next message, and refuses closed sessions; session.setOverrides rejects nonexistent/closed IDs', async () => {
     const dataDir = makeTempDir('gv-sess-mut-data-');
     const wsA = makeTempDir('gv-sess-mut-wsa-');
     const wsB = makeTempDir('gv-sess-mut-wsb-');
@@ -449,6 +449,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const turnStartedP = new Promise<void>((r) => { turnStarted = r; });
     let releaseTurn!: () => void;
     const turnGate = new Promise<void>((r) => { releaseTurn = r; });
+    let isStopped = false;
 
     const stubDriver: AgentDriver = {
       id: 'native',
@@ -470,7 +471,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
             return { content: 'ok', cancelled: Boolean(signal?.aborted) };
           },
           async interrupt() { releaseTurn(); },
-          async stop() { releaseTurn(); },
+          async stop() { isStopped = true; releaseTurn(); },
         };
       },
     };
@@ -508,10 +509,11 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect((await rpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'running' })).ok).toBe(true);
     await turnStartedP;
 
-    // mutating worktreePath, driverId, or model during active turn is rejected
+    // The folder stays as it is while a reply runs. Another program or model waits for the next message.
     expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, worktreePath: wsB })).ok).toBe(false);
-    expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, driverId: 'claude-code' })).ok).toBe(false);
-    expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, model: 'm2' })).ok).toBe(false);
+    expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, model: 'm2' })).ok).toBe(true);
+    expect((await rpc(daemon.url, daemon.token, 'session.update', { sessionId: sess.id, driverId: 'claude-code' })).ok).toBe(true);
+    expect(isStopped).toBe(false);
 
     // Title-only rename during an active turn remains allowed
     const renameRes = await rpc<{ title: string }>(daemon.url, daemon.token, 'session.update', {
@@ -1354,7 +1356,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const chProf = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
       label: 'Ch Test',
       kind: 'telegram',
-      target: 'chat_1',
+      target: '1001',
       enabled: true,
     });
     expect(chProf.ok).toBe(true);

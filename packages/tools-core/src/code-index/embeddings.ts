@@ -4,6 +4,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStream,
+  requestUntilSilent,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -16,7 +17,6 @@ import { firstChars, foldSearchText, unrefTimer } from '@goodvibes/contracts';
  * lifted from `main@0793f5bee:platform/state/memory-embeddings.ts`.
  */
 
-export const EMBEDDING_REQUEST_TIMEOUT_MS = 30_000;
 const RATE_LIMIT_ATTEMPTS = 4;
 
 export interface EmbeddingProvider {
@@ -185,7 +185,7 @@ function projectToDimensions(vec: readonly number[], dims: number): number[] {
 
 /**
  * Create an SSRF-hardened HTTP batch embedding provider (OpenAI, OpenAI-compatible/LM Studio,
- * Gemini, Mistral, or Ollama) with 30s timeout and bounded 429 retry handling.
+ * Gemini, Mistral, or Ollama) with bounded 429 retry handling. A server is given up when it is silent for a minute.
  */
 export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): EmbeddingProvider {
   const dims = cfg.dimensions ?? CODE_VECTOR_DIMS;
@@ -251,17 +251,12 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
         if (signal?.aborted) {
           throw new Error('Embedding request aborted');
         }
-        const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(new Error('Embedding request timed out')), EMBEDDING_REQUEST_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
-        const onOuterAbort = (): void => ac.abort(signal?.reason);
-        signal?.addEventListener('abort', onOuterAbort, { once: true });
         let retryable = false;
         let retryAfterMs = 0;
         try {
-          const res = useRealTransport
-            ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal: ac.signal })
-            : await fetcher(dest.url.toString(), { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
+          const res = await requestUntilSilent(dest.url.host, (stop) => (useRealTransport
+            ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal: stop })
+            : fetcher(dest.url.toString(), { method: 'POST', headers, body, signal: stop, redirect: 'error' })), signal);
           if (res.status >= 300 && res.status < 400) {
             await res.body?.cancel().catch(() => {});
             throw new EmbeddingAnswerError(`Embedding HTTP ${res.status}: refused redirect`);
@@ -327,11 +322,15 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
           const error = err instanceof Error ? err : new Error(String(err));
           lastErr = error;
           if (error instanceof EmbeddingAnswerError || signal?.aborted) throw error;
+          if (error.name === 'TimeoutError') {
+            // A slow computer says nothing before it has worked out all of them, so it gets fewer at a time.
+            const half = Math.ceil(texts.length / 2);
+            if (half === texts.length) throw error;
+            const first = await this.embedBatch(texts.slice(0, half), signal);
+            return [...first, ...await this.embedBatch(texts.slice(half), signal)];
+          }
           retryable = attempt + 1 < RATE_LIMIT_ATTEMPTS;
           retryAfterMs = Math.min(2_000, 100 * 2 ** attempt);
-        } finally {
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', onOuterAbort);
         }
         if (retryable && retryAfterMs > 0) {
           if (signal?.aborted) throw new Error('Embedding request aborted');

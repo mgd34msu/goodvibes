@@ -1,10 +1,10 @@
 /** The search over all conversations, which counts chats and not messages. Runs in the reading thread, or in the service itself. */
 import type { SQLQueryBindings } from 'bun:sqlite';
+import { textAroundTerm } from '@goodvibes/contracts/message-files';
 import {
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
-  textAroundTerm,
   type FoundChat,
   type FoundChats,
 } from '@goodvibes/contracts/search-text';

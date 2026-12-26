@@ -9,6 +9,7 @@ import {
   type RelayTunnelConnection,
   type RelayTunnelDialer,
 } from './relay-client.ts';
+import { PairingRefusedError, refusedCode, refusedRelayText } from './pairing-refused.ts';
 import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 
 export interface RedeemPairingCodeOverRelayOptions {
@@ -63,7 +64,9 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   return out;
 }
 
-const NOT_UNDERSTOOD = 'This GoodVibes doesn\'t understand what the other computer answered. The two may have different versions.';
+/** The code is used up by then. */
+const notUnderstood = (): PairingRefusedError =>
+  new PairingRefusedError("This GoodVibes doesn't understand what the other computer answered. The two may have different versions.", 200);
 
 /**
  * Redeem a one-time daemon pairing code over an authenticated E2EE Noise-NK relay tunnel
@@ -167,49 +170,36 @@ export async function redeemPairingCodeOverRelay(
       try {
         parsedJson = JSON.parse(rawText);
       } catch {
-        if (resp.status >= 200 && resp.status < 300) {
-          throw new Error(NOT_UNDERSTOOD);
-        }
+        if (resp.status >= 200 && resp.status < 300) throw notUnderstood();
       }
     }
 
     const bodyRecord = isJsonRecord(parsedJson) ? parsedJson : null;
-    if (resp.status < 200 || resp.status >= 300) {
-      const detail = readTrimmedString(bodyRecord?.['message'])
-        ?? readTrimmedString(bodyRecord?.['error'])
-        ?? readTrimmedString(bodyRecord?.['code'])
-        ?? `The other computer answered with the error ${resp.status}.`;
-      throw new Error(detail);
-    }
-
-    if (!bodyRecord) {
-      throw new Error(NOT_UNDERSTOOD);
-    }
-    if (bodyRecord['ok'] === false) {
-      const detail = readTrimmedString(bodyRecord['message'])
-        ?? readTrimmedString(bodyRecord['error'])
-        ?? 'The other computer refused the pairing code.';
-      throw new Error(detail);
-    }
+    const said = readTrimmedString(bodyRecord?.['message']) ?? readTrimmedString(bodyRecord?.['error']);
+    // It has too much to do or is just ending, so the code wasn't looked at.
+    if (resp.status >= 500) throw new Error(`The other computer answers with HTTP ${resp.status}. Try again in a moment.`);
+    if (resp.status === 401 && bodyRecord?.['code'] !== 'PAIRING_FAILED') throw refusedRelayText(resp.status);
+    if (resp.status < 200 || resp.status >= 300 || bodyRecord?.['ok'] === false) throw refusedCode(resp.status, said);
+    if (!bodyRecord) throw notUnderstood();
 
     const deviceRecord = isJsonRecord(bodyRecord['device']) ? bodyRecord['device'] : null;
     const token = readTrimmedString(bodyRecord['bearerToken'])
       ?? readTrimmedString(bodyRecord['token'])
       ?? readTrimmedString(bodyRecord['deviceToken']);
     if (!token) {
-      throw new Error(NOT_UNDERSTOOD);
+      throw notUnderstood();
     }
 
     const deviceId = readTrimmedString(bodyRecord['deviceId'])
       ?? readTrimmedString(deviceRecord?.['id']);
     if (!deviceId) {
-      throw new Error(NOT_UNDERSTOOD);
+      throw notUnderstood();
     }
 
     const scopes = readStringArray(bodyRecord['scopes'])
       ?? readStringArray(deviceRecord?.['scopes']);
     if (!scopes) {
-      throw new Error(NOT_UNDERSTOOD);
+      throw notUnderstood();
     }
 
     const offers = readStringArray(bodyRecord['offers']) ?? [];

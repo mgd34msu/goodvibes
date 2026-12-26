@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isAtServerOf, placesOfOlderKeys, signInFor } from '@goodvibes/contracts';
+import { isAtServerOf, placesOfOlderKeys, signInFor, whyNotSent } from '@goodvibes/contracts';
 import {
   decryptSecretEntryValue,
   EncryptedSecretsStore,
@@ -144,7 +144,7 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('a channel token stays with its server, whether that was entered in the form or by hand', () => {
+  test('a key stays with its server, whether that was entered in a form or by hand', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
     try {
       const store = new EncryptedSecretsStore(dir);
@@ -158,6 +158,21 @@ describe('@goodvibes/secrets', () => {
       const server = store.savedFor('IRC_PASSWORD');
       expect(isAtServerOf('ircs://irc.example.test:6697', server)).toBe(true);
       expect(isAtServerOf('ircs://other.example.test:6697', server)).toBe(false);
+
+      const goesTo = (key: string, address: string) =>
+        whyNotSent(key, { value: 'mine', isSaved: true }, { value: address, isSaved: true }, { env: {}, savedFor: (name) => store.savedFor(name) }) === undefined;
+      store.setAll({ HOME_ASSISTANT_TOKEN: 'mine', 'homeassistant.address': '{"url":"http://home.example.test:8123","at":1}' });
+      store.set('homeassistant.address', 'http://other.example.test:8123');
+      expect(['http://home.example.test:8123', 'http://other.example.test:8123'].map((to) => goesTo('HOME_ASSISTANT_TOKEN', to))).toEqual([true, false]);
+      store.setAll({ IMAP_PASSWORD: 'mine', IMAP_HOST: 'imap.example.test' });
+      store.set('IMAP_HOST', 'other.example.test');
+      expect(['IMAP.example.test', 'other.example.test'].map((to) => goesTo('IMAP_PASSWORD', to))).toEqual([true, false]);
+      // OpenAI itself always may have its own key, whatever it was saved for.
+      store.set('OPENAI_API_KEY', 'mine');
+      store.set('OPENAI_BASE_URL', 'https://speech.example.test/v1');
+      expect(goesTo('OPENAI_API_KEY', 'https://speech.example.test/v1')).toBe(false);
+      store.set('OPENAI_API_KEY', 'mine');
+      expect(['https://speech.example.test/v1', 'https://api.openai.com/v1'].map((to) => goesTo('OPENAI_API_KEY', to))).toEqual([true, true]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

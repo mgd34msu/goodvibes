@@ -50,8 +50,8 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { NAMED_FILE, sentParts, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
@@ -389,7 +389,7 @@ export function ChatView(props: {
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments, edited, setEdited, endEdited } = draft;
   const isSending = draft.sending.length > 0;
   useEffect(() => {
-    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued }, shownMessage);
   }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
@@ -1211,9 +1211,11 @@ export function ChatView(props: {
   const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
     // Once this page was left, the reason is inside
     const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    const { outputs, text } = sentParts(content);
     putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
-      text: content,
-      files: attachments,
+      // Nothing else has the outputs. The files that the text names are read again.
+      text: [...outputs.map(({ block }) => block), text].join('\n\n'),
+      files: attachments?.filter(({ id }) => !id.startsWith(NAMED_FILE)),
       failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
       sentAt,
     });
@@ -1222,8 +1224,10 @@ export function ChatView(props: {
   const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    const editedId = list[msgIndex]?.id;
+    const message = list[msgIndex];
+    const editedId = message?.id;
     if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
+    const content = withOtherText(message.content, newText.trim());
     // A reply that is asked for again sends the message as it was
     const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
     if (change?.isBusy) return;
@@ -1273,12 +1277,12 @@ export function ChatView(props: {
       try {
         await callWithStepUp('turn.send', {
           sessionId: targetBranch.id,
-          content: newText.trim(),
+          content,
           ...(attachments?.length ? { attachments } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
         isSent = true;
       } catch (err) {
-        putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
+        putBack(targetBranch.id, { content, attachments }, sentAt, err);
       }
       isInBranch = true;
       if (change) endEdited(editedId);
@@ -1481,10 +1485,11 @@ export function ChatView(props: {
   const handleToggleTool = useCallback((callId: string) => {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
-  const handleStartEditMsg = useCallback(({ id, content, createdAt }: MessageRecord) => {
+  const handleStartEditMsg = useCallback((message: MessageRecord) => {
+    const { id, createdAt } = message;
     // With what it was changed to while it was still in the queue
     const inQueue = editedRef.current[id];
-    setEdited(id, { ...(inQueue ?? { text: content, isUntouched: true }), isQueued: false, createdAt });
+    setEdited(id, { ...(inQueue ?? { text: shownMessage(message), isUntouched: true }), isQueued: false, createdAt });
   }, [setEdited]);
   const handleChangeEditingText = useCallback(({ id, createdAt }: MessageRecord, text: string) => {
     setEdited(id, { text, isQueued: false, createdAt });
@@ -1991,7 +1996,7 @@ export function ChatView(props: {
                 await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
-                  content: changed.trim(),
+                  content: withOtherText(item.content, changed.trim()),
                 });
                 endEdited(item.id, changed);
               } catch (err) {
@@ -2041,7 +2046,7 @@ export function ChatView(props: {
                         className="gv-btn"
                         onClick={() => {
                           pressedEditRef.current = item.id;
-                          setEdited(item.id, { text: item.content, isQueued: true, createdAt: item.createdAt, isUntouched: true });
+                          setEdited(item.id, { text: shownMessage(item), isQueued: true, createdAt: item.createdAt, isUntouched: true });
                         }}
                       >
                         Edit
@@ -2127,7 +2132,7 @@ export function ChatView(props: {
 
           {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
             <Suspense fallback={null}>
-              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} />
+              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
           )}
 

@@ -11,6 +11,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { toScriptValue } from '@goodvibes/redaction';
+import { runUntilStopped } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import type {
@@ -33,6 +34,7 @@ import {
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
   type AsyncHostCallPayload,
   type MainToWorkerMessage,
+  type SentByThread,
   type SerializedTierRefusal,
   type SyncBridgeOp,
   type SyncBridgeResponse,
@@ -60,7 +62,9 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
 }
 
 function post(msg: WorkerToMainMessage): void {
-  self.postMessage(toScriptValue(msg));
+  const given = toScriptValue(msg) as WorkerToMainMessage;
+  // It is a copy only when there are some.
+  self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread);
 }
 
 function serializeError(err: unknown): { readonly error: string; readonly refusal?: SerializedTierRefusal | undefined } {
@@ -101,6 +105,8 @@ const pendingAsyncHostCalls = new Map<
     readonly workspaceRoot?: string | undefined;
   }
 >();
+
+const stopOfVmCall = new Map<number, AbortController>();
 
 const commandByHandle = new Map<number, BridgedPluginCommand>();
 const commandHandleByObj = new WeakMap<BridgedPluginCommand, number>();
@@ -644,6 +650,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           grantedCapabilities: loaded.grantedCapabilities,
           css: loaded.css,
           leftOut: loaded.leftOut,
+          hasDeactivate: loaded.hasDeactivate,
         });
       })
       .catch((err: unknown) => {
@@ -658,8 +665,15 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
     return;
   }
 
+  if (msg.type === 'vm-stop') {
+    stopOfVmCall.get(msg.callId)?.abort(new Error(msg.reason));
+    return;
+  }
+
   if (msg.type === 'vm-call') {
     const { callId, call } = msg;
+    const stop = new AbortController();
+    stopOfVmCall.set(callId, stop);
     const run = async (): Promise<void> => {
       if (!instance) {
         post({ type: 'vm-res', callId, ok: false, error: 'Plugin worker is not initialized or disposed' });
@@ -677,12 +691,26 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           case 'commandExecute': {
             const cmd = commandByHandle.get(call.handleId);
             if (!cmd) throw new Error('Command handle not found or unregistered');
-            const value = await cmd.execute(
-              call.args,
-              (line) => post({ type: 'cmd-print', callId, line }),
-              call.cmdCtx,
-            );
-            post({ type: 'vm-res', callId, ok: true, value });
+            let lines: string[] = [];
+            const give = (): void => {
+              if (lines.length === 0) return;
+              post({ type: 'cmd-print', callId, lines });
+              lines = [];
+            };
+            try {
+              const value = await cmd.execute(
+                call.args,
+                (line) => {
+                  // What the script prints without a pause goes as one message
+                  if (lines.push(line) === 1) setImmediate(give);
+                },
+                call.cmdCtx,
+              );
+              give();
+              post({ type: 'vm-res', callId, ok: true, value });
+            } finally {
+              give();
+            }
             return;
           }
           case 'virtualModelRoute': {
@@ -773,8 +801,9 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
         workspaceRootStack.push(scopedWorkspaceRoot);
       }
       const p = activeVmCallIdStore.run(callId, () =>
-        runWithPluginWorkspaceRoot(scopedWorkspaceRoot, run),
+        runUntilStopped(stop.signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, run)),
       );
+      void p.finally(() => stopOfVmCall.delete(callId));
       if (scopedWorkspaceRoot !== undefined) {
         void p.finally(() => {
           const idx = workspaceRootStack.lastIndexOf(scopedWorkspaceRoot);

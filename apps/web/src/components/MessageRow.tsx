@@ -1,4 +1,4 @@
-import { Suspense, memo, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -14,7 +14,8 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, MessageRecord, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
@@ -149,6 +150,40 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
+/** What the commands that were typed with `!` in the terminal before a message have put out. It went to the agent with it. */
+function CommandOutputs({ outputs }: { readonly outputs: readonly OutputInMessage[] }) {
+  return outputs.map(({ command, exit, output }, i) => (
+    <details key={i} style={{ marginTop: 6 }}>
+      <summary className="gv-muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}>
+        Output of !{command}{exit !== '0' && ` (${/^-?\d+$/.test(exit) ? 'exit ' : ''}${exit})`}
+      </summary>
+      <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto', overflowWrap: 'anywhere' }}>{output || 'It put out nothing.'}</pre>
+    </details>
+  ));
+}
+
+/** The files that are named in a message with an `@`: those whose text went along, and why others didn't. Attached ones stand above it. */
+function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
+  const isAlong = ({ isAttached, missing }: FileInMessage): boolean => !isAttached && missing === undefined;
+  if (files.every(({ isAttached }) => isAttached)) return null;
+  return (
+    <div className="gv-dest-stack" style={{ marginTop: 6, gap: 6, maxHeight: 200, overflowY: 'auto', overflowWrap: 'anywhere' }}>
+      {files.some(isAlong) && (
+        <div className="gv-row-wrap">
+          {files.filter(isAlong).map(({ name, isCut }, i) => (
+            <span key={i} className="gv-pill" style={{ whiteSpace: 'normal' }}>
+              <Paperclip size={11} style={{ flex: 'none' }} /> {name}{isCut && ' (only its beginning)'}
+            </span>
+          ))}
+        </div>
+      )}
+      {files.map(({ name, missing }, i) => missing !== undefined && (
+        <div key={i} className="gv-muted" style={{ fontSize: 'var(--text-xs)' }}>Not attached: {name} ({missing})</div>
+      ))}
+    </div>
+  );
+}
+
 export interface MessageRowProps {
   readonly message: MessageRecord;
   readonly index: number;
@@ -192,7 +227,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     message: m,
     index: idx,
     totalCount,
-    displayContent,
+    displayContent: content,
     thinkingText,
     isThinkingExpanded,
     expandedTools,
@@ -227,6 +262,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     readonly name: string;
     readonly attachment: AttachmentRecord;
   } | null>(null);
+  const { text: displayContent, files: namedFiles, outputs } = useMemo(
+    () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
+    [m.role, content],
+  );
 
   const actionButtons = (
     <div className="gv-msg-actions">
@@ -416,6 +455,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <div className="gv-markdown">
           <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
           {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+          <NamedFiles files={namedFiles} />
+          <CommandOutputs outputs={outputs} />
         </div>
       ) : null}
 

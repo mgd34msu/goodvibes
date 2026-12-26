@@ -2,29 +2,11 @@ import { isUtf8 } from 'node:buffer';
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
 import { readCharacters } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
-import {
-  assertSignInIsRead,
-  formatDecodedAddressHeader,
-  replyAddresses,
-  sanitizeInboundHeader,
-} from './headers-and-attachments.ts';
-import {
-  buildImapAppendHeader,
-  inlineImapListChunks,
-  parseSpecialUseMailboxes,
-  quoteImapString,
-} from './imap-protocol.ts';
+import { formatDecodedAddressHeader, replyAddresses, sanitizeInboundHeader } from './headers-and-attachments.ts';
 import { MAX_TEXT_BYTES, type MissingText } from './mail-text.ts';
-import { decodeRfc2047, type ComposedMail } from './mime.ts';
-import {
-  connectPinnedMailSocket,
-  createLineSocketReader,
-  resolveSafeMailDestination,
-  setNamedIn,
-  type ImapResponseChunk,
-} from './pinned-transport.ts';
+import { decodeRfc2047 } from './mime.ts';
+import { setNamedIn, type createLineSocketReader, type ImapResponseChunk } from './pinned-transport.ts';
 import type { ReceivedAttachment } from './received-attachments.ts';
 
 export interface ImapFetchedMessage {
@@ -112,73 +94,6 @@ export const NO_SIGN_IN = 'does not accept the sign-in';
 
 /** `status` is what the server answered, without the tag of the command and without the password. */
 export const refusedByServer = (what: string, status: string): string => `The mail server ${what}${status ? `: ${status}` : ''}`;
-
-/** Append an RFC 5322 draft message to the server's `\Drafts` mailbox via RFC 3501 `APPEND`. */
-export async function appendDraftViaImap(config: {
-  readonly host: string;
-  readonly port: number;
-  readonly user: string;
-  readonly pass: string;
-  readonly mail: ComposedMail;
-  readonly mailbox?: string | undefined;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly socketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
-  readonly signal?: AbortSignal | undefined;
-}): Promise<{ readonly mailbox: string; readonly appended: boolean }> {
-  const resolved = !config.socketFactory || config.dnsLookupFn
-    ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn, config.signal)
-    : { host: config.host.trim(), addresses: [] as readonly string[] };
-  assertSignInIsRead(config.user, config.pass);
-  const host = resolved.host;
-  const port = Math.max(1, Math.min(65535, Math.floor(config.port || 993)));
-  let sock: net.Socket | tls.TLSSocket;
-  if (config.socketFactory) {
-    sock = await config.socketFactory(host, port);
-  } else {
-    sock = await connectPinnedMailSocket({
-      host,
-      port,
-      addresses: resolved.addresses,
-      implicitTls: true,
-      label: 'IMAP',
-      signal: config.signal,
-    });
-  }
-
-  const refusal = (what: string, lines: readonly string[]): Error => (
-    new Error(refusedByServer(what, redactKnownValues(lines.at(-1) ?? '', [config.pass]).replace(/^A\d\s+/, '')))
-  );
-  let io: ReturnType<typeof createLineSocketReader> | null = null;
-  try {
-    io = createLineSocketReader(sock, { signal: config.signal });
-    io.sendLine(`A1 LOGIN ${quoteImapString(config.user, 'user')} ${quoteImapString(config.pass, 'pass')}`);
-    const loginLines = await io.readImapUntilTag('A1');
-    if (!/^A1 OK\b/i.test(loginLines.at(-1) ?? '')) throw refusal(NO_SIGN_IN, loginLines);
-
-    let mailbox = config.mailbox?.trim();
-    if (!mailbox) {
-      io.sendLine('A2 LIST "" "*"');
-      const listChunks = await io.readImapChunksUntilTag('A2');
-      const special = parseSpecialUseMailboxes(inlineImapListChunks(listChunks));
-      mailbox = special.drafts ?? 'Drafts';
-    }
-
-    io.sendLine(buildImapAppendHeader('A3', mailbox, config.mail.sizeBytes));
-    const cont = await io.readImapUntilContinuationOrTag('A3');
-    if (!cont.ready) throw refusal('did not take the draft', cont.lines);
-    await io.sendAll(config.mail.pieces());
-    await io.sendAll(['\r\n']);
-    const appendLines = await io.readImapUntilTag('A3');
-    if (!/^A3 OK\b/i.test(appendLines.at(-1) ?? '')) throw refusal('did not take the draft', appendLines);
-    if (!io.isClosed()) {
-      try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
-    }
-    return { mailbox, appended: true };
-  } finally {
-    try { io?.detach(); } catch { /* ignore */ }
-    try { sock.destroy(); } catch { /* ignore */ }
-  }
-}
 
 /** The first piece of a text, fetched along with the headers: enough for most mails. */
 export const FIRST_TEXT_BYTES = 16_384;

@@ -32,6 +32,10 @@ const SERVICES: readonly (readonly [string, string])[] = [
   ['MATTERMOST_', 'Mattermost'],
   ['IRC_', 'IRC'],
   ['NTFY_', 'ntfy'],
+  ['HOME_ASSISTANT_', 'Home Assistant'],
+  ['HOMEASSISTANT_', 'Home Assistant'],
+  ['HA_', 'Home Assistant'],
+  ['OP_CONNECT_', 'the 1Password Connect server'],
   ['OTEL_EXPORTER_OTLP_', 'the program that takes the measurements'],
 ];
 
@@ -91,6 +95,12 @@ export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be 
 const EXAMPLES: Readonly<Record<string, string>> = {
   IRC_SERVER_URL: 'ircs://irc.example.com',
   TEAMS_SERVICE_URL: 'https://smba.trafficmanager.net',
+  HOME_ASSISTANT_URL: 'http://homeassistant.local:8123',
+  OPENAI_BASE_URL: 'https://api.openai.com/v1',
+  CALDAV_URL: 'https://caldav.example.com',
+  IMAP_HOST: 'imap.example.com',
+  SMTP_HOST: 'smtp.example.com',
+  OP_CONNECT_HOST: 'https://connect.example.com',
 };
 
 /** For what was typed instead of an address. */
@@ -124,6 +134,10 @@ export const onlySaysWhere = (part: string, canBeInOnePassword: boolean): string
 /** The address was changed or taken away without entering a token for the server that is asked now. */
 export const givenForOther = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
   `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}: enter the one for ${goesTo}.`;
+
+/** For a key that stays with its own service whatever address was entered, as another server can take the same one. */
+export const canBeForBoth = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
+  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}. If ${goesTo} takes the same one, enter it once more.`;
 
 export const serverNotKnown = (tokenKey: string, goesTo: string): string =>
   `It is not known which server the ${nameOf(tokenKey)} is for, so it is not sent to ${goesTo}: enter it again.`;

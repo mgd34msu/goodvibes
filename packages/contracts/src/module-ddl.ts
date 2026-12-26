@@ -161,6 +161,15 @@ CREATE TABLE IF NOT EXISTS mod_channel_profiles (
 );
 `;
 
+/** What has arrived and no session has yet. The updates of the service begin it when the channels module hasn't. */
+export const MOD_CHANNEL_WAITING_MESSAGES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT,
+    message_json TEXT NOT NULL
+  );
+`;
+
 export const MOD_MEMORIES_DDL = `
 CREATE TABLE IF NOT EXISTS mod_memories (
   id TEXT PRIMARY KEY,
@@ -238,6 +247,7 @@ export const SHARED_MODULE_TABLE_DDLS: Readonly<Record<string, string>> = Object
   mod_workflows: MOD_WORKFLOWS_DDL,
   mod_bookmarks: MOD_BOOKMARKS_DDL,
   mod_channel_profiles: MOD_CHANNEL_PROFILES_DDL,
+  mod_channel_waiting_messages: MOD_CHANNEL_WAITING_MESSAGES_DDL,
   mod_memories: MOD_MEMORIES_DDL,
   mod_occasions: MOD_OCCASIONS_DDL,
   mod_owner_profile: MOD_OWNER_PROFILE_DDL,

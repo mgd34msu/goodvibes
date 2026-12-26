@@ -45,6 +45,7 @@ export * from './changing-lists.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
+export * from './device-removed.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
 export * from './forge-repositories.ts';
@@ -71,6 +72,7 @@ export * from './rpc-parts.ts';
 export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
+export * from './message-files.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './recordings.ts';
@@ -97,6 +99,7 @@ export {
   type EnteredKey,
   type EnteredKeys,
 } from './key-servers.ts';
+export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
@@ -261,7 +264,14 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('session.suggested'), sessionId: z.string(), suggestion: NextMessageSuggestionSchema }),
   z.object({ type: z.literal('session.activity'), sessionId: z.string(), activity: ProgramActivitySchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
-  z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
+  z.object({
+    type: z.literal('queue.edited'),
+    sessionId: z.string(),
+    itemId: z.string(),
+    content: z.string(),
+    /** The files it goes out with now. Missing when they stay as they are. */
+    attachments: z.array(AttachmentRecordSchema).optional(),
+  }),
   z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
   z.object({ type: z.literal('queue.dequeued'), sessionId: z.string(), itemId: z.string(), turnId: z.string() }),
   z.object({
@@ -450,6 +460,8 @@ export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
   /** Tells this service from another one that has the same chats, such as one made of its backup. */
   serviceId: z.string().optional(),
+  /** What the computer it runs on is called. Who opened a share link doesn't get it. */
+  computerName: z.string().optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,

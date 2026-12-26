@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
+import { deviceRemovedAnswer, RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type {
   DaemonLocalResponse,
@@ -386,6 +386,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         svc.revokeExpiredPairingRelayCodes();
         return svc.relayCodes.verify(code).valid;
       },
+      answerToRemovedDevice: (relayCode) => (svc.isOfRemovedDevice({ relayCode }) ? deviceRemovedAnswer(sink.serviceId) : undefined),
       dispatchLocalRequest: (() => {
         const stepUpDispatched = remoteAccessRt.wrapDispatchWithStepUp(
           rawLocalDispatch,

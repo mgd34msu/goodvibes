@@ -484,7 +484,7 @@ export class ObserveService {
           next.maxQueueSize,
           next.maxRetries,
         );
-        if (authorization) this.secretStore?.set(OTLP_HEADER_KEY, authorization, next.endpoint || undefined);
+        if (authorization) this.secretStore?.set('OTEL_EXPORTER_OTLP_AUTH_HEADER', authorization, next.endpoint || undefined);
         else if (authorization === null) this.secretStore?.delete(OTLP_HEADER_KEY);
         // One that was entered by its name under Keys and Passwords is for the address that stood here then.
         else this.noteHeaderIsFor(prev.endpoint || next.endpoint);

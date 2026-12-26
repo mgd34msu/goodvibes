@@ -17,7 +17,7 @@ const MAY_BE_LONG = /[\d.]{16}|\d[eE][+-]?\d{3}/;
 const INTEGER = /^-?\d+$/;
 
 export function isLongNumber(value: unknown): value is LongNumber {
-  return typeof isRawJson === 'function' && isRawJson(value) === true;
+  return typeof value === 'object' && value !== null && typeof isRawJson === 'function' && isRawJson(value) === true;
 }
 
 /** The value of a decimal number in one way of writing: its digits without zeros at the ends, and the power of ten. */
@@ -63,7 +63,8 @@ function hasLong(value: unknown, seen: Set<object>): boolean {
   if (isLong(value)) return true;
   if (!isHolder(value) || seen.has(value)) return false;
   seen.add(value);
-  return Object.values(value).some((item) => hasLong(item, seen));
+  for (const item of Array.isArray(value) ? value : Object.values(value)) if (hasLong(item, seen)) return true;
+  return false;
 }
 
 function mapped(value: unknown, map: (item: LongNumber | bigint) => unknown, copies: Map<object, object>): unknown {

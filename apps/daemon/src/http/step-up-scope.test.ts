@@ -338,6 +338,24 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     );
     expect(allRemoteTs.status).toBe(428);
 
+    // So do the ways in beside the RPCs, with the same words as over the relay
+    const refusalAt = async (path: string, headers: Record<string, string>): Promise<unknown> => {
+      const resp = await fetch(`${daemon.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://remote.example.test', ...headers },
+        body: JSON.stringify({ passphrase: 'only for this test' }),
+      });
+      expect(resp.status).toBe(428);
+      return resp.json();
+    };
+    for (const [path, auth] of [
+      ['/v1/chat/completions', deviceAuth], ['/v1/runs', deviceAuth], ['/a2a', deviceAuth],
+      ['/api/handoff/upload', deviceAuth], ['/api/backup/export', ownerAuth],
+    ] as const) {
+      expect(await refusalAt(path, { ...auth, 'tailscale-user-login': 'alice@example.test' }))
+        .toEqual(await refusalAt(path, { ...auth, 'x-goodvibes-relayed': '1' }));
+    }
+
     // Prompts on reverse-proxied X-Forwarded-For & on relayed transport
     const allRemoteXff = await callRpc(
       daemon.url,

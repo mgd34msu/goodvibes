@@ -20,6 +20,10 @@
       "types": "./src/decision-model.ts",
       "default": "./src/decision-model.ts"
     },
+    "./device-removed": {
+      "types": "./src/device-removed.ts",
+      "default": "./src/device-removed.ts"
+    },
     "./failed-modules": {
       "types": "./src/failed-modules.ts",
       "default": "./src/failed-modules.ts"
@@ -39,6 +43,10 @@
     "./long-json": {
       "types": "./src/long-json.ts",
       "default": "./src/long-json.ts"
+    },
+    "./message-files": {
+      "types": "./src/message-files.ts",
+      "default": "./src/message-files.ts"
     },
     "./message-parts": {
       "types": "./src/message-parts.ts",

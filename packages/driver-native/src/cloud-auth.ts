@@ -4,10 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { firstChars, readableErrorBody, refusal } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
   readBoundedTextStrict,
   readFittingText,
   requestUntilSilent,
@@ -16,6 +14,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { refusedSignIn, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
 
 /**
@@ -53,7 +52,7 @@ async function fetchPinnedDestination(
       });
       if (redirectMode === 'error' && resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect (HTTP ${resp.status}) from ${url.origin}`);
+        throw sentElsewhere(url.host, resp, url.href);
       }
       return resp;
     }
@@ -76,6 +75,17 @@ async function readModelList(who: string, resp: Response): Promise<Record<string
   if (!listed) throw new ProviderHttpError(`${who} answers, but not with a list of models`, { statusCode: 502 });
   return listed;
 }
+
+/** What a service answers to a sign-in. */
+async function readSignIn(who: string, resp: Response): Promise<Record<string, unknown>> {
+  const text = await readBoundedTextStrict(resp, 1024 * 1024, `The answer of ${who}`);
+  let answer: Record<string, unknown> | null = null;
+  try { answer = asRecord(JSON.parse(text)); } catch { /* a page, or nothing at all */ }
+  if (!answer) throw noSignIn(who);
+  return answer;
+}
+
+const noSignIn = (who: string): ProviderHttpError => unreadableAnswer(who, 'there is no sign-in in it');
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -343,7 +353,7 @@ export async function listBedrockModels(options: {
         now: options.now,
       });
     }
-    throw new Error('Amazon Bedrock requires AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY');
+    throw new Error('There is no key for Amazon Bedrock yet. Enter it under Settings → Providers.');
   };
 
   const fmUrl = `${baseUrl}/foundation-models`;
@@ -356,7 +366,7 @@ export async function listBedrockModels(options: {
   const fmJson = await readModelList('Amazon Bedrock', fmRes);
   const summariesRaw = fmJson['modelSummaries'];
   if (summariesRaw !== undefined && !Array.isArray(summariesRaw)) {
-    throw new ProviderHttpError('Bedrock foundation-models returned a non-array modelSummaries field', { statusCode: 502 });
+    throw new ProviderHttpError('Amazon Bedrock answers, but not with a list of models', { statusCode: 502 });
   }
 
   const activeFoundationIds = new Set<string>();
@@ -400,7 +410,7 @@ export async function listBedrockModels(options: {
 
   // Best-effort system-defined inference profiles (preferred when lower rank e.g. global.* / us.*)
   try {
-    const ipUrl = `${baseUrl}/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000`;
+    const ipUrl = `${baseUrl}/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000`;
     const ipRes = await fetchPinnedDestination(dest, fetchFn, {
       method: 'GET',
       headers: authHeadersFor(ipUrl),
@@ -532,13 +542,16 @@ const ALLOWED_GOOGLE_OAUTH_TOKEN_URIS: ReadonlySet<string> = new Set([
   'https://www.googleapis.com/oauth2/v4/token',
 ]);
 
+const notGoogles = (address: string): Error =>
+  new Error(`The file with the sign-in for Google Cloud names an address that is not one of Google's sign-in: ${firstChars(address, 200)}. Create the file again at Google Cloud.`);
+
 export function assertAllowedGoogleTokenUri(rawUri: string): string {
   const trimmed = rawUri.trim();
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Invalid Google ADC token_uri: "${trimmed}"`);
+    throw notGoogles(trimmed);
   }
   if (
     parsed.protocol !== 'https:'
@@ -548,14 +561,17 @@ export function assertAllowedGoogleTokenUri(rawUri: string): string {
     || parsed.search !== ''
     || parsed.hash !== ''
   ) {
-    throw new Error(`Disallowed Google ADC token_uri "${trimmed}": must be an exact HTTPS Google OAuth token endpoint`);
+    throw notGoogles(trimmed);
   }
   const normalized = `${parsed.origin.toLowerCase()}${parsed.pathname}`;
   if (!ALLOWED_GOOGLE_OAUTH_TOKEN_URIS.has(normalized)) {
-    throw new Error(`Disallowed Google ADC token_uri "${normalized}": only official Google OAuth token endpoints are permitted`);
+    throw notGoogles(normalized);
   }
   return normalized;
 }
+
+const unusableSignIn = (path: string): Error =>
+  new Error(`GoodVibes can't use the sign-in for Google Cloud in ${path}. Sign in again on this computer with "gcloud auth application-default login", or use the key file of a service account.`);
 
 export class GoogleVertexAuthManager {
   private cached: { readonly token: VertexAccessToken; readonly adcStamp: string; readonly generation: number } | null = null;
@@ -640,13 +656,11 @@ export class GoogleVertexAuthManager {
     now: number,
   ): Promise<VertexAccessToken> {
     if (!existsSync(adcPath)) {
-      throw new Error(`Google ADC credentials file not found at "${adcPath}" and no GOOGLE_VERTEX_ACCESS_TOKEN set`);
+      throw new Error(`There is no sign-in for Google Vertex yet. Enter a token under Settings → Providers, or sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`);
     }
-    const parsedAdc: unknown = JSON.parse(readFileSync(adcPath, 'utf8'));
-    const raw = asRecord(parsedAdc);
-    if (!raw) {
-      throw new Error(`Google ADC credentials file at "${adcPath}" must contain a JSON object`);
-    }
+    let raw: Record<string, unknown> | null = null;
+    try { raw = asRecord(JSON.parse(readFileSync(adcPath, 'utf8'))); } catch { /* no JSON, or it can't be read */ }
+    if (!raw) throw unusableSignIn(adcPath);
     const fetchFn = this.options?.fetchImpl ?? fetch;
 
     const adcType = typeof raw['type'] === 'string' ? raw['type'] : undefined;
@@ -705,7 +719,7 @@ export class GoogleVertexAuthManager {
       const rawProject = typeof raw['project_id'] === 'string' ? raw['project_id'].trim() : '';
       projectId = projectId ?? (rawProject || undefined);
     } else {
-      throw new Error(`Unsupported Google ADC credential type "${String(raw['type'] ?? 'unknown')}"`);
+      throw unusableSignIn(adcPath);
     }
 
     const res = await fetchPinnedDestination(tokenDest, fetchFn, {
@@ -714,18 +728,9 @@ export class GoogleVertexAuthManager {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
     });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw new ProviderHttpError(`Google OAuth token exchange failed (HTTP ${res.status})`, { statusCode: res.status });
-    }
-    const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'Google OAuth token');
-    const json = asRecord(rawJson);
-    if (!json) {
-      throw new ProviderHttpError('Google OAuth token endpoint returned a non-object JSON response', { statusCode: 502 });
-    }
-    if (typeof json['access_token'] !== 'string' || !json['access_token']) {
-      throw new Error('Google OAuth token response missing access_token');
-    }
+    if (!res.ok) throw await refusedSignIn('Google', res, [...form.values()]);
+    const json = await readSignIn('Google', res);
+    if (typeof json['access_token'] !== 'string' || !json['access_token']) throw noSignIn('Google');
     const expiresInSec = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : 3600;
     const token: VertexAccessToken = {
       accessToken: json['access_token'],
@@ -788,29 +793,37 @@ export async function listVertexAnthropicModels(options: {
     'Vertex AI base URL',
     { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
-  const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
-  const res = await fetchPinnedDestination(dest, fetchFn, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${options.accessToken}`,
-      Accept: 'application/json',
-      ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
-    },
-    redirect: 'manual',
-    signal: options.signal,
-  }, new URL(`${baseUrl}/publishers/anthropic/models`));
-  const json = await readModelList('Google Cloud', res);
-  const publisherModels = json['publisherModels'];
-  if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
-    throw new ProviderHttpError('Vertex model listing returned a non-array publisherModels field', { statusCode: 502 });
-  }
+  // Google has this list only here, and answers the models themselves at /v1.
+  const url = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '').replace(/\/v1$/, '/v1beta1')}/publishers/anthropic/models`);
   const seen = new Set<string>();
-  for (const rawItem of publisherModels ?? []) {
-    const item = asRecord(rawItem);
-    const name = typeof item?.['name'] === 'string' ? item['name'] : '';
-    if (!name) continue;
-    const clean = name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
-    if (clean) seen.add(`anthropic-vertex/${clean}`);
+  for (let hasMore = true; hasMore;) {
+    const res = await fetchPinnedDestination(dest, fetchFn, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${options.accessToken}`,
+        Accept: 'application/json',
+        ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
+      },
+      redirect: 'manual',
+      signal: options.signal,
+    }, url);
+    const json = await readModelList('Google Cloud', res);
+    const publisherModels = json['publisherModels'];
+    if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
+      throw new ProviderHttpError('Google Vertex answers, but not with a list of models', { statusCode: 502 });
+    }
+    const before = seen.size;
+    for (const rawItem of publisherModels ?? []) {
+      const item = asRecord(rawItem);
+      const name = typeof item?.['name'] === 'string' ? item['name'] : '';
+      if (!name) continue;
+      const clean = name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
+      if (clean) seen.add(`anthropic-vertex/${clean}`);
+    }
+    const next = json['nextPageToken'];
+    // A page that brings nothing new would come for ever.
+    hasMore = typeof next === 'string' && next !== '' && seen.size > before;
+    if (hasMore) url.searchParams.set('pageToken', String(next));
   }
   return [...seen].sort();
 }
@@ -929,16 +942,9 @@ export async function exchangeOpenAiCodexAuthCode(input: {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: form.toString(),
   });
-  if (!res.ok) {
-    const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth exchange error').catch(() => '');
-    const safeBody = redactLocalText(rawBody, [input.code, input.codeVerifier]);
-    throw new Error(`OpenAI subscription code exchange failed (${res.status}): ${firstChars(safeBody, 200)}`);
-  }
-  const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth exchange');
-  const json = asRecord(rawJson);
-  if (!json || typeof json['access_token'] !== 'string' || !json['access_token']) {
-    throw new Error('OpenAI OAuth exchange response missing access_token');
-  }
+  if (!res.ok) throw await refusedSignIn('ChatGPT', res, [input.code, input.codeVerifier]);
+  const json = await readSignIn('ChatGPT', res);
+  if (typeof json['access_token'] !== 'string' || !json['access_token']) throw noSignIn('ChatGPT');
   const now = (input.now ?? Date.now)();
   const expiresAt = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in'])
     ? now + json['expires_in'] * 1000
@@ -1119,7 +1125,7 @@ export class OpenAiCodexAuthManager {
     }
 
     if (!active.refreshToken) {
-      return { status: 'session-dead', reason: 'No refresh token available for OpenAI Codex subscription' };
+      return { status: 'session-dead', reason: 'The sign-in at ChatGPT has run out (HTTP 401). Sign in again under Settings → Providers.' };
     }
     // Preserve ALL prior originKeys so a post-refresh 401 never forgets the original env sourceKey
     // and never reverts to an already-spent rotating refresh token!
@@ -1203,29 +1209,27 @@ export class OpenAiCodexAuthManager {
     }
 
     if (res.status === 400 || res.status === 401 || res.status === 403) {
-      const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth error').catch(() => '');
-      const safeBody = redactLocalText(rawBody, [bundle.accessToken, ...(bundle.refreshToken ? [bundle.refreshToken] : [])]);
+      const { message } = await refusedSignIn('ChatGPT', res, [bundle.accessToken, ...(bundle.refreshToken ? [bundle.refreshToken] : [])]);
       if (this.generation === startGen && this.current?.bundle === bundle) {
         this.current = null;
       }
-      return { status: 'session-dead', reason: `OpenAI subscription sign-in has ended (${res.status}): ${firstChars(safeBody, 200)}` };
+      return { status: 'session-dead', reason: message };
     }
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { status: 'unavailable', reason: `OpenAI OAuth token endpoint returned HTTP ${res.status}` };
+      const { message } = await refusedSignIn('ChatGPT', res, [bundle.accessToken, ...(bundle.refreshToken ? [bundle.refreshToken] : [])]);
+      return { status: 'unavailable', reason: message };
     }
-    let rawJson: unknown;
+    let json: Record<string, unknown>;
     try {
-      rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth refresh');
+      json = await readSignIn('ChatGPT', res);
     } catch (err) {
       return {
         status: 'unavailable',
         reason: err instanceof Error ? err.message : String(err),
       };
     }
-    const json = asRecord(rawJson);
-    if (!json || typeof json['access_token'] !== 'string' || !json['access_token']) {
-      return { status: 'unavailable', reason: 'OpenAI OAuth refresh missing access_token' };
+    if (typeof json['access_token'] !== 'string' || !json['access_token']) {
+      return { status: 'unavailable', reason: noSignIn('ChatGPT').message };
     }
     const now = (this.options?.now ?? Date.now)();
     const expiresAt = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in'])
@@ -1271,7 +1275,7 @@ export function normalizeGitHubDomain(raw?: string): string {
     throw new Error(`Invalid GitHub domain: "${raw ?? ''}"`);
   }
   if (FORBIDDEN_GITHUB_DOMAIN_SUFFIXES.some((s) => domain.endsWith(s))) {
-    throw new Error(`Disallowed local/internal GitHub domain: "${domain}"`);
+    throw new Error(`Invalid GitHub domain: "${domain}" is not on the internet`);
   }
   return domain;
 }
@@ -1471,15 +1475,9 @@ export class GitHubCopilotSessionManager {
       redirect: 'manual',
     });
     if (res.ok) {
-      const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot session exchange');
-      const json = asRecord(rawJson);
-      if (!json) {
-        throw new ProviderHttpError('GitHub Copilot token exchange returned a non-object JSON response', { statusCode: 502 });
-      }
+      const json = await readSignIn('GitHub Copilot', res);
       const tokenVal = json['token'];
-      if (typeof tokenVal !== 'string' || !tokenVal) {
-        throw new Error('GitHub Copilot token exchange response missing token');
-      }
+      if (typeof tokenVal !== 'string' || !tokenVal) throw noSignIn('GitHub Copilot');
       const rawExpiresAt = json['expires_at'];
       const parsedExp = typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt)
         ? rawExpiresAt
@@ -1488,7 +1486,7 @@ export class GitHubCopilotSessionManager {
           : Math.floor(now / 1000) + 1800;
       const expiresAt = parsedExp < 1e11 ? parsedExp * 1000 : parsedExp;
       if (!Number.isFinite(expiresAt) || expiresAt <= now) {
-        throw new ProviderHttpError('GitHub Copilot token exchange returned an already-expired session token', { statusCode: 401 });
+        throw new ProviderHttpError('GitHub Copilot sent a sign-in that has already run out (HTTP 401). See if the clock of this computer is right.', { statusCode: 401 });
       }
       let apiBaseUrl = extractCopilotProxyEndpoint(tokenVal, domain) ?? endpoints.defaultApiBase;
       const endpointsRec = asRecord(json['endpoints']);
@@ -1510,25 +1508,17 @@ export class GitHubCopilotSessionManager {
       return session;
     }
 
-    await res.body?.cancel().catch(() => {});
-
     // 403/404 direct-token fallback (e.g., gho_ user OAuth tokens)
     if (COPILOT_DIRECT_TOKEN_STATUSES.has(res.status)) {
+      await res.body?.cancel().catch(() => {});
       const acctDest = await resolveSafePublicDestination(endpoints.accountUrl, this.options?.dnsLookupFn, { requireHttps: true });
       const acctRes = await fetchPinnedDestination(acctDest, fetchFn, {
         method: 'GET',
         headers: commonHeaders,
         redirect: 'manual',
       });
-      if (!acctRes.ok) {
-        await acctRes.body?.cancel().catch(() => {});
-        throw new ProviderHttpError(`GitHub Copilot direct account check failed (HTTP ${acctRes.status})`, { statusCode: acctRes.status });
-      }
-      const rawAcctJson = await readBoundedJsonStrict(acctRes, 1024 * 1024, 'Copilot account');
-      const acctJson = asRecord(rawAcctJson);
-      if (!acctJson) {
-        throw new ProviderHttpError('GitHub Copilot account check returned a non-object JSON response', { statusCode: 502 });
-      }
+      if (!acctRes.ok) throw await refusedSignIn('GitHub Copilot', acctRes, [sourceToken]);
+      const acctJson = await readSignIn('GitHub Copilot', acctRes);
       let apiBaseUrl = endpoints.defaultApiBase;
       const acctEndpoints = asRecord(acctJson['endpoints']);
       if (typeof acctEndpoints?.['api'] === 'string') {
@@ -1554,7 +1544,7 @@ export class GitHubCopilotSessionManager {
       return session;
     }
 
-    throw new ProviderHttpError(`GitHub Copilot token exchange failed (HTTP ${res.status})`, { statusCode: res.status });
+    throw await refusedSignIn('GitHub Copilot', res, [sourceToken]);
   }
 }
 
@@ -1592,27 +1582,15 @@ export async function startCopilotDeviceAuth(options?: {
       scope: 'read:user',
     }),
   });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new ProviderHttpError(`GitHub Copilot device auth start failed (HTTP ${res.status})`, { statusCode: res.status });
-  }
-  const rawData = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device auth');
-  const data = asRecord(rawData);
-  if (!data) {
-    throw new ProviderHttpError('GitHub Copilot device auth returned a non-object JSON response', { statusCode: 502 });
-  }
+  if (!res.ok) throw await refusedSignIn(domain, res, []);
+  const data = await readSignIn(domain, res);
   const deviceCode = typeof data['device_code'] === 'string' ? data['device_code'] : '';
   const userCode = typeof data['user_code'] === 'string' ? data['user_code'] : '';
   const verificationUri = typeof data['verification_uri'] === 'string' ? data['verification_uri'] : '';
-  if (!deviceCode || !userCode || !verificationUri) {
-    throw new Error('GitHub Copilot device auth response missing required fields');
-  }
+  if (!deviceCode || !userCode || !URL.canParse(verificationUri)) throw noSignIn(domain);
   const verifyUrl = new URL(verificationUri);
-  if (verifyUrl.origin !== `https://${domain}`) {
-    throw new Error(`Unexpected Copilot verification_uri origin "${verifyUrl.origin}" (expected https://${domain})`);
-  }
-  if (verifyUrl.username !== '' || verifyUrl.password !== '') {
-    throw new Error('Copilot verification_uri must not embed credentials');
+  if (verifyUrl.origin !== `https://${domain}` || verifyUrl.username !== '' || verifyUrl.password !== '') {
+    throw unreadableAnswer(domain, `the address it names for entering the code can't be right (${verifyUrl.host})`);
   }
   const rawInterval = data['interval'];
   const rawExpiresIn = data['expires_in'];
@@ -1658,18 +1636,9 @@ export async function pollCopilotDeviceAuth(input: {
       grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
     }),
   });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new ProviderHttpError(`GitHub Copilot device poll failed (HTTP ${res.status})`, { statusCode: res.status });
-  }
-  const rawData = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device poll');
-  const data = asRecord(rawData);
-  if (!data) {
-    throw new ProviderHttpError('GitHub Copilot device poll returned a non-object JSON response', { statusCode: 502 });
-  }
-  if (data['access_token'] !== undefined && typeof data['access_token'] !== 'string') {
-    throw new ProviderHttpError('GitHub Copilot device poll returned a non-string access_token', { statusCode: 502 });
-  }
+  if (!res.ok) throw await refusedSignIn(domain, res, [input.deviceCode]);
+  const data = await readSignIn(domain, res);
+  if (data['access_token'] !== undefined && typeof data['access_token'] !== 'string') throw noSignIn(domain);
   if (typeof data['access_token'] === 'string' && data['access_token']) {
     return { status: 'authorized', accessToken: data['access_token'], domain };
   }
@@ -1678,10 +1647,10 @@ export async function pollCopilotDeviceAuth(input: {
   if (errorCode === 'authorization_pending') return { status: 'pending' };
   if (errorCode === 'slow_down') return { status: 'slow_down', extraIntervalSec: 5 };
   if (errorCode === 'access_denied') {
-    throw new ProviderHttpError(errorDesc ?? 'GitHub Copilot authorization denied', { statusCode: 403 });
+    throw new ProviderHttpError(errorDesc ?? `The sign-in was refused at ${domain}.`, { statusCode: 403 });
   }
   if (errorCode === 'expired_token') {
-    throw new ProviderHttpError(errorDesc ?? 'GitHub Copilot device code expired', { statusCode: 408 });
+    throw new ProviderHttpError(errorDesc ?? 'The code has run out. Begin the sign-in again.', { statusCode: 408 });
   }
-  throw new ProviderHttpError(errorDesc ?? errorCode ?? 'GitHub Copilot device authorization failed', { statusCode: 400 });
+  throw new ProviderHttpError(refusal(domain, 400, errorDesc ?? errorCode).message, { statusCode: 400 });
 }

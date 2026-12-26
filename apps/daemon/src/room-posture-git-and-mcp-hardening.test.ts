@@ -590,7 +590,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     expect(rwRes.body.ok).toBe(true);
     assertUserLevelKept(sRewind.id);
 
-    // 3. compaction.restore on default-native daemon (with active compactionSnapshots store)
+    // 3. compaction.restore on default-native daemon
     const compactDir = makeTempDir('gv-compact-restore-');
     const compactDataDir = join(compactDir, 'data');
     const compactWsDir = join(compactDir, 'ws');
@@ -969,9 +969,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       workspaceIds: [proj.id],
       authSource: 'oidc',
     };
-    const sanitizedCreate = sanitizeGitRpcOutputForPrincipal('git.worktree.create', { path: '/home/secretuser/work/wt1', branch: 'b1' }, edPrincipal);
+    const sanitizedCreate = await sanitizeGitRpcOutputForPrincipal('git.worktree.create', { path: '/home/secretuser/work/wt1', branch: 'b1' }, edPrincipal);
     expect(sanitizedCreate.path).toBe('[workspace]/wt1');
-    const sanitizedCp = sanitizeGitRpcOutputForPrincipal('git.checkpoint.create', { id: 'cp1', repoPath: '/home/secretuser/repo' }, edPrincipal);
+    const sanitizedCp = await sanitizeGitRpcOutputForPrincipal('git.checkpoint.create', { id: 'cp1', repoPath: '/home/secretuser/repo' }, edPrincipal);
     expect('repoPath' in sanitizedCp).toBe(false);
   });
 

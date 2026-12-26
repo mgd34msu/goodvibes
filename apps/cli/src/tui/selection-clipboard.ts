@@ -333,7 +333,7 @@ let latest: { readonly stopper: AbortController; readonly ended: Promise<unknown
 
 /**
  * Copy text to the native OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip.exe`),
- * falling back to bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
+ * falling back to tmux and then bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
  * is stopped first: a slow program for it would put the older text on the clipboard afterwards.
  */
 export async function copyToClipboard(text: string, options?: CopyOptions): Promise<CopyOutcome> {
@@ -356,49 +356,56 @@ export const copyEnded = async (): Promise<void> => {
   await latest?.ended;
 };
 
+/** Gives the text to a program. False when it isn't there or did not take all of it. */
+async function hasTaken([bin = '', ...args]: readonly string[], text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<boolean> {
+  const resolvedBin = (options?.whichImpl ?? ((name: string) => Bun.which(name)))(bin);
+  if (!resolvedBin) return false;
+  try {
+    const child = spawnContainedProcess([resolvedBin, ...args], {
+      cwd: options?.cwd ?? process.cwd(),
+      ...inUtf8(options?.platform ?? process.platform),
+      sandboxPolicy: 'host',
+      stdin: 'pipe',
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const end = (): void => child.kill('SIGKILL');
+    const timer = setTimeout(end, TAKES_NOTHING_MS);
+    unrefTimer(timer);
+    signal.addEventListener('abort', end);
+    try {
+      // One that has ended already takes no more, and that is thrown here.
+      for (let from = 0, to = 0; from < text.length; from = to) {
+        to = cutAt(text, from + COPY_PART_CHARS);
+        await child.stdin?.write(text.slice(from, to));
+        await child.stdin?.flush?.();
+        timer.refresh();
+      }
+      await child.stdin?.end?.();
+      return (await child.exited) === 0;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', end);
+      if (signal.aborted) await child.exited;
+    }
+  } catch {
+    return false;
+  }
+}
+
 async function copyUnlessStopped(text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<CopyOutcome> {
   if (signal.aborted) return 'replaced';
   const env = options?.env ?? process.env;
-  const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
-  const platform = options?.platform ?? process.platform;
-  const programs = clipboardWritePrograms(platform, env);
-
-  for (const argv of programs) {
-    const resolvedBin = which(argv[0]!);
-    if (!resolvedBin) continue;
-    try {
-      const child = spawnContainedProcess([resolvedBin, ...argv.slice(1)], {
-        cwd: options?.cwd ?? process.cwd(),
-        ...inUtf8(platform),
-        sandboxPolicy: 'host',
-        stdin: 'pipe',
-        stdout: 'ignore',
-        stderr: 'ignore',
-      });
-      const end = (): void => child.kill('SIGKILL');
-      const timer = setTimeout(end, TAKES_NOTHING_MS);
-      unrefTimer(timer);
-      signal.addEventListener('abort', end);
-      try {
-        // One that has ended already takes no more, and that is thrown here.
-        for (let from = 0, to = 0; from < text.length; from = to) {
-          to = cutAt(text, from + COPY_PART_CHARS);
-          await child.stdin?.write(text.slice(from, to));
-          await child.stdin?.flush?.();
-          timer.refresh();
-        }
-        await child.stdin?.end?.();
-        if ((await child.exited) === 0) return 'copied';
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', end);
-        if (signal.aborted) await child.exited;
-      }
-    } catch {
-      // Try next backend
-    }
+  let isCopied = false;
+  for (const program of clipboardWritePrograms(options?.platform ?? process.platform, env)) {
+    isCopied = await hasTaken(program, text, signal, options);
     if (signal.aborted) return 'replaced';
+    if (isCopied) break;
   }
+  // tmux drops the sequence below, and the terminal it is shown in now may be on another computer than this one.
+  const isSent = env['TMUX'] ? await hasTaken(['tmux', 'load-buffer', '-w', '-'], text, signal, options) : false;
+  if (signal.aborted) return 'replaced';
+  if (isCopied || isSent) return isCopied ? 'copied' : 'sent';
 
   if (options?.writeTerminal) {
     try {

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { outputInMessage } from '@goodvibes/contracts/message-files';
 import { temporaryFolderOf, type JoinedOutput } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 
@@ -28,22 +29,9 @@ const placeFor = (file: string, canRead: boolean): string => (canRead
   ? `${file} (/tmp/${basename(file)} in a sandbox)`
   : `${file} on the user's computer (out of reach of your tools)`);
 
-const inAttribute = (text: string): string => text
-  .replace(/[\r\n]+/g, ' ')
-  .replace(/&/g, '&amp;')
-  .replace(/"/g, '&quot;')
-  .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;');
-
-/**
- * An output as it stands in a message. `readSentPrompt` knows it again. `canRead` says whether the agent works on this
- * computer, so that it has the file.
- */
-export function shellContext({ command, exit, text, file }: ShellOutput, canRead: boolean): string {
-  const named = file ? text.replaceAll(file, () => placeFor(file, canRead)) : text;
-  const body = named.replace(/<\/shell_context>/gi, '<\\/shell_context>');
-  return `<shell_context command="${inAttribute(command)}" exitCode="${inAttribute(exit)}">\n${body}\n</shell_context>`;
-}
+/** An output as it stands in a message. `canRead` says whether the agent works on this computer, so that it has the file. */
+export const shellContext = ({ command, exit, text, file }: ShellOutput, canRead: boolean): string =>
+  outputInMessage(command, exit, file ? text.replaceAll(file, () => placeFor(file, canRead)) : text);
 
 function parseOutputs(raw: string | null | undefined): readonly ShellOutput[] {
   try {

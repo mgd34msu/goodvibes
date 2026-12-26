@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test';
 import { JudgmentError, type JudgmentPort } from '@goodvibes/judgment';
-import { hasSensitiveStructuredRawInput } from './gate-reading.ts';
 import {
   createJudgmentPolicyEvaluator,
   findContentTaint,
@@ -25,11 +24,10 @@ function makeBaseReq(overrides: Partial<PolicyRequest> = {}): PolicyRequest {
 }
 
 describe('& Graceful Model-Free Autonomy Fallback', () => {
-  test('judgmentInputProblem and hasSensitiveStructuredRawInput enforce O(1) node budget, skip sparse holes, and reject index getters without invoking them', () => {
+  test('judgmentInputProblem enforces O(1) node budget, skip sparse holes, and reject index getters without invoking them', () => {
     // 1. Huge sparse array rejected O(1)
     const hugeSparse = new Array<unknown>(10_000_000);
     expect(judgmentInputProblem(hugeSparse)).toMatch(/exceeds 512 elements/);
-    expect(hasSensitiveStructuredRawInput(hugeSparse, '[]', [])).toBe(true);
 
     // 2. Huge plain object (>512 keys) rejected before reading descriptors
     const hugeObj: Record<string, number> = {};
@@ -48,7 +46,6 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
       },
     });
     expect(judgmentInputProblem(arrWithGetter)).toMatch(/no getters/);
-    expect(hasSensitiveStructuredRawInput(arrWithGetter, '["boom"]', [])).toBe(true);
     expect(getterHits).toBe(0);
 
     // 4. Sparse hole does NOT invoke prototype getter
@@ -64,7 +61,6 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
       const sparse: unknown[] = [];
       sparse[1] = 'safe';
       expect(judgmentInputProblem(sparse)).toMatch(/sparse holes/);
-      expect(hasSensitiveStructuredRawInput(sparse, '[null,"safe"]', [])).toBe(false);
       expect(protoHits).toBe(0);
     } finally {
       delete (Array.prototype as unknown as Record<number, unknown>)[0];

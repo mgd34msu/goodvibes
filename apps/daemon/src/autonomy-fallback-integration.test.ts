@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import type { NativeAgentDriver } from '@goodvibes/driver-native';
+import { describeSummary } from '@goodvibes/driver-native';
 import { RELAY_VIA_HEADER } from '@goodvibes/mod-remote-access';
 import { DaemonAutoUpdater } from './auto-updater.ts';
+import { addSummary, leftFor, packLeft } from './conversation-summary.ts';
 import { isValidWildcardOriginPattern, startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -225,7 +226,7 @@ describe('& + model-free autonomy fallback', () => {
     }
   });
 
-  test('deleting a session cleans up its pre-compaction snapshots in memory and on disk while preserving other sessions', async () => {
+  test('deleting a chat deletes what was kept with its summaries, and nothing of other chats', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mk-a8r12-2-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -241,56 +242,34 @@ describe('& + model-free autonomy fallback', () => {
       const proj = daemon.engine.upsertProject({ name: 'SnapCleanup', path: wsDir });
       const s1 = daemon.engine.createSession({ projectId: proj.id, title: 'ToDelete' });
       const s2 = daemon.engine.createSession({ projectId: proj.id, title: 'ToKeep' });
-      const nativeDriver = daemon.drivers.get('native') as NativeAgentDriver | undefined;
-      expect(nativeDriver).toBeDefined();
-
-      const now = Date.now();
-      const snap1 = nativeDriver!.compactionSnapshots.save({
-        sessionId: s1.id,
-        timestamp: now,
-        trigger: 'manual',
-        strategy: 'autocompact',
-        messagesBefore: 1,
-        messagesAfter: 1,
-        tokensBeforeEstimate: 100,
-        tokensAfterEstimate: 50,
-        before: [{ role: 'user', content: 'session 1 secret content' }],
-      });
-      const snap2 = nativeDriver!.compactionSnapshots.save({
-        sessionId: s2.id,
-        timestamp: now + 1,
-        trigger: 'manual',
-        strategy: 'autocompact',
-        messagesBefore: 1,
-        messagesAfter: 1,
-        tokensBeforeEstimate: 100,
-        tokensAfterEstimate: 50,
-        before: [{ role: 'user', content: 'session 2 retained content' }],
-      });
-
-      const snapDir = join(dataDir, 'compaction-snapshots');
-      expect(existsSync(snapDir)).toBe(true);
-      const filesBefore = readdirSync(snapDir);
-      expect(filesBefore.some((f) => f.includes(snap1.snapshotId))).toBe(true);
-      expect(filesBefore.some((f) => f.includes(snap2.snapshotId))).toBe(true);
-      expect(nativeDriver!.compactionSnapshots.list(s1.id).length).toBe(1);
+      const keep = (sessionId: string, content: string): string => {
+        const before = [{ role: 'user' as const, content }];
+        const summary = describeSummary({
+          sessionId,
+          timestamp: Date.now(),
+          trigger: 'manual',
+          strategy: 'autocompact',
+          messagesAfter: 1,
+          tokensBeforeEstimate: 100,
+          tokensAfterEstimate: 50,
+        }, before);
+        expect(addSummary(daemon.sink, summary, packLeft({ model: before }))).toBe(true);
+        return summary.snapshotId;
+      };
+      const deleted = keep(s1.id, 'session 1 secret content');
+      const kept = keep(s2.id, 'session 2 retained content');
+      const listed = async (): Promise<string[]> => {
+        const { result } = await callRpc<{ snapshots: Array<{ snapshotId: string }> }>(daemon.url, daemon.token, 'compaction.snapshots', {});
+        return result!.snapshots.map(({ snapshotId }) => snapshotId);
+      };
+      expect((await listed()).sort()).toEqual([deleted, kept].sort());
 
       const delRes = await callRpc(daemon.url, daemon.token, 'session.delete', { sessionId: s1.id });
       expect(delRes.ok).toBe(true);
 
-      // Deleted session snapshots MUST be gone from BOTH memory and disk
-      expect(nativeDriver!.compactionSnapshots.list(s1.id).length).toBe(0);
-      const listS1 = await callRpc<{ snapshots: unknown[] }>(daemon.url, daemon.token, 'compaction.snapshots', {
-        sessionId: s1.id,
-      });
-      expect(listS1.ok).toBe(true);
-      expect(listS1.result?.snapshots.length).toBe(0);
-      const filesAfter = readdirSync(snapDir);
-      expect(filesAfter.some((f) => f.includes(snap1.snapshotId))).toBe(false);
-
-      // Other session snapshot MUST still exist in memory and on disk
-      expect(nativeDriver!.compactionSnapshots.list(s2.id).length).toBe(1);
-      expect(filesAfter.some((f) => f.includes(snap2.snapshotId))).toBe(true);
+      expect(await listed()).toEqual([kept]);
+      expect(leftFor(daemon.sink, deleted)).toBeUndefined();
+      expect(leftFor(daemon.sink, kept)).toBeDefined();
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

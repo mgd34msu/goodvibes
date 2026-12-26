@@ -137,10 +137,10 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   private spendAgain: (() => void) | undefined;
 
   /** Does something the service may refuse, and says so then. */
-  attempt(work: () => Promise<unknown>, said?: string): void {
+  attempt(work: () => Promise<unknown>, said?: string | (() => string)): void {
     const { spendAgain } = this;
     void work().finally(() => spendAgain?.()).then(
-      () => { if (said) this.say(doneNotice(said)); },
+      () => { if (said) this.say(doneNotice(typeof said === 'string' ? said : said())); },
       (err: unknown) => this.say(failure(err)),
     );
   }
@@ -364,6 +364,7 @@ const CHANGES = {
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+  agents: ({ fleet }: ClientRuntimeState) => fleet,
 };
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, futimesSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -8,6 +8,7 @@ import {
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -34,7 +35,6 @@ const otherIssuerText = (expected: string, got: string | null | undefined): stri
  */
 
 export const MAX_OAUTH_METADATA_BYTES = 1024 * 1024;
-export const OAUTH_FETCH_TIMEOUT_MS = 10_000;
 
 export interface BearerChallenge {
   readonly resourceMetadata?: string | undefined;
@@ -356,52 +356,36 @@ export async function fetchSafeOAuthJson(
 ): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
   const dest = await resolveSafeOAuthDestination(rawUrl, opts);
   const fetcher = opts?.fetchImpl ?? fetch;
-  const useRealTransport = fetcher === fetch;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error(`${new URL(rawUrl).host} did not answer`)), OAUTH_FETCH_TIMEOUT_MS);
-  if (typeof timer.unref === 'function') timer.unref();
-  const onAbort = (): void => ac.abort(opts?.signal?.reason);
-  opts?.signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    const reqHeaders = { Accept: 'application/json', ...(opts?.headers ?? {}) };
-    const res = useRealTransport
-      ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-          method: opts?.method ?? 'GET',
-          headers: reqHeaders,
-          ...(opts?.body !== undefined ? { body: opts.body } : {}),
-          signal: ac.signal,
-        })
-      : await fetcher(dest.url.toString(), {
-          method: opts?.method ?? 'GET',
-          headers: reqHeaders,
-          ...(opts?.body !== undefined ? { body: opts.body } : {}),
-          redirect: 'manual',
-          signal: ac.signal,
-        });
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      throw new OAuthAnswerError(`${rawUrl} points to another address (HTTP ${res.status}), and a sign-in doesn't go there`, res.status);
-    }
-    const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
-    if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
-      throw new OAuthAnswerError(`The answer of ${rawUrl} is too large for one about signing in`, res.status);
-    }
-    const text = bounded.text;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
-    }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
-    }
-    return { status: res.status, json: parsed as Record<string, unknown> };
-  } finally {
-    clearTimeout(timer);
-    opts?.signal?.removeEventListener('abort', onAbort);
+  const request = {
+    method: opts?.method ?? 'GET',
+    headers: { Accept: 'application/json', ...(opts?.headers ?? {}) },
+    ...(opts?.body !== undefined ? { body: opts.body } : {}),
+  };
+  const res = await requestUntilSilent(dest.url.host, (signal) => (fetcher === fetch
+    ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...request, signal })
+    : fetcher(dest.url.toString(), { ...request, redirect: 'manual', signal })), opts?.signal);
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    throw new OAuthAnswerError(`${rawUrl} points to another address (HTTP ${res.status}), and a sign-in doesn't go there`, res.status);
   }
+  const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
+  if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
+    throw new OAuthAnswerError(`The answer of ${rawUrl} is too large for one about signing in`, res.status);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bounded.text);
+  } catch {
+    throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new OAuthAnswerError(noDetailsText(rawUrl, res.status), res.status);
+  }
+  return { status: res.status, json: parsed as Record<string, unknown> };
 }
+
+/** The server was silent for a minute. It isn't asked at its other places too, since each would take as long. */
+const wasSilent = (err: unknown): boolean => err instanceof DOMException && err.name === 'TimeoutError';
 
 export function canonicalizeResourceUrl(rawUrl: string): string {
   const u = new URL(rawUrl);
@@ -453,7 +437,9 @@ export async function discoverProtectedResourceMetadata(
   ];
 
   const failures: Error[] = [];
+  let silentOrigin: string | undefined;
   for (const cand of candidates) {
+    if (silentOrigin !== undefined && new URL(cand.url).origin === silentOrigin) continue;
     try {
       const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
       if (status !== 200) throw new OAuthAnswerError(noDetailsText(cand.url, status), status);
@@ -489,6 +475,7 @@ export async function discoverProtectedResourceMetadata(
       };
     } catch (err) {
       failures.push(err instanceof Error ? err : new Error(String(err)));
+      if (wasSilent(err)) silentOrigin = new URL(cand.url).origin;
     }
   }
   // What is wrong with the address the server names says more than that the usual places have nothing.
@@ -570,6 +557,7 @@ export async function discoverAuthorizationServerMetadata(
       };
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
+      if (wasSilent(err)) break;
     }
   }
   throw lastErr ?? new Error(`${authServerUrl} doesn't name the page to sign in on`);
@@ -934,9 +922,11 @@ function allowedPrivateHost({ privateHost, tokenEndpoint, resource }: McpOAuthTo
   return host === hostOf(resource) && isRestrictedHost(host) ? host : undefined;
 }
 
+/** Who holds the lock shows more often than this that it still works. After that long without a sign it is gone. */
+const LOCK_IS_LEFT_MS = 30_000;
+
 async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + 5_000;
   let fd: number | undefined;
   let backoffMs = 15;
   while (fd === undefined) {
@@ -947,15 +937,12 @@ async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>):
       if (code !== 'EEXIST') throw err;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 30_000) {
+        if (Date.now() - st.mtimeMs > LOCK_IS_LEFT_MS) {
           try { unlinkSync(lockPath); } catch { /* raced */ }
           continue;
         }
       } catch {
         continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring MCP OAuth refresh lock at "${lockPath}"`);
       }
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, backoffMs);
@@ -964,9 +951,15 @@ async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>):
       backoffMs = Math.min(200, backoffMs * 2);
     }
   }
+  const held = fd;
+  const sign = setInterval(() => {
+    try { futimesSync(held, new Date(), new Date()); } catch { /* the others wait shorter then */ }
+  }, LOCK_IS_LEFT_MS / 3);
+  unrefTimer(sign);
   try {
     return await fn();
   } finally {
+    clearInterval(sign);
     try { closeSync(fd); } catch { /* ignore */ }
     try { unlinkSync(lockPath); } catch { /* ignore */ }
   }

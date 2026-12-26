@@ -4,6 +4,7 @@ import {
   approvalKind,
   approvalNetworkText,
   begunMention,
+  DeviceRemovedError,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
@@ -45,6 +46,7 @@ import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
+import type { RemovalByHost } from '../cli-hosts.ts';
 import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
@@ -162,6 +164,7 @@ import {
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
+  forgetSessionsOf,
   keepSessionView,
   noteEntered,
   noteUnsent,
@@ -2826,6 +2829,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** How messages that are on their way are shown in the conversation. */
   const shownAs = new WeakMap<EnteredLine, SentPrompt>();
   const takenBack = new WeakSet<EnteredLine>();
+  /** Those for a host that has removed this computer. */
+  const givenUp = new WeakSet<EnteredLine>();
 
   /** What happens when a message can't be sent. */
   const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
@@ -2843,6 +2848,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
+        if (givenUp.has(line) || err instanceof DeviceRemovedError) return;
         const { sessionId } = line;
         const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
@@ -3205,6 +3211,41 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     scheduleRender('frame');
   });
 
+  /** The host the window is on has removed this computer: nothing of it stays, and the window goes back to where it began. */
+  const leaveHost = async ({ serviceId = '', said, canGoBack }: RemovalByHost): Promise<void> => {
+    const sessionIds = prevObservedState.sessions.map(({ id }) => id);
+    for (const { line } of tui.entered) {
+      givenUp.add(line);
+      takenBack.add(line);
+    }
+    tui.entered = [];
+    tui.composer.clear();
+    tui.compositor.scrollToBottom();
+    screenHooks.resetHostState();
+    hydrateSessionTranscript(tui);
+    appendTextToTranscript(tui, said);
+    renderNow();
+    const back = canGoBack ? deps.switchHost?.('local') : undefined;
+    try {
+      const host = await back;
+      if (host && !tui.closed) enterSwitchedHost(tui, actions, host, said);
+    } catch (err) {
+      if (!tui.closed) showNote(tui, failureText(err), true);
+    }
+    forgetSessionsOf(tui, serviceId, sessionIds);
+    if (!tui.closed) renderNow();
+  };
+  deps.onRemovedByHost?.((removal) => {
+    const say = (err: unknown): void => {
+      if (tui.closed) return;
+      showNote(tui, `What was kept of its chats could not be deleted: ${failureText(err)}`, true);
+      renderNow();
+    };
+    removal.isForgotten.catch(say);
+    if (removal.wasOpen) void leaveHost(removal).catch(say);
+    else if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
+  });
+
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
     // What came from the service last must stand on the screen before a key or a click counts for it.
@@ -3466,9 +3507,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, async () => {
           if (tui.closed) return;
           const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
-          const { content } = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
+          const message = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`), true);
+          const { content } = message;
           onSend(content);
-          await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
+          await sendMessage(tui.client, 'turn.send', { sessionId, ...message }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);

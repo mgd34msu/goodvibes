@@ -7,7 +7,7 @@ export function WakeChip(props: {
   readonly onToggle: () => void;
 }) {
   const { state, phrase, onToggle } = props;
-  const active = state === 'armed' || state === 'capturing' || state === 'transcribing';
+  const active = state === 'armed' || state === 'capturing' || state === 'transcribing' || state === 'waiting';
   return (
     <button
       type="button"
@@ -24,7 +24,7 @@ export function WakeChip(props: {
             ? 'Writing it down…'
             : state === 'armed'
               ? `Say "${phrase}"`
-              : 'Wake word off'}
+              : state === 'waiting' ? 'Wake word waits' : 'Wake word off'}
       </span>
     </button>
   );

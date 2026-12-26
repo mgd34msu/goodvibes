@@ -1518,7 +1518,7 @@ class OpenCodeV2Conversation implements DriverSession {
             // The request itself is number 1, so its first repetition is number 2.
             attempt: typeof attempt === 'number' && attempt > 1 ? attempt - 1 : undefined,
             delayMs: typeof at === 'number' ? Math.max(0, at - Date.now()) : undefined,
-            reason: errorText(error),
+            reason: reasonOf(error),
           });
         });
         return;
@@ -1532,7 +1532,7 @@ class OpenCodeV2Conversation implements DriverSession {
         return;
       case 'session.compaction.failed':
         this.addUsage(turn, data);
-        isolated(() => { callbacks.onCompaction?.('failed', errorText(data['error'])); });
+        isolated(() => { callbacks.onCompaction?.('failed', reasonOf(data['error'])); });
         return;
       default:
         if (type.startsWith('session.tool.')) this.onToolEvent(turn, type, data);
@@ -1699,7 +1699,7 @@ function shellEnd({ exit }: Fields): Pick<OwnTurnCause, 'result' | 'exitCode'> {
 
 function executionEnd(type: string, data: Fields): TurnEnd {
   if (type === 'session.execution.succeeded') return 'done';
-  return type === 'session.execution.interrupted' ? 'cancelled' : openCodeTurnFailure(errorText(data['error']));
+  return type === 'session.execution.interrupted' ? 'cancelled' : openCodeTurnFailure(reasonOf(data['error']));
 }
 
 /** What a finished call gave back, in short and as it is shown. */
@@ -1715,10 +1715,14 @@ export function callResult(name: string, input: Fields, content: unknown, metada
   return { ...(text ? { detail: shown(text) } : {}), output: openCodeToolOutput(name, state, text, cwd) };
 }
 
+/** All an error says. What a command wrote before it failed can be in there. */
 export function errorText(error: unknown): string {
   const { message, type } = record(error);
-  return firstChars(words(message) ?? words(type) ?? 'no reason given', 300);
+  return words(message) ?? words(type) ?? 'no reason given';
 }
+
+/** Why something other than a tool did not work. */
+export const reasonOf = (error: unknown): string => firstChars(errorText(error), 300);
 
 /** What a call is about, in the words of its input. */
 export function callLabel(name: string, input: Fields): string {

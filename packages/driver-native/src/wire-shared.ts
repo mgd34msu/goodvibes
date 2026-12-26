@@ -1,17 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { errorTextIn, firstChars, MAX_ERROR_TEXT_CHARS, readableErrorBody, type AttachmentRecord } from '@goodvibes/contracts';
+import { errorTextIn, firstChars, type AttachmentRecord } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   type DriverSession,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   KeptInMemory,
   Pace,
   pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
   readFittingText,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -21,11 +20,8 @@ import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
-import {
-  extractErrorCodeFromBody,
-  parseRetryAfterMs,
-  ProviderHttpError,
-} from './retry.ts';
+import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
+import { ProviderHttpError } from './retry.ts';
 import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
 
 export interface NativeDriverSession extends DriverSession {
@@ -43,6 +39,8 @@ export type NativeProviderKind = 'openai' | 'openai-responses' | 'anthropic' | '
 
 export interface NativeProviderEndpoint {
   readonly kind: NativeProviderKind;
+  /** What it is called in the settings. */
+  readonly name?: string | undefined;
   readonly baseUrl: string;
   readonly apiKey?: string | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
@@ -76,6 +74,12 @@ export interface ThinkingBlockRecord {
   readonly signature?: string | undefined;
   readonly redacted?: boolean | undefined;
   readonly data?: string | undefined;
+  /** How much of the text and how many of the calls of its answer came before it. */
+  readonly textBefore?: number | undefined;
+  readonly callsBefore?: number | undefined;
+  /** A fingerprint of all that stood before it, and which thinking it followed then; see bound-thinking.ts. */
+  readonly before?: string | undefined;
+  readonly previous?: string | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -90,6 +94,10 @@ export interface ConversationMessage {
   written?: string | undefined;
   isError?: boolean | undefined;
   thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
+  /** The provider refused the thinking from before this answer: it is not sent again. */
+  isEarlierThinkingRefused?: boolean | undefined;
+  /** The rules of a provider ended the turn here. The models named refused its message, and do not get the turn again. */
+  stoppedFor?: readonly string[] | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string; thoughtSignature?: string | undefined }> | undefined;
@@ -159,7 +167,6 @@ export interface ParsedLlmResponse {
 export const ONE_EVENT = 'One piece of the reply';
 /** Begins the sentence about a reply that is too large with all its text and tool calls. */
 export const WHOLE_REPLY = 'The reply';
-export const MAX_HTTP_ERROR_BODY_BYTES = 64 * 1024;
 export const MAX_COMPLETION_REPAIR_ROUNDS = 2;
 
 export function asRecord(v: unknown): Record<string, unknown> | null {
@@ -973,16 +980,14 @@ export async function classifyResponseStream(resp: Response): Promise<{
  */
 export async function readWireJsonResponse(
   resp: Response,
-  label: string,
+  endpoint: NativeProviderEndpoint,
 ): Promise<unknown> {
   const text = await readFittingText(resp, WHOLE_REPLY);
-  if (!text.trim()) {
-    throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
-  }
+  if (!text.trim()) throw unreadableAnswer(providerName(endpoint), 'there is nothing in it');
   try {
     return parseJsonExactly(text);
   } catch {
-    throw new ProviderHttpError(`${label} returned invalid JSON`, { statusCode: 502 });
+    throw unreadableAnswer(providerName(endpoint), /^\s*</.test(text) ? 'it is a web page' : 'it is not JSON, or not all of it came');
   }
 }
 
@@ -1056,29 +1061,9 @@ export function classifyOpenAiErrorStatus(err?: { readonly status?: unknown; rea
 }
 
 /** What a proxy says in an answer that is none, sent as a success and without the `error` the formats have. */
-export function errorInAnswer(answer: Readonly<Record<string, unknown>>, secretValues: readonly string[]): string | undefined {
-  const text = errorTextIn({ message: answer['message'], msg: answer['msg'], detail: answer['detail'] });
-  return text === undefined ? undefined : firstChars(redactKnownValues(text, secretValues), MAX_ERROR_TEXT_CHARS);
-}
-
-export async function buildHttpError(
-  label: string,
-  resp: Response,
-  secretValues: readonly string[],
-): Promise<ProviderHttpError> {
-  const rawBody = await readBoundedTextStream(resp, MAX_HTTP_ERROR_BODY_BYTES)
-    .then((r) => r.text)
-    .catch(() => '');
-  const safeBody = redactKnownValues(rawBody, secretValues);
-  const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
-  const errorCode = extractErrorCodeFromBody(safeBody);
-  const shown = safeBody.trimStart().startsWith('<') ? readableErrorBody(safeBody) ?? 'a web page' : firstChars(safeBody, MAX_ERROR_TEXT_CHARS);
-  return new ProviderHttpError(`${label} HTTP ${resp.status}: ${shown}`, {
-    statusCode: resp.status,
-    body: safeBody,
-    retryAfterMs,
-    errorCode,
-  });
+export function errorInAnswer(answer: unknown): string | undefined {
+  const { message, msg, detail } = asRecord(answer) ?? {};
+  return errorTextIn({ message, msg, detail });
 }
 
 const SENSITIVE_ENDPOINT_HEADER_RE = /^(?:(?:proxy-)?authorization|cookie|set-cookie)$|(?:^|[-_])(?:api[-_]?key|auth|token|secret|password|passwd|credential|key)(?:$|[-_])/i;
@@ -1182,6 +1167,14 @@ export interface ProviderResponseObserver {
   readonly onHeaders: (headers: Headers, status: number) => void;
   /** A piece of the answer arrived, also when it holds nothing to show yet. */
   readonly onPiece?: (() => void) | undefined;
+  /** A request that a provider had begun to answer ended by an error or a Stop. Each try is told once. */
+  readonly onBrokenOff?: ((used: UsedSoFar) => void) | undefined;
+}
+
+/** What a request has used until now: what the provider said, and how many characters came that it has not counted yet. */
+export interface UsedSoFar {
+  readonly said?: ParsedLlmResponse['usage'];
+  readonly uncounted: number;
 }
 
 const responseObserverStorage = new AsyncLocalStorage<ProviderResponseObserver>();
@@ -1197,6 +1190,17 @@ export function withResponseObserver<T>(
 /** Tell the observer of the running provider call that a piece of the answer arrived. */
 export function notePieceOfAnswer(): void {
   responseObserverStorage.getStore()?.onPiece?.();
+}
+
+/** One try of a request. It says how to read what it has used as soon as the provider answers, which counts also when no answer comes of it. */
+export async function countedWhenBrokenOff<T>(attempt: (usesNow: (read: () => UsedSoFar) => void) => Promise<T>): Promise<T> {
+  let read: (() => UsedSoFar) | undefined;
+  try {
+    return await attempt((usedSoFar) => { read = usedSoFar; });
+  } catch (error) {
+    if (read) responseObserverStorage.getStore()?.onBrokenOff?.(read());
+    throw error;
+  }
 }
 
 /** Race an async lifecycle hook promise against an AbortSignal without leaving unhandled rejections. */
@@ -1269,12 +1273,8 @@ export async function fetchProviderOnce(
   }
   if (resp.status >= 300 && resp.status < 400) {
     await resp.body?.cancel().catch(() => {});
-    throw new ProviderHttpError(`${options.label} redirected (HTTP ${resp.status}) — redirects are forbidden on provider endpoints`, {
-      statusCode: resp.status,
-    });
+    throw sentElsewhere(options.label, resp, url);
   }
-  if (!resp.ok) {
-    throw await buildHttpError(options.label, resp, options.secretValues ?? []);
-  }
+  if (!resp.ok) throw await refusedRequest(options.label, resp, options.secretValues ?? []);
   return resp;
 }

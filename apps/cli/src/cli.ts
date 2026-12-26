@@ -23,7 +23,6 @@ export {
 } from './cli-daemon-bootstrap.ts';
 export {
   classifyTurnFailureStopReason,
-  sanitizeStreamJsonEnvelope,
 } from './cli-headless.ts';
 export { repinMcpServerOffline } from './cli-mcp-commands.ts';
 export {

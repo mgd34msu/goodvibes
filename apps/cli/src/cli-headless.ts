@@ -479,52 +479,11 @@ export async function reconcileHeadlessIntakeResume(input: {
   return null;
 }
 
-const MAX_STREAM_JSON_FREE_TEXT_CHARS = 1000;
-const STREAM_JSON_FREE_TEXT_KEYS = new Set(['error', 'reason', 'question', 'summary', 'detail', 'label']);
-const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 'input', 'params']);
-
-function boundStreamJsonFreeText(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  return value.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
-    ? `${firstChars(value, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
-    : value;
-}
-
-function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeStreamJsonValue(item, insideFreeText));
-  }
-  if (value && typeof value === 'object') {
-    return sanitizeStreamJsonObject(value as Record<string, unknown>, false, false);
-  }
-  return insideFreeText ? boundStreamJsonFreeText(value) : value;
-}
-
-function sanitizeStreamJsonObject(raw: object, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
-    if (isDeltaEvent && omitAccumulated && (k === 'accumulated' || k === 'content')) continue;
-    if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
-      out[k] = typeof v === 'string' ? boundStreamJsonFreeText(v) : sanitizeStreamJsonValue(v, true);
-    } else if (Array.isArray(v)) {
-      out[k] = sanitizeStreamJsonValue(v, false);
-    } else if (v && typeof v === 'object') {
-      out[k] = sanitizeStreamJsonObject(v, false, false);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: boolean): Record<string, unknown> {
+/** One line of `stream-json`: the event as it came, without the text so far when that wasn't wanted. */
+export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): string {
   const isDelta = env.event.type === 'turn.delta' || env.event.type === 'turn.thinking_delta';
-  return {
-    schemaVersion: HEADLESS_SCHEMA_VERSION,
-    ...env,
-    event: sanitizeStreamJsonObject(env.event, isDelta, omitAccumulated),
-  };
+  const event = isDelta && omitAccumulated ? { ...env.event, accumulated: undefined, content: undefined } : env.event;
+  return `${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...env, event })}\n`;
 }
 
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
@@ -1123,11 +1082,10 @@ export async function executeHeadlessRun(
 
     const emitFinalFrame = (payload: Record<string, unknown>): void => {
       const aggregateUsage = getAggregateUsage();
-      const sanitizedPayload = sanitizeStreamJsonObject(payload, false, false);
       if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       }
     };
 
@@ -1190,7 +1148,7 @@ export async function executeHeadlessRun(
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
       if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+        out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
         emittedTextDelta = true;
         out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
@@ -1393,7 +1351,7 @@ export async function executeHeadlessRun(
       }
       if (env.event.type !== 'approval.requested') return;
       if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+        out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       }
       if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
         const approvalId = env.event.approval.id;

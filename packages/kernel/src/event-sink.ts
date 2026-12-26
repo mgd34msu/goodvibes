@@ -1208,11 +1208,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Atomically enqueue a queued message (including optional attachments persisted in `queued_messages.attachments_json`)
-   * in a single SQLite transaction.
+   * in a single SQLite transaction, together with what comes `before` it.
    */
   enqueueQueuedMessage(
     item: QueuedMessageRecord,
     attachments?: readonly AttachmentRecord[] | undefined,
+    before: readonly CommitEntry[] = [],
   ): EventEnvelope[] {
     if (this.closed) {
       throw new Error('EventSink is closed');
@@ -1225,7 +1226,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ? { ...item, attachments: effectiveAttachments }
       : item;
     return this.commitRaw(
-      [{ event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
+      [...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
       [],
       undefined,
       effectiveAttachments
@@ -2217,6 +2218,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Rewind a session's messages (tree-aware when branches exist), or clear all messages when `upToMessageId` is `null`. */
   rewindSessionMessages(sessionId: string, upToMessageId: string | null): number {
     return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
+  }
+
+  /** The same as part of a commit that does more in the one step. */
+  rewindEntry(sessionId: string, upToMessageId: string | null): CommitEntry {
+    return treeDurable.rewindEntryWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
   }
 
   // -------------------------------------------------------------------------

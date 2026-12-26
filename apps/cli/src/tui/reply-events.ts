@@ -241,8 +241,6 @@ const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[] | undefined>>
 };
 
 const SPINE = 'spine';
-/** Events one reply shows of each lane; past it the oldest go first. */
-const MAX_PARTS = 500;
 const MAX_DEPTH = 8;
 
 const factsOf = (sum: Sum): RowFacts => ({ tools: sum.tools, ...sum.cost });
@@ -269,15 +267,14 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const sum = newSum();
     addCost(sum, message.usage);
     const isOver = message.deliveryState !== 'streaming';
-    const all = partsOf(message);
-    const parts = all.slice(-MAX_PARTS);
-    const texts = partTexts(all, message.content);
-    const thoughts = partThinking(all, thinking);
+    const parts = partsOf(message);
+    const texts = partTexts(parts, message.content);
+    const thoughts = partThinking(parts, thinking);
     const hidden = startingCalls(message);
     const tools = new Map((message.tools ?? []).map((t) => [t.callId, t]));
     const from = message.turnId ? { sessionId: message.sessionId, turnId: message.turnId } : undefined;
     const agentTitle = (idStart: string): string | undefined => {
-      const agent = all.find((p) => p.kind === 'agent' && p.sessionId.startsWith(idStart));
+      const agent = parts.find((p) => p.kind === 'agent' && p.sessionId.startsWith(idStart));
       return agent?.kind === 'agent' ? workOf(agent.sessionId)?.title : undefined;
     };
     for (const tool of tools.values()) {

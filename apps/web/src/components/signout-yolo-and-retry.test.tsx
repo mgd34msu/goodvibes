@@ -25,7 +25,7 @@ import {
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
-import { ChatView, retryFailedTurn } from './ChatView.tsx';
+import { ChatView } from './ChatView.tsx';
 import { PlacesView, type PlacesTab } from './PlacesView.tsx';
 import { SettingsModal } from './SettingsModal.tsx';
 import { WorkView } from './WorkView.tsx';
@@ -544,107 +544,6 @@ describe('#3: Retain partial output/tools/thinking on mid-turn failure & reconci
 
     clearPersistedTurnFailures();
     expect(sessionStorage.getItem(FAILURES_STORAGE_KEY)).toBeNull();
-  });
-});
-
-describe('#4: First-turn retry invokes session.rewind({ sessionId, clearAll: true })', () => {
-  test('first-turn retry (lastUserIdx === 0) rewinds with clearAll: true, reloads detail, and resends with attachments without duplicating u1', async () => {
-    const calls: Array<{ readonly op: string; readonly payload: unknown }> = [];
-    const client = {
-      call: async <TResult = unknown>(method: string, params?: unknown): Promise<TResult> => {
-        calls.push({ op: method, payload: params });
-        return {} as TResult;
-      },
-      loadSessionDetail: async (sessionId: string) => {
-        calls.push({ op: 'loadSessionDetail', payload: sessionId });
-        return {} as never;
-      },
-    };
-
-    const attachments = [
-      {
-        id: 'att_1',
-        name: 'spec.png',
-        mimeType: 'image/png',
-        sizeBytes: 64,
-        dataBase64: 'iVBORw0KGgo=',
-      },
-    ];
-    const messages: readonly MessageRecord[] = [
-      mkMsg({ id: 'u1', sessionId: 's_first', role: 'user', content: 'First prompt', attachments }),
-      mkMsg({ id: 'a1', sessionId: 's_first', role: 'assistant', content: 'Error: 503', deliveryState: 'failed' }),
-    ];
-
-    const retried = await retryFailedTurn({ client, sessionId: 's_first', messages });
-    expect(retried).toBe(true);
-    expect(calls).toEqual([
-      { op: 'session.rewind', payload: { sessionId: 's_first', clearAll: true } },
-      { op: 'loadSessionDetail', payload: 's_first' },
-      { op: 'turn.send', payload: { sessionId: 's_first', content: 'First prompt', attachments } },
-    ]);
-  });
-
-  test('subsequent-turn retry (lastUserIdx > 0) rewinds upToMessageId of preceding message before resending', async () => {
-    const calls: Array<{ readonly op: string; readonly payload: unknown }> = [];
-    const client = {
-      call: async <TResult = unknown>(method: string, params?: unknown): Promise<TResult> => {
-        calls.push({ op: method, payload: params });
-        return {} as TResult;
-      },
-      loadSessionDetail: async (sessionId: string) => {
-        calls.push({ op: 'loadSessionDetail', payload: sessionId });
-        return {} as never;
-      },
-    };
-
-    const messages: readonly MessageRecord[] = [
-      mkMsg({ id: 'u1', sessionId: 's_multi', role: 'user', content: 'First turn' }),
-      mkMsg({ id: 'a1', sessionId: 's_multi', role: 'assistant', content: 'First answer', deliveryState: 'sent' }),
-      mkMsg({ id: 'u2', sessionId: 's_multi', role: 'user', content: 'Second turn' }),
-      mkMsg({ id: 'a2', sessionId: 's_multi', role: 'assistant', content: 'Error: timeout', deliveryState: 'failed' }),
-    ];
-
-    const retried = await retryFailedTurn({ client, sessionId: 's_multi', messages });
-    expect(retried).toBe(true);
-    expect(calls).toEqual([
-      { op: 'session.rewind', payload: { sessionId: 's_multi', upToMessageId: 'a1' } },
-      { op: 'loadSessionDetail', payload: 's_multi' },
-      { op: 'turn.send', payload: { sessionId: 's_multi', content: 'Second turn' } },
-    ]);
-  });
-
-  test('post-rewind retry completes turn.send on session switch (host unchanged) and never deletes user prompt', async () => {
-    const calls: string[] = [];
-    let sameSession = true;
-    const sameHost = true;
-    const client = {
-      call: async <TResult = unknown>(method: string): Promise<TResult> => {
-        calls.push(method);
-        if (method === 'session.rewind') {
-          // User switches to another session while session.rewind is in flight
-          sameSession = false;
-        }
-        return {} as TResult;
-      },
-      loadSessionDetail: async () => {
-        calls.push('loadSessionDetail');
-        return {} as never;
-      },
-    };
-    const messages: readonly MessageRecord[] = [
-      mkMsg({ id: 'u1', sessionId: 's_a', role: 'user', content: 'Do not lose me' }),
-      mkMsg({ id: 'a1', sessionId: 's_a', role: 'assistant', content: 'Error: 500', deliveryState: 'failed' }),
-    ];
-
-    const retried = await retryFailedTurn({
-      client,
-      sessionId: 's_a',
-      messages,
-      shouldContinue: () => sameSession,
-      shouldContinueAfterRewind: () => sameHost,
-    });
-    expect(retried).toBe(true);
-    expect(calls).toEqual(['session.rewind', 'loadSessionDetail', 'turn.send']);
   });
 });
 

@@ -5,10 +5,10 @@ import { readCharacters } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
+  assertSignInIsRead,
   formatDecodedAddressHeader,
   replyAddresses,
   sanitizeInboundHeader,
-  UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
 import {
   buildImapAppendHeader,
@@ -128,9 +128,7 @@ export async function appendDraftViaImap(config: {
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
-  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(config.user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(config.pass.trim())) {
-    throw new Error('Refused IMAP APPEND: credentials contain an unresolved secret reference');
-  }
+  assertSignInIsRead(config.user, config.pass);
   const host = resolved.host;
   const port = Math.max(1, Math.min(65535, Math.floor(config.port || 993)));
   let sock: net.Socket | tls.TLSSocket;

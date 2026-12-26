@@ -52,7 +52,8 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, databases, shared, names, takenAt, tmux, startsIn] = [(1 << 13) - 1, 0n, false, null];
+let [every, scope, hasRight, databases, shared, names, takenAt, tmux, startsIn, cover] = [(1 << 13) - 1, 0n, false, null];
+const covered = new Set();
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -75,6 +76,8 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "names") names = value;
   else if (kind === "taken") takenAt = value;
   else if (kind === "databases") databases = new RegExp("^" + value + "$");
+  else if (kind === "cover") cover = value;
+  else if (kind === "covered") covered.add(value);
   else if (kind === "cwd") startsIn = value;
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
@@ -499,6 +502,7 @@ const copyOf = ({ copy }) => {
 };
 const settingsAt = (open, isChanged) => {
   const real = readlink("/proc/self/fd/" + open) ?? "";
+  if (!isChanged && covered.has(real)) return cover;
   const f = real.endsWith("/config") ? folderAt.get(real.slice(0, -7)) : undefined;
   return f?.copy && (isChanged || f.copy.isUsed) ? copyOf(f).dir + "/config" : null;
 };
@@ -1216,7 +1220,9 @@ const hasSignal = (who) => {
     const seen = [...held.map(({ path }) => path), ...outer.map(([path]) => path)];
     const plainOnes = ["usr", "etc", "lib", "lib64", "bin", "sbin", "opt", "nix", "sys"].filter((name) => !seen.some((path) => (path + "/").startsWith("/" + name + "/")));
     elsewhere = new RegExp("^/(?:dev/(?:null|u?random|zero|tty)$|(?:" + plainOnes.join("|") + ")/)");
-    folderName = new RegExp("(?:^|/)(?:\\.|\\.\\.|" + seen.map((path) => path.slice(path.lastIndexOf("/") + 1).replace(/[^\w]/g, "\\$&")).join("|") + ")/*$");
+    // And what Git calls the settings of the person.
+    const settings = covered.size > 0 ? "|\\.gitconfig|git/config" : "";
+    folderName = new RegExp("(?:^|/)(?:\\.|\\.\\.|" + seen.map((path) => path.slice(path.lastIndexOf("/") + 1).replace(/[^\w]/g, "\\$&")).join("|") + settings + ")/*$");
     call("write", said, "x", 1);
   }
   call("close", said);

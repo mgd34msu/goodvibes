@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
+import { findSettings, hooksFindGit, putFirst, WITH_HOOKS } from './git-finds-settings.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
@@ -252,9 +253,9 @@ ${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
 
   /** Calls the repository's own hook as Git would without us. */
   private hookScript(hook: string): string {
-    const count = this.told.length;
+    const [count, own] = [this.told.length, join(dirname(this.folder), GIT_COMMAND_FOLDER)];
     return `#!/bin/sh
-${this.files ? `. ${quoted(join(dirname(this.folder), GIT_COMMAND_FOLDER, OUTSIDE))}` : `unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME${count > 0 ? `
+${this.files ? `. ${quoted(join(own, OUTSIDE))}` : `${putFirst(own)}unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME${count > 0 ? `
 GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - ${count}))
 [ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT` : ''}`}
 [ -x ${quoted(hook)} ] || exit 0
@@ -569,9 +570,7 @@ if [ -n "\${GV_TOLD-}" ]; then
   [ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT
 fi
 unset GV_TOLD GIT_TRACE2_PARENT_NAME
-# Git puts its own folder first, with a \`git\` that knows nothing about this.
-case $PATH in ${quoted(own)}:*) ;; *) PATH=${quoted(own)}:$PATH ;; esac
-`;
+${putFirst(own)}`;
 
 /** Whether the branch that is checked out has no commit yet. `own` is the folder of the worktree, `common` the one of the repository. */
 function isUnborn(own: string, common: string): boolean {
@@ -617,19 +616,18 @@ export function watchGits(copies: readonly GitFolderCopy[]): GitWatcher {
 /**
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
  * the real path of the folder it is in. `person` are the settings of the person, and `settings` the ones for each repository.
+ * `find` are the lines for a Git without the variables of the command.
  */
 function gitScript(
-  own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, isAlone: boolean,
+  own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, isAlone: boolean, find: string,
 ): string {
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
 case \${GIT_CONFIG_GLOBAL-} in
   ${quoted(`${own}/`)}*) export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
-  # Started without the variables of the command. The person's own file is closed, and Git ends when it can't read it.
-  '') [ ! -e "\${HOME-}/.gitconfig" ] || { true < "$HOME/.gitconfig"; } 2>/dev/null || export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
 esac
-${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : ''}gv_rest=$PATH:
+${find}${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : ''}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
 unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
@@ -752,7 +750,7 @@ gv_copy=
 ${copies.map((copy, i) => copy.toShell(settings[i] ?? person)).join('\n')}
 [ -n "$gv_copy" ] || ${AS_CALLED}
 export GIT_TRACE2_PARENT_NAME=${BY_NAME}
-case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac
+case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)} | ${quoted(join(own, WITH_HOOKS))}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac
 ${isAlone ? `# GoodVibes has to know about each one that changes something.
 [ "$gv_how" = reads ] || export ${Object.entries(vars).map(([name, value]) => `${name}=${quoted(value)}`).join(' ')}
 ${runAlone(join(own, OUTSIDE))}` : 'export GIT_COMMON_DIR="$gv_copy"'}
@@ -794,7 +792,14 @@ export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], r
       }
     }
   }
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, isAlone), { mode: 0o700 });
+  const find = findSettings(person);
+  // With a second folder, all hooks have this `git` first already.
+  const hooks = isAlone || find === '' ? undefined : hooksFindGit(folder, person, copies.map(({ real }) => real));
+  for (const [path, content, mode = 0o600] of hooks?.files ?? []) {
+    mkdirSync(dirname(join(folder, path)), { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder, path), content, { mode });
+  }
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, isAlone, `${find}${hooks?.lines ?? ''}`), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
     included,

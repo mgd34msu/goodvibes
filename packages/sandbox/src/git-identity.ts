@@ -134,7 +134,8 @@ function canApply(condition: string, shown: readonly string[]): boolean {
   return shown.some((root) => isPathAtOrInside(root, folder, same) || isPathAtOrInside(folder, root, same));
 }
 
-const quoted = (value: string): string =>
+/** For a settings file. */
+export const quoted = (value: string): string =>
   `"${value.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}"`;
 
 let systemFile: string | undefined;
@@ -213,7 +214,29 @@ export function gitIdentityFolder(home: string, shown: readonly string[], asSyst
   return keptFolder(home, hashOf(texts.join('\0')), texts.map((text, i) => [String(i), Buffer.from(text, 'latin1')]));
 }
 
-const inBytes = (text: string): string => Buffer.from(text).toString('latin1');
+/**
+ * A file for the place of the person's own settings, which are closed to commands. A Git that is started without the variables
+ * of the command, as pre-commit and tox do it, opens those, and ends when it can't. So it finds the same there as every other
+ * Git: `settings` is that file as the command sees it, or null if there is nothing to find. Null if it can't be written.
+ */
+export function gitSettingsCover(home: string, settings: string | null): string | null {
+  const text = settings === null ? '' : `[include]\n\tpath = ${quoted(inBytes(settings))}\n`;
+  const folder = keptFolder(home, `cover-${hashOf(text)}`, [['config', Buffer.from(text, 'latin1')]]);
+  return folder && join(folder, 'config');
+}
+
+/** The places of the person's own settings, which are closed to commands: by their names, and where links there lead. */
+export function closedGitSettings(home: string): ReadonlySet<string> {
+  return new Set(gitSettingsFiles(home).flatMap((file) => {
+    try {
+      return [file, resolveRealOrParent(file)];
+    } catch {
+      return [file]; // A link that leads to itself
+    }
+  }));
+}
+
+export const inBytes = (text: string): string => Buffer.from(text).toString('latin1');
 
 /** One setting as it stands in a settings file. */
 function lineFor(key: string, value: string | null): string {
@@ -322,13 +345,18 @@ const usedSettingsFiles = (home: string): readonly string[] => {
   return elsewhere ? [elsewhere] : gitSettingsFiles(home);
 };
 
-const hashOf = (content: string | Uint8Array): string => createHash('sha256').update(content).digest('hex').slice(0, 32);
+export const hashOf = (content: string | Uint8Array): string => createHash('sha256').update(content).digest('hex').slice(0, 32);
+
+/** Where all of `keptFolder` are. */
+export function keptIn(home: string): string | null {
+  const root = listStandInRoots(home)[0];
+  return root ? join(dirname(root), 'git-identity') : null;
+}
 
 /** A folder with these files that stays for later. The name is another one for every other content. */
-function keptFolder(home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array]>): string | null {
-  const root = listStandInRoots(home)[0];
-  if (!root) return null;
-  const all = join(dirname(root), 'git-identity');
+export function keptFolder(home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array, mode?: number]>): string | null {
+  const all = keptIn(home);
+  if (all === null) return null;
   const folder = join(all, name);
   const isThere = (): boolean => files.every(([path]) => existsSync(join(folder, path)));
   if (isThere()) return folder;
@@ -336,9 +364,9 @@ function keptFolder(home: string, name: string, files: ReadonlyArray<readonly [p
   try {
     mkdirSync(all, { recursive: true, mode: 0o700 });
     fresh = mkdtempSync(join(all, 'new-'));
-    for (const [path, content] of files) {
+    for (const [path, content, mode = 0o600] of files) {
       mkdirSync(dirname(join(fresh, path)), { recursive: true, mode: 0o700 });
-      writeFileSync(join(fresh, path), content, { mode: 0o600 });
+      writeFileSync(join(fresh, path), content, { mode });
     }
     renameSync(fresh, folder);
     return folder;

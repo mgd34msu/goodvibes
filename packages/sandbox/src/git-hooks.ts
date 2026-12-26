@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
+import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
 import { relayedHook } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
@@ -358,7 +359,10 @@ export class CommitHookRun extends HooksUnderWay {
 
     let command = argv.map(quote).join(' ');
     if (contained) {
-      if (detectBubblewrapPath()) command = `${inTemp('/tmp')}\n${command}`;
+      // Git has put its own folder first on `PATH`.
+      command = detectBubblewrapPath()
+        ? `${inTemp('/tmp')}\n${command}`
+        : `[ -z "\${${GIT_FOLDER_VARIABLE}-}" ] || PATH=$${GIT_FOLDER_VARIABLE}:$PATH\nunset ${GIT_FOLDER_VARIABLE}\n${command}`;
     } else if (useSandbox) {
       const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(this.sessionFolder);
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', `${inTemp(temp)}\n${inSandbox}`, argv.at(-1)!], {

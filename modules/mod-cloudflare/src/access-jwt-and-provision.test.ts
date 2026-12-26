@@ -198,7 +198,7 @@ describe('mod-cloudflare', () => {
       await expect(verifier.verifyJwt(valid, { teamDomain: 'evil.example.com', expectedAud })).rejects.toThrow(/must end with "\.cloudflareaccess\.com"/i);
       await expect(verifier.verifyJwt(valid, { teamDomain: 'http://goodvibes-team.cloudflareaccess.com', expectedAud })).rejects.toThrow(/must use https:\/\//i);
       expect(() => assertValidAccessTeamDomain('a.b.cloudflareaccess.com')).toThrow(/Invalid Cloudflare Access team subdomain/i);
-      expect(() => assertValidAccessTeamDomain('127.0.0.1')).toThrow(/restricted or IP host/i);
+      expect(() => assertValidAccessTeamDomain('127.0.0.1')).toThrow(/can't lead to/);
 
       // JWKS 3xx redirect blocked & body cancelled
       let redirectBodyCancelled = false;
@@ -294,9 +294,9 @@ describe('mod-cloudflare', () => {
       await expect(rebindClient.listAccounts()).rejects.toThrow(/restricted IP 10\.0\.0\.1/i);
 
       // Hostname & policy validation
-      expect(() => assertValidHostname('*.goodvibes.dev')).toThrow(/wildcards are not permitted/i);
-      expect(() => assertValidHostname('localhost')).toThrow(/restricted or IP host/i);
-      expect(() => assertValidHostname('-bad.goodvibes.dev')).toThrow(/malformed DNS label/i);
+      expect(() => assertValidHostname('*.goodvibes.dev')).toThrow(/has a \* in it/);
+      expect(() => assertValidHostname('localhost')).toThrow(/can't lead to/);
+      expect(() => assertValidHostname('-bad.goodvibes.dev')).toThrow(/is not a name on the internet/);
       expect(() =>
         validateAccessPolicyInput({
           name: 'bad',
@@ -512,7 +512,7 @@ describe('mod-cloudflare', () => {
           tunnelServiceUrl: 'http://127.0.0.1:4321',
           components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: true },
         }),
-      ).rejects.toThrow(/rollback executed/i);
+      ).rejects.toThrow(/could not be set up/);
 
       // Access runs before DNS, so DNS was never published and the newly created tunnel was rolled back
       expect(dnsCreateCalls).toBe(0);
@@ -753,7 +753,7 @@ describe('mod-cloudflare', () => {
         env: { CLOUDFLARE_API_TOKEN: ambientEnvToken },
         fetchImpl: mockFetch,
       });
-      await expect(strictMgr.validate()).rejects.toThrow(/CLOUDFLARE_API_TOKEN is not configured/i);
+      await expect(strictMgr.validate()).rejects.toThrow(/has no key for Cloudflare/);
 
       await mgr.dispose();
       await strictMgr.dispose();

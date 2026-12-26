@@ -701,7 +701,7 @@ export class CompactionQualityError extends Error {
   readonly code = 'COMPACTION_LOW_QUALITY';
   readonly outcome = 'kept-original' as const;
   constructor(readonly score: number, message?: string) {
-    super(message ?? `Compaction quality score ${score.toFixed(2)} fell below floor ${LOW_QUALITY_THRESHOLD}; kept original conversation.`);
+    super(message ?? 'The chat was not shortened, as the summary left out too much of what counts. Nothing was changed.');
     this.name = 'CompactionQualityError';
   }
 }

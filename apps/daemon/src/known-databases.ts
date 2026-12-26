@@ -5,6 +5,7 @@ import {
   CLAUDE_COST_MIGRATIONS,
   CLAUDE_COST_MIGRATIONS_NAMESPACE,
   CORE_MIGRATIONS,
+  deleteAside,
   getSchemaVersion,
   listAppliedMigrations,
   runSchemaMigrations,
@@ -23,8 +24,9 @@ export interface KnownDatabase {
   /** Opens one, made anew or brought up to date. */
   open(path: string): Database;
   /**
-   * For what an update has moved elsewhere. Called with the older database as `main`, the same with the updates as `base`
-   * and the newer one as `newer`, before what was done since is taken over. What it returns is called after that.
+   * For what an update has moved elsewhere, and what the older version doesn't know. Called with the older database as
+   * `main`, the same with the updates as `base` and the newer one as `newer`, before what was done since is taken over.
+   * What it returns is called after that.
    */
   readonly giveBack?: ((db: Database) => () => void) | undefined;
 }
@@ -50,7 +52,10 @@ export function mainDatabase(path: string): KnownDatabase {
   return {
     path,
     structureOf: (db) => structureAfter(db, MAIN_UPDATES),
-    giveBack: giveAccountsBack,
+    giveBack(db) {
+      deleteAside(db, 'newer');
+      return giveAccountsBack(db);
+    },
     open(at) {
       const db = new Database(at);
       try {

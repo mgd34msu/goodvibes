@@ -79,6 +79,7 @@ function storedChat(sink: EventSink, sessionId: string): Chat {
 }
 
 const idsOf = (messages: readonly MessageRecord[]): string[] => messages.map(({ id }) => id);
+const stateIn = ({ messages, activeLeafId }: Chat): ChatState => ({ ids: idsOf(messages), activeLeafId });
 
 /**
  * The messages with times that put them in this order. Of two with the same time the one that was stored first comes first,
@@ -117,7 +118,21 @@ interface ChatChange extends Chat {
 }
 
 /** For the user. */
-const WRITTEN_MEANWHILE = 'Something was written in the chat meanwhile. Nothing was changed. Try again.';
+const CHANGED_MEANWHILE = 'The chat changed meanwhile, so this was not done. Try again.';
+
+/** What has to stay the same while a change of a chat is being prepared: the messages it has, and the branch it shows. */
+export interface ChatState {
+  readonly ids: readonly string[];
+  readonly activeLeafId?: string | undefined;
+}
+
+export const stateOf = (sink: EventSink, sessionId: string): ChatState =>
+  ({ ids: sink.messageIds(sessionId), activeLeafId: sink.getSession(sessionId)?.activeLeafId });
+
+function expectSame(now: ChatState, before: ChatState): void {
+  if (now.activeLeafId === before.activeLeafId && now.ids.length === before.ids.length && now.ids.every((id, i) => id === before.ids[i])) return;
+  throw new Error(CHANGED_MEANWHILE);
+}
 
 /** Gives a session the messages of `change` in the place of those in `stored`. */
 async function changeChat(sink: EventSink, dataDir: string, sessionId: string, stored: Chat, change: ChatChange): Promise<void> {
@@ -128,9 +143,8 @@ async function changeChat(sink: EventSink, dataDir: string, sessionId: string, s
     await sink.chatChanges.store(sessionId, messages.filter(({ id }) => !before.has(id)), change.ahead);
     const session = sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
-    if (session.status !== 'idle' || session.activeTurnId || sink.messageIds(sessionId).some((id) => !before.has(id))) {
-      throw new Error(WRITTEN_MEANWHILE);
-    }
+    if (session.status !== 'idle' || session.activeTurnId) throw new Error(CHANGED_MEANWHILE);
+    expectSame(stateOf(sink, sessionId), stateIn(stored));
     const { ofChat, alongside } = change.atChange(readKeptOfChat(sink.db, sessionId));
     const { activeLeafId: _before, ...rest } = session;
     const event: SessionEvent = {
@@ -328,13 +342,15 @@ function changedSince(sink: EventSink, sessionId: string, messages: readonly Mes
 
 /**
  * Store the summary in the place of the messages it stands for, and keep those with it. The messages the model still has,
- * in whole or in part, stay as they are with all that belongs to them.
+ * in whole or in part, stay as they are with all that belongs to them. `before` are those the chat showed when the summary
+ * was made, and `state` what it was like then.
  */
 export async function storeSummary(
   sink: EventSink,
   dataDir: string,
   made: CompactionSnapshot,
   before: readonly MessageRecord[],
+  state: ChatState,
   compacted: readonly CompactableMessage[],
   signal?: AbortSignal,
 ): Promise<void> {
@@ -373,11 +389,10 @@ export async function storeSummary(
   const last = rows.at(-1);
   if (!last) throw new Error('The summary is empty');
   const rowIds = new Set(idsOf(rows));
-  const idsBefore = new Set(sink.messageIds(sessionId));
   await rest();
   await sink.chatChanges.during(sessionId, async () => {
     const stored = storedChat(sink, sessionId);
-    if (stored.messages.some(({ id }) => !idsBefore.has(id))) throw new Error(WRITTEN_MEANWHILE);
+    expectSame(stateIn(stored), state);
     let isWritten = false;
     const stopLooking = sink.subscribe((said) => {
       if (said.sessionId === sessionId) isWritten = true;

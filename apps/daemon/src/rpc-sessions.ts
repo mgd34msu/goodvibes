@@ -57,7 +57,7 @@ import {
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
 import { redactExportInSteps } from '@goodvibes/redaction';
-import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -95,7 +95,7 @@ import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { cleanValue } from './clean-messages.ts';
-import { NOT_KEPT, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
+import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -1649,6 +1649,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       sink.flushStreamingDeltas();
       const stored = sink.listMessages(p.sessionId);
+      const stateBefore = stateOf(sink, p.sessionId);
       const cwd = resolveSessionCwd(p.sessionId);
       if (live.hooksEngine) {
         const preRes = await live.hooksEngine.dispatchAsync('pre-compact', 'manual', {
@@ -1680,9 +1681,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
       const sourceMsgs = withoutStopped(
-        await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
+        await withFileTexts(dataDir, p.sessionId, await storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
         effectiveModel ?? '',
       );
+      await rest();
       const maxChars = p.maxChars ?? 16_000;
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
       const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
@@ -1807,23 +1809,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error('Daemon is shutting down');
         }
         call?.signal.throwIfAborted();
-        // Re-check session existence, idle state, and transcript version before committing to SQLite
-        // so async compaction never resurrects deleted sessions or wipes concurrent active turns.
-        const liveSess = sink.getSession(p.sessionId);
-        if (!liveSess) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" was deleted concurrently`);
-        }
-        if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" is no longer idle (status: ${liveSess.status})`);
-        }
-        const currentStored = sink.listMessages(p.sessionId);
-        if (
-          currentStored.length !== stored.length
-          || currentStored.some((m, i) => m.id !== stored[i]?.id || m.updatedAt !== stored[i]?.updatedAt)
-        ) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
-        }
-        await storeSummary(sink, dataDir, made, stored, compacted, call?.signal);
+        await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, call?.signal);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1876,7 +1862,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const model = sessionOrDefaultModel(sink, session);
       return nativeDriver.contextUse(
         { id: session.id, model },
-        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id), windowOf(model)),
+        async () => withFileTexts(dataDir, session.id, await storedConversation(sink, dataDir, session.id), windowOf(model)),
       );
     },
   });
@@ -1922,7 +1908,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           liveNative?.removeContextEdit?.(removed.editId);
           pendingContextEdits.set(p.sessionId, edits);
         }
-        const isInSummary = removed !== undefined && isEditInSummary(sink, dataDir, p.sessionId, removed);
+        const isInSummary = removed !== undefined && await isEditInSummary(sink, dataDir, p.sessionId, removed);
         return cleanRpcOutputForPrincipal({ ok: true, sessionId: p.sessionId, removed, isInSummary, edits }, caller, buildExportRedactionContext());
       }
       if (!p.operation) {
@@ -2005,7 +1991,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const isInSummary = isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
+      const isInSummary = await isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
       const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, isInSummary, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),

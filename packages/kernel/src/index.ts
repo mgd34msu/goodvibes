@@ -41,7 +41,7 @@ export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
-export { type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
+export { deleteAside, type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
 export {
   addModelMessages,
   changeModelMessages,

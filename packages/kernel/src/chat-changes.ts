@@ -1,11 +1,11 @@
 /**
- * Takes many messages into a chat or out of it without holding up everything else. The words of each message go into the
- * index of the search or out of it, which takes seconds for thousands of them. So they are stored and deleted in small
- * steps while no chat shows them, and in between only whose they are changes, for all of them at once.
+ * Takes many messages into a chat or out of it without holding up everything else. They are stored and deleted in small
+ * steps while no chat shows them, and in between only whose they are changes, for all of them at once. What takes most of
+ * the time, their words in the index of the search, comes afterwards, when nobody waits for it any more.
  */
 import type { Database } from 'bun:sqlite';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { STEP_MS } from '@goodvibes/sandbox';
+import { leaveOutOfIndex, leftOutOfIndex, NO_CHAT, STEP_MS, takeIntoIndex } from '@goodvibes/sandbox';
 import { setKeptOfChat, type KeptOfChat } from './model-conversation.ts';
 import { deleteWithoutMessage } from './session-tree-and-durable.ts';
 import type { StepwiseWrites } from './stepwise-writes.ts';
@@ -19,10 +19,25 @@ const OWN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
  * The session that messages belong to while a chat does not show them. There is none of that name. It is as long as the id
  * of the chat: SQLite then writes only these letters anew, and not the whole message.
  */
-const asideOf = (sessionId: string): string => `~${OWN_ID.test(sessionId) ? sessionId.slice(1) : sessionId}`;
+const asideOf = (sessionId: string): string => `${NO_CHAT}${OWN_ID.test(sessionId) ? sessionId.slice(1) : sessionId}`;
 
 /** Whether this is no session, but where the messages are that no chat shows. */
-export const isAside = (sessionId: string): boolean => sessionId.startsWith('~');
+export const isAside = (sessionId: string): boolean => sessionId.startsWith(NO_CHAT);
+
+/** Deletes the messages that no chat shows from the database `schema` at once: for a version that knows nothing of them, and after damage. */
+export function deleteAside(db: Database, schema: string): void {
+  // Damage can take whole tables.
+  const tables = new Set(db.query<{ name: string }, []>(`SELECT name FROM ${schema}.sqlite_schema WHERE type = 'table'`).all().map(({ name }) => name));
+  if (!tables.has('messages')) return;
+  db.exec(`DELETE FROM ${schema}.messages WHERE substr(session_id, 1, 1) = '${NO_CHAT}'`);
+  if (!tables.has('runtime_meta') || !tables.has('sessions')) return;
+  db.exec(`
+    DELETE FROM ${schema}.messages WHERE session_id IN (
+      SELECT substr(key, ${UNSETTLED.length + 1}) AS chat FROM ${schema}.runtime_meta
+      WHERE key GLOB '${UNSETTLED}*' AND chat NOT IN (SELECT id FROM ${schema}.sessions)
+    )
+  `);
+}
 
 /** What belongs to the messages of a session, and goes with it. */
 const TABLES = ['messages', 'tool_outputs', 'conversation_parts', 'session_notes', 'branch_summaries', 'context_edits'] as const;
@@ -74,17 +89,18 @@ function doForOneStep(work: Iterator<void>): boolean {
 export class ChatChanges {
   /** The chats that messages are being stored for. */
   private readonly storing = new Set<string>();
-  /** Something was left to delete since it was last looked for. */
+  /** Something was left to do since it was last looked for. */
   private isLeft = false;
+  private settling: Promise<void> | undefined;
 
   constructor(private readonly db: Database, private readonly writes: StepwiseWrites, private readonly storeMessage: (message: MessageRecord) => void) {}
 
   /** `work` stores messages for a chat ahead and then takes them in. When it fails, what it has stored is deleted. */
   async during<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
-    if (this.storing.has(sessionId)) throw new Error(`The messages of ${sessionId} are being changed already`);
+    if (this.storing.has(sessionId)) throw new Error('The messages of this chat are being changed right now. Try again in a moment.');
     this.storing.add(sessionId);
     try {
-      await this.settle(sessionId);
+      await this.writes.run(this.settle(sessionId));
       return await work();
     } finally {
       this.storing.delete(sessionId);
@@ -103,6 +119,7 @@ export class ChatChanges {
     const note = (): void => this.note(sessionId);
     await this.writes.run((function* () {
       note();
+      leaveOutOfIndex(db, sessionId);
       for (const message of messages) yield storeMessage({ ...message, sessionId: owner });
       yield* more;
     })());
@@ -145,39 +162,55 @@ export class ChatChanges {
 
   /** A message of this id that has left its chat, and is still to be deleted, would stand in the way of it. */
   makeWayFor(messageId: string): void {
-    this.db.query("DELETE FROM messages WHERE id = ? AND substr(session_id, 1, 1) = '~'").run(messageId);
+    this.db.query('DELETE FROM messages WHERE id = ? AND substr(session_id, 1, 1) = ?').run(messageId, NO_CHAT);
   }
 
-  /** After a step that may have taken messages out of chats: deletes in the background what is left of them. */
+  /** After a step that may have changed the messages of chats: does in the background what is left to do for them. */
   settleLater(): void {
-    if (!this.isLeft) return;
+    if (!this.isLeft || this.settling) return;
     this.isLeft = false;
-    // What can't be deleted now is deleted at the next start.
+    // What can't be done now is done at the next start.
     this.settleAll().catch(() => {});
   }
 
-  /** Deletes what is left of all chats that messages were taken out of, or that did not get those stored for them. */
-  async settleAll(): Promise<void> {
-    const noted = this.db.query<{ key: string }, [string]>('SELECT key FROM runtime_meta WHERE key GLOB ?').all(`${UNSETTLED}*`);
-    for (const { key } of noted) {
-      const sessionId = key.slice(UNSETTLED.length);
-      if (!this.storing.has(sessionId)) await this.settle(sessionId);
-    }
+  /**
+   * Deletes what is left of all chats that messages were taken out of, or that did not get those stored for them, and puts
+   * the words into the index of those that did.
+   */
+  settleAll(): Promise<void> {
+    this.settling ??= this.settleEach().finally(() => {
+      this.settling = undefined;
+      this.settleLater();
+    });
+    return this.settling;
   }
 
-  private async settle(sessionId: string): Promise<void> {
+  private async settleEach(): Promise<void> {
+    const { db } = this;
+    const noted = db.query<{ key: string }, [string]>('SELECT key FROM runtime_meta WHERE key GLOB ?').all(`${UNSETTLED}*`);
+    for (const { key } of noted) await this.behind(key.slice(UNSETTLED.length), (sessionId) => this.settle(sessionId));
+    for (const chat of leftOutOfIndex(db)) await this.behind(chat, (sessionId) => takeIntoIndex(db, sessionId));
+  }
+
+  /** Work on a chat that nobody waits for. It ends when messages are stored for this chat, and is done after that. */
+  private async behind(sessionId: string, workOn: (sessionId: string) => Iterator<void>): Promise<void> {
+    const { storing } = this;
+    const work = workOn(sessionId);
+    await this.writes.runBehind((function* () {
+      while (!storing.has(sessionId) && !work.next().done) yield;
+    })());
+  }
+
+  private *settle(sessionId: string): Generator<void> {
     const { db } = this;
     const key = `${UNSETTLED}${sessionId}`;
     const timesNoted = (): number | undefined => db.query<{ value_int: number }, [string]>('SELECT value_int FROM runtime_meta WHERE key = ?').get(key)?.value_int;
-    if (timesNoted() === undefined) return;
-    await this.writes.run((function* () {
-      // More may leave the chat in the meantime.
-      for (let times = timesNoted(); times !== undefined; times = timesNoted()) {
-        yield* deleteOfSession(db, ['messages'], asideOf(sessionId));
-        yield* isThere(db, sessionId) ? deleteOrphans(db, sessionId) : deleteOfSession(db, TABLES, sessionId);
-        db.query('DELETE FROM runtime_meta WHERE key = ? AND value_int = ?').run(key, times);
-      }
-    })());
+    // More may leave the chat in the meantime.
+    for (let times = timesNoted(); times !== undefined; times = timesNoted()) {
+      yield* deleteOfSession(db, ['messages'], asideOf(sessionId));
+      yield* isThere(db, sessionId) ? deleteOrphans(db, sessionId) : deleteOfSession(db, TABLES, sessionId);
+      db.query('DELETE FROM runtime_meta WHERE key = ? AND value_int = ?').run(key, times);
+    }
   }
 
   private note(sessionId: string): void {

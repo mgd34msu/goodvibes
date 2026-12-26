@@ -218,10 +218,11 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
       ctx.write('Usage: /tree switch <targetLeafId>\n');
       return;
     }
-    const res = await ctx.client.call<{ activeLeafId?: string; branchId?: string }>('session.branch.switch', {
+    const change = () => ctx.client.call<{ activeLeafId?: string; branchId?: string }>('session.branch.switch', {
       sessionId: ctx.sessionId,
       targetLeafId,
     });
+    const res = await (ctx.sayingItself?.(change) ?? change());
     await ctx.client.loadSessionDetail(ctx.sessionId);
     const activeLeaf = res?.activeLeafId ?? targetLeafId;
     const branchSuffix = res?.branchId ? ` in the branch ${sanitizeDisplayText(res.branchId)}` : '';

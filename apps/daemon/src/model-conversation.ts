@@ -16,6 +16,7 @@ import {
   type EventSink,
   type ModelMessagesPart,
 } from '@goodvibes/kernel';
+import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
 import { keepSeenFile, readSeenFile } from './seen-files.ts';
@@ -112,7 +113,11 @@ export function answerCutOffCalls(sink: EventSink, sessionId: string, isCutOff: 
 }
 
 /** What the model has of a session's conversation, without the instructions and without the turn `exceptTurnId`. */
-export function storedConversation(sink: EventSink, dataDir: string, sessionId: string, exceptTurnId?: string): ConversationMessage[] {
+export const storedConversation = (sink: EventSink, dataDir: string, sessionId: string, exceptTurnId?: string): Promise<ConversationMessage[]> =>
+  doInSteps(readConversation(sink, dataDir, sessionId, exceptTurnId));
+
+/** One turn after the other: there can be thousands. */
+function* readConversation(sink: EventSink, dataDir: string, sessionId: string, exceptTurnId: string | undefined): Generator<void, ConversationMessage[]> {
   const contents = new Map<string, string | undefined>();
   const contentOf: ContentOf = (hash) => {
     if (!contents.has(hash)) contents.set(hash, readSeenFile(dataDir, sessionId, hash));
@@ -133,19 +138,25 @@ export function storedConversation(sink: EventSink, dataDir: string, sessionId: 
   const summary = groups.findLastIndex(({ turnId, messages }) =>
     turnId !== undefined && lastSummary(sink, { sessionId, turnId }, messages, kept.get(turnId) ?? []) !== undefined);
   const read = new Set<string>();
-  return groups.slice(Math.max(0, summary)).flatMap(({ turnId, messages }) => {
+  const conversation: ConversationMessage[] = [];
+  for (const { turnId, messages } of groups.slice(Math.max(0, summary))) {
+    yield;
     const parts = turnId === undefined || read.has(turnId) ? undefined : kept.get(turnId);
-    if (turnId === undefined || !parts) return messages.flatMap((m) => fromStoredMessage(sink, m));
+    if (turnId === undefined || !parts) {
+      for (const m of messages) conversation.push(...fromStoredMessage(sink, m));
+      continue;
+    }
     read.add(turnId);
-    return keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf);
-  });
+    for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
+  }
+  return conversation;
 }
 
 /** A summary holds the message of this edit, or keeps it as the edit made it. So only undoing the summary changes what the model has of it. */
-export function isEditInSummary(sink: EventSink, dataDir: string, sessionId: string, { targetMessageId, operation, replacementContent }: ContextEditEntry): boolean {
+export async function isEditInSummary(sink: EventSink, dataDir: string, sessionId: string, { targetMessageId, operation, replacementContent }: ContextEditEntry): Promise<boolean> {
   const shown = targetMessageId === undefined ? undefined : sink.listMessages(sessionId).find((m) => m.id === targetMessageId);
   if (!shown || !(shown.content.trim() || shown.tools?.length || shown.attachments?.length)) return false;
-  const given = storedConversation(sink, dataDir, sessionId).filter((m) => m.id === shown.id || m.turnMessageId === shown.id);
+  const given = (await storedConversation(sink, dataDir, sessionId)).filter((m) => m.id === shown.id || m.turnMessageId === shown.id);
   const isRewritten = operation === 'rewrite' && replacementContent && replacementContent !== shown.content;
   return given.length === 0 || (Boolean(isRewritten) && given.some((m) => m.content === replacementContent));
 }

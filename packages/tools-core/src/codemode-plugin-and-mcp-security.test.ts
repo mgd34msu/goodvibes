@@ -1160,7 +1160,7 @@ describe('MCP clients, OAuth refresh/DCR, elicitation, and pinning hardening', (
           fetchImpl: (async () => Response.json({ access_token: 'should-not-run', token_type: 'Bearer' })) as unknown as typeof fetch,
         },
       ),
-    ).rejects.toThrow(/client_secret has expired/i);
+    ).rejects.toThrow(/sign-in .* has ended/i);
   });
 
   test('registerMcpOAuthClient matches echoed redirect_uris against trimmed canonical URIs', async () => {

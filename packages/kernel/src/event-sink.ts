@@ -2392,6 +2392,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.stepwise.runLarge(write);
   }
 
+  /** Many writes into a table of another package. `writes` does one small piece each time it is asked. */
+  writeInSteps(writes: Iterator<void>): Promise<void> {
+    return this.stepwise.run(writes);
+  }
+
   /** Takes away what `storeAhead` has written for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
     const removals = (['messages', 'tool_outputs'] as const).map((table) => this.db.query(

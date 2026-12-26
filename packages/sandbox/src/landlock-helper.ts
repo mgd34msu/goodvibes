@@ -1,10 +1,10 @@
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
-import { BUN_START, PERL_ANSWERS } from './mount-helper.ts';
+import { BUN_START, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
@@ -44,7 +44,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $scope, $has_right) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $scope, $has_right, $start) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -60,6 +60,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'names') { $names = $value }
   elsif ($kind eq 'taken') { $taken = $value }
   elsif ($kind eq 'databases') { $databases = $value }
+  elsif ($kind eq 'cwd') { $start = $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') {
@@ -259,12 +260,17 @@ sub become {
   for (@rules) {
     my ($kind, $path) = @$_;
     lstat $path or next;
-    next if -l _;
-    my $is_folder = -d _;
-    allow($set, $path, $of{$kind}[$is_folder ? 0 : 1]) && $kind =~ /\Ar[ow]\z/ or next;
+    my ($is_link, $is_folder) = (-l _, -d _);
+    if ($is_link || !allow($set, $path, $of{$kind}[$is_folder ? 0 : 1])) {
+      leads_elsewhere($path) if defined $start && $path eq $start;
+      next;
+    }
+    $kind =~ /\Ar[ow]\z/ or next;
     $has{$path} = 1;
     $holds{$1} = 1 if !$is_folder && $path =~ m{\A(.*)/};
   }
+  # It was started in this folder by its name, which may have led to another one.
+  leads_elsewhere($start) if defined $start && (readlink('/proc/self/cwd') // '') ne $start;
   # Another command of the session may just be taking something.
   my @taken;
   for my $pool (@pools) {
@@ -320,9 +326,10 @@ sub become {
   exec { $ARGV[0] } @ARGV or print STDERR "goodvibes: $ARGV[0]: $!\n";
   exit 127;
 }
+${PERL_OPEN}
 sub allow {
   my ($set, $path, $which) = @_;
-  my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  my $open = open_in_place($path);
   return 0 if $open < 0;
   my $is_given = give($set, $open, $which);
   syscall($n{close}, $open);
@@ -466,12 +473,6 @@ sub claim {
   return 1;
 }
 
-# Opens a path only to refer to it, and not if there is a link in it.
-sub open_exactly {
-  my ($path) = @_;
-  my $how = pack 'Q3', 0x280000, 0, 4;
-  return syscall($n{openat2}, -100, $path, $how, 24);
-}
 sub look_after {
   my ($open, $f) = @_;
   return if $open < 0;
@@ -1391,7 +1392,8 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
 `;
 
 /**
- * One line of the list. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
+ * One line of the list. Paths are real ones: where there is a link on the way, no right is given. `cwd`: the folder that the
+ * command has to be started in. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
  * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
@@ -1400,7 +1402,7 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * that can be connected to all the same, also when they come later.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'cwd' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 
@@ -1479,7 +1481,7 @@ export function detectLandlockHelper(abiVersion: number): LandlockHelper | null 
 function works(helper: LandlockHelper, abiVersion: number): boolean {
   let folder = '';
   try {
-    folder = mkdtempSync(join(tmpdir(), 'gv-landlock-'));
+    folder = realpathSync(mkdtempSync(join(tmpdir(), 'gv-landlock-')));
     const list: readonly LandlockEntry[] = [
       ['abi', String(abiVersion)],
       ...['/usr', '/lib', '/lib64', '/bin', '/etc'].filter((path) => existsSync(path)).map((path) => ['ro', path] as const),

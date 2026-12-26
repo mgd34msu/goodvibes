@@ -88,6 +88,7 @@ export {
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
+  startIn,
 } from './paths.ts';
 export {
   buildSanitizedEnv,

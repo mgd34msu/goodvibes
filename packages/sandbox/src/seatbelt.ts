@@ -31,9 +31,24 @@ function escapeSbplString(value: string): string {
 /**
  * Sets the scene for a command, in its sandbox. A shell gives up at a program that it finds in a closed folder on `PATH`, and
  * doesn't go on to the next folder, so such folders are left out. Opening one is what tells: its rights say nothing here.
+ *
+ * It is started in its folder by the name of that, which may have led to another one. The same folder can be spelled in more
+ * than one way, but never with a link in its path.
  */
-const SEATBELT_START = `gv_git=$1 gv_programs=$2 gv_vars=$3 gv_path= gv_less=
-shift 3
+const SEATBELT_START = `gv_cwd=$1 gv_git=$2 gv_programs=$3 gv_vars=$4 gv_path= gv_less=
+shift 4
+gv_has_link() {
+  gv_at=$gv_cwd
+  while [ "$gv_at" ]; do
+    if [ -L "$gv_at" ]; then return 0; fi
+    gv_at=\${gv_at%/*}
+  done
+  return 1
+}
+if [ "$gv_cwd" ] && { gv_has_link || [ ! . -ef "$gv_cwd" ] || gv_has_link; }; then
+  printf 'goodvibes: "%s" leads somewhere else by now: there is a link in its way that was not there before\\n' "$gv_cwd" >&2
+  exit 126
+fi
 while [ "$gv_vars" -gt 0 ]; do
   gv_name=\${1%%=*}
   case $gv_name in GIT_TRACE2*) eval "gv_own=\\\${$gv_name+1}" ;; *) gv_own= ;; esac
@@ -61,12 +76,12 @@ export PATH
 exec "$@"`;
 
 /**
- * What stands before a command in its sandbox: the variables for its Git, the folder of its `git`, and the programs that
- * are shown without the folder they lie in.
+ * What stands before a command in its sandbox: the folder it has to be in, if that was checked, the variables for its Git, the
+ * folder of its `git`, and the programs that are shown without the folder they lie in.
  */
-export const seatbeltStart = (gitVars: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
+export const seatbeltStart = (cwd: string | undefined, gitVars: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
   const vars = Object.entries(gitVars).map(([name, value]) => `${name}=${value}`);
-  return ['/bin/sh', '-c', SEATBELT_START, 'sh', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
+  return ['/bin/sh', '-c', SEATBELT_START, 'sh', cwd ?? '', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
 };
 
 /**

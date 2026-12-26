@@ -48,7 +48,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, databases, shared, names, takenAt, tmux] = [(1 << 13) - 1, 0n, false, null];
+let [every, scope, hasRight, databases, shared, names, takenAt, tmux, startsIn] = [(1 << 13) - 1, 0n, false, null];
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -68,6 +68,7 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "names") names = value;
   else if (kind === "taken") takenAt = value;
   else if (kind === "databases") databases = new RegExp("^" + value + "$");
+  else if (kind === "cwd") startsIn = value;
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") {
@@ -90,7 +91,7 @@ const give = (set, open, which) => {
   return does("landlock_add_rule", set, 1, rule, 0);
 };
 const allow = (set, path, which) => {
-  const open = call("openat", -100, path, 0x280000 | n.nofollow, 0);
+  const open = openInPlace(path);
   if (open < 0) return false;
   const isGiven = give(set, open, which);
   call("close", open);
@@ -134,10 +135,17 @@ const become = (sayTo) => {
   const holds = new Set();
   for (const [kind, path] of rules) {
     const s = lstat(path);
-    if (!s || s.isLink || !allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1]) || (kind !== "ro" && kind !== "rw")) continue;
+    if (!s) continue;
+    if (s.isLink || !allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1])) {
+      if (path === startsIn) leadsElsewhere(path);
+      continue;
+    }
+    if (kind !== "ro" && kind !== "rw") continue;
     has.add(path);
     if (!s.isFolder) holds.add(path.slice(0, path.lastIndexOf("/")));
   }
+  // It was started in this folder by its name, which may have led to another one.
+  if (startsIn !== undefined && readlink("/proc/self/cwd") !== startsIn) leadsElsewhere(startsIn);
   // Another command of the session may just be taking something.
   const taken = stores.flatMap(([path, names]) => names.filter((name) => !allow(set, path + "/" + name, RIGHTS.rw[/^(r\d+-)?d/.test(name) ? 0 : 1])));
   // What other commands have made since the list was. Everything that is closed is there by its name.

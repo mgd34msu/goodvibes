@@ -11,8 +11,10 @@ import {
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
   removeTreeSync,
+  resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
+  startIn,
   temporaryPath,
   wasConnectionLost,
   wrapContainedCommand,
@@ -1096,6 +1098,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
+    const cwd = resolvePathThroughSymlinks(resolve(this.config.cwd));
     const { sessionFolder } = this.config;
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
@@ -1108,7 +1111,8 @@ export class McpStdioPluginClient extends McpClientBase {
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
     try {
       const wrapped = wrapContainedCommand([bin, ...args], {
-        cwd: this.config.cwd,
+        cwd,
+        isCheckedCwd: true,
         useBubblewrap: this.config.useBubblewrap ?? true,
         boundary: this.config.boundary,
         isolateNetwork: this.config.isolateNetwork,
@@ -1122,8 +1126,8 @@ export class McpStdioPluginClient extends McpClientBase {
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
       this.sandboxedWithBwrap = wrapped.sandboxedWithBwrap;
-      proc = Bun.spawn([...wrapped.cmd], {
-        cwd: this.config.cwd,
+      proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
+        cwd,
         env: {
           ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           // Bun can be what puts it in the sandbox. The server itself doesn't get this.
@@ -1133,7 +1137,7 @@ export class McpStdioPluginClient extends McpClientBase {
         stdout: 'pipe',
         stderr: 'pipe',
         detached: true,
-      });
+      }));
     } catch (err) {
       release?.();
       removeTmpDir();

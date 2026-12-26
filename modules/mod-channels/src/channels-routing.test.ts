@@ -1709,7 +1709,7 @@ describe('mod-channels', () => {
       await mod.dispose?.();
 
       // 2. P2-7: Approving a delegated review while channel is disabled throws BEFORE resolving, leaving review 'pending' for retry
-      const tg = mgr.upsertProfile({ kind: 'telegram', label: 'TG Delegated', target: 'chat-r27', enabled: false });
+      const tg = mgr.upsertProfile({ kind: 'telegram', label: 'TG Delegated', target: '-1002700', enabled: false });
       const review = mgr.delegatedReviews.enqueue({
         channelId: tg.id,
         sender: 'guest-alice',
@@ -1721,7 +1721,7 @@ describe('mod-channels', () => {
       expect(mgr.listDelegatedReviews('pending').some((r) => r.id === review.id)).toBe(true);
 
       // Re-enable channel and retry approval -> now succeeds cleanly and dispatches inbound message!
-      mgr.upsertProfile({ id: tg.id, kind: 'telegram', label: 'TG Delegated', target: 'chat-r27', enabled: true });
+      mgr.upsertProfile({ id: tg.id, kind: 'telegram', label: 'TG Delegated', target: '-1002700', enabled: true });
       const approved = mgr.resolveDelegatedReview(review.id, 'approved', 'sess-r27-retry');
       expect(approved.review.state).toBe('approved');
       expect(approved.dispatched?.content).toBe('Please check deployment status');
@@ -2548,7 +2548,7 @@ describe('mod-channels', () => {
       const waSig = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload).digest('hex')}`;
 
       // 1. Sync ingestWhatsAppWebhook fails closed on unresolved op:// ref (never computes HMAC against literal "op://...")
-      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/an entry in a password manager/);
+      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/could not be read there/);
 
       // 2. Sync ingestWhatsAppWebhook succeeds when caller passes pre-resolved resolvedAppSecret
       const viaPreResolved = mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig, undefined, {

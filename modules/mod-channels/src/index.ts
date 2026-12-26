@@ -56,6 +56,8 @@ export interface ChannelSecretStorePort {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
   delete(key: string): boolean;
+  /** Whether something is saved there, also when it is a reference that can't be read now. */
+  has?(key: string): boolean;
   /** The server that a token was saved for. Undefined where that isn't noted. */
   savedFor?(key: string): string | undefined;
 }
@@ -281,7 +283,7 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
 /** A saved token only goes to an address that was saved with it, never to one from the environment. */
 const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
 
-const notReadFromManager = (key: string): Error => new Error(`${key} points to an entry in a password manager, and that entry could not be read.`);
+const notReadFromManager = (key: string): Error => new Error(`${key} is only a reference to where it is kept, such as in a password manager, and could not be read there. Put the reference right or enter what it stands for.`);
 
 const noAppSecret = (): Error => new Error(noneSaved('app secret for WhatsApp', 'WHATSAPP_APP_SECRET'));
 
@@ -396,14 +398,38 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
   return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
+const NOT_DISCORD_CHANNEL = 'The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.';
+const NOT_TELEGRAM_CHAT = 'The ID of a chat in Telegram is a number, with a minus in front of it for a group or a channel. A public group or channel can also be given by its name, such as @my_channel.';
+const NOT_SLACK_CHANNEL = 'The ID of a Slack channel is one word, such as C0123456789. Slack shows it in the details of the channel. A public channel can also be given by its name, such as #general.';
+
 /** The ID of a Discord channel, which becomes a part of the address messages are sent to. */
 function discordChannelId(target: string): string {
   const id = target.trim();
-  if (!/^\d{1,32}$/.test(id)) {
-    throw new Error('The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.');
-  }
+  if (!/^\d{1,32}$/.test(id)) throw new Error(NOT_DISCORD_CHANNEL);
   return id;
 }
+
+/** The chat, and after a colon the accounts that may write there. */
+function telegramChat(target: string): string {
+  if (/^(?:bot)?\d{6,}:[\w-]{30,}$/i.test(target)) {
+    throw new Error('That is the token of a bot, which belongs to the sign-in for Telegram. Here goes the ID of the chat.');
+  }
+  if (!/^(?:-?[1-9]\d{0,15}|@[a-z]\w*)$/i.test(parseTelegramTarget(target).chatId)) throw new Error(NOT_TELEGRAM_CHAT);
+  return target;
+}
+
+/** Slack takes the ID of a channel, a chat or a person as well as the name of a channel, in any script. */
+function slackChannel(target: string): string {
+  if (!/^[#@]?[\p{L}\p{M}\p{N}_.-]+$/u.test(target)) throw new Error(NOT_SLACK_CHANNEL);
+  return target;
+}
+
+/** Links that open a chat for a person. Whatever is sent there is lost without a word. */
+const LINKS_TO_CHATS: Readonly<Partial<Record<ChannelKind, readonly [RegExp, string]>>> = {
+  discord: [/^https:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels(?:\/|$)/i, NOT_DISCORD_CHANNEL],
+  slack: [/^https:\/\/(?:(?!hooks\.)[\w-]+\.)*slack\.com(?:\/|$)/i, NOT_SLACK_CHANNEL],
+  telegram: [/^https:\/\/(?:t\.me|telegram\.me|web\.telegram\.org)(?:\/|$)/i, NOT_TELEGRAM_CHAT],
+};
 
 /** The service of Home Assistant that shows a notification, as a part of its address. */
 function homeNotificationPath(target: string): string {
@@ -458,9 +484,12 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (isRestrictedHost(parsed.hostname)) {
       throw new Error(`GoodVibes does not send to ${parsed.hostname}: it is on this computer or in its own network.`);
     }
+    const [link, sentence] = LINKS_TO_CHATS[kind] ?? [];
+    if (link?.test(parsed.toString())) throw new Error(sentence);
     return parsed.toString();
   }
-  return kind === 'discord' ? discordChannelId(trimmed) : trimmed;
+  if (kind === 'discord') return discordChannelId(trimmed);
+  return kind === 'telegram' ? telegramChat(trimmed) : slackChannel(trimmed);
 }
 
 export class ChannelManager implements MessageTaker {
@@ -608,7 +637,8 @@ export class ChannelManager implements MessageTaker {
     if (!isUnresolvedSecretRef(candidate, isUrlKey)) return candidate;
     const asyncResolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
     if (asyncResolver && !/[\r\n\0]/.test(candidate)) {
-      const resolvedRef = (await asyncResolver(candidate))?.trim();
+      // What is no name of a saved value either is refused there with a sentence about names
+      const resolvedRef = (await asyncResolver(candidate).catch(() => undefined))?.trim();
       if (resolvedRef && !isUnresolvedSecretRef(resolvedRef, isUrlKey)) {
         return resolvedRef;
       }
@@ -622,6 +652,8 @@ export class ChannelManager implements MessageTaker {
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
+      // What was entered last would be passed over without a word, and something older used instead.
+      if (resolved === undefined && this.options.secretStore?.has?.(key)) throw notReadFromManager(key);
     }
     const syncVal = this.lookupVaultSecret(key);
     if (!syncVal) return undefined;
@@ -924,7 +956,7 @@ export class ChannelManager implements MessageTaker {
     if (/^https?:\/\//i.test(target)) return [];
     const has = (key: string): boolean => {
       try {
-        return this.lookupSecret(key) !== undefined;
+        return this.lookupSecret(key) !== undefined || this.options?.secretStore?.has?.(key) === true;
       } catch {
         // It is saved and can't be read now.
         return true;

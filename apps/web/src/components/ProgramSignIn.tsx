@@ -29,7 +29,7 @@ import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
-import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 const XtermTerminal = lazy(() => import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })));
@@ -55,16 +55,12 @@ export interface SignInFlow {
   readonly answer: (answer: SignInAnswer) => Promise<boolean>;
   readonly cancel: () => void;
   readonly open: (url: string) => void;
-  /** How far it is, by a press; missing while that is noticed by itself. */
-  readonly look: (() => void) | undefined;
 }
 
 interface SignInView {
   readonly client: GoodVibesClient;
   followed?: string | undefined;
   readonly opened: Set<string>;
-  /** A look that waits for a press, or for how the sign-in ended if another answer tells. */
-  look?: ((known?: ProgramSignIn) => void) | undefined;
 }
 
 /** Follows a sign-in while the view is open. Closing the view does not end it. */
@@ -72,7 +68,6 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
   const [signIn, setSignIn] = useState<ProgramSignIn>();
   const [problem, setProblem] = useState<string>();
   const [isStarting, setStarting] = useState(false);
-  const [waitsForPress, setWaitsForPress] = useState(false);
   const view = useRef<SignInView | null>(null);
   const latestOnOver = useRef(onOver);
   latestOnOver.current = onOver;
@@ -84,7 +79,6 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
     setSignIn(undefined);
     setProblem(undefined);
     setStarting(false);
-    setWaitsForPress(false);
     return () => { if (view.current === current) view.current = null; };
   }, [client]);
 
@@ -93,34 +87,12 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
     void openExternalUrl(url);
   };
 
-  /** Looks by itself as long as that doesn't need the passkey. Where it does, each look waits for a press. */
-  const lookIn = (at: SignInView): ProgramRpcCall => {
-    let needsPress = false;
-    return async (method, params, options) => {
-      if (!needsPress) {
-        try {
-          return await quietly(at.client)(method, params, options);
-        } catch (err) {
-          if (!isStepUpRequiredError(err)) throw err;
-          needsPress = true;
-        }
-      }
-      const known = await new Promise<ProgramSignIn | undefined>((resolve) => {
-        at.look = resolve;
-        if (view.current === at) setWaitsForPress(true);
-      });
-      at.look = undefined;
-      if (view.current === at) setWaitsForPress(false);
-      return known ? { signIn: known } : at.client.call(method, params, options);
-    };
-  };
-
   const follow = async (begun: ProgramSignIn, opensPages: boolean): Promise<void> => {
     const at = view.current;
     if (!at || at.followed === begun.id) return;
     at.followed = begun.id;
     const isGone = (): boolean => view.current !== at || at.followed !== begun.id;
-    const ended = await followProgramSignIn(lookIn(at), begun, (state) => {
+    const ended = await followProgramSignIn(quietly(at.client), begun, (state) => {
       if (isGone()) return;
       setSignIn(state);
       const { step } = state;
@@ -164,15 +136,11 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
       if (!signIn) return;
       const next = await answerProgramSignIn(programCallOf(at), signIn.id, answer);
       setSignIn((shown) => shown?.id === next.id ? next : shown);
-      if (isSignInOver(next)) view.current?.look?.(next);
     }),
     cancel: () => void attempt(async (at) => {
-      if (!signIn) return;
-      await cancelProgramSignIn(programCallOf(at), signIn.id);
-      view.current?.look?.({ ...signIn, state: 'cancelled' });
+      if (signIn) await cancelProgramSignIn(programCallOf(at), signIn.id);
     }),
     open,
-    look: waitsForPress ? () => view.current?.look?.() : undefined,
   };
 }
 
@@ -274,20 +242,7 @@ export function SignInSteps(props: {
   const [isAnswering, setAnswering] = useState(false);
   const problem = flow.problem ? <span role="alert" style={{ color: 'var(--warn)', fontSize: 12 }}>{flow.problem}</span> : null;
   if (!signIn || isSignInOver(signIn)) return problem;
-  const look = flow.look && (
-    <div className="gv-row-wrap" style={{ fontSize: 12 }}>
-      <span className="gv-muted">Over this connection, GoodVibes needs your passkey to see how the sign-in goes on.</span>
-      <button type="button" className="gv-btn" onClick={flow.look}>Look now</button>
-    </div>
-  );
-  if (signIn.isElsewhere) {
-    return (
-      <>
-        <span className="gv-muted" role="status" style={{ fontSize: 12 }}>A sign-in is running on another device.</span>
-        {look}
-      </>
-    );
-  }
+  if (signIn.isElsewhere) return <span className="gv-muted" role="status" style={{ fontSize: 12 }}>A sign-in is running on another device.</span>;
 
   const answer = async (given: SignInAnswer): Promise<boolean> => {
     setAnswering(true);
@@ -378,7 +333,6 @@ export function SignInSteps(props: {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
       {signIn.message && <span role="status">{signIn.message}</span>}
       {content}
-      {look}
       {problem}
     </div>
   );

@@ -7,13 +7,14 @@ import {
   type GoodVibesModule,
   hasLineBreak,
   isBranchName,
+  isNotReadable,
   type ListPage,
   notEncrypted,
   notEntered,
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -98,11 +99,6 @@ function assertRef(raw: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-/** It is not there, or the token may not read it. */
-function isNotReadable(err: unknown): boolean {
-  return err instanceof Error && /HTTP 40[34]$/.test(err.message);
 }
 
 /** The same page, whether the address is given with the host or without it. */
@@ -231,11 +227,12 @@ export class ForgejoService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('Forgejo', resp.status));
+        throw new ServiceRefusedError('Forgejo', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
+      if (err instanceof ServiceRefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }

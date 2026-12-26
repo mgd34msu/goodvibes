@@ -13,7 +13,7 @@ import {
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -288,7 +288,7 @@ export class BitbucketForgeService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('Bitbucket', resp.status));
+        throw new ServiceRefusedError('Bitbucket', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
       return readPage ? readPage(json) : json as T;

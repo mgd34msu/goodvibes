@@ -151,6 +151,10 @@ export class GoodVibesClient {
   private readonly callLine: CallLine = {
     connection: () => this.currentConnection(),
     isInOrder: () => this.transport.ws !== null,
+    larger: () => {
+      const { ws, larger, relayTunnel } = this.transport;
+      return ws ? larger?.() : relayTunnel?.largerMessages;
+    },
     traffic: () => {
       const { ws, relayTunnel, lastHeardAt } = this.transport;
       return ws ? `${lastHeardAt} ${ws.bufferedAmount}` : `${relayTunnel?.lastReceivedAt} ${relayTunnel?.bufferedAmount}`;
@@ -246,6 +250,7 @@ export class GoodVibesClient {
       heartbeatTimer: null,
       relayCheckTimer: null,
       lastHeardAt: 0,
+      larger: null,
       snapshotResyncInFlight: false,
       openResolve: null,
       openReject: null,

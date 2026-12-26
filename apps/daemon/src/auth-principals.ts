@@ -1458,8 +1458,6 @@ export interface DaemonAuthManager {
   readonly MAX_BROWSER_SESSIONS: number;
   readonly MAX_BROWSER_SESSIONS_PER_DEVICE: number;
   readonly BROWSER_SESSION_TTL_MS: number;
-  getWsEventsDropped(): number;
-  incrementWsEventsDropped(): void;
   getAuthCacheGeneration(): number;
   invalidateAuthCache(): void;
   authorizeDaemonRpc(principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null;
@@ -1532,7 +1530,6 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   const MAX_BROWSER_SESSIONS = 256;
   const MAX_BROWSER_SESSIONS_PER_DEVICE = 16;
   const BROWSER_SESSION_TTL_MS = deps.browserSessionTtlMs;
-  let wsEventsDropped = 0;
   let authCacheGeneration = 0;
   const invalidateAuthCache = (): void => { authCacheGeneration += 1; };
   // Single-use `gvcont_` continuation tokens & pre-authenticated relay headers bound once per Headers instance
@@ -2371,8 +2368,6 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     MAX_BROWSER_SESSIONS,
     MAX_BROWSER_SESSIONS_PER_DEVICE,
     BROWSER_SESSION_TTL_MS,
-    getWsEventsDropped: () => wsEventsDropped,
-    incrementWsEventsDropped: () => { wsEventsDropped += 1; },
     getAuthCacheGeneration: () => authCacheGeneration,
     invalidateAuthCache,
     authorizeDaemonRpc,

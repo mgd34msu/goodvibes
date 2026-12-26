@@ -1,4 +1,5 @@
 import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
+import type { LargerMessages } from '@goodvibes/relay-protocol';
 import { LostAnswerError, StoppedWaitingError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
@@ -44,8 +45,10 @@ export interface WaitingCall {
 /** What a call needs of its client. */
 export interface CallLine {
   readonly connection: () => object | null;
-  /** Whether answers come in the order of their requests, so that a later one shows that an earlier one is missing. */
+  /** Whether requests arrive in their order, so that the answer to a later one shows that an earlier one has arrived. */
   readonly isInOrder: () => boolean;
+  /** What came of the larger messages, one of which an answer can be, or can be waiting for; nothing where each has a line of its own. */
+  readonly larger: () => LargerMessages | undefined;
   /** Another text whenever something came over the connection or left. */
   readonly traffic: () => string;
   readonly send: (request: CallRequest) => Promise<unknown>;
@@ -240,12 +243,15 @@ export async function callUntilAnswered(
       },
     }).then((result) => ({ result }));
     answer.catch(() => {});
+    /** How often in a row the call had ended without anything of its answer coming in. */
+    let absences = 0;
     let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
     for (let canTell = true; ;) {
       const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
       lookAfterMs = LOOK_AFTER_MS;
       if (!canTell) continue;
+      const pieces = line.larger()?.pieces;
       let fate: CallFate | null | undefined;
       try {
         const next = await Promise.race([answer, ask({ ...question, waitMs: 0 })]);
@@ -266,10 +272,14 @@ export async function callUntilAnswered(
       } else if (fate?.state === 'running') {
         onRunning(fate.canStop);
       } else if (fate) {
-        // What only read has ended, and its answer may be on its way. Or not all of the request is there yet.
-        const isMissing = line.isInOrder() && line.connection() === connection
+        // What only read has ended, and its answer may be on its way: what is small gets here before what is large
+        const larger = line.larger();
+        absences = larger?.isUnfinished || larger?.pieces !== pieces ? 0 : absences + 1;
+        // Or not all of the request is there yet
+        const hasArrived = line.isInOrder() && line.connection() === connection
           || Date.now() - movedAt > LOOK_AFTER_MS + sendingTimeMs(JSON.stringify(params ?? null).length);
-        if (isMissing) throw new Error('The answer got lost');
+        // Its first piece can still be waiting for its turn when it is missed for the first time
+        if (hasArrived && absences > (larger ? 1 : 0)) throw new Error('The answer got lost');
         showWaiting('not known');
       }
     }

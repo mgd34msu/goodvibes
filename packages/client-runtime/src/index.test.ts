@@ -1069,6 +1069,55 @@ describe('client-runtime state reducer', () => {
     clientB.disconnect();
   });
 
+  test('events older than a loaded conversation change nothing in it, and newer ones do', () => {
+    const session = {
+      id: 's1',
+      projectId: 'p1',
+      title: 'Loaded',
+      driverId: 'native' as const,
+      status: 'running' as const,
+      activeTurnId: 't1',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    let state = applySessionDetail(createInitialClientState(), {
+      cursor: 5,
+      session,
+      messages: [
+        { id: 'u1', sessionId: 's1', turnId: 't1', role: 'user', content: 'Question', deliveryState: 'sent', createdAt: 1, updatedAt: 1 },
+        { id: 'a1', sessionId: 's1', turnId: 't1', role: 'assistant', content: 'A reply that is loaded', deliveryState: 'streaming', createdAt: 2, updatedAt: 5 },
+      ],
+      queued: [],
+      checkpoints: [],
+    });
+    const loaded = state.messagesBySession['s1'];
+    state = applyEnvelope(state, {
+      seq: 3,
+      eventId: 'e3',
+      ts: 3,
+      sessionId: 's1',
+      event: { type: 'turn.started', sessionId: 's1', turnId: 't1', userMessageId: 'u1', assistantMessageId: 'a1', driverId: 'native' },
+    });
+    state = applyEnvelope(state, {
+      seq: 4,
+      eventId: 'e4',
+      ts: 4,
+      sessionId: 's1',
+      event: { type: 'session.rewound', sessionId: 's1', clearAll: true, removedCount: 2 },
+    });
+    expect(state.cursor).toBe(4);
+    expect(state.messagesBySession['s1']).toEqual(loaded ?? []);
+
+    state = applyEnvelope(state, {
+      seq: 6,
+      eventId: 'e6',
+      ts: 6,
+      sessionId: 's1',
+      event: { type: 'turn.completed', sessionId: 's1', turnId: 't1', assistantMessageId: 'a1', content: 'A reply that is loaded, and its end' },
+    });
+    expect(state.messagesBySession['s1']?.map((m) => m.content)).toEqual(['Question', 'A reply that is loaded, and its end']);
+  });
+
   test('late turn.thinking_delta ignored for settled/deleted sessions and applyShellSnapshot(..., false) prunes deleted-session thinking', () => {
     const s1 = {
       id: 's1',

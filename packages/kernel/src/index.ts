@@ -156,13 +156,9 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
+export { ClientPace, GONE_AFTER_MS, TOLD_SOON, type UnreadBytes } from './client-pace.ts';
 export { keepTextsWhole } from './whole-texts.ts';
 export { clearWaiting, waitingFolder } from './waiting-on-disk.ts';
 export { matchOfWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts } from './word-index.ts';
-export {
-  encodeWebSocketMessage,
-  sweepStaleWebSocketOutboxes,
-  WebSocketMessageAssembler,
-  WebSocketOutbox,
-  type BackpressureSocketLike,
-} from './ws-transport.ts';
+export { WebSocketOutbox, type BackpressureSocketLike } from './ws-outbox.ts';
+export { encodeWebSocketMessage, sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';

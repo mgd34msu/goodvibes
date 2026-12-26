@@ -226,7 +226,7 @@ function whenOf({ when, onceAt, days, dayTime, everyCount, everyUnit, cron, time
     const onDays = days.length === WEEKDAYS.length ? '*' : days.toSorted((a, b) => a - b).join();
     return { input: { kind: 'cron', cron: `${Number(minute)} ${Number(hour)} * * ${onDays}` } };
   }
-  const at =momentOfText(onceAt, timeZone.trim());
+  const at = momentOfText(onceAt, timeZone.trim());
   if (Number.isNaN(at)) return { problem: 'Write the date and the time like 2030-12-31 09:00.' };
   if (at <= now) return { problem: 'This time has passed.' };
   return { input: { kind: 'at', runAt: at } };

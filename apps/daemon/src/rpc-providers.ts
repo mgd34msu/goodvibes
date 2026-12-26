@@ -624,7 +624,8 @@ export function registerProviderRpcs(
         .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
       waitForStart: waitForStartSchema,
     }),
-    handler: async ({ waitForStart, ...p }) => {
+    handler: async ({ waitForStart, ...p }, call) => {
+      const stop = call?.signal;
       const oldId = p.renames === p.id ? undefined : p.renames;
       const saved = await daemon.connectAndPersistMcpServer({
         ...p,
@@ -632,10 +633,11 @@ export function registerProviderRpcs(
         ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
         keepsTheRest: true,
         savesBeforeSignIn: true,
+        stop,
       });
       if (oldId) await removeMcpServer(oldId, true);
       if (!saved.isStarting || waitForStart === false) return saved;
-      return { ...await daemon.whenMcpServerIsUp(p.id), ...(saved.notKept ? { notKept: saved.notKept } : {}) };
+      return { ...await daemon.whenMcpServerIsUp(p.id, stop), ...(saved.notKept ? { notKept: saved.notKept } : {}) };
     },
   });
 
@@ -674,7 +676,8 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Save and start the MCP servers declared in a workspace .mcp.json file',
     inputSchema: z.object({ workspaceRoot: z.string().min(1), waitForStart: waitForStartSchema }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const stop = call?.signal;
       const safeRoot = validateWorkspacePath(p.workspaceRoot);
       const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
       try {
@@ -767,7 +770,7 @@ export function registerProviderRpcs(
       }
       if (p.waitForStart === false) return { imported, warnings };
       const notes = await Promise.all(imported.map(async (name) => {
-        const line = await daemon.whenMcpServerIsUp(name).then(mcpServerSignInLine, reasonIn);
+        const line = await daemon.whenMcpServerIsUp(name, stop).then(mcpServerSignInLine, reasonIn);
         return line === undefined ? [] : [`${name}: ${line}`];
       }));
       return { imported, warnings: [...warnings, ...notes.flat()] };
@@ -779,7 +782,7 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Reconnect a persisted or offline out-of-process MCP server on demand',
     inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), waitForStart: waitForStartSchema }),
-    handler: async (p) => daemon.reconnectMcpServer(p.id, 'reconnect', { waitsForStart: p.waitForStart }),
+    handler: async (p, call) => daemon.reconnectMcpServer(p.id, 'reconnect', { waitsForStart: p.waitForStart, stop: call?.signal }),
   });
 
   ctx.registerRpc({
@@ -808,7 +811,8 @@ export function registerProviderRpcs(
       })).optional(),
       reconnect: z.boolean().optional(),
     }),
-    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async (isWanted) => {
+    handler: async (p, call) => runWithMcpServerLock(mcpServerLocks, p.id, async (isWanted) => {
+      const stop = call?.signal;
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
@@ -952,7 +956,7 @@ export function registerProviderRpcs(
                 boundary: effectiveBoundary,
                 isolateNetwork: effectiveIsolateNetwork,
               });
-          const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted]);
+          const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted, ...(stop ? [stop] : [])]);
           try {
             await orAborted(probeClient.start(), end);
             if (!p.endpoint) {
@@ -1008,6 +1012,7 @@ export function registerProviderRpcs(
               isPersistedServer: Boolean(persisted),
               replace: true,
               waitsUnderLock: true,
+              stop,
             }
           : null;
 

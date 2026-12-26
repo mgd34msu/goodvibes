@@ -1561,7 +1561,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       handleCiFailure: channelBridge.handleCiFailure,
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
-      whenMcpServerIsUp: async (id) => mcpManager.whenMcpServerIsUp(id),
+      whenMcpServerIsUp: async (id, stop) => mcpManager.whenMcpServerIsUp(id, stop),
       whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },

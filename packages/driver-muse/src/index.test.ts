@@ -923,7 +923,7 @@ describe('driver-muse', () => {
         },
         new AbortController().signal,
       );
-      expect(streamed).toBe(`${bigTotal}END|E0|${'.'.repeat(260)}|EVICTED-OK|`);
+      expect(streamed).toBe([`${bigTotal}END`, '|E0|', ...new Array<string>(260).fill('.'), '|EVICTED-OK|'].join('\n\n'));
       expect(streamed).not.toContain('|STALE-260|');
       await session.stop();
     }

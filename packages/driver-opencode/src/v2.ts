@@ -369,6 +369,8 @@ interface Turn {
   ownItem?: string | undefined;
   /** How much of each piece of text and thinking has come. */
   readonly streamed: Map<string, number>;
+  /** The piece of text that `content` ends with. */
+  lastText?: string;
   content: string;
   usage?: DriverTurnUsage;
   stopping?: Promise<void>;
@@ -1453,9 +1455,15 @@ class OpenCodeV2Conversation implements DriverSession {
         this.addUsage(turn, data);
         return;
       case 'session.text.delta':
-      case 'session.text.ended':
-        this.addText(turn, newText(turn, 'text', data));
+      case 'session.text.ended': {
+        const text = newText(turn, 'text', data);
+        if (!text) return;
+        // It can answer twice, as it does after its own reminder of the plan mode. Without this, both would run together.
+        const message = `${String(data['assistantMessageID'])} ${String(data['ordinal'])}`;
+        this.addText(turn, turn.content && message !== turn.lastText ? `\n\n${text}` : text);
+        turn.lastText = message;
         return;
+      }
       case 'session.reasoning.delta':
       case 'session.reasoning.ended': {
         const thought = newText(turn, 'thinking', data);

@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { DriverBackgroundWork } from './background-work.ts';
@@ -11,6 +11,7 @@ import type { DriverOwnTurn } from './own-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
+import type { DriverShellCommand } from './shell-commands.ts';
 import type { SignInRun } from './sign-in-flow.ts';
 import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
@@ -70,6 +71,7 @@ export {
   type DriverBackgroundWork,
 } from './background-work.ts';
 export { type DriverOwnTurn, type DriverOwnTurnContent } from './own-turns.ts';
+export { folderAfter, ShellCommands, type DriverShellCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export {
   canShowMcpPrompt,
@@ -117,7 +119,7 @@ export {
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
 export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
-export { endRestOfUnit, freeEndedUnit } from './unit-remains.ts';
+export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
@@ -159,6 +161,7 @@ export interface DriverApprovalRequest {
   readonly summary: string;
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
@@ -377,6 +380,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
   /** What the program has used for work that is not shown in any turn. */
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
+  /** Told when a command has ended that the program or a helper of it ran, in a turn or after it. */
+  readonly onShellCommand?: ((command: DriverShellCommand) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
   readonly claudeConfigDir?: string | undefined;
@@ -1050,7 +1055,7 @@ export function newestWithin<M extends { readonly content: string }>(
     from -= 1;
     const message = messages[from]!;
     if (!message.content.trim()) continue;
-    recent.unshift(message.content.length > left ? { ...message, content: `${message.content.slice(0, left)}…` } : message);
+    recent.unshift(message.content.length > left ? { ...message, content: `${firstChars(message.content, left)}…` } : message);
     left -= message.content.length;
   }
   return { recent, from };
@@ -1093,7 +1098,7 @@ export function normalizeAdditionalWorkspaceRoots(
 export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
   const limit = Math.max(16, maxChars);
-  return str.length <= limit ? str : `${str.slice(0, limit - 3)}...`;
+  return str.length <= limit ? str : `${firstChars(str, limit - 3)}...`;
 }
 
 /** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. Cancels the reader immediately when `signal` aborts so inherited pipe FDs never leak locks/closures. */

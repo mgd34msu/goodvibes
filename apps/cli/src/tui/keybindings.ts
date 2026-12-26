@@ -135,26 +135,26 @@ export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
   title: 'Global & Navigation',
   global: true,
   actions: [
-    { id: 'leader', label: 'Leader key prefix', defaultBindings: ['ctrl+g'] },
-    { id: 'editor.open', label: 'Open prompt in $EDITOR', defaultBindings: ['leader e', 'alt+e'] },
-    { id: 'modal.models', label: 'Open Model Workspace', defaultBindings: ['leader m'] },
-    { id: 'modal.diff', label: 'Open Changes & Diff Review', defaultBindings: ['leader d'] },
-    { id: 'modal.context', label: 'Open Context Inspector', defaultBindings: ['leader c'] },
+    { id: 'leader', label: 'First key of two', defaultBindings: ['ctrl+g'] },
+    { id: 'editor.open', label: 'Write in your editor', defaultBindings: ['leader e', 'alt+e'] },
+    { id: 'modal.models', label: 'Open Models', defaultBindings: ['leader m'] },
+    { id: 'modal.diff', label: 'Open Changes', defaultBindings: ['leader d'] },
+    { id: 'modal.context', label: 'Open What the Model Reads', defaultBindings: ['leader c'] },
     { id: 'modal.bookmarks', label: 'Open Bookmarks', defaultBindings: ['leader b'] },
-    { id: 'modal.mcp', label: 'Open MCP Workspace', defaultBindings: ['leader p'] },
-    { id: 'modal.setup', label: 'Open Onboarding Wizard', defaultBindings: ['leader s'] },
-    { id: 'palette.open', label: 'Open Command Palette', defaultBindings: ['ctrl+k', 'ctrl+p'] },
-    { id: 'history.search', label: 'Reverse history search', defaultBindings: ['ctrl+r'] },
-    { id: 'transcript.search', label: 'Search transcript', defaultBindings: ['ctrl+f'] },
-    { id: 'mode.cycle', label: 'Cycle autonomy / mode', defaultBindings: ['shift+tab'] },
-    { id: 'fleet.toggle', label: 'Toggle Fleet cockpit', defaultBindings: ['f2', 'ctrl+o'] },
-    { id: 'work-tree.focus', label: 'Focus Work Tree', defaultBindings: ['alt+up'] },
-    { id: 'composer.kill-to-start', label: 'Kill to line start', defaultBindings: ['ctrl+u'] },
-    { id: 'composer.kill-word-back', label: 'Kill word backward', defaultBindings: ['ctrl+w'] },
-    { id: 'composer.kill-word-forward', label: 'Kill word forward', defaultBindings: ['alt+d'] },
-    { id: 'composer.kill-line', label: 'Kill to line end', defaultBindings: ['alt+k'] },
-    { id: 'composer.yank', label: 'Yank from kill ring', defaultBindings: ['ctrl+y'] },
-    { id: 'composer.yank-pop', label: 'Yank-pop previous kill', defaultBindings: ['alt+y'] },
+    { id: 'modal.mcp', label: 'Open MCP Servers', defaultBindings: ['leader p'] },
+    { id: 'modal.setup', label: 'Open Setup', defaultBindings: ['leader s'] },
+    { id: 'palette.open', label: 'Open the Command Palette', defaultBindings: ['ctrl+k', 'ctrl+p'] },
+    { id: 'history.search', label: 'Search what you wrote before', defaultBindings: ['ctrl+r'] },
+    { id: 'transcript.search', label: 'Search in this chat', defaultBindings: ['ctrl+f'] },
+    { id: 'mode.cycle', label: 'Next autonomy level', defaultBindings: ['shift+tab'] },
+    { id: 'fleet.toggle', label: 'Show or hide the fleet', defaultBindings: ['f2', 'ctrl+o'] },
+    { id: 'work-tree.focus', label: 'Go into the steps of the replies', defaultBindings: ['alt+up'] },
+    { id: 'composer.kill-to-start', label: 'Cut to the start of the line', defaultBindings: ['ctrl+u'] },
+    { id: 'composer.kill-word-back', label: 'Cut the word before', defaultBindings: ['ctrl+w'] },
+    { id: 'composer.kill-word-forward', label: 'Cut the word after', defaultBindings: ['alt+d'] },
+    { id: 'composer.kill-line', label: 'Cut to the end of the line', defaultBindings: ['alt+k'] },
+    { id: 'composer.yank', label: 'Put back what was cut', defaultBindings: ['ctrl+y'] },
+    { id: 'composer.yank-pop', label: 'Put back what was cut before that', defaultBindings: ['alt+y'] },
     ...DEFAULT_NAV_ACTIONS,
   ],
 };
@@ -162,6 +162,8 @@ export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
 export class KeybindingsManager {
   private readonly contexts = new Map<string, KeyContext>();
   private readonly overrides = new Map<string, readonly string[]>();
+  /** What `combosOf` has worked out. Emptied whenever a context or a binding changes. */
+  private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
 
   constructor(private readonly filePath?: string | undefined) {
@@ -186,6 +188,7 @@ export class KeybindingsManager {
 
   registerContext(context: KeyContext): void {
     this.contexts.set(context.id, context);
+    this.combos.clear();
   }
 
   load(): void {
@@ -196,6 +199,7 @@ export class KeybindingsManager {
       const parsed = JSON.parse(raw) as KeybindingsFileShape;
       if (parsed && parsed.version === 1 && parsed.overrides && typeof parsed.overrides === 'object') {
         this.overrides.clear();
+        this.combos.clear();
         for (const [k, v] of Object.entries(parsed.overrides)) {
           if (Array.isArray(v) && v.every((s) => typeof s === 'string')) {
             this.overrides.set(k, [...v]);
@@ -216,11 +220,13 @@ export class KeybindingsManager {
   setBinding(actionId: string, bindings: readonly string[]): void {
     const valid = bindings.filter((b) => parseKeyText(b) !== null);
     this.overrides.set(actionId, valid);
+    this.combos.clear();
     this.save();
   }
 
   resetBinding(actionId: string): void {
     this.overrides.delete(actionId);
+    this.combos.clear();
     this.save();
   }
 
@@ -275,16 +281,22 @@ export class KeybindingsManager {
     for (const ctx of ordered) {
       for (const action of ctx.actions) {
         if (action.scope && action.scope !== activeScope) continue;
-        const bindings = this.getBindings(action.id);
-        for (const raw of bindings) {
-          const parsed = parseKeyText(raw);
-          if (parsed && normalizeKeyCombo(parsed) === norm) {
-            return action.id;
-          }
-        }
+        if (this.combosOf(action.id).includes(norm)) return action.id;
       }
     }
     return null;
+  }
+
+  /** The bindings of an action as `normalizeKeyCombo` gives them. Every key is compared with all of them, up to three times. */
+  private combosOf(actionId: string): readonly string[] {
+    const known = this.combos.get(actionId);
+    if (known) return known;
+    const combos = this.getBindings(actionId).flatMap((raw) => {
+      const parsed = parseKeyText(raw);
+      return parsed ? [normalizeKeyCombo(parsed)] : [];
+    });
+    this.combos.set(actionId, combos);
+    return combos;
   }
 
   /** Whether a key is bound to `actionId`, leaving a pending leader chord as it is. */

@@ -205,6 +205,27 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
   }
 }
 
+/** A file that has only just been written can change once more without its times telling. */
+const TIMES_APART_MS = 2000;
+const knownFiles = new Map<string, { readonly stamp: string; readonly files: string | null }>();
+
+/**
+ * Where the files of a submodule should be. Null when its settings don't say it, undefined when there are none. Each
+ * command asks this about all submodules of a project, so the settings are read again only when they have changed.
+ */
+function namedFilesOf(own: string): string | null | undefined {
+  const st = lstatSync(join(own, 'config'), { bigint: true, throwIfNoEntry: false });
+  if (!st?.isFile()) return undefined;
+  const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  const known = knownFiles.get(own);
+  if (known?.stamp === stamp) return known.files;
+  const value = coreSetting(own, 'worktree');
+  const files = value === null ? null : resolve(own, value);
+  // With settings in two files, the times of one say nothing about the other.
+  if (Number(st.ctimeNs / 1_000_000n) + TIMES_APART_MS < Date.now() && !hasSeparateSettings(own)) knownFiles.set(own, { stamp, files });
+  return files;
+}
+
 /** The Git folders of the submodules, and of theirs, whose files lie where the command may write. */
 function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly string[] {
   const found: string[] = [];
@@ -219,13 +240,15 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
       if (!entry.isDirectory()) continue;
       const own = join(folder, entry.name);
       try {
-        if (!existsSync(join(own, 'HEAD'))) {
+        const files = namedFilesOf(own);
+        if (files === undefined) {
           // A submodule's name can be a path.
           if (!existsSync(join(own, 'objects'))) look(own);
           continue;
         }
-        const files = filesOfSubmodule(own);
-        if (files !== null && isWritable(files) && isGitFolder(own)) found.push(own);
+        // Its own submodules are among its files.
+        if (files !== null && !isWritable(files)) continue;
+        if (files !== null && isWritable(realpathSync(files)) && isGitFolder(own)) found.push(own);
       } catch {
         // Its files are gone.
       }

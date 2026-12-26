@@ -48,6 +48,7 @@ import {
   sameEd25519PublicKey,
   sameX25519PublicKey,
   secretsMatch,
+  signWithIdentity,
   type NodeKeyBundle,
   type NodePublicKeys,
 } from './group-crypto.ts';
@@ -60,10 +61,12 @@ import {
   ADMISSION_GLOBAL_MAX_IN_FLIGHT,
   ADMISSION_MAX_FAILURES,
   ADMISSION_WINDOW_MS,
+  LEFT_REASON,
   MAX_ADMISSION_FAILURE_KEYS,
   MAX_CANDIDATE_NODE_ID_LENGTH,
   MAX_FORGET_NODE_ID_LENGTH,
   type ClusterGroupRuntimeOptions,
+  type Goodbye,
   type PersistedGroupMaterial,
 } from './mesh-types.ts';
 import {
@@ -275,6 +278,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     readonly candidateLabel: string;
     readonly candidateVersion: string;
     readonly candidatePublicKeys: NodePublicKeys;
+    /** When the candidate made its keys, by its own clock. Older ones never replace newer ones. */
+    readonly candidateKeysMadeAt?: number | undefined;
     readonly joinKey: string;
   }): Promise<
     | {
@@ -297,6 +302,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
           | 'NOT_IN_GROUP'
           | 'INVALID_CANDIDATE_ID'
           | 'INVALID_CANDIDATE_KEYS'
+          | 'OUTDATED_CANDIDATE_KEYS'
           | 'RATE_LIMITED'
           | 'BAD_JOIN_KEY'
           | 'FORGOTTEN_REJOIN_BLOCKED'
@@ -508,6 +514,18 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         !sameEd25519PublicKey(entry.state.identityPublicPem, input.candidatePublicKeys.identityPublicPem) ||
         !sameX25519PublicKey(entry.state.agreementPublicPem, input.candidatePublicKeys.agreementPublicPem),
     );
+    const { candidateKeysMadeAt } = input;
+    if (
+      keypairChanged &&
+      candidateKeysMadeAt !== undefined &&
+      priorActiveEntries.some(({ state }) => typeof state.keysMadeAt === 'number' && state.keysMadeAt > candidateKeysMadeAt)
+    ) {
+      return {
+        ok: false,
+        code: 'OUTDATED_CANDIDATE_KEYS',
+        reason: 'Candidate has joined with newer keys since these were made',
+      };
+    }
 
     let nextAuthority: AuthorityDocument = this.authority;
     let memberSlotId: string;
@@ -586,6 +604,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         version: input.candidateVersion,
         identityPublicPem: input.candidatePublicKeys.identityPublicPem,
         agreementPublicPem: input.candidatePublicKeys.agreementPublicPem,
+        ...(candidateKeysMadeAt !== undefined ? { keysMadeAt: candidateKeysMadeAt } : {}),
         updatedAt: postNow,
       },
     });
@@ -663,6 +682,12 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         ...(Object.keys(fencingTokens).length > 0 ? { fencingTokens } : {}),
       },
     };
+  }
+
+  /** Signs with the key by which the other machines of the group know this one. */
+  signAsMember(payload: string): string {
+    if (!this.material) throw new Error('This machine is not in a group.');
+    return signWithIdentity(this.material.nodeKeys.identityPrivatePem, payload);
   }
 
   /** Complete joining an existing group using an admission bundle returned by a peer. */
@@ -1273,7 +1298,21 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     this.broadcastSignedAuthorityDelta(delta);
   }
 
-  async leaveGroup(): Promise<void> {
+  /** The proof that this machine leaves its group; nothing when it is alone in it, or was removed from it. */
+  private goodbye(): Goodbye | null {
+    if (!this.material || !this.authority || this.isMemberRevoked(this.nodeId)) return null;
+    if (!this.listMembers().some(({ nodeId, revoked }) => !revoked && nodeId !== this.nodeId)) return null;
+    let { authority } = this;
+    const ids = this.memberEntriesForNode(this.nodeId).filter(({ revoked }) => !revoked).map(({ id }) => id);
+    for (const id of ids) {
+      authority = revokeAuthorityEntry(authority, { kind: 'member', id, origin: this.nodeId, reason: LEFT_REASON, at: this.clock.now() });
+    }
+    const entries = ids.flatMap((id) => authority.entries[authorityEntryKey('member', id)] ?? []);
+    return { groupId: this.material.groupId, entries, privatePem: this.material.nodeKeys.identityPrivatePem };
+  }
+
+  /** `sayGoodbye` tells the others, or sees to it that they are told later. This machine no longer has a say in the group meanwhile. */
+  async leaveGroup(sayGoodbye?: (goodbye: Goodbye) => Promise<void>): Promise<void> {
     if (this.disposed) return;
     if (this.pendingLeavePromise) {
       return this.pendingLeavePromise;
@@ -1301,6 +1340,11 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
           if (this.disposed || this.groupSessionEpoch !== leaveEpoch) {
             return;
           }
+        }
+        const goodbye = sayGoodbye ? this.goodbye() : null;
+        if (goodbye) {
+          await sayGoodbye?.(goodbye);
+          if (this.disposed || this.groupSessionEpoch !== leaveEpoch) return;
         }
         this.detachAndStopCurrentElection();
         this.roles.bind(null);

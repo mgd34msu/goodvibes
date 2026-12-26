@@ -2,9 +2,11 @@ import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type ContainmentCapabilities,
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
   detectBubblewrapPath,
+  detectContainmentCapabilities,
   detectLandlockBackend,
   detectSeatbeltPath,
   type SandboxBackend,
@@ -19,11 +21,17 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
+import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
+import { listenForPushes } from './git-pushes.ts';
+import type { GitPush } from './git-reports.ts';
+import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
+import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
+import { endToldPrograms, processesOfGroups, type SayWaiting } from './told-to-end.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -36,8 +44,19 @@ setBackendSyncProbeRunner((cmd, options) => {
   return {
     exitCode: res.exitCode,
     stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
+    ...(res.stderr instanceof Uint8Array ? { stderr: res.stderr } : {}),
   };
 });
+
+/** All that programs are confined and limited with here. The tries run at the same time. */
+export async function detectWhatConfines(): Promise<ContainmentCapabilities & { readonly linuxCgroup: boolean }> {
+  const systemdRun = process.platform === 'linux' ? Bun.which('systemd-run') : null;
+  const scope = systemdRun === null ? undefined : Bun.spawn(scopeTry(systemdRun), { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const capabilities = detectContainmentCapabilities();
+  const exitCode = await scope?.exited;
+  const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : { runProbe: () => ({ exitCode, stdout: new Uint8Array() }) });
+  return { ...capabilities, linuxCgroup: available };
+}
 
 /** Kept, because their input ends when they are forgotten. */
 const forAfterEnd: Bun.Subprocess[] = [];
@@ -72,6 +91,8 @@ export interface ContainedRunOptions {
   readonly readOnlyCwd?: boolean | undefined;
   /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
   readonly ownFolderOnly?: boolean | undefined;
+  /** `argv` begins with `bun` and is a program of GoodVibes: see `wrapContainedCommand`. */
+  readonly isOwnBun?: boolean | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
@@ -108,10 +129,14 @@ export interface ContainedRunOptions {
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
+  /** The folder of the session, for `pushes` of the result: see `listenForPushes`. */
+  readonly pushesOf?: string | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
+  /** Then `startExpendable` is not for it. */
+  readonly typedByUser?: boolean | undefined;
 }
 
 export interface ContainedRunResult {
@@ -120,6 +145,8 @@ export interface ContainedRunResult {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly aborted: boolean;
+  /** It failed, and while it ran the system has ended a program because there was no memory left. `OUT_OF_MEMORY` says so. */
+  readonly outOfMemory?: boolean | undefined;
   readonly truncated: boolean;
   /** With `longOutput`, when `stdout` or `stderr` isn't all of it. */
   readonly wholeStdout?: WholeOutput | undefined;
@@ -131,6 +158,8 @@ export interface ContainedRunResult {
   readonly containmentWarning?: string | undefined;
   /** What to know about files the command newly made in the home folder, such as a name that was already taken. */
   readonly newFileNotes?: readonly string[] | undefined;
+  /** With `pushesOf`, what every Git of the command has pushed, a moment later. */
+  readonly pushes?: Promise<readonly GitPush[]> | undefined;
 }
 
 /** The entries of `env` that have a value, for callers that pass a complete environment. */
@@ -251,36 +280,77 @@ const COMMAND_GRACE_MS = 1_500;
 const KILLED_MS = 1_000;
 const LOOK_AGAIN_MS = 10;
 
-/** Those that were told to end not long ago. */
-const endingCommands = new Set<OwnGroupProcess>();
+interface EndOptions {
+  readonly sandboxedWithBwrap: boolean;
+  readonly onForced?: (() => void) | undefined;
+}
+
+/** Those that were told to end and were not ended by force yet. */
+const endingCommands = new Map<OwnGroupProcess, EndOptions>();
+/** How many times GoodVibes ends in this process: then a command has as long as it works. */
+let ends = 0;
 
 /**
  * Ends a command with everything in its process group: gently first, and after 1.5 s by force. Then `onForced` is called,
  * since something that has left the group may still hold its output open.
  */
-export function endCommand(
-  proc: OwnGroupProcess,
-  options: { readonly sandboxedWithBwrap: boolean; readonly onForced?: (() => void) | undefined },
-): void {
+export function endCommand(proc: OwnGroupProcess, options: EndOptions): void {
   signalCommand(proc, 'SIGTERM', options.sandboxedWithBwrap);
-  endingCommands.add(proc);
+  endingCommands.set(proc, options);
   unrefTimer(setTimeout(() => {
-    signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
-    endingCommands.delete(proc);
-    options.onForced?.();
+    if (ends === 0 || !isThere(proc)) endByForce(proc);
   }, COMMAND_GRACE_MS));
 }
 
+function endByForce(proc: OwnGroupProcess): void {
+  const options = endingCommands.get(proc);
+  if (!options) return;
+  endingCommands.delete(proc);
+  signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
+  options.onForced?.();
+}
+
+const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
+
+/** Commands that were told to end, and have their process group for themselves, are not told again. */
+export function endingGroups(): ReadonlySet<number> {
+  return new Set([...endingCommands.keys()].map(({ pid }) => pid));
+}
+
 /**
- * For when GoodVibes itself ends: settles when the commands that were told to end have ended, those that didn't do so by
- * themselves by force. One that hangs in the system is not waited for.
+ * For when GoodVibes itself ends: from now on a command that is told to end has as long as it goes on working, and one
+ * that does nothing is ended by force. The function it returns is called once nothing more is told to end, and settles
+ * when all have ended. One that hangs in the system is not waited for.
  */
-export async function commandsEnded(): Promise<void> {
-  const giveUpAt = Date.now() + COMMAND_GRACE_MS + KILLED_MS;
-  const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
-  for (let left = [...endingCommands].filter(isThere); left.length > 0 && Date.now() < giveUpAt; left = left.filter(isThere)) {
-    await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
-  }
+export function letCommandsFinish(say: SayWaiting): () => Promise<void> {
+  ends += 1;
+  const allTold = new AbortController();
+  const forced: OwnGroupProcess[] = [];
+  const ended = endToldPrograms({
+    left: async () => {
+      const there = [...endingCommands.keys()].filter(isThere);
+      return there.length > 0 ? processesOfGroups(there.map(({ pid }) => pid)) : new Map();
+    },
+    kill: (programs) => {
+      for (const proc of [...endingCommands.keys()].filter(({ pid }) => programs.has(pid))) {
+        forced.push(proc);
+        endByForce(proc);
+      }
+    },
+    say,
+    allTold: allTold.signal,
+  });
+  // Awaited only at the end. Until then, a failure must not end GoodVibes while that still stores what it has.
+  ended.catch(() => {});
+  return async () => {
+    allTold.abort();
+    await ended;
+    ends -= 1;
+    for (const proc of [...endingCommands.keys()].filter((one) => !isThere(one))) endingCommands.delete(proc);
+    for (const giveUpAt = Date.now() + KILLED_MS; Date.now() < giveUpAt && forced.some(isThere);) {
+      await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
+    }
+  };
 }
 
 /**
@@ -318,6 +388,7 @@ export async function runContained(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
+  let hearPushes: ReturnType<typeof listenForPushes>;
 
   try {
     const given = {
@@ -346,6 +417,7 @@ export async function runContained(
       extraRwBinds: options.extraRwBinds,
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
+      isOwnBun: options.isOwnBun,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       isDetached: true,
@@ -353,23 +425,21 @@ export async function runContained(
     });
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
-    if (sandboxBackend === 'landlock') {
-      // Ensure compiled standalone Bun binaries act as `bun -e` for the Landlock FFI launcher
-      // (unset inside the launcher immediately before `execvp` so the target command never sees it).
-      env['BUN_BE_BUN'] = '1';
-    }
+    hearPushes = listenForPushes(wrapped, options.pushesOf, env);
 
     let timedOut = false;
     let aborted = false;
 
-    const proc = startIn(cwd, () => Bun.spawn(cmd, {
+    const hasRunOut = watchMemory();
+    const start = () => Bun.spawn(cmd, {
       cwd,
       env,
       stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
-    }));
+    });
+    const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -414,12 +484,15 @@ export async function runContained(
       proc.exited,
     ]);
     const newFileNotes = release?.() ?? [];
+    const pushes = hearPushes?.();
+    hearPushes = undefined;
     return {
       exitCode,
       stdout: stdoutRes.text,
       stderr: stderrRes.text,
       timedOut,
       aborted,
+      ...(exitCode !== 0 && hasRunOut() ? { outOfMemory: true } : {}),
       truncated: stdoutRes.truncated || stderrRes.truncated,
       ...(stdoutRes.whole ? { wholeStdout: stdoutRes.whole } : {}),
       ...(stderrRes.whole ? { wholeStderr: stderrRes.whole } : {}),
@@ -429,9 +502,11 @@ export async function runContained(
       containmentStatus,
       ...(containmentWarning !== undefined ? { containmentWarning } : {}),
       ...(newFileNotes.length > 0 ? { newFileNotes } : {}),
+      ...(pushes ? { pushes } : {}),
     };
   } finally {
     release?.();
+    void hearPushes?.();
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {
@@ -461,6 +536,25 @@ export function runInteractiveTtyCommand(
   return proc.exitCode ?? 1;
 }
 
+let launcher: Bun.Subprocess<'pipe', 'ignore', 'ignore'> | undefined;
+
+/**
+ * For a program of the user that is about to run the service in its own process. From then on what this process starts carries
+ * the service's mark (see `markWhatIsStarted`), and a browser that carries it doesn't sign in to the web app by itself. So
+ * a shell started before is kept, and starts what the user opens.
+ */
+export function keepLauncher(): void {
+  if (process.platform !== 'linux' || launcher) return;
+  launcher = Bun.spawn(['/bin/sh', '-c', 'while IFS= read -r line; do (eval "$line") </dev/null >/dev/null 2>&1 & done'], {
+    cwd: '/',
+    env: buildSanitizedEnv(process.env),
+    stdin: 'pipe',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  });
+  launcher.unref();
+}
+
 /**
  * Launch a detached owner-initiated desktop helper (such as `xdg-open` / `open` for `--open`)
  * with ignored stdio and `unref()` so it never blocks or gets killed after a short timeout.
@@ -470,6 +564,12 @@ export function launchDetachedCommand(
   options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
 ): void {
   if (cmd.length === 0 || !cmd[0]?.trim()) return;
+  const line = `cd ${quote(options?.cwd ?? process.cwd())} && exec ${cmd.map(quote).join(' ')}`;
+  if (launcher?.exitCode === null && !options?.env && !line.includes('\n')) {
+    void launcher.stdin.write(`${line}\n`);
+    void launcher.stdin.flush();
+    return;
+  }
   const proc = Bun.spawn([...cmd], {
     cwd: options?.cwd ?? process.cwd(),
     env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),
@@ -640,12 +740,9 @@ export function spawnContainedProcess(
         console.warn(`[goodvibes:sandbox] ${wrapped.containmentWarning}`);
       }
     }
-    if (wrapped.sandboxBackend === 'landlock') {
-      cleanEnv['BUN_BE_BUN'] = '1';
-    }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const proc = startIn(safeCwd, () => (launcher
+    const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
@@ -659,7 +756,7 @@ export function spawnContainedProcess(
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
           detached: true,
-        })));
+        }))));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;

@@ -1,4 +1,5 @@
 /** The pages of a PDF for a model that does not get the whole file: as many as there is room for. */
+import { firstChars } from '@goodvibes/contracts';
 import type { PdfPage } from '@goodvibes/documents/pdf';
 import type { EncodedPicture } from '@goodvibes/documents/pictures';
 
@@ -184,7 +185,7 @@ export function partsOfPages(file: PagesOfFile): PagePart[] {
   for (const number of numbersFrom(first, last)) {
     const page = pages[number - 1]!;
     const picture = pictures.get(number);
-    const shown = page.text.length > maxChars ? `${page.text.slice(0, maxChars)}\n[The rest of the page does not fit in here.]` : page.text;
+    const shown = page.text.length > maxChars ? `${firstChars(page.text, maxChars)}\n[The rest of the page does not fit in here.]` : page.text;
     text += `\nPage ${number}:${shown ? `\n${shown}` : picture ? '' : page.isDrawn ? ' [only a picture, without text]' : ' [empty]'}\n`;
     if (picture) {
       parts.push({ type: 'text', text }, { type: 'picture', ...picture });

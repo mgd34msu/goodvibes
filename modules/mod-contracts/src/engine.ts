@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { ListPage } from '@goodvibes/contracts';
+import { firstChars, type ListPage } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
@@ -819,7 +819,7 @@ export class ContractEngine {
       const row = this.db.query<{ contract_id: string }, [string, string]>(`
         UPDATE mod_contract_attempts SET verification_status = 'failed', verified_head_sha = NULL, summary = ?
         WHERE id = ? AND verification_status = 'pending' RETURNING contract_id
-      `).get(why.slice(0, 600), attemptId);
+      `).get(firstChars(why, 600), attemptId);
       if (!row) return false;
       settleContract(this.db, row.contract_id);
       this.bumpAttemptEpoch(attemptId);

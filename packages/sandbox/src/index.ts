@@ -40,11 +40,12 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
-export { isLeftBehind, isMakerRunning, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
+export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
 export { endThread, startThread } from './busy-threads.ts';
+export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
@@ -100,6 +101,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
@@ -117,7 +119,6 @@ export {
   hasOsContainmentBackend,
   type ContainmentCapabilities,
   type ContainmentResourceLimits,
-  type DetectContainmentCapabilitiesOptions,
   type LandlockBackendInfo,
   type SandboxBackend,
 } from './backends.ts';
@@ -129,7 +130,6 @@ export {
 export {
   buildSystemdRunScopeArgv,
   detectLinuxCgroupAvailability,
-  detectLinuxCgroupStaticHint,
   formatSystemdCpuQuota,
   wrapWithLinuxCgroup,
   type DetectLinuxCgroupOptions,
@@ -152,22 +152,26 @@ export {
   DARWIN_TCP_LPORT_OFFSET,
   DARWIN_TCP_STATE_OFFSET,
   DARWIN_TCP_VFLAG_OFFSET,
-  isLoopbackPeerSameOwner,
   normalizeLoopbackAddress,
+  ownLoopbackPeerSockets,
   parseDarwinSocketFdInfo,
   type DarwinLoopbackSocketProbe,
   type LoopbackPeerOwnerOptions,
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
+export { markWhatIsStarted } from './connection-holder.ts';
+export { shortenCrashFile } from './crash-file.ts';
+export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { folderOfGitFolder, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
@@ -176,6 +180,9 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';
 export { isRefused } from './rights.ts';
+export { unsentTo } from './connection-checks.ts';
+export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
+export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   hasRoom,
@@ -188,12 +195,17 @@ export {
   type TooLargeMessage,
 } from './messages.ts';
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { listenForPushes } from './git-pushes.ts';
+export type { GitPush } from './git-reports.ts';
 export {
-  commandsEnded,
   endCommand,
+  endingGroups,
+  keepLauncher,
   launchDetachedCommand,
+  letCommandsFinish,
   readPieces,
   readStreamBounded,
+  detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
   signalCommand,
@@ -207,6 +219,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

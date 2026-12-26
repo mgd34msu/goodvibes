@@ -20,6 +20,8 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  START_AGAIN,
+  startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
@@ -35,7 +37,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 
 export interface DiscoveryFile {
@@ -820,7 +822,7 @@ export async function handleDaemonOrWebCommand(input: {
         if (isSupervisedFn()) {
           // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
           return { ok: true };
         }
@@ -841,13 +843,14 @@ export async function handleDaemonOrWebCommand(input: {
         console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
         if (stopStarted) {
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
         }
       },
       ...standaloneDaemonOptions?.autoUpdate,
     };
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
+    if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
       running = await startDaemonFn({
         host: parsed.hostname ?? '127.0.0.1',
@@ -863,8 +866,10 @@ export async function handleDaemonOrWebCommand(input: {
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();
-        return 75;
+        return START_AGAIN;
       }
+      // Another one was faster. The next start waits for it.
+      if (isHomeLockBusyError(startErr) && isSupervisedFn()) return START_AGAIN;
       throw startErr;
     }
     const activeRunning = running;
@@ -1295,10 +1300,7 @@ export function resolveDetachedDaemonCommand(
       return [resolvedExec, 'daemon', ...portArgs];
     }
     const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
-    if (exists(repoDaemonEntry)) {
-      // Bun would otherwise read the `.env` of the project the daemon happens to start in.
-      return [resolvedExec, '--no-env-file', repoDaemonEntry];
-    }
+    if (exists(repoDaemonEntry)) return [resolvedExec, ...startArgs([repoDaemonEntry])];
   }
 
   const pathDaemon = which('goodvibes-daemon');
@@ -1366,7 +1368,7 @@ export function spawnDetachedSharedDaemon(
   });
   child.once('exit', (code) => {
     exited = true;
-    wantsRestart = code === 75;
+    wantsRestart = code === START_AGAIN;
   });
   child.once('error', () => { exited = true; });
   child.unref();
@@ -1435,6 +1437,7 @@ export async function bootstrapDaemonConnection(input: {
   let ephemeralStandaloneDir: string | null = null;
   let wsUrl: string;
   let token: string;
+  if ((sshTarget || standalone) && process.stdout.isTTY) keepLauncher();
 
   if (sshTarget) {
     // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
@@ -1525,6 +1528,7 @@ export async function bootstrapDaemonConnection(input: {
           service = await untilStartedAnswers(effectiveDataDir, () => start(detachedCmd, spawnEnv), input.say, input.detachedPollIntervalMs);
         }
       }
+      if (!service && process.stdout.isTTY) keepLauncher();
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({

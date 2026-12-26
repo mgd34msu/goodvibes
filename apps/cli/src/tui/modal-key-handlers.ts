@@ -35,10 +35,13 @@ import {
 import {
   handleHostsModalHit,
   handleHostsModalKey,
+  leaveHostForm,
   openHostsWorkspaceModal,
+  typeInHosts,
 } from './modal-keys/hosts.ts';
 import {
   activateSettingsEntry,
+  goToListedChat,
   handleAutonomyModalKey,
   handleModulesModalKey,
   handleOnboardingModalKey,
@@ -59,6 +62,7 @@ export {
   activateSettingsEntry,
   callAutoEnableRpc,
   getSettingsTopics,
+  goToListedChat,
   handleHostsModalHit,
   loadResourceInspector,
   openChangesModal,
@@ -66,6 +70,7 @@ export {
   showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
+  typeInHosts,
 };
 
 export function handleWorkspaceModalKey(
@@ -90,9 +95,9 @@ export function handleWorkspaceModalKey(
       && clearModalConfirm(wm)
     ) {
       if ('statusNotice' in wm) {
-        wm.statusNotice = 'Cancelled confirmation';
+        wm.statusNotice = 'Nothing was done';
       } else {
-        actions.setTransientStatus('Cancelled confirmation');
+        actions.setTransientStatus('Nothing was done');
       }
       actions.renderNow();
       return;
@@ -201,14 +206,13 @@ export function handleWorkspaceModalKey(
       return;
     }
     if (wm.kind === 'hosts' && wm.mode === 'form' && !(ev.ctrl && ev.name === 'c')) {
-      wm.mode = 'browse';
-      wm.statusNotice = undefined;
+      leaveHostForm(wm);
       actions.renderNow();
       return;
     }
     if (wm.kind === 'hosts' && wm.confirmRemoveId && !(ev.ctrl && ev.name === 'c')) {
       wm.confirmRemoveId = undefined;
-      wm.statusNotice = 'Cancelled removal';
+      wm.statusNotice = undefined;
       actions.renderNow();
       return;
     }

@@ -3,10 +3,10 @@
  * person knows from their terminal is known here too, and the other way round.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { SshHostKey, SshKey } from '@goodvibes/contracts/ssh-runs';
-import { ensurePrivateSafeTmpCwd, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, runContained, writeAllSync } from '@goodvibes/sandbox';
 import { inOption, NO_WAY_THERE, reasonIn, runSsh, takeText, type SshRunner, type SshTarget } from './commands.ts';
 
 interface KnownKey extends SshKey {
@@ -119,7 +119,7 @@ export class HostKeys {
         const { size } = fstatSync(fd);
         const last = Buffer.alloc(1);
         if (size > 0) readSync(fd, last, 0, 1, size - 1);
-        writeSync(fd, `${size > 0 && last[0] !== 10 ? '\n' : ''}${knownAs} ${key}\n`);
+        writeAllSync(fd, Buffer.from(`${size > 0 && last[0] !== 10 ? '\n' : ''}${knownAs} ${key}\n`));
       } finally {
         closeSync(fd);
       }

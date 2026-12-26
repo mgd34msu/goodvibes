@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   HOOK_ANSWER_TOO_LONG,
   hookContext,
   HookStoppedError,
@@ -563,7 +564,7 @@ export class HookChainEngine {
     const rec: HookTraceRecord = {
       id: `htr_${randomUUID().slice(0, 10)}`,
       ...entry,
-      ...(entry.detail ? { detail: entry.detail.slice(0, 300) } : {}),
+      ...(entry.detail ? { detail: firstChars(entry.detail, 300) } : {}),
       createdAt: Date.now(),
     };
     if (this.db) {
@@ -954,7 +955,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
           }
-          const reason = (err instanceof Error ? err.message : 'Hook command execution failed').slice(0, 300);
+          const reason = firstChars(err instanceof Error ? err.message : 'Hook command execution failed', 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command execution failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         } finally {
@@ -1055,7 +1056,7 @@ export class HookChainEngine {
           }
         } catch (err) {
           const dur = Date.now() - t0;
-          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url).slice(0, 300);
+          const reason = firstChars(scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url), 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -1137,7 +1138,7 @@ export class HookChainEngine {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
-            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url).slice(0, 300);
+            const reason = firstChars(scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url), 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
@@ -1163,7 +1164,7 @@ export class HookChainEngine {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
-            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url).slice(0, 300);
+            const reason = firstChars(scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url), 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
@@ -1276,7 +1277,7 @@ export class HookChainEngine {
         const { signal, cleanup } = this.beginRun(rule, call, 'Prompt hook evaluation timed out');
         try {
           const updatedInputSummary = updatedInput !== undefined
-            ? JSON.stringify(effectiveInput).slice(0, 2_000)
+            ? firstChars(JSON.stringify(effectiveInput), 2_000)
             : undefined;
           const promptSummary = updatedInputSummary !== undefined
             ? (context?.summary ? `${context.summary}\nUpdated input: ${updatedInputSummary}` : `Updated input: ${updatedInputSummary}`)

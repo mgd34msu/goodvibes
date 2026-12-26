@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { firstChars } from '@goodvibes/contracts';
 import { randomUUID } from 'node:crypto';
 import { runStatements } from '@goodvibes/kernel';
 
@@ -14,13 +15,12 @@ const INVISIBLE_FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEF
 
 /** The name of a sender as one short line, without characters that show nothing or turn the line around. */
 export function senderLine(rawSender: string, maxChars: number): string {
-  return rawSender
+  const name = rawSender
     .replace(INVISIBLE_FORMAT_CHARS_RE, '')
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxChars)
-    .trim() || 'unknown-sender';
+    .trim();
+  return firstChars(name, maxChars).trim() || 'unknown-sender';
 }
 
 export type DelegatedReviewState = 'pending' | 'approved' | 'denied';

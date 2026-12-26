@@ -8,7 +8,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
 import { z } from 'zod';
-import { HOME_REPLACEMENT_NAMES } from '@goodvibes/sandbox';
+import { hasUnfinishedName, HOME_REPLACEMENT_NAMES } from '@goodvibes/sandbox';
 import { roomForEntry, validateAndNormalizeTarPath, type ArchiveEntry } from './backup-archive.ts';
 
 /** What GoodVibes works with all the time. A backup has a copy of each that was made in one go. */
@@ -44,8 +44,8 @@ const MAIL = 'mail';
 const DICTATIONS: readonly string[] = ['voice-recordings', 'dictation'];
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
-  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'cli-history', 'models',
-  ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
+  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'being-written', 'cli-history',
+  'models', ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */
@@ -123,7 +123,7 @@ function whyNotWholeFolder(path: string, inTop: string): string | undefined {
 }
 
 /** What was cut off while it was written: a file of a mail, or one of a conversation. */
-const isUnfinished = (path: string): boolean => /^opened-files\/[^/]+\/(?:[0-9a-f]{8}-[0-9a-f-]{27}\.part|.*\.tmp\.\d+\.[0-9a-f]{12})$/s.test(path)
+const isUnfinished = (path: string): boolean => (path.startsWith('opened-files/') && hasUnfinishedName(path))
   || /^attachments\/[^/]+\/(?:unfinished-.*|seen-[0-9a-f]+\.new)$/s.test(path);
 
 const LeftOutSchema = z.object({

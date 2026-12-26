@@ -291,7 +291,7 @@ export function handleContextModalKey(
   } else if (ev.char === 'c') {
     actions.closeModal(null);
     void actions.executeSlashLine('/compact').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`Compact error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
     });
   } else if (ev.char === 'q') {
     actions.closeModal(null);
@@ -317,14 +317,14 @@ export function handleCompactionModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
     if (!snap) {
-      actions.setTransientStatus('No compaction snapshot selected');
+      actions.setTransientStatus('This chat was not shortened yet, so there is nothing to bring back.');
       return;
     }
     const opKey = `compaction:restore:${snap.snapshotId}`;
     if (isModalInFlight(wm, opKey)) return;
     if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       actions.setTransientStatus(
-        `Press Enter again within 5s to confirm restoring compaction snapshot "${snap.snapshotId}" (Esc to cancel)`,
+        'Press Enter again within 5s to bring back the messages from before the chat was shortened (Esc to cancel)',
         DESTRUCTIVE_CONFIRM_MS,
       );
       actions.renderNow();
@@ -340,11 +340,11 @@ export function handleCompactionModalKey(
         await tui.client.loadSessionDetail(targetSid).catch(() => {});
         if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== targetSid) return;
         hydrateSessionTranscript(tui);
-        actions.setTransientStatus(`Restored compaction snapshot "${snap.snapshotId}"`);
+        actions.setTransientStatus('The messages from before the chat was shortened are back.');
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`Compaction restore failed: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(`The messages could not be brought back: ${err instanceof Error ? err.message : String(err)}`);
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);
@@ -373,7 +373,7 @@ export function handleChangesModalKey(
         wm.commentDraft = '';
         actions.closeModal(null);
         tui.composer.setValue(stripAllAnsi(steerMsg));
-        actions.setTransientStatus('Loaded diff review comments into composer');
+        actions.setTransientStatus('Your comments stand in the message now. Enter sends it.');
         actions.renderNow();
         return;
       }
@@ -399,7 +399,7 @@ export function handleChangesModalKey(
       wm.commitMode = false;
       wm.commitDraft = '';
       if (tui.deps.sshActive) {
-        const notice = 'Local Git commit is disabled while --ssh is active.';
+        const notice = 'With --ssh you commit on the other computer: !git commit';
         wm.statusNotice = failedNotice(notice);
         actions.setTransientStatus(notice);
         actions.renderNow();
@@ -458,7 +458,7 @@ export function handleChangesModalKey(
   } else if (ev.char === 's') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
-      const notice = 'Local Git staging is disabled while --ssh is active.';
+      const notice = 'With --ssh you stage on the other computer: !git add';
       wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
@@ -481,7 +481,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `Git stage error: ${err instanceof Error ? err.message : String(err)}`;
+          const m = `${cur.path} could not be ${unstages ? 'unstaged' : 'staged'}: ${err instanceof Error ? err.message : String(err)}`;
           if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
           actions.setTransientStatus(m);
         })
@@ -491,7 +491,7 @@ export function handleChangesModalKey(
     }
   } else if (ev.char === 'r' && !ev.ctrl && !ev.alt) {
     if (tui.deps.sshActive) {
-      const notice = 'Local Git revert is disabled while --ssh is active.';
+      const notice = 'With --ssh you undo on the other computer: !git restore';
       wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
@@ -508,13 +508,13 @@ export function handleChangesModalKey(
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-        wm.statusNotice = `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path}${cur.oldPath && !revertingHunk ? `, back to its old name ${cur.oldPath}` : ''} (Esc to cancel)`;
+        wm.statusNotice = `Press "r" again within 5s to undo ${revertingHunk ? 'the first change in' : 'all changes to'} ${cur.path}${cur.oldPath && !revertingHunk ? `, back to its old name ${cur.oldPath}` : ''} (Esc to cancel)`;
         actions.renderNow();
         return;
       }
       const hostGen = tui.hostGen;
       setModalInFlight(wm, opKey, true);
-      wm.statusNotice = `Reverting ${revertingHunk ? 'hunk in ' : ''}${cur.path}…`;
+      wm.statusNotice = `Undoing ${revertingHunk ? 'the first change in' : 'the changes to'} ${cur.path}…`;
       actions.renderNow();
       const revertPromise = revertingHunk
         ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
@@ -522,7 +522,7 @@ export function handleChangesModalKey(
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const msg = `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`;
+          const msg = `${revertingHunk ? 'The first change in' : 'What was changed in'} ${cur.path} is undone`;
           if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           if (tui.closed || tui.hostGen !== hostGen) return;
           actions.refreshGitDirty();
@@ -530,7 +530,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `Git revert error: ${err instanceof Error ? err.message : String(err)}`;
+          const m = `Not undone: ${err instanceof Error ? err.message : String(err)}`;
           if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
           actions.setTransientStatus(m);
         })
@@ -541,7 +541,7 @@ export function handleChangesModalKey(
   } else if (ev.char === 'e') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
-      const notice = 'Opening local $EDITOR is disabled while --ssh is active.';
+      const notice = 'With --ssh the files are on the other computer. Your editor can’t open them here.';
       wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
@@ -636,13 +636,13 @@ export function handleBookmarksModalKey(
         try {
           const content = readSafeSavedBookmarkFile(tui.bookmarks.savedDir, savedPath);
           void copyToClipboard(content, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-            .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, `bookmark "${item.key}"`)))
-            .catch(() => actions.setTransientStatus(`Clipboard copy failed for bookmark "${item.key}"`));
+            .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, `"${item.label}"`)))
+            .catch(() => actions.setTransientStatus(formatCopyReceipt('failed', `"${item.label}"`)));
         } catch {
-          actions.setTransientStatus(`Refused unsafe or unreadable bookmark path for "${item.key}"`);
+          actions.setTransientStatus(`The saved text of "${item.label}" could not be read.`);
         }
       } else {
-        actions.setTransientStatus(`Selected bookmark "${item.label}" [${item.key}]`);
+        actions.setTransientStatus(`The text of "${item.label}" was not saved with the bookmark, so there is nothing to copy.`);
       }
     }
   } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
@@ -654,7 +654,7 @@ export function handleBookmarksModalKey(
     const item = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (item) {
       if (!checkOrArmModalConfirm(tui, wm, `bookmark:del:${item.key}`)) {
-        actions.setTransientStatus(`Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to confirm removing bookmark "${item.label}" (Esc to cancel)`);
+        actions.setTransientStatus(`Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove the bookmark "${item.label}" (Esc to keep it)`);
         actions.renderNow();
         return;
       }
@@ -757,7 +757,7 @@ export function handleInspectorModalKey(
       void showContracts(tui, actions, wm).then(() => {
         // Not where it says why it could not be read, or where something else is refreshed by now
         if (tui.closed || tui.activeWorkspaceModal !== wm || wm.statusNotice !== REFRESHING) return;
-        wm.statusNotice = doneNotice(`Refreshed (${wm.items.length} items)`);
+        wm.statusNotice = doneNotice('Loaded again');
         actions.renderNow();
       });
       return;
@@ -772,7 +772,7 @@ export function handleInspectorModalKey(
         if (inspectorRefreshTicketMap.get(wm) === ticket) showItems(wm, fresh);
         else if (wm.statusNotice !== REFRESHING) return;
         wm.primaryHint = fresh.primaryHint;
-        wm.statusNotice = fresh.problem === undefined ? doneNotice(`Refreshed (${fresh.items.length} items)`) : listNotLoaded(fresh.problem);
+        wm.statusNotice = fresh.problem === undefined ? doneNotice('Loaded again') : listNotLoaded(fresh.problem);
         actions.renderNow();
         if (foundItems(wm)) void searchMemories(tui, actions, wm);
       })
@@ -797,7 +797,7 @@ export function handleInspectorModalKey(
         : { reviewState: ev.name === 'a' ? 'approved' as const : 'rejected' as const }),
     };
     const actionLabel = ev.name === 't'
-      ? (currentlyDisabled ? 'enabled' : 'disabled')
+      ? (currentlyDisabled ? 'on' : 'off')
       : ev.name === 'a'
         ? 'approved'
         : 'rejected';
@@ -818,7 +818,7 @@ export function handleInspectorModalKey(
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-          wm.statusNotice = failure(err, 'Governance update failed');
+          wm.statusNotice = failure(err, `${focused.label} was not changed`);
           actions.renderNow();
         }
       })
@@ -861,13 +861,13 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`Started run ${run.runId} [${run.status}]`);
+            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started and is ${run.status} now`}`);
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = failure(err, 'Run failed');
+            wm.statusNotice = failure(err, `"${focused.label}" could not be started`);
             actions.renderNow();
           }
         })
@@ -889,13 +889,13 @@ export function handleInspectorModalKey(
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = failure(err, 'Read failed');
+            wm.statusNotice = failure(err, `"${focused.label}" could not be read`);
             actions.renderNow();
           }
         });
     } else if (wm.resourceKind === 'checkpoints') {
       if (tui.deps.sshActive) {
-        const msg = 'Restoring local Git checkpoints is disabled while --ssh is active.';
+        const msg = 'With --ssh the checkpoints of this computer can’t be restored.';
         wm.statusNotice = failedNotice(msg);
         actions.setTransientStatus(msg);
         actions.renderNow();
@@ -908,7 +908,7 @@ export function handleInspectorModalKey(
         const opKey = `insp:restore:${target.id}`;
         if (isModalInFlight(wm, opKey)) return;
         if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-          wm.statusNotice = `Press Enter again within 5s to confirm restoring checkpoint "${target.id}" (Esc to cancel)`;
+          wm.statusNotice = `Press Enter again within 5s to go back to "${focused.label}" (Esc to stay)`;
           actions.renderNow();
           return;
         }
@@ -947,7 +947,7 @@ export function handleInspectorModalKey(
     const opKey = `insp:del:${wm.resourceKind}:${focused.id}`;
     if (isModalInFlight(wm, opKey)) return;
     if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to confirm removing "${focused.label}" (Esc to cancel)`;
+      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove "${focused.label}" (Esc to keep it)`;
       actions.renderNow();
       return;
     }
@@ -974,7 +974,7 @@ export function handleInspectorModalKey(
     void doDelete()
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-          wm.statusNotice = failure(err, 'Remove failed');
+          wm.statusNotice = failure(err, `"${focused.label}" could not be removed`);
           actions.renderNow();
         }
       })

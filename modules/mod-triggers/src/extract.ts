@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { compileSafeRegex, doAtOnce, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
@@ -151,7 +152,7 @@ export function toObservation(value: TriggerValue, at = Date.now()): TriggerObse
 
 export function storedObservation(observation: TriggerObservation): TriggerObservation {
   if (observation.text.length <= OBSERVATION_SAMPLE_CHARS) return observation;
-  const sample = observation.text.slice(0, OBSERVATION_SAMPLE_CHARS);
+  const sample = firstChars(observation.text, OBSERVATION_SAMPLE_CHARS);
   return {
     at: observation.at,
     value: sample,

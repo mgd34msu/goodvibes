@@ -62,7 +62,7 @@ import {
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
-import { joinGivenServer, type GivenServerConversation } from './given-mcp.ts';
+import { joinGivenServer, missingServersNote, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
 import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
@@ -73,9 +73,10 @@ import { isHelperReport, isMarked, isOfCompaction } from './own-messages.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
 import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
+import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
 import { watchReply } from './reply-watch.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -85,6 +86,7 @@ import {
   discardBody,
   encodeOpenCodeDirectoryHeader,
   encodeSafePathSegment,
+  endsWithRules,
   extractOpenCodeRateLimitHeaders,
   listOpenCodeModels,
   readOpenCodeCallInput,
@@ -109,7 +111,7 @@ import {
   type OpenCodeServer,
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
-import { giveSessionServers, withoutPlace } from './session-servers.ts';
+import { giveSessionServers, untilOffered, withoutPlace } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
   listOpenCodeV2Models,
@@ -241,6 +243,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
   readonly signInHelp = 'Sign in to the model providers of OpenCode in a terminal: opencode auth login';
 
   private lastUsageLimits: DriverUsageLimits | undefined;
+  /** The conversations that know that their MCP servers are missing. */
+  private readonly saidMissingServers = new Set<string>();
 
   constructor(private readonly options: OpenCodeDriverOptions = {}) {}
 
@@ -508,7 +512,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
         signal: startSignal,
       });
       if (!given) {
-        addingServers = giveSessionServers({ server: starting, generation, directory: sessionOpts.cwd }, servers, startSignal);
+        const list = { server: starting, generation, directory: sessionOpts.cwd };
+        addingServers = giveSessionServers(list, servers, startSignal).then(async (names) => {
+          await untilOffered(list, names, startSignal);
+          return names;
+        });
         // A start that fails before it is waited for says why itself.
         addingServers.catch(() => {});
       }
@@ -524,15 +532,21 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode session'));
             const session = asRecord(foundRec?.['data']) ?? foundRec;
             if (session?.['id'] === resumeId) {
-              inGiven = await joinGiven(session[generation === 'v2' ? 'permissions' : 'permission']);
-              const updated = await requestOpenCode(starting, 'PATCH', resumePath, {
-                body: generation === 'v2' ? { permissions: v2Rules() } : { permission: rules() },
-              });
-              await discardBody(updated);
-              if (updated.ok && generation === 'v2' && (session['agent'] === 'plan') !== permPolicy.isReadOnly) {
-                await setOpenCodeV2Agent(starting, resumeId, permPolicy.isReadOnly ? 'plan' : 'build');
+              const rulesBefore = session[generation === 'v2' ? 'permissions' : 'permission'];
+              inGiven = await joinGiven(rulesBefore);
+              // OpenCode 1 adds rules to those of the session, so they would grow each time it is opened.
+              if (generation === 'v1' && endsWithRules(rulesBefore, rules())) {
+                reopened = true;
+              } else {
+                const updated = await requestOpenCode(starting, 'PATCH', resumePath, {
+                  body: generation === 'v2' ? { permissions: v2Rules() } : { permission: rules() },
+                });
+                await discardBody(updated);
+                if (updated.ok && generation === 'v2' && (session['agent'] === 'plan') !== permPolicy.isReadOnly) {
+                  await setOpenCodeV2Agent(starting, resumeId, permPolicy.isReadOnly ? 'plan' : 'build');
+                }
+                reopened = updated.ok;
               }
-              reopened = updated.ok;
             }
           } else {
             await discardBody(found);
@@ -600,6 +614,19 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw tail && !message.includes(tail) ? new Error(`${message}: ${tail}`, { cause: err }) : err;
     }
 
+    /** Before each message: OpenCode has the servers, or the conversation says once why it does not. */
+    const readyServers = async (callbacks: DriverTurnCallbacks): Promise<void> => {
+      await inGiven?.ensure();
+      const problem = inGiven?.problem;
+      const { sessionId } = sessionOpts;
+      if (problem === undefined) {
+        this.saidMissingServers.delete(sessionId);
+      } else if (!this.saidMissingServers.has(sessionId)) {
+        this.saidMissingServers.add(sessionId);
+        try { callbacks.onNote?.(missingServersNote(baseClean, problem)); } catch { /* isolate observer callback error */ }
+      }
+    };
+
     const choices = new OpenCodeChoices(sessionOpts, {
       models: () => (generation === 'v2' ? listOpenCodeV2Models(server, sessionOpts.cwd) : listOpenCodeModels(server)),
       agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption(server)),
@@ -613,12 +640,24 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const handledPermissions = new Set<string>();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
+    const shellCommands = new OpenCodeShellCommands(sessionOpts.onShellCommand);
+    const notePart = (sessionId: string, part: Readonly<Record<string, unknown>>): void => {
+      if (!isEndedCommand(part)) return;
+      if (sessionId === remoteSessionId) {
+        shellCommands.note(part);
+        return;
+      }
+      void helpers.isHelper(sessionId).then((ours) => {
+        if (ours) shellCommands.note(part);
+      }).catch(() => {});
+    };
     const ownReplies = new OpenCodeOwnReplies({
       server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
       isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
+      notePart,
       serverExited: childExitAbort.signal,
       session: sessionOpts,
     });
@@ -649,7 +688,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         return;
       }
       const message = asRecord(rec['data'])?.['message'];
-      turnState.error = (typeof message === 'string' && message ? message : name).slice(0, 300);
+      turnState.error = firstChars(typeof message === 'string' && message ? message : name, 300);
     };
     /** Takes a part of a message of the user's side. Not each of them is from GoodVibes: the user can write in OpenCode as well. */
     const noteUserPart = (messageId: string, part: Record<string, unknown>): void => {
@@ -865,6 +904,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           closeCard(firstString(propsRec?.['requestID'], propsRec?.['permissionID']));
           return;
         }
+        if (partRec) notePart(evSession ?? remoteSessionId, partRec);
         // Fail closed on shared /event bus: only our session, and what its helpers ask.
         if (filterSessionId && evSession !== filterSessionId) {
           const asks = evType === 'permission.asked' || evType === 'permission.updated' || evType === 'question.asked';
@@ -988,11 +1028,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', rawOutput?.slice(0, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
+                callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
-              const errText = rawErr.slice(0, 200);
+              const errText = firstChars(rawErr, 200);
               safeInvokeCallback(() => {
                 callbacks.onToolResult(callId, 'error', errText, errText, { kind: 'text', text: rawErr });
               });
@@ -1459,7 +1499,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           remoteSessionId = copyId;
           encodedRemoteSessionId = encodedCopyId;
         },
-        ...(inGiven ? { beforeTurn: inGiven.ensure.bind(inGiven) } : {}),
+        ...(inGiven ? { beforeTurn: readyServers } : {}),
         systemAppend: appendSystem,
         handoffPrefix,
         startedAnew,
@@ -1965,7 +2005,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             await eventBusPromise.catch(() => {});
             noteNotTaken();
             const errBody = await readBoundedTextStrict(resp, 8 * 1024, 'OpenCode error').catch(() => '');
-            const detail = errBody.slice(0, 300);
+            const detail = firstChars(errBody, 300);
             const prefix = resp.status === 429 || isRateLimitOrQuotaError(detail)
               ? 'OpenCode rate/quota limit reached: '
               : '';
@@ -2153,7 +2193,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return {
       ...session,
       sendTurn: async (prompt, callbacks, signal) => {
-        if (inGiven) await doneOrAborted(inGiven.ensure(), signal);
+        if (inGiven) await doneOrAborted(readyServers(callbacks), signal);
         await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
         if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
         // The message waits until OpenCode has done what it began by itself, and shows that first.

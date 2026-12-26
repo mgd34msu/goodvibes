@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { availableParallelism, loadavg } from 'node:os';
 import { z } from 'zod';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -13,23 +14,16 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
-  AUTHORITY_KINDS,
   isBoundedAuthorityState,
   isPrototypeAuthorityKey,
-  isValidAuthorityEntry,
   MAX_AUTHORITY_ENTRY_STATE_BYTES,
   MAX_AUTHORITY_ENTRY_STATE_DEPTH,
-  MUTABLE_AUTHORITY_KINDS,
 } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
-import { assertValidConfigReplicaEntry } from './config-replication.ts';
-import { isSurfaceId, MAX_CATCHUP_FENCING_TOKEN } from './election.ts';
-import {
-  isValidEd25519KeyPair,
-  isValidEd25519PublicPem,
-  isValidX25519KeyPair,
-  isValidX25519PublicPem,
-} from './group-crypto.ts';
+import { AddressCards } from './address-cards.ts';
+import { Farewells, HEARD_MS } from './farewells.ts';
+import { GroupJoining } from './group-joining.ts';
+import { MemberWorkers } from './member-workers.ts';
 import { MeshLinks } from './mesh-links.ts';
 import {
   ClusterGroupRuntime,
@@ -40,6 +34,9 @@ import {
   type WsMeshListeningInfo,
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
+import { createEphemeralClusterSecretStore, LEFT_REASON } from './mesh-types.ts';
+import { ANY_ADDRESS, isForOthers, ownAddresses } from './own-addresses.ts';
+import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
 export * from './clock.ts';
 export * from './group-crypto.ts';
@@ -51,6 +48,14 @@ export * from './mesh-transport.ts';
 export * from './job-lease.ts';
 export * from './memory-replication.ts';
 export * from './session-replication.ts';
+export {
+  AdmissionBundleSchema,
+  AuthorityEntrySchema,
+  CandidateNodeIdSchema,
+  ConfigReplicaEntrySchema,
+  ConfigReplicaStateSchema,
+  SignedAuthorityDeltaSchema,
+} from './schemas.ts';
 
 export type ClusterNodePowerState = 'awake' | 'sleeping' | 'battery-blocked' | 'draining';
 
@@ -191,14 +196,14 @@ export class ClusterCoordinator {
     if (!VALID_CLUSTER_POWER_STATES.has(powerState)) {
       throw new Error(`Invalid cluster node powerState: ${String(powerState)}`);
     }
-    const draining = powerState === 'draining' ? 1 : 0;
-    return this.db.query('UPDATE mod_cluster_nodes SET power_state = ?, draining = ? WHERE id = ?')
-      .run(powerState, draining, id).changes > 0;
+    // A machine that wakes up takes no work when it took none before.
+    return this.db.query("UPDATE mod_cluster_nodes SET power_state = ?1, draining = CASE WHEN ?1 = 'draining' THEN 1 ELSE draining END WHERE id = ?2")
+      .run(powerState, id).changes > 0;
   }
 
   setDraining(id: string, draining: boolean): boolean {
-    return this.db.query("UPDATE mod_cluster_nodes SET draining = ?, power_state = CASE WHEN ? = 1 THEN 'draining' WHEN power_state = 'draining' THEN 'awake' ELSE power_state END WHERE id = ?")
-      .run(draining ? 1 : 0, draining ? 1 : 0, id).changes > 0;
+    return this.db.query("UPDATE mod_cluster_nodes SET draining = ?, power_state = CASE WHEN power_state = 'draining' THEN 'awake' ELSE power_state END WHERE id = ?")
+      .run(draining ? 1 : 0, id).changes > 0;
   }
 
   listNodes(staleAfterMs = 60_000, limit = 200): ClusterNodeRecord[] {
@@ -289,7 +294,8 @@ export class ClusterCoordinator {
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
   }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
-    const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
+    const withAddress = new Set(this.listNodes(undefined, 500).filter(({ endpoint }) => endpoint).map(({ id }) => id));
+    const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities, isNodeAwake: (id) => withAddress.has(id) });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
     const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
     try {
@@ -364,6 +370,23 @@ export interface ClusterServiceOptions {
 }
 
 const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
+const ADDRESSES_KIND = 'node.addresses';
+
+/** How busy this computer is, from 0 to 100, over the last minute. */
+const ownLoad = (): number => Math.min(100, Math.round((loadavg()[0]! / availableParallelism()) * 100));
+
+/** What the user reads when this machine can't listen for the others. */
+function listenerRefused(err: unknown, host: string | undefined, port: number | undefined): Error {
+  const { code } = err as { readonly code?: unknown };
+  const words = code === 'EADDRINUSE'
+    ? `Port ${port} is taken by another program on this machine. Choose another one.`
+    : code === 'EACCES'
+      ? `Port ${port} can't be used by GoodVibes on this machine. Choose one above 1023.`
+      : code === 'EADDRNOTAVAIL'
+        ? `This machine does not have the address ${host}.`
+        : undefined;
+  return words ? new Error(words, { cause: err }) : err instanceof Error ? err : new Error(String(err));
+}
 
 /**
  * Unified Cluster Service coordinating:
@@ -375,6 +398,16 @@ const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 export class ClusterService {
   readonly coordinator: ClusterCoordinator;
   readonly group: ClusterGroupRuntime;
+  readonly joining: GroupJoining;
+  /** Called when something that the machine screens show has changed. */
+  onChanged: (() => void) | undefined;
+  private readonly cards: AddressCards;
+  private readonly workers: MemberWorkers;
+  private readonly farewells: Farewells;
+  /** The other machines of the group as of its last change. */
+  private knownMembers: readonly string[];
+  private isLeaving = false;
+  private shown = '';
   private wsMesh: WsMeshTransport | null = null;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
@@ -395,31 +428,100 @@ export class ClusterService {
       options?.clock ? () => options.clock!.now() : undefined,
       options?.dnsLookupFn,
     );
+    const secretStore = options?.secretStore ?? createEphemeralClusterSecretStore();
     this.group = new ClusterGroupRuntime({
       db,
       nodeId: options?.nodeId,
       label: options?.label,
       version: options?.version,
-      secretStore: options?.secretStore,
+      secretStore,
       clock: options?.clock,
       transport: options?.transport,
       graceWindowMs: options?.graceWindowMs,
+      onChanged: () => {
+        if (this.disposed) return;
+        this.cards.groupChanged();
+        this.noticeRemoved();
+        this.workers.sync();
+        this.tellChanged();
+      },
+      isDisconnected: (nodeId) => this.links.isClosed(nodeId),
+      farewellFor: (attempt) => this.farewells.answer(attempt),
+    });
+    this.farewells = new Farewells({
+      nodeId: this.group.nodeId,
+      secretStore,
+      now: () => (options?.clock ?? Date).now(),
+      groupId: () => {
+        const { inGroup, groupId } = this.group.getStatus();
+        return inGroup && !this.isLeaving ? groupId : null;
+      },
+      sign: (payload) => this.group.signAsMember(payload),
+      isMember: (nodeId) => this.otherMembers().has(nodeId),
+      isInUse: (address) => this.ownAddresses().includes(address)
+        || [...this.otherMembers().keys()].some((nodeId) => this.links.addressesOf(nodeId).includes(address)),
+      openTransport: () => new WsMeshTransport(undefined, this.dnsLookupFn, this.clock ? { nowFn: () => this.clock!.now() } : undefined),
     });
 
+    this.knownMembers = [...this.otherMembers().keys()];
     this.links = new MeshLinks(db, {
       isInGroup: () => !this.disposed && this.group.getStatus().inGroup,
+      knowsOthers: () => this.otherMembers().size > 0,
+      isAwaited: () => this.farewells.isAwaited() || this.group.getStatus().removedFrom !== undefined,
       isRevoked: (peerId) => this.group.isMemberRevoked(peerId),
       isListening: () => this.wsMesh?.getListeningInfo() != null,
       listen: (place) => { this.openListener(place); },
       connectedPeerIds: () => this.wsMesh?.connectedPeerIds() ?? [],
       connect: (peer) => this.dialPeer(peer),
       disconnect: (peerId) => this.wsMesh?.disconnectPeer(peerId),
+      changed: () => this.tellChanged(),
     });
+    this.cards = new AddressCards({
+      nodeId: this.group.nodeId,
+      now: () => (options?.clock ?? Date).now(),
+      groupId: () => this.group.getStatus().groupId,
+      keyOf: (nodeId) => this.memberKeys().get(nodeId),
+      sign: (payload) => this.group.signAsMember(payload),
+      send: (card, target) => {
+        if (!this.group.hasTransport()) return;
+        try {
+          this.group.sendEnvelope(ADDRESSES_KIND, card, target);
+        } catch {
+          // This machine is just leaving its group. Whoever is linked next gets the card then.
+        }
+      },
+      learned: (nodeId, addresses) => {
+        this.links.learn(nodeId, addresses);
+        this.workers.sync();
+      },
+    });
+    this.workers = new MemberWorkers({
+      db,
+      group: this.group,
+      secretStore,
+      now: () => (options?.clock ?? Date).now(),
+      addressesOf: (nodeId) => (nodeId === this.group.nodeId ? this.ownAddresses() : this.links.addressesOf(nodeId)),
+    });
+    this.joining = new GroupJoining({
+      db,
+      group: this.group,
+      secretStore,
+      clock: options?.clock ?? Date,
+      ownAddresses: () => this.ownAddresses(),
+      keepLink: (peerId, addresses) => this.links.keep(peerId, addresses),
+      cards: () => {
+        this.cards.tell(this.ownAddresses());
+        return this.cards.all();
+      },
+      takeCards: (cards) => { for (const card of cards) this.cards.hear(card); },
+    });
+    this.workers.sync();
 
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
       if (this.disposed || !env.senderId) return;
       this.links.heard(env.senderId);
+      if (env.kind === ADDRESSES_KIND) this.cards.hear(env.payload);
       try {
         if (env.kind === 'node.heartbeat' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
           const rec = env.payload as Record<string, unknown>;
@@ -433,7 +535,9 @@ export class ClusterService {
             typeof rawPower === 'string' && VALID_CLUSTER_POWER_STATES.has(rawPower)
               ? (rawPower as ClusterNodePowerState)
               : undefined;
-          this.coordinator.heartbeat(env.senderId, loadScore, powerState);
+          // Whether it takes work the group knows itself; this may have been sent before the user changed it.
+          const isOutdated = powerState === 'draining' && this.workers.takesWork(env.senderId) !== undefined;
+          this.coordinator.heartbeat(env.senderId, loadScore, isOutdated ? undefined : powerState);
         } else {
           this.coordinator.heartbeat(env.senderId);
         }
@@ -446,6 +550,8 @@ export class ClusterService {
     if (Number.isFinite(intervalMs) && intervalMs > 0) {
       this.heartbeatTimer = setInterval(() => {
         this.emitHeartbeatNow();
+        // The computer may have changed its network.
+        this.cards.tell(this.ownAddresses());
       }, Math.max(100, Math.floor(intervalMs)));
       unrefTimer(this.heartbeatTimer);
     }
@@ -454,6 +560,8 @@ export class ClusterService {
   /** Opens the listener and the links to the other machines again that were open when GoodVibes ended. */
   openLinksAgain(): void {
     this.links.start();
+    this.workers.sync();
+    this.farewells.start();
   }
 
   /**
@@ -464,9 +572,9 @@ export class ClusterService {
     if (this.disposed) return false;
     const localNodeId = this.group.nodeId;
     try {
-      this.coordinator.heartbeat(localNodeId);
+      this.coordinator.heartbeat(localNodeId, ownLoad());
     } catch {
-      // ignore if local node is not registered in coordinator table
+      // The database is just being closed.
     }
     if (!this.group.getStatus().inGroup || !this.group.hasTransport()) {
       return false;
@@ -496,7 +604,7 @@ export class ClusterService {
   isPeerReachableOnMesh(peerId: string): boolean {
     if (this.disposed) return false;
     const trimmed = peerId.trim();
-    if (!trimmed) return false;
+    if (!trimmed || trimmed === this.group.nodeId) return false;
     if (!this.group.getStatus().inGroup || !this.group.hasTransport()) return false;
     if (this.group.isMemberRevoked(trimmed)) return false;
     if (this.wsMesh !== null) {
@@ -548,32 +656,54 @@ export class ClusterService {
         this.links.connected(peerId);
         // The other machine is to see at once that this one is there.
         this.emitHeartbeatNow();
+        this.cards.tell(this.ownAddresses());
+        this.cards.greet(peerId);
       });
       this.links.watch();
     }
     return this.wsMesh;
   }
 
+  /** Where the others reach this machine, or would if it listened for them. */
+  private ownAddresses(): string[] {
+    const { place, port } = this.links.listenState();
+    return ownAddresses(place && isForOthers(place.host) ? place.host : ANY_ADDRESS, port);
+  }
+
   listenMesh(options?: WsMeshListenOptions): WsMeshListeningInfo {
-    const info = this.openListener(options);
-    this.links.keepListening(info);
+    const keep = (info: WsMeshListeningInfo): void => {
+      this.links.keepListening(info);
+      this.cards.tell(this.ownAddresses());
+    };
+    // Those that are connected hear of a new place before the old one closes.
+    const info = this.openListener(options, keep);
+    keep(info);
     return info;
   }
 
-  private openListener(options?: WsMeshListenOptions): WsMeshListeningInfo {
+  /** The machines that connected to this one lose their link; those this one connects to keep it. */
+  stopListening(): void {
+    this.links.stopListening();
+    this.wsMesh?.stopListening();
+  }
+
+  private openListener(options?: WsMeshListenOptions, tellMoved?: (info: WsMeshListeningInfo) => void): WsMeshListeningInfo {
     if (this.disposed) {
       throw new Error('ClusterService is disposed');
     }
     const mesh = this.ensureWsMesh();
-    return mesh.listen({
-      host: options?.host,
-      port: options?.port,
-      localNodeId: options?.localNodeId ?? this.group.nodeId,
-    });
+    const { host, port } = options ?? {};
+    try {
+      return mesh.listen({ host, port, localNodeId: options?.localNodeId ?? this.group.nodeId }, tellMoved);
+    } catch (err) {
+      // It goes back to where it listened before.
+      this.links.watch();
+      throw listenerRefused(err, host, port);
+    }
   }
 
-  /** Connects to a machine, now and again whenever the link is lost, until `disconnectMeshPeer`. */
-  connectMeshPeer(peer: WsMeshPeerConfig): Promise<void> {
+  /** Connects to a machine, now and again whenever the link is lost, until `disconnectMeshPeer`. Without an address at those it gave itself. */
+  connectMeshPeer(peer: { readonly peerId: string; readonly url?: string | undefined }): Promise<void> {
     return this.links.open(peer);
   }
 
@@ -599,16 +729,80 @@ export class ClusterService {
     this.wsMesh?.disconnectPeer(peerId);
   }
 
+  /** Enters a machine that takes work by hand; one of the group is not in the list twice. */
+  registerWorker(input: Parameters<ClusterCoordinator['registerNode']>[0]): ClusterNodeRecord {
+    const entered = this.coordinator.registerNode(input);
+    this.workers.sync(true);
+    this.tellChanged();
+    const nodes = this.coordinator.listNodes(undefined, 500);
+    return nodes.find(({ id }) => id === entered.id) ?? nodes.find(({ endpoint }) => endpoint === entered.endpoint) ?? entered;
+  }
+
+  /** Whether a machine takes work from the others: for one of the group on all of its machines, for another one here. */
+  setTakesWork(nodeId: string, takesWork: boolean): boolean {
+    const isKnown = this.workers.setTakesWork(nodeId, takesWork) || this.coordinator.setDraining(nodeId, !takesWork);
+    this.tellChanged();
+    return isKnown;
+  }
+
+  removeWorker(nodeId: string): boolean {
+    const name = this.workers.nameOfMember(nodeId);
+    if (name !== undefined) {
+      throw new Error(`${name} is in the group and stays in this list as long as it is. Turn off "Takes work from the others" to give it none.`);
+    }
+    const isRemoved = this.coordinator.removeNode(nodeId);
+    this.tellChanged();
+    return isRemoved;
+  }
+
+  /** Leaves the group. The others hear of it at once, or as soon as one of them can be reached or asks for this machine. */
   async leaveGroup(): Promise<void> {
-    await this.group.leaveGroup();
+    const others = [...this.otherMembers()].map(([id, publicPem]) => ({ id, publicPems: [publicPem], addresses: [...this.links.addressesOf(id)] }));
+    this.isLeaving = true;
+    try {
+      await this.group.leaveGroup((goodbye) => this.farewells.left(goodbye, others, (peerId, notice) => this.tellLinked(peerId, notice)));
+    } finally {
+      this.isLeaving = false;
+    }
     this.links.closeAll();
   }
 
-  stopMesh(): void {
-    this.links.stopListening();
-    this.links.closeAll();
-    this.links.stop();
-    this.closeMesh();
+  /** Whether a linked machine has heard this: it closes its link then. */
+  private tellLinked(peerId: string, notice: string): Promise<boolean> {
+    const mesh = this.wsMesh;
+    if (!mesh?.connectedPeerIds().includes(peerId)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const settle = (hasHeard: boolean): void => {
+        clearTimeout(timer);
+        stopWaiting();
+        resolve(hasHeard);
+      };
+      const timer = setTimeout(() => settle(false), HEARD_MS);
+      const stopWaiting = mesh.onPeerDisconnected((closed, isBroken) => { if (closed === peerId) settle(!isBroken); });
+      mesh.send(peerId, notice);
+    });
+  }
+
+  /** The machines of the group with the keys by which it knows them. */
+  private memberKeys(): Map<string, string> {
+    return new Map(this.group.listMembers().filter(({ revoked }) => !revoked).map(({ nodeId, identityPublicPem }) => [nodeId, identityPublicPem]));
+  }
+
+  private otherMembers(): Map<string, string> {
+    const others = this.memberKeys();
+    others.delete(this.group.nodeId);
+    return others;
+  }
+
+  /** A machine that was removed from the group while it was away doesn't know it yet. */
+  private noticeRemoved(): void {
+    const others = this.otherMembers();
+    for (const nodeId of this.knownMembers) {
+      if (others.has(nodeId)) continue;
+      const tombstones = this.group.tombstonesOf(nodeId);
+      if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
+    }
+    this.knownMembers = [...others.keys()];
   }
 
   private closeMesh(): void {
@@ -622,18 +816,38 @@ export class ClusterService {
     }
   }
 
+  private tellChanged(): void {
+    if (this.disposed) return;
+    this.links.watch();
+    const { inGroup, groupName } = this.group.getStatus();
+    const { droppedOversizedFrames: _, ...mesh } = this.getMeshStatus();
+    const members = this.group.listMembers().map(({ nodeId, label, version, revoked }) => [nodeId, label, version, revoked]);
+    const workers = this.coordinator.listNodes(undefined, 500).map(({ id, label, draining }) => [id, label, draining].join('\n')).sort();
+    const shown = JSON.stringify([inGroup, groupName, members, workers, mesh]);
+    if (shown === this.shown) return;
+    this.shown = shown;
+    this.onChanged?.();
+  }
+
   getMeshStatus(): {
     readonly listening: WsMeshListeningInfo | null;
+    /** Whether the other machines are to reach this one, and at which port they do or would. */
+    readonly reachable: { readonly isOn: boolean; readonly port: number; /** Why they can't although they are to. */ readonly problem?: string | undefined };
     readonly connectedPeers: readonly string[];
     /** The machines this one connects to and can't reach right now. It keeps trying. */
     readonly waitingPeers: readonly string[];
+    /** Those the user has disconnected here. They stay so until `cluster.mesh.connectPeer`. */
+    readonly disconnectedPeers: readonly string[];
     readonly droppedOversizedFrames: number;
   } {
     const connectedPeers = this.connectedPeerIds();
+    const { place, port, problem } = this.links.listenState();
     return {
       listening: this.wsMesh?.getListeningInfo() ?? null,
+      reachable: { isOn: place !== undefined && isForOthers(place.host), port, ...(problem ? { problem } : {}) },
       connectedPeers,
       waitingPeers: this.links.waitingFor(connectedPeers),
+      disconnectedPeers: this.links.closedPeers(),
       droppedOversizedFrames: this.wsMesh?.getDroppedOversizedFrames() ?? 0,
     };
   }
@@ -642,6 +856,7 @@ export class ClusterService {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
     this.links.stop();
+    this.farewells.stop();
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -674,177 +889,6 @@ export interface ClusterModuleOptions extends ClusterServiceOptions {
   readonly onServiceReady?: ((service: ClusterService | null) => void) | undefined;
 }
 
-const NodePublicKeysSchema = z.object({
-  identityPublicPem: z
-    .string()
-    .min(1)
-    .refine(isValidEd25519PublicPem, 'Invalid Ed25519 identity public key PEM'),
-  agreementPublicPem: z
-    .string()
-    .min(1)
-    .refine(isValidX25519PublicPem, 'Invalid or low-order X25519 agreement public key PEM'),
-}).strict();
-
-const NodeKeyBundleSchema = NodePublicKeysSchema.extend({
-  identityPrivatePem: z.string().min(1),
-  agreementPrivatePem: z.string().min(1),
-})
-  .strict()
-  .refine(
-    (keys) => isValidEd25519KeyPair(keys.identityPublicPem, keys.identityPrivatePem),
-    'Ed25519 identity private key does not match identityPublicPem',
-  )
-  .refine(
-    (keys) => isValidX25519KeyPair(keys.agreementPublicPem, keys.agreementPrivatePem),
-    'X25519 agreement private key does not match agreementPublicPem',
-  );
-
-const WrappedKeyEnvelopeSchema = z.object({
-  version: z.literal(1),
-  context: z.string().min(1),
-  ephemeralPublicPem: z.string().min(1),
-  ivBase64Url: z.string().min(1),
-  tagBase64Url: z.string().min(1),
-  ciphertextBase64Url: z.string(),
-}).strict();
-
-const AuthorityKindSchema = z.enum(AUTHORITY_KINDS);
-const MutableAuthorityKindSchema = z.enum(MUTABLE_AUTHORITY_KINDS);
-const AuthorityEntryIdSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(256)
-  .refine((id) => !isPrototypeAuthorityKey(id), 'Invalid authority entry id');
-
-export const CandidateNodeIdSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(128)
-  .refine((id) => id !== '*', 'Candidate nodeId must not be reserved wildcard "*"')
-  .refine((id) => !id.includes('@'), 'Candidate nodeId must not contain reserved "@" delimiter')
-  .refine(
-    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
-    'Invalid candidate nodeId',
-  );
-
-const MeshPeerIdSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(256)
-  .refine((id) => id !== '*', 'Peer ID must not be reserved wildcard "*"')
-  .refine((id) => !id.includes('@'), 'Peer ID must not contain reserved "@" delimiter')
-  .refine(
-    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
-    'Invalid peer ID',
-  );
-
-const StrictActorIdSchema = z
-  .string()
-  .min(1)
-  .max(256)
-  .refine((id) => id === id.trim() && id.trim().length > 0, 'Identifier must not have leading or trailing whitespace')
-  .refine(
-    (id) => id !== '*' && !id.includes('@'),
-    'Identifier must not be reserved wildcard "*" or contain "@"',
-  )
-  .refine(
-    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
-    'Invalid identifier',
-  );
-
-export const AuthorityEntrySchema = z.object({
-  kind: AuthorityKindSchema,
-  id: z.string().min(1).max(256),
-  revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  origin: StrictActorIdSchema,
-  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-  parentKey: z.string().min(1).optional(),
-  parentKeys: z.array(z.string().min(1)).optional(),
-  state: z.record(z.unknown()),
-  revoked: z.object({
-    revokedBy: StrictActorIdSchema,
-    reason: z.string(),
-    removedUnder: z.string().optional(),
-    at: z.number().finite(),
-  }).strict().optional(),
-})
-  .strict()
-  .refine(isValidAuthorityEntry, 'Invalid authority entry');
-
-const EncryptedGroupPayloadSchema = z.object({
-  v: z.literal(1),
-  ivBase64Url: z.string().min(1),
-  tagBase64Url: z.string().min(1),
-  ciphertextBase64Url: z.string(),
-}).strict();
-
-export const SignedAuthorityDeltaSchema = z.object({
-  groupId: z.string().min(1),
-  senderNodeId: StrictActorIdSchema,
-  entries: z.array(AuthorityEntrySchema),
-  sealedEntries: z.record(WrappedKeyEnvelopeSchema).optional(),
-  sealedEntriesCiphertext: EncryptedGroupPayloadSchema.optional(),
-  sealedKeyEpochs: z.record(WrappedKeyEnvelopeSchema).optional(),
-  issuedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-  compactionHorizonMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-  signature: z.string().min(1),
-})
-  .strict()
-  .refine((delta) => {
-    const seen = new Set<string>();
-    for (const entry of delta.entries) {
-      const key = `${entry.kind}:${entry.id}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-    }
-    return true;
-  }, 'Authority delta contains duplicate entry keys');
-
-export const ConfigReplicaEntrySchema = z.object({
-  path: z.string().min(1),
-  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-  origin: StrictActorIdSchema,
-  deleted: z.boolean(),
-  value: z.unknown().optional(),
-  updatedAt: z.number().finite(),
-})
-  .strict()
-  .refine((e) => !e.deleted || e.value === undefined, {
-    message: 'Deleted config replica entry must not include value',
-  })
-  .refine((e) => {
-    try {
-      assertValidConfigReplicaEntry(e.path, e);
-      return true;
-    } catch {
-      return false;
-    }
-  }, 'Invalid config replica entry');
-
-export const ConfigReplicaStateSchema = z.object({
-  entries: z.record(ConfigReplicaEntrySchema),
-}).strict();
-
-export const AdmissionBundleSchema = z.object({
-  groupId: z.string().min(1),
-  groupName: z.string().trim().min(1),
-  joinVerifier: z.string().trim().min(1),
-  joinKeyFingerprint: z.string().trim().min(1),
-  authorityDelta: SignedAuthorityDeltaSchema,
-  senderPublicKeys: NodePublicKeysSchema,
-  configSnapshot: ConfigReplicaStateSchema,
-  fencingTokens: z
-    .record(z.number().int().min(1).max(MAX_CATCHUP_FENCING_TOKEN))
-    .refine(
-      (rec) => Object.keys(rec).every((k) => isSurfaceId(k) && !isPrototypeAuthorityKey(k)),
-      'Invalid surfaceId in fencingTokens',
-    )
-    .optional(),
-}).strict();
-
 const CLUSTER_CAPABILITIES = [
   'cluster.registerNode',
   'cluster.heartbeat',
@@ -855,6 +899,7 @@ const CLUSTER_CAPABILITIES = [
   'cluster.removeNode',
   'cluster.status',
   'cluster.group.create',
+  'cluster.group.request',
   'cluster.group.admit',
   'cluster.group.join',
   'cluster.group.forget',
@@ -927,7 +972,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_job_leases',
         'mod_cluster_job_claims',
       ]);
-      getService();
+      getService().onChanged = () => ctx.listChanged?.('machines');
 
       // Worker routing & job dispatch RPCs
       ctx.registerRpc({
@@ -953,7 +998,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           capabilities: z.array(z.string()).optional(),
           loadScore: z.number().min(0).max(100).optional(),
         }).strict(),
-        handler: async (p) => getService().coordinator.registerNode(p),
+        handler: async (p) => getService().registerWorker(p),
       });
       ctx.registerRpc({
         method: 'cluster.heartbeat',
@@ -965,14 +1010,14 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       ctx.registerRpc({
         method: 'cluster.setDraining',
         riskClass: 'admin',
-        description: 'Toggle drain mode on a cluster worker node',
+        description: 'Say whether a machine takes work from the others, for all machines of the group',
         inputSchema: z.object({ id: z.string().trim().min(1), draining: z.boolean() }).strict(),
-        handler: async (p) => ({ ok: getService().coordinator.setDraining(p.id, p.draining) }),
+        handler: async (p) => ({ ok: getService().setTakesWork(p.id, !p.draining) }),
       });
       ctx.registerRpc({
         method: 'cluster.listNodes',
         riskClass: 'read',
-        description: 'List cluster worker nodes and live online status',
+        description: 'List the machines of the group and those entered by hand, with whether they are there and take work',
         inputSchema: z.object({ staleAfterMs: z.number().int().positive().optional() }).strict().optional(),
         handler: async (p) => ({ nodes: getService().coordinator.listNodes(p?.staleAfterMs) }),
       });
@@ -984,14 +1029,14 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           requiredCapabilities: z.array(z.string()).optional(),
           staleAfterMs: z.number().int().positive().optional(),
         }).strict().optional(),
-        handler: async (p) => ({ node: getService().coordinator.routeJob(p ?? {}) }),
+        handler: async (p) => ({ node: getService().coordinator.routeJob({ ...p, excludeNodeIds: [getService().group.nodeId] }) }),
       });
       ctx.registerRpc({
         method: 'cluster.removeNode',
         riskClass: 'admin',
         description: 'Remove a cluster worker node',
         inputSchema: z.object({ id: z.string().trim().min(1) }).strict(),
-        handler: async (p) => ({ removed: getService().coordinator.removeNode(p.id) }),
+        handler: async (p) => ({ removed: getService().removeWorker(p.id) }),
       });
 
       // Cluster status & group lifecycle RPCs
@@ -1018,30 +1063,28 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           name: z.string().trim().min(1).max(64),
           joinKey: z.string().min(1).optional(),
         }).strict(),
-        handler: async (p) => getService().group.createGroup({ name: p.name, joinKey: p.joinKey }),
+        handler: async (p) => getService().joining.create(p),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.request',
+        riskClass: 'admin',
+        description: 'Give the text with which this machine asks a machine of a group to let it in',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => getService().joining.request(),
       });
       ctx.registerRpc({
         method: 'cluster.group.admit',
         riskClass: 'admin',
-        description: 'Admit a candidate peer into the cluster group using the scrypt-verified join key',
-        inputSchema: z.object({
-          candidateNodeId: CandidateNodeIdSchema,
-          candidateLabel: z.string().trim().min(1).max(64),
-          candidateVersion: z.string().trim().min(1).max(32),
-          candidatePublicKeys: NodePublicKeysSchema,
-          joinKey: z.string().min(1),
-        }).strict(),
-        handler: async (p) => getService().group.admitMember(p),
+        description: 'Let the machine that made this request into the group with the join key, and give the text with which it joins',
+        inputSchema: z.object({ request: z.string(), joinKey: z.string() }).strict(),
+        handler: async (p) => getService().joining.admit(p),
       });
       ctx.registerRpc({
         method: 'cluster.group.join',
         riskClass: 'admin',
-        description: 'Complete joining a cluster group using an admission bundle from an existing peer',
-        inputSchema: z.object({
-          nodeKeys: NodeKeyBundleSchema,
-          bundle: AdmissionBundleSchema,
-        }).strict(),
-        handler: async (p) => getService().group.joinFromAdmissionBundle(p),
+        description: 'Join the group that answered the request of this machine',
+        inputSchema: z.object({ answer: z.string(), joinKey: z.string() }).strict(),
+        handler: async (p) => getService().joining.join(p),
       });
       ctx.registerRpc({
         method: 'cluster.group.forget',
@@ -1211,20 +1254,21 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       ctx.registerRpc({
         method: 'cluster.mesh.connectPeer',
         riskClass: 'admin',
-        description: 'Connect the WebSocket mesh to a remote cluster peer (SSRF-validated)',
+        description: 'Connect to a machine of the group, at an address (SSRF-validated) or where it said it can be reached',
         inputSchema: z.object({
           peerId: MeshPeerIdSchema,
-          url: z.string().trim().min(1),
+          url: z.string().trim().min(1).optional(),
         }).strict(),
         handler: async (p) => {
           await getService().connectMeshPeer(p);
-          return { connected: true, peers: getService().getMeshStatus().connectedPeers };
+          const { connectedPeers: peers } = getService().getMeshStatus();
+          return { connected: peers.includes(p.peerId), peers };
         },
       });
       ctx.registerRpc({
         method: 'cluster.mesh.disconnectPeer',
         riskClass: 'admin',
-        description: 'Disconnect a WebSocket mesh peer',
+        description: 'Disconnect a machine of the group, until it is connected again here',
         inputSchema: z.object({ peerId: MeshPeerIdSchema }).strict(),
         handler: async (p) => {
           getService().disconnectMeshPeer(p.peerId);
@@ -1234,10 +1278,10 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       ctx.registerRpc({
         method: 'cluster.mesh.stop',
         riskClass: 'admin',
-        description: 'Stop the WebSocket mesh server and close all peer connections',
+        description: 'Stop listening for the other machines; the connections this machine opened itself stay',
         inputSchema: z.object({}).strict().optional(),
         handler: async () => {
-          getService().stopMesh();
+          getService().stopListening();
           return { ok: true };
         },
       });

@@ -511,6 +511,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   const awakeNode = (svc: ClusterService, nodeId: string): ClusterNodeRecord | undefined =>
     svc.coordinator.listNodes().find((n) => n.id === nodeId && isClusterNodeAwake(n));
 
+  /** The id of a machine that was named by it or by its name. */
+  const machineIdOf = (svc: ClusterService, named: string | undefined): string | undefined => {
+    if (!named) return undefined;
+    const nodes = svc.coordinator.listNodes();
+    if (nodes.some(({ id }) => id === named)) return named;
+    const [called, ...others] = nodes.filter(({ label }) => label.toLowerCase() === named.toLowerCase());
+    return called && others.length === 0 ? called.id : named;
+  };
+
   /** The machines that can take a job now, the one to take first at the front. */
   const nodesForJob = (
     svc: ClusterService,
@@ -608,9 +617,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
 
     const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId);
-    const namedId = targetNodeId || placement?.nodeId?.trim();
+    const namedId = machineIdOf(svc, targetNodeId || placement?.nodeId?.trim());
+    if (namedId === svc.group.nodeId) return null;
     if (namedId && !awakeNode(svc, namedId)) {
       if (fallbackLocal) return null;
+      const nodes = svc.coordinator.listNodes().filter(({ id }) => id !== svc.group.nodeId);
+      if (!nodes.some(({ id }) => id === namedId)) {
+        throw new Error(`There is no machine "${namedId}" in the group. The others are ${nodes.map(({ label }) => label).join(', ') || 'none'}.`);
+      }
       throw new Error(`${machineName(svc, namedId)} is turned off or asleep, or takes no more work.`);
     }
     if (namedId && !canReach(namedId)) {
@@ -922,7 +936,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (!svc || !clusterRt) return null;
       const fencingToken = Math.max(1, minFencingToken);
       const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId) || workerTokenOf(clusterRt, nodeId) !== null;
-      const namedId = placement.nodeId?.trim();
+      const namedId = machineIdOf(svc, placement.nodeId?.trim());
+      if (namedId === svc.group.nodeId) return null;
       if (namedId && (excludeNodeIds.includes(namedId) || !awakeNode(svc, namedId))) return null;
       // One that can't be reached says so when it is given the step.
       if (namedId && !canReach(namedId)) return { nodeId: namedId, fencingToken };

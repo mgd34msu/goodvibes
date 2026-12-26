@@ -1,12 +1,12 @@
 import { createHash, type Hash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   readStreamBounded,
   runContained,
-  runGitAlsoOutsideSparse,
   spawnContainedProcess,
 } from '@goodvibes/sandbox';
 import {
@@ -19,6 +19,7 @@ import {
   listMarkedFiles,
   nameText,
   type PreparedGit,
+  stageFiles,
   withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
@@ -129,6 +130,8 @@ interface HardenedGitOptions {
   readonly requireOsContainment?: boolean | undefined;
   readonly writableGitDirs?: boolean | undefined;
   readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+  /** The submodules that Git can go into, where that depends on more than its arguments. */
+  readonly submodules?: readonly string[] | undefined;
 }
 
 interface HardenedGitResult {
@@ -142,7 +145,7 @@ const MAX_OUTPUT_BYTES = 256 * 1024;
 
 function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
   const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
-  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment) }, (prepared) =>
+  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment), submodules: opts?.submodules }, (prepared) =>
     runPreparedGit(safeWorktreePath, prepared, opts));
 }
 
@@ -619,11 +622,7 @@ export async function autoCommitContractWorktree(
       runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
       listMarkedFiles(safeWorktreePath, { requireOsContainment }),
-      runHardenedGit(
-        safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z'],
-        { requireOsContainment },
-      ),
+      runHardenedGit(safeWorktreePath, ['ls-files', '--unmerged', '-z'], { requireOsContainment }),
     ]);
   } catch (err) {
     const detail = err instanceof GitHardeningError
@@ -658,15 +657,10 @@ export async function autoCommitContractWorktree(
   }
 
   try {
-    const addRes = await runGitAlsoOutsideSparse(['add', '-A'], () => discoverRepoLayout(safeWorktreePath).gitDir, (args) => runHardenedGit(safeWorktreePath, args, {
-      requireOsContainment,
-      writableGitDirs: true,
-    }));
-    if (!addRes.ok) {
-      return {
-        ok: false,
-        reason: `Failed to stage contract attempt changes: ${(addRes.stderr || addRes.stdout).trim() || 'git add failed'}`,
-      };
+    try {
+      await stageFiles(safeWorktreePath, ['.'], { requireOsContainment });
+    } catch (err) {
+      return { ok: false, reason: `Failed to stage contract attempt changes: ${err instanceof Error ? err.message : String(err)}` };
     }
     const [nameRes, emailRes] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['config', '--get', 'user.name'], { requireOsContainment }),
@@ -681,10 +675,11 @@ export async function autoCommitContractWorktree(
       identityEnv['GIT_AUTHOR_EMAIL'] = 'goodvibes@goodvibes.local';
       identityEnv['GIT_COMMITTER_EMAIL'] = 'goodvibes@goodvibes.local';
     }
-    const cleanMsg = commitMessage.trim().replace(/[\r\n\0]+/g, ' ').slice(0, 200) || 'Auto-commit contract attempt changes';
+    const cleanMsg = firstChars(commitMessage.trim().replace(/[\r\n\0]+/g, ' '), 200) || 'Auto-commit contract attempt changes';
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
       requireOsContainment,
       writableGitDirs: true,
+      submodules: [],
       ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),
     });
     if (!commitRes.ok) {

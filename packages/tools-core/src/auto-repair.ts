@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { copyExactly, isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
@@ -50,7 +51,7 @@ function safeJsonStringifyBounded(value: unknown, maxChars = 65_536): string {
       return v;
     });
     if (typeof out !== 'string') return '';
-    return out.length > maxChars ? out.slice(0, maxChars) : out;
+    return firstChars(out, maxChars);
   } catch {
     return '[Unserializable]';
   }
@@ -636,7 +637,7 @@ export async function repairToolCall(
           const reading = run.readings.value;
           if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
             if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
-              const displayRaw = item.raw.length > 120 ? `${item.raw.slice(0, 120)}...` : item.raw;
+              const displayRaw = item.raw.length > 120 ? `${firstChars(item.raw, 120)}...` : item.raw;
               repairs.push(`Semantically coerced '${item.key}' ('${displayRaw}') -> ${reading.choice}`);
             }
           }

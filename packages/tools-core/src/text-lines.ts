@@ -1,8 +1,7 @@
 import { read } from 'node:fs';
-import { fileSizeText } from '@goodvibes/contracts';
+import { fileSizeText, firstChars } from '@goodvibes/contracts';
 import { newLinesIn } from '@goodvibes/sandbox';
 import type { ToolRunOutput } from './index.ts';
-import { sliceUtf16SafeStart } from './sensitive-files.ts';
 
 /** So much of a file is read at once. */
 const PIECE = 1024 * 1024;
@@ -104,7 +103,7 @@ export function numberedLines(lines: readonly string[], { start, column }: LineR
     left -= number.length + line.length + 1;
     if (left < 0 && i > 0) break;
     if (left < 0) {
-      const cut = sliceUtf16SafeStart(line, room - number.length);
+      const cut = firstChars(line, room - number.length);
       return { text: number + cut, shown: [cut], nextColumn: column + cut.length };
     }
     numbered.push(number + line);

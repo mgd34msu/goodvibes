@@ -750,21 +750,12 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     }
   });
 
-  test('goodvibes backup transfer refuses cleartext non-loopback http:// and query/fragment URLs before calling fetch', async () => {
+  test('goodvibes backup transfer refuses cleartext non-loopback http:// and query/fragment URLs', async () => {
     const tmpDir = makePrivateTmp('gv-transfer-tls-');
     const tokenFile = join(tmpDir, 'token.txt');
     const passFile = join(tmpDir, 'pass.txt');
     writeFileSync(tokenFile, 'gv_test_secret_token_do_not_leak\n', { mode: 0o600 });
     writeFileSync(passFile, 'super-secret-backup-passphrase\n', { mode: 0o600 });
-
-    let fetchCalled = false;
-    const spyFetch: typeof fetch = Object.assign(
-      async (): Promise<Response> => {
-        fetchCalled = true;
-        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
-      },
-      { preconnect: () => {} },
-    );
 
     for (const badUrl of [
       'http://10.0.0.5:4878',
@@ -775,55 +766,55 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       let out = '';
       let err = '';
       const code = await runBackupCommand(
-        ['transfer', badUrl, '--token-file', tokenFile, '--passphrase-file', passFile, '--to', join(tmpDir, 'dest')],
+        ['transfer', badUrl, '--token-file', tokenFile, '--passphrase-file', passFile, '--out', join(tmpDir, 'dl.gvbackup')],
         {
           cwd: tmpDir,
           env: {},
           isTty: false,
-          fetchImpl: spyFetch,
           out: (s) => { out += s; },
           errOut: (s) => { err += s; },
         },
       );
       expect(code).not.toBe(0);
-      expect(fetchCalled).toBe(false);
+      expect(err).toStartWith('Error: Refusing ');
       expect(err + out).not.toContain('gv_test_secret_token_do_not_leak');
       expect(err + out).not.toContain('super-secret-backup-passphrase');
     }
   });
 
-  test('goodvibes backup transfer sets redirect:"error", rejects 3xx redirects, and wires contained keychainRunner unless keyStorage==="file"', async () => {
+  test('goodvibes backup transfer does not follow a redirect, and wires contained keychainRunner unless keyStorage==="file"', async () => {
     const tmpDir = makePrivateTmp('gv-transfer-redir-kc-');
     const tokenFile = join(tmpDir, 'token.txt');
     const passFile = join(tmpDir, 'pass.txt');
     writeFileSync(tokenFile, 'gv_test_bearer_token_no_redirect\n', { mode: 0o600 });
     writeFileSync(passFile, 'test-passphrase-no-redirect\n', { mode: 0o600 });
 
-    // 1. Verify redirect: 'error' is passed to fetch AND 3xx responses are refused cleanly
-    let seenRedirect: RequestRedirect | undefined;
-    const redirectFetch: typeof fetch = Object.assign(
-      async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        seenRedirect = init?.redirect;
-        return new Response('', { status: 307, headers: { location: 'https://evil.example/steal' } });
+    // 1. The token and the passphrase go nowhere else
+    const asked: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: (req) => {
+        const { pathname } = new URL(req.url);
+        asked.push(pathname);
+        return new Response('', { status: 307, headers: { location: '/steal' } });
       },
-      { preconnect: () => {} },
-    );
+    });
 
     let out = '';
     let err = '';
     const code = await runBackupCommand(
-      ['transfer', 'https://remote.example:4878', '--token-file', tokenFile, '--passphrase-file', passFile, '--out', join(tmpDir, 'dl.gvbackup')],
+      ['transfer', `http://127.0.0.1:${server.port}`, '--token-file', tokenFile, '--passphrase-file', passFile, '--out', join(tmpDir, 'dl.gvbackup')],
       {
         cwd: tmpDir,
         env: {},
         isTty: false,
-        fetchImpl: redirectFetch,
         out: (s) => { out += s; },
         errOut: (s) => { err += s; },
       },
     );
     expect(code).toBe(1);
-    expect(seenRedirect).toBe('error');
+    expect(asked).toEqual(['/api/backup/export']);
     expect(err).toContain('HTTP redirects are not allowed');
     expect(err + out).not.toContain('gv_test_bearer_token_no_redirect');
     expect(err + out).not.toContain('test-passphrase-no-redirect');

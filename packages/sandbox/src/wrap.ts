@@ -19,10 +19,12 @@ import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
+import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
 import {
   assertIsFolder,
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -41,11 +43,11 @@ import {
   pathEntryLstat as readPathEntry,
   remembered,
   resolveRealOrParent as readRealPath,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { withNamedGits } from './git-command.ts';
+import type { GitPush } from './git-reports.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
@@ -56,6 +58,9 @@ import {
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, worktreesOf } from './worktree-git.ts';
 import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
+
+/** Where bubblewrap shows the program of `isOwnBun`. */
+const OWN_PROGRAM_AT = '/run/goodvibes-program';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -71,6 +76,8 @@ export interface WrappedCommand {
   readonly release?: (() => readonly string[]) | undefined;
   /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
   readonly keepFor?: ((pid: number) => void) | undefined;
+  /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
+  readonly pushes?: readonly GitPush[] | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -157,6 +164,11 @@ export function wrapContainedCommand(
     /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
     readonly noOtherPrograms?: boolean | undefined;
     /**
+     * `argv` begins with `bun` and is a program of GoodVibes: the Bun that GoodVibes is itself runs it. Where that is a
+     * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
+     */
+    readonly isOwnBun?: boolean | undefined;
+    /**
      * For the agent's own commands: the folder of `sessionFolder`, which holds what is `/tmp` for them. Unless `cwd` is
      * read-only, they also see and write the home folder and the person's other folders as they are, except for what is
      * protected. Wherever else they write, they get an error.
@@ -187,12 +199,14 @@ export function wrapContainedCommand(
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
+  const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
+  const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
 
   if (needsBoundary && !bwrap && !seatbelt && !landlock) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
+        ? `Refused to run with isolateNetwork=true: this may only run without network access, and that needs a sandbox. ${detectContainmentCapabilities().problem ?? ''}`
+        : `Refused to run with boundary="required": this may only run in a sandbox, and there is none on this computer. ${detectContainmentCapabilities().problem ?? ''}`,
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -228,8 +242,9 @@ export function wrapContainedCommand(
     const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
     const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
+    const closedHomeSubpaths = realHome ? closedInHome(realHome) : [];
     const deniedHomeTargets = [
-      ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+      ...closedHomeSubpaths.map((s) => join(realHome, s)),
       ...productHomes,
       ...relocatedEnvEntries.map((e) => e.path),
     ];
@@ -359,9 +374,11 @@ export function wrapContainedCommand(
       /** Where one of them really is, if programs look for it under another path. That one was checked, so that one is shown. */
       const realPlaces = new Map<string, string>();
       const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
-      const effectiveArgv = [...argv];
-      const binArg = effectiveArgv[0];
-      if (binArg === 'bun' && process.execPath && existsSync(process.execPath)) {
+      const effectiveArgv = ownProgram ? throughOwnBun(argv, OWN_PROGRAM_AT) : [...argv];
+      if (ownProgram) {
+        addedRoBinds.push(OWN_PROGRAM_AT);
+        realPlaces.set(OWN_PROGRAM_AT, ownProgram);
+      } else if (effectiveArgv[0] === 'bun' && !IS_COMPILED && process.execPath && existsSync(process.execPath)) {
         effectiveArgv[0] = resolveRealOrParent(process.execPath);
       }
       const ownExecPath = process.execPath && existsSync(process.execPath) ? process.execPath : '';
@@ -742,7 +759,7 @@ export function wrapContainedCommand(
       };
       if (realHome) {
         const hasLibrary = pathEntryLstat(join(realHome, 'Library')) !== null;
-        for (const subpath of SEATBELT_DENIED_HOME_SUBPATHS) {
+        for (const subpath of closedHomeSubpaths) {
           // Only macOS has this folder. Without it, every command would see an empty one.
           if (sessionFolder && !hasLibrary && subpath.startsWith('Library/')) continue;
           addSpec({
@@ -810,8 +827,8 @@ export function wrapContainedCommand(
       const isInsideSensitiveDirCover = (candidate: string): boolean => isInOneOf(candidate, sensitiveDirCoverSet);
 
       const overlayDirs = new Map<string, string | null>();
-      // Folders on the way to something protected that exist, as everything on that way does: a mount of the folder on
-      // itself is enough to keep it from being moved away.
+      // Folders on the way to something that is read-only for this command, which all exist: a mount of the folder on itself
+      // is enough to keep it from being moved away.
       const foldersOnTheWay = new Set<string>();
       const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
       const isSensitivePathOrTarget = (candidate: string): boolean => {
@@ -886,12 +903,13 @@ export function wrapContainedCommand(
 
         // Every folder on the way has to be a mount of its own, so that `mv <folder> <folder>.moved` fails. Where the
         // next step is missing or a link, the folder is replaced: a mount on that step would create it for real, or
-        // would not be possible. That goes for the writable root (such as the home folder) too. So is the folder of a
-        // protected file: a new file that another program puts in its place would not be protected. In the project, what is
-        // made has to be there for everybody at once, so it isn't where no helper can see to that, nor for a file that
-        // is only read-only for this one command.
+        // would not be possible. That goes for the writable root (such as the home folder) too. So are all folders on the
+        // way to something protected: when another program puts a new file or folder in the place of one with a mount on
+        // it, the kernel takes that mount away. In the project, what is made has to be there for everybody at once, so it
+        // isn't where no helper can see to that, nor for what is only read-only for this one command.
+        const isAlwaysReplaced = isSensitive && (!isInProject(parentOfTarget) || canWatch());
         const canNotBeCovered = (st: ReturnType<typeof pathEntryLstat>): boolean =>
-          !st || st.isSymbolicLink() || (st.isFile() && (!isInProject(parentOfTarget) || (isSensitive && canWatch())));
+          isAlwaysReplaced || !st || st.isSymbolicLink() || (st.isFile() && !isInProject(parentOfTarget));
         let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
@@ -1258,9 +1276,13 @@ export function wrapContainedCommand(
       const watched = helper?.canWatch && standIns ? [...gitViews.flatMap((view) => view.watched), ...standIns.watched()] : [];
       // A cover in a folder that is replaced stays: no other program gets at that folder.
       const sharedCovers = helper?.canWatch
-        ? covers.flatMap(({ kind, source, path }) => {
-            const root = overlayDirs.has(dirname(path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(path, folder));
-            return root && pathEntryLstat(path) ? [{ path, root, isReadable: kind === 'ro-bind' && source !== '/dev/null' }] : [];
+        ? [
+            ...covers.map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' })),
+            // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
+            ...boundGitFolders.map(({ path }) => ({ path, isReadable: true })),
+          ].flatMap((cover) => {
+            const root = overlayDirs.has(dirname(cover.path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(cover.path, folder));
+            return root && pathEntryLstat(cover.path) ? [{ ...cover, root }] : [];
           })
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers);
@@ -1333,7 +1355,8 @@ export function wrapContainedCommand(
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })), gitSettingsFile);
-    const command = gitCommand ? withNamedGits(argv, gitCommand) : argv;
+    const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
+    const command = gitCommand ? withNamedGits(named, gitCommand) : named;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1346,10 +1369,11 @@ export function wrapContainedCommand(
           }
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
+      ...(gitCommand ? { pushes: gitCommand.pushes } : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
-      const firstArg = argv[0];
+      const firstArg = named[0];
       if (firstArg) {
         const resolvedBin = isAbsolute(firstArg) ? firstArg : Bun.which(firstArg);
         if (resolvedBin && existsSync(resolvedBin)) {
@@ -1379,6 +1403,7 @@ export function wrapContainedCommand(
               around,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
+              ownProgram,
               gitIdentity,
               gitCommand,
               ownFolders,
@@ -1432,6 +1457,7 @@ export function wrapContainedCommand(
             isSessionTmp,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
+            ownProgram,
             gitIdentity,
             noOtherPrograms: options.noOtherPrograms,
           }),
@@ -1445,21 +1471,19 @@ export function wrapContainedCommand(
     }
   }
   if (wantSandbox) {
-    const caps = detectContainmentCapabilities();
-    const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
     return applyPostWrapResourceLimits(
       {
-        cmd: [...argv],
+        cmd: onHost,
         sandboxedWithBwrap: false,
         sandboxBackend: 'none',
         containmentStatus: 'unavailable',
-        containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
+        containmentWarning: `There is no sandbox on this computer, so this runs without one. ${detectContainmentCapabilities().problem ?? ''}`,
       },
       options.resourceLimits,
     );
   }
   return applyPostWrapResourceLimits(
-    { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
+    { cmd: onHost, sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
     options.resourceLimits,
   );
 }

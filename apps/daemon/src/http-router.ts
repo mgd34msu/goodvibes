@@ -20,12 +20,12 @@ import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
-  isLoopbackPeerSameUid,
   isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
+import { heldForSlowClient } from './http/held-answer.ts';
 import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
@@ -33,6 +33,7 @@ import {
   MAX_RPC_BODY_BYTES,
   type HttpRouterState,
 } from './http/shared.ts';
+import { pageAddress, pageHeaders, withSlashScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
@@ -40,7 +41,6 @@ import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 const IDLE_SECONDS = 10;
 
 export {
-  isLoopbackPeerSameUid,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   MAX_RPC_BODY_BYTES,
@@ -158,12 +158,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
   const previewRoutes = createPreviewRouteHandlers(daemon, state);
   const webhookRoutes = createWebhookRouteHandlers(daemon);
 
-  const serveWebDistStatic = (
+  const serveWebDistStatic = async (
     req: Request,
     httpCtx: HttpRequestContext,
     url: URL,
     isRelayedContext: boolean,
-  ): Response | null => {
+  ): Promise<Response | null> => {
     if (!options.webDistDir || !existsSync(options.webDistDir)) {
       return null;
     }
@@ -225,12 +225,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (resolvedCandidate !== null && resolvedCandidate !== distRoot && !resolvedCandidate.startsWith(`${distRoot}${sep}`)) {
       return new Response('Forbidden', { status: 403 });
     }
-    const tryServeLocalBootstrapHtml = (filePath: string): Response | null => {
-      if (req.method !== 'GET') return null;
-      // Never inject owner loopback auto-login metadata on explicit guest share-link navigations.
-      if (url.searchParams.has('share') || url.pathname === '/share' || url.pathname.startsWith('/share/')) {
-        return null;
-      }
+    /** Whether the page may sign in as the user by itself. Never one that was opened with a link to a chat. */
+    const maySignInByItself = async (): Promise<boolean> => {
+      if (req.method !== 'GET' || url.searchParams.has('share')) return false;
       const hostHeader = req.headers.get('host');
       const hostIsLoopback = hostHeader !== null && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
       const secFetchDest = req.headers.get('sec-fetch-dest');
@@ -241,16 +238,18 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
-        return null;
-      }
-      const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);
-      return new Response(html, {
+      return hostIsLoopback && (isDocNav || isOwnPageFetch(req.headers)) && await canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext);
+    };
+    const servePage = async (filePath: string): Promise<Response> => {
+      const page = withSlashScript(readFileSync(filePath, 'utf8'));
+      const isSignedIn = await maySignInByItself();
+      const html = isSignedIn ? injectLocalBootstrapMeta(page, state.localSessionBootstrapToken) : page;
+      return new Response(req.method === 'HEAD' ? null : html, {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'content-length': String(Buffer.byteLength(html, 'utf8')),
-          ...securityHeaders(),
-          'cache-control': 'no-store',
+          ...pageHeaders(),
+          'cache-control': isSignedIn ? 'no-store' : 'no-cache',
         },
       });
     };
@@ -275,11 +274,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const isImmutableAsset = HASHED_ASSET_RE.test(rel);
         // The page that the web app shows a panel or an app page in: its scripts run, and it is kept apart from the web app.
         const isFramePage = rel === 'frame.htm';
-        const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest || isFramePage;
-        if (rel === 'index.html') {
-          const bootstrapped = tryServeLocalBootstrapHtml(realCandidate);
-          if (bootstrapped) return bootstrapped;
-        }
+        const noCacheShell = isServiceWorker || isManifest || isFramePage;
+        if (rel === 'index.html') return servePage(realCandidate);
         const file = Bun.file(realCandidate);
         const contentType = isManifest
           ? 'application/manifest+json; charset=utf-8'
@@ -315,37 +311,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         },
       });
     }
-    const fallback = join(distRoot, 'index.html');
-    if (existsSync(fallback)) {
-      let realFallback: string | null = null;
-      let isFallbackFile = false;
-      try {
-        realFallback = realpathSync(fallback);
-        if (!realFallback.startsWith(`${distRoot}${sep}`) || !statSync(realFallback).isFile()) {
-          return new Response('Forbidden', { status: 403 });
-        }
-        isFallbackFile = true;
-      } catch (err) {
-        const classified = classifyStaticPathError(err);
-        if (classified === 400) return new Response('Bad Request', { status: 400 });
-        if (classified === 403) return new Response('Forbidden', { status: 403 });
-        if (classified !== 'enoent') return new Response('Not Found', { status: 404 });
-      }
-      if (realFallback && isFallbackFile) {
-        const bootstrapped = tryServeLocalBootstrapHtml(realFallback);
-        if (bootstrapped) return bootstrapped;
-        const fallbackFile = Bun.file(realFallback);
-        return new Response(req.method === 'HEAD' ? null : fallbackFile, {
-          headers: {
-            ...(fallbackFile.type ? { 'content-type': fallbackFile.type } : {}),
-            'content-length': String(fallbackFile.size),
-            ...securityHeaders(),
-            'cache-control': 'no-cache',
-          },
-        });
-      }
-    }
-    return null;
+    if (!existsSync(join(distRoot, 'index.html'))) return null;
+    return new Response(null, { status: 302, headers: { ...securityHeaders(), location: pageAddress(url), 'cache-control': 'no-store' } });
   };
 
   const handleHttpRequest: DaemonHttpRouter['handleHttpRequest'] = (req, httpCtx) => {
@@ -658,11 +625,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     ) {
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
-    const staticResp = serveWebDistStatic(req, httpCtx, url, isRelayedContext);
-    if (staticResp) {
-      return staticResp;
-    }
-    return new Response('Not Found', { status: 404 });
+    return serveWebDistStatic(req, httpCtx, url, isRelayedContext)
+      .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
 
   const createBunServer = (): ReturnType<typeof Bun.serve<WsData>> =>
@@ -687,12 +651,13 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
+        if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
         // side can write it to its disk, a page of a dev server as fast as that one makes it.
-        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER)
-          || req.url.includes(PREVIEW_HTTP_PATH);
-        if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
-        return response;
+        const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_HTTP_PATH);
+        const mayBeSilent = isOfAnySize || response.headers.get('content-type')?.startsWith('text/event-stream');
+        srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
+        return isOfAnySize ? heldForSlowClient(response, reqIp) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

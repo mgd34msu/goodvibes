@@ -21,6 +21,11 @@ export interface UnansweredMessage {
 
 /** What an app does about a message that is not there at once. */
 export interface MessageHooks {
+  /** From here on the message is sent as soon as those before it are. `onSent` or `onFailed` tells how that ends. */
+  readonly onQueued?: (() => void) | undefined;
+  /** It goes out now. What is noted here is there also when the app ends before the answer. */
+  readonly onBegun?: ((message: UnansweredMessage) => void) | undefined;
+  readonly onSent?: ((messageId: string) => void) | undefined;
   /** The message waits for a connection. What is entered after it does not. */
   readonly onWaiting?: (() => void) | undefined;
   /** How far the files are that are too large for the message and go before it. Undefined once they are there. */
@@ -90,15 +95,20 @@ export function rememberUnanswered(client: Sender, sessionId: string, message: U
 
 /** The message with this text that got no answer. */
 export function unansweredMessage(client: Sender, sessionId: string, text: string): UnansweredMessage | undefined {
-  return outboxesOf(client).bySession.get(sessionId)?.unanswered.find((message) => message.text === text);
+  return unansweredMessages(client, sessionId).find((message) => message.text === text);
+}
+
+/** The messages of a session that got no answer. */
+export function unansweredMessages(client: Sender, sessionId: string): readonly UnansweredMessage[] {
+  return outboxesOf(client).bySession.get(sessionId)?.unanswered ?? [];
 }
 
 /** The messages without an answer that have turned up in their conversation since this was last asked. */
-export function arrivedMessages(client: Sender): readonly { readonly sessionId: string; readonly text: string }[] {
+export function arrivedMessages(client: Sender): readonly { readonly sessionId: string; readonly message: UnansweredMessage }[] {
   return [...outboxesOf(client).bySession].flatMap(([sessionId, outbox]) => {
     const arrived = outbox.unanswered.filter((message) => arrivedAs(client, sessionId, message) !== undefined);
     if (arrived.length > 0) outbox.unanswered = outbox.unanswered.filter((message) => !arrived.includes(message));
-    return arrived.map(({ text }) => ({ sessionId, text }));
+    return arrived.map((message) => ({ sessionId, message }));
   });
 }
 
@@ -148,7 +158,7 @@ async function send(
   method: 'turn.send' | 'turn.steer',
   withFiles: OutgoingMessage,
   outbox: Outbox,
-  onFiles: MessageHooks['onFiles'],
+  { onFiles, onBegun }: Partial<MessageHooks> = {},
 ): Promise<string> {
   const { sessionId } = withFiles;
   const message = withFiles.attachments ? { ...withFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withFiles;
@@ -163,6 +173,7 @@ async function send(
     text,
     before: there && [...there.filter(({ content }) => readSentPrompt(content).text === text).map(({ id }) => id), ...outbox.notShown],
   };
+  onBegun?.(sent);
   try {
     const { messageId } = await client.call<{ readonly messageId: string }>(method, message, {
       idempotencyKey: sent.key,
@@ -195,10 +206,11 @@ export async function sendMessage(
   client: Sender,
   method: 'turn.send' | 'turn.steer',
   message: OutgoingMessage,
-  hooks?: MessageHooks & { readonly onSent?: ((messageId: string) => void) | undefined },
+  hooks?: MessageHooks,
 ): Promise<boolean> {
   const outbox = outboxOf(client, message.sessionId);
-  const sending = outbox.last.then(() => send(client, method, message, outbox, hooks?.onFiles)).then((messageId) => {
+  hooks?.onQueued?.();
+  const sending = outbox.last.then(() => send(client, method, message, outbox, hooks)).then((messageId) => {
     hooks?.onSent?.(messageId);
     return true;
   });

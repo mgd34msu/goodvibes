@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
   DEFAULT_MAX_TOOL_ROUNDS,
-  MAX_CONFIGURABLE_TOOL_ROUNDS,
   NativeAgentDriver,
   normalizeMaxToolRounds,
 } from './index.ts';
@@ -79,7 +78,6 @@ const publicDns = async (): Promise<Array<{ address: string; family: 4 }>> => [
 describe('NativeAgentDriver configurable maxToolRounds & limit notice', () => {
   test('DEFAULT_MAX_TOOL_ROUNDS is 200 (not 24) and normalizeMaxToolRounds validates bounds', () => {
     expect(DEFAULT_MAX_TOOL_ROUNDS).toBe(200);
-    expect(MAX_CONFIGURABLE_TOOL_ROUNDS).toBe(1000);
 
     expect(normalizeMaxToolRounds(undefined)).toBe(200);
     expect(normalizeMaxToolRounds(null)).toBe(200);
@@ -96,8 +94,7 @@ describe('NativeAgentDriver configurable maxToolRounds & limit notice', () => {
     expect(normalizeMaxToolRounds(1)).toBe(1);
     expect(normalizeMaxToolRounds(200)).toBe(200);
     expect(normalizeMaxToolRounds('350')).toBe(350);
-    expect(normalizeMaxToolRounds(1000)).toBe(1000);
-    expect(normalizeMaxToolRounds(5000)).toBe(1000);
+    expect(normalizeMaxToolRounds(5000)).toBe(5000);
   });
 
   test('default limit exceeds the old 24-round cap and completes 26 tool rounds cleanly', async () => {
@@ -199,9 +196,8 @@ describe('NativeAgentDriver configurable maxToolRounds & limit notice', () => {
     expect(turn1.hitToolRoundLimit).toBe(true);
     expect(turn1.toolRoundsExecuted).toBe(2);
     expect(turn1.content).toContain('Working...');
-    expect(turn1.content).toContain('[Reached the tool-call round limit (2 rounds) before completing the task.');
-    expect(turn1.content).toContain('agent.maxToolRounds');
-    expect(streamedDeltas.join('')).toContain('[Reached the tool-call round limit (2 rounds) before completing the task.');
+    expect(turn1.content).toContain('[This reply stops here: it used tools 2 times');
+    expect(streamedDeltas.join('')).toContain('[This reply stops here: it used tools 2 times');
 
     // Follow-up turn sees the persisted assistant notice in wire history and completes cleanly
     const turn2 = await session.sendTurn(
@@ -224,7 +220,7 @@ describe('NativeAgentDriver configurable maxToolRounds & limit notice', () => {
         (m) =>
           m.role === 'assistant'
           && typeof m.content === 'string'
-          && m.content.includes('[Reached the tool-call round limit (2 rounds)'),
+          && m.content.includes('[This reply stops here: it used tools 2 times'),
       ),
     ).toBe(true);
 

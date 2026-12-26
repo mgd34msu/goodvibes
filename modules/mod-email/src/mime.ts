@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readCharacters } from '@goodvibes/contracts';
+import { firstChars, readCharacters } from '@goodvibes/contracts';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import type { MailPart } from './mail-content.ts';
 
@@ -442,12 +442,11 @@ const MIME_CHARSET_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 export function sanitizeMimeFilename(raw: string): string {
   const checked = assertSafeHeader(raw, 'attachment filename');
   const base = checked.replace(/^.*[/\\]/, '');
-  const cleaned = base
+  const cleaned = firstChars(base
     .replace(/\.\.+/g, '_')
     .replace(/[\x00-\x1f\x7f"\\;]/g, '_')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 255);
+    .trim(), 255);
   if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment';
   return cleaned;
 }

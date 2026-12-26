@@ -1,6 +1,7 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pace, removeUnfinishedFiles, WrittenFolders } from '@goodvibes/sandbox';
+import { draftsLeftBehind } from './unsent-drafts.ts';
 
 /** Where the terminal app, the commands and the threads of the service write, none of which note anything. */
 const WRITTEN_BY_OTHERS = [
@@ -16,15 +17,15 @@ export const noteWrittenFolders = (dataDir: string): WrittenFolders => new Writt
 /** Deletes the files, in projects as well, that were being written when a service or another program was ended by force. */
 export async function clearUnfinishedWrites(dataDir: string, written: WrittenFolders): Promise<void> {
   const pace = new Pace();
-  const clear = async (folder: string): Promise<void> => {
+  const clear = async (folder: string, whose: 'own' | 'project'): Promise<void> => {
     try {
-      removeUnfinishedFiles(folder);
+      removeUnfinishedFiles(folder, whose);
     } catch {
       // Nobody has written there yet.
     }
     if (pace.isDue()) await pace.rest();
   };
-  for (const name of WRITTEN_BY_OTHERS) await clear(join(dataDir, name));
+  for (const name of WRITTEN_BY_OTHERS) await clear(join(dataDir, name), 'own');
   const opened = join(dataDir, OPENED_FILES);
   let names: readonly string[] = [];
   try {
@@ -32,6 +33,16 @@ export async function clearUnfinishedWrites(dataDir: string, written: WrittenFol
   } catch {
     // The same.
   }
-  for (const name of names) await clear(join(opened, name));
+  // The files themselves have the names that others gave them
+  for (const name of names) await clear(join(opened, name), 'project');
+  for (const folder of draftsLeftBehind(dataDir)) {
+    await clear(folder, 'own');
+    try {
+      // The app ended before the first text in it was whole.
+      rmdirSync(folder);
+    } catch {
+      // It holds a text.
+    }
+  }
   await written.clear();
 }

@@ -33,7 +33,7 @@ import {
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
-import { commandsEnded, hasOsContainmentBackend } from '@goodvibes/sandbox';
+import { hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -456,7 +456,15 @@ export async function handleMcpServeCommand(input: {
   console.log = (...a: unknown[]) => console.error(...a);
   console.info = (...a: unknown[]) => console.error(...a);
   console.debug = (...a: unknown[]) => console.error(...a);
+  let commandsFinished: (() => Promise<void>) | undefined;
+  const endCommands = (): (() => Promise<void>) => {
+    commandsFinished ??= letCommandsFinish((line) => console.error(line));
+    stopAllBackgroundProcesses();
+    return commandsFinished;
+  };
   try {
+    // The commands of the agent on the other end don't sign in to the web app either.
+    markWhatIsStarted(dataDir);
     const managedPolicy = input.managedPolicy !== undefined ? input.managedPolicy : loadManagedPolicy();
     const shutdownController = new AbortController();
     const tools = new ToolRegistry();
@@ -578,7 +586,7 @@ export async function handleMcpServeCommand(input: {
       if (!shutdownController.signal.aborted) {
         shutdownController.abort();
       }
-      stopAllBackgroundProcesses();
+      endCommands();
     };
     await new Promise<void>((resolveMcp) => {
       const onSig = (): void => {
@@ -627,8 +635,7 @@ export async function handleMcpServeCommand(input: {
     console.log = origLog;
     console.info = origInfo;
     console.debug = origDebug;
-    stopAllBackgroundProcesses();
-    await commandsEnded();
+    await endCommands()();
   }
 }
 

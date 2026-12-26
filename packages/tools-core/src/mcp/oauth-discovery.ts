@@ -13,13 +13,13 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { isThisComputer, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, isThisComputer, unrefTimer } from '@goodvibes/contracts';
 
 function formatSafeOAuthError(json: Record<string, unknown>): string {
   const errCode = typeof json['error'] === 'string' ? json['error'].trim() : '';
   const errDesc = typeof json['error_description'] === 'string' ? json['error_description'].trim() : '';
   const summary = errCode && errDesc ? `${errCode}: ${errDesc}` : errCode || errDesc || 'unknown_error';
-  return redactLocalText(summary).slice(0, 240);
+  return firstChars(redactLocalText(summary), 240);
 }
 
 /**

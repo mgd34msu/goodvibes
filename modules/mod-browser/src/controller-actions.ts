@@ -1,4 +1,4 @@
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
   browserActionSafetyBattery,
   browserControlIdentityBattery,
@@ -176,10 +176,10 @@ export async function snapshotControlsInternalImpl(
       }
     }
     const frameText = readFrames
-      ? [
+      ? firstChars([
           ...(parsed.frameTexts ?? []).map((text) => `[Frame]\n${text.trim()}`),
           ...shownFrames.filter((frame) => frame.text).map((frame) => `[Frame from ${frame.host}]\n${frame.text}`),
-        ].join('\n\n').slice(0, 8_192)
+        ].join('\n\n'), 8_192)
       : '';
     const pageText = frameText
       ? `${(parsed.text || '').slice(0, 16_384 - frameText.length - 2)}\n\n${frameText}`
@@ -340,7 +340,7 @@ export function openPageBoxImpl(
   const box = host.cdpClients.get(pageId)?.openBox();
   if (!page || !box) return undefined;
   if (host.hasActiveSecretContainment(pageId) && !options?.forCheckout) return { type: box.type, message: '[REDACTED_LIVE_SECRET_PAGE]' };
-  const show = (text: string): string => host.scrubForPage(text, pageId, page.sessionId).slice(0, 2_000);
+  const show = (text: string): string => firstChars(host.scrubForPage(text, pageId, page.sessionId), 2_000);
   const message = show(box.message);
   host.recordUntrustedRead(page, readerSessionId, page.url, message);
   return { type: box.type, message, ...(box.defaultText !== undefined ? { defaultText: show(box.defaultText) } : {}) };
@@ -744,7 +744,7 @@ export async function remediateFailureImpl(
           'Failure remediation classification timed out',
           (signal) => browserFailureRemediationBattery.run(
             port,
-            { error: scrubbedError.slice(0, 600), pageState },
+            { error: firstChars(scrubbedError, 600), pageState },
             { site: 'mod-browser.remediate', signal },
           ),
         );
@@ -802,8 +802,8 @@ export async function assessPageSafetyImpl(
       }
       try {
         const [contentRun, summaryRun] = await Promise.all([
-          pageContentBattery.run(port, { url: safeUrl, text: safeText.slice(0, 8_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
-          pageSummaryBattery.run(port, { title: safeTitle, text: safeText.slice(0, 4_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
+          pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
+          pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
         ]);
         const inj = contentRun.readings.contains_injection;
         const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');

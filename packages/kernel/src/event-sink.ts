@@ -91,6 +91,7 @@ import {
   type TurnSignalRecord,
   type TurnSuspensionRecord,
   type TurnUsage,
+  firstChars,
 } from '@goodvibes/contracts';
 
 export { buildFts5MatchQuery };
@@ -197,6 +198,8 @@ export interface EventSinkOptions {
   readonly retentionPolicy?: Partial<EventRetentionPolicy> | undefined;
   /** Optional provider returning active secret values to redact from archived event logs. */
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** What clients are told the service is called. */
+  readonly serviceId?: string | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -254,6 +257,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -268,6 +272,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     let walSidecarExists = false;
     this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
     this.secretValuesProvider = options?.secretValuesProvider;
+    this.serviceId = options?.serviceId;
     this.retentionPolicy = options?.retentionPolicy
       ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
       : DEFAULT_EVENT_RETENTION_POLICY;
@@ -1351,6 +1356,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private deleteSessionProjections(sessionId: string): void {
     this.db.query('DELETE FROM sessions WHERE id = ?').run(sessionId);
+    this.db.query('INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)').run(sessionId);
     this.db.query('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(sessionId);
     this.db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(sessionId);
@@ -2244,6 +2250,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
+  /** Those of these sessions that were deleted. The others are there, or never were. */
+  deletedSessions(sessionIds: readonly string[]): string[] {
+    return this.db.query<{ id: string }, [string]>(
+      'SELECT id FROM deleted_sessions WHERE id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT id FROM sessions)',
+    ).all(JSON.stringify(sessionIds)).map(({ id }) => id);
+  }
+
   getSession(id: string): SessionRecord | undefined {
     const row = this.db.query<RawSessionRow, [string]>('SELECT * FROM sessions WHERE id = ?').get(id);
     if (!row) return undefined;
@@ -2282,7 +2295,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const text = content.trim();
       if (!text) continue;
       if (left <= 0) break;
-      kept.unshift(text.length > left ? `${text.slice(0, left)} …` : text);
+      kept.unshift(text.length > left ? `${firstChars(text, left)} …` : text);
       left -= text.length;
     }
     return kept;
@@ -2392,6 +2405,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.stepwise.runLarge(write);
   }
 
+  /** Many writes into a table of another package. `writes` does one small piece each time it is asked. */
+  writeInSteps(writes: Iterator<void>): Promise<void> {
+    return this.stepwise.run(writes);
+  }
+
   /** Takes away what `storeAhead` has written for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
     const removals = (['messages', 'tool_outputs'] as const).map((table) => this.db.query(
@@ -2421,6 +2439,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+  }
+
+  /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
+  replySoFar(messageId: string): MessageRecord | undefined {
+    const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
+    if (!row) return undefined;
+    const reply = treeDurable.rowToMessageWithTree(row);
+    const waiting = (kind: StreamingDeltaKind): string => this.deltaCoalescer.waiting(reply.sessionId, reply.turnId ?? '', reply.id, kind);
+    const thinking = (reply.thinking ?? '') + waiting('turn.thinking_delta');
+    return { ...reply, content: reply.content + waiting('turn.delta'), ...(thinking ? { thinking } : {}) };
   }
 
   /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
@@ -2646,6 +2674,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const autonomyLevel = this.getAutonomyLevel();
     return {
       cursor: this.getCurrentSeq(),
+      serviceId: this.serviceId,
       permissionMode,
       autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
@@ -2813,6 +2842,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const data = await this.readWorker.getShellSnapshotData();
       return {
         ...data,
+        serviceId: this.serviceId,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],

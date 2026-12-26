@@ -3,7 +3,7 @@ import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { AttachmentRecordSchema } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
-import { foldDraft, type ComposerDraft, type PasteBlock } from './composer.ts';
+import type { ComposerDraft, PasteBlock } from './composer.ts';
 
 const IMAGE_TOKENS = /\[Image #\d+\] ?/g;
 
@@ -13,6 +13,13 @@ export const withoutImages = (text: string, isGone: (token: string) => boolean =
 
 const imagesIn = ({ text, pasteBlocks }: ComposerDraft): readonly PasteBlock[] =>
   pasteBlocks.filter(({ image, token }) => image && text.includes(token));
+
+/** A pasted image as it was written down. */
+export function readImageBlock(value: unknown): PasteBlock | undefined {
+  const { token, image } = (value ?? {}) as Record<string, unknown>;
+  const pasted = AttachmentRecordSchema.safeParse(image);
+  return typeof token === 'string' && pasted.success ? { token, content: token, image: pasted.data } : undefined;
+}
 
 export class DraftImages {
   /** What the file of each session holds, as far as this app wrote or read it. */
@@ -35,22 +42,25 @@ export class DraftImages {
     for (const file of readdirSync(this.folder)) if (file.endsWith('.json') && !files.has(file)) this.remove(file);
   }
 
+  /** For a deleted session. */
+  forget(sessionId: string): void {
+    this.kept.delete(sessionId);
+    this.remove(this.fileOf(sessionId));
+  }
+
   /** A draft as it was left, with the images that are in its text. */
   load(sessionId: string, text: string): ComposerDraft {
     const pasteBlocks = text.search(IMAGE_TOKENS) < 0 ? [] : this.read(sessionId);
     if (pasteBlocks.length > 0) this.kept.set(sessionId, pasteBlocks);
-    return foldDraft(withoutImages(text, (token) => !pasteBlocks.some((block) => block.token === token)), pasteBlocks);
+    const shown = withoutImages(text, (token) => !pasteBlocks.some((block) => block.token === token));
+    return { text: shown, cursor: shown.length, pasteBlocks };
   }
 
   private read(sessionId: string): readonly PasteBlock[] {
     const raw = readRegularPrivateFile(join(this.folder, this.fileOf(sessionId)));
     try {
       const blocks: unknown = raw === null ? [] : JSON.parse(raw);
-      return !Array.isArray(blocks) ? [] : blocks.flatMap((block: { readonly token?: unknown; readonly image?: unknown } | null) => {
-        const image = AttachmentRecordSchema.safeParse(block?.image);
-        const token = block?.token;
-        return image.success && typeof token === 'string' ? [{ token, content: token, lineCount: 1, image: image.data }] : [];
-      });
+      return !Array.isArray(blocks) ? [] : blocks.flatMap((block) => readImageBlock(block) ?? []);
     } catch {
       return [];
     }

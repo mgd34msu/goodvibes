@@ -14,12 +14,13 @@ import {
   remoteExecInput,
   resolveEditText,
   type CoreToolDefinition,
+  type ToolActivityContext,
   type ToolExecutionContext,
   type ToolRegistry,
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
-import { unrefTimer } from '@goodvibes/contracts';
-import { createRemoteReader, PYTHON_SSH_FILES, throughLinks } from './ssh-files.ts';
+import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
+import { createRemoteReader, placeThere, PYTHON_SSH_FILES, throughLinks, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
   PYTHON_SSH_COMMANDS,
   readRemoteCommand,
@@ -382,6 +383,8 @@ def handle(req):
     if method == "end_run":
       send({"jsonrpc": "2.0", "id": rid, "result": end_run(params["runId"], int(params["pid"]), params["requests"], float(params["seconds"]))})
       return
+    if method == "place":
+      raise Behind(look_behind(params["path"]))
     if method == "read":
       THIS_READ.rid = rid
       try:
@@ -1062,7 +1065,8 @@ class LostLineError extends Error {}
 
 /**
  * Local-policy-gated SSH JSON-RPC 2.0 remote tool transport.
- * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin.
+ * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin. Only `placeOf` comes
+ * earlier: it says what the call is about.
  */
 export class SshToolShimClient {
   private line?: Line | undefined;
@@ -1128,7 +1132,7 @@ export class SshToolShimClient {
       if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
       await this.leave(line);
-      const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(0, 300)})` : '';
+      const suffix = this.stderrTail.trim() ? ` (${firstChars(this.stderrTail.trim(), 300)})` : '';
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`${msg}${suffix}`);
     }
@@ -1179,7 +1183,7 @@ export class SshToolShimClient {
         if (!value) continue;
         this.stderrTail += decoder.decode(value, { stream: true });
         if (this.stderrTail.length > MAX_SSH_STDERR_CAPTURE_BYTES) {
-          this.stderrTail = this.stderrTail.slice(-MAX_SSH_STDERR_CAPTURE_BYTES);
+          this.stderrTail = lastChars(this.stderrTail, MAX_SSH_STDERR_CAPTURE_BYTES);
         }
       }
     } catch { /* ignore */ } finally {
@@ -1211,7 +1215,7 @@ export class SshToolShimClient {
       }
     } catch { /* stream closed */ } finally {
       try { reader.releaseLock(); } catch { /* ignore */ }
-      const lastWords = this.stderrTail.trim().slice(0, 240);
+      const lastWords = firstChars(this.stderrTail.trim(), 240);
       const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
       if (this.line === line) this.line = undefined;
       const calls = [...this.pending].filter(([, call]) => call.line === line);
@@ -1432,6 +1436,11 @@ export class SshToolShimClient {
     return await this.callRaw(tool, safeParams, callTimeout, signal);
   }
 
+  /** Where a path leads there. It is asked before a call is judged, and nothing is read or changed by it. */
+  async placeOf(path: string, signal?: AbortSignal): Promise<PlaceThere | undefined> {
+    return placeThere(path, await this.callRaw('place', { path }, undefined, signal));
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const p of this.pending.values()) {
@@ -1490,13 +1499,18 @@ const SSH_SAFE_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
  * Override daemon `ToolRegistry` workspace/shell tools (`read`, `write`, `edit`, `multi_edit`,
  * `exec`, `glob`, `grep`) so EVERY LLM turn routes through `sshClient` on the remote host
  * and removes local-only disk/shell tools so `--ssh` can NEVER silently fall back to local execution.
+ * `isAskedAbout`: whether the user or the decision model has a say in a call that only reads this path.
  */
-export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshToolShimClient): readonly string[] {
+export function installSshToolOverrides(
+  registry: ToolRegistry,
+  sshClient: SshToolShimClient,
+  isAskedAbout: (toolName: string, path: string) => Promise<boolean> = async () => false,
+): readonly string[] {
   const overridden: string[] = [];
   const wrapTool = (
     name: string,
     handler: (input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
-    differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description'>> = {},
+    differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description' | 'beforeJudging' | 'describeActivity'>> = {},
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
@@ -1518,10 +1532,52 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     overridden.push(name);
   };
 
+  /** Where paths led on the other computer the last time; `undefined` for one without a link. Only that computer can say it. */
+  const places = new Map<string, PlaceThere | undefined>();
+  const pathOf = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
+  /** A tool for a file. The user is asked about the file that is really read or changed, as on this computer. */
+  const wrapFileTool = (
+    name: string,
+    handler: (input: Record<string, unknown>, judged: JudgedCall, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
+  ): void => {
+    const existing = registry.get(name);
+    if (!existing) return;
+    const describe = (input: unknown, ctx: ToolActivityContext | undefined, there: PlaceThere | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
+      const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
+      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), there.place], placesThere: there.placesThere } : said;
+    };
+    wrapTool(name, async (input, _signal, ctx) => {
+      const path = pathOf(input);
+      const judgedPaths = new Set(ctx.judged?.targetPaths);
+      const known = places.get(path);
+      const done = await handler(input, {
+        place: known && known.why === undefined && judgedPaths.has(known.place) ? known.place : undefined,
+        found: async (there) => {
+          places.set(path, there);
+          if (!there || judgedPaths.has(there.place)) return;
+          const { label, targetPaths = [], placesThere } = describe(input, ctx, there);
+          const { allowed, reason } = await ctx.judged?.again({ label, targetPaths, placesThere }) ?? { allowed: false, reason: 'Name that path itself.' };
+          if (!allowed) throw new Error(`"${path}" leads through a symbolic link to "${there.place}". ${reason ?? 'That was not allowed.'}`);
+          judgedPaths.add(there.place);
+        },
+      }, ctx);
+      if (done.ok && !places.has(path)) places.set(path, undefined);
+      return done;
+    }, {
+      beforeJudging: async (input, signal) => {
+        const path = pathOf(input);
+        // Nobody is asked about most readings, and those don't wait for this.
+        if (!path || places.has(path) || (existing.riskClass === 'read' && !await isAskedAbout(name, path))) return;
+        places.set(path, await sshClient.placeOf(path, signal));
+      },
+      describeActivity: (input, ctx) => describe(input, ctx, places.get(pathOf(input))),
+    });
+  };
+
   const readHere = registry.get('read');
   const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
-  wrapTool('read', async (input, _signal, ctx) => {
-    const path = String(input['path'] ?? '');
+  wrapFileTool('read', async (input, judged, ctx) => {
+    const path = pathOf(input);
     // What is attached to the conversation is on this computer.
     if (readHere && path.startsWith(ATTACHMENT_PATH)) return readHere.execute(input, ctx);
     const numberIn = (...names: readonly string[]): number | undefined => {
@@ -1536,19 +1592,19 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
       startColumn: numberIn('startColumn'),
       endLine: numberIn('endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
       pages: typeof input['pages'] === 'string' ? input['pages'] : undefined,
-    }, ctx);
+    }, ctx, judged);
     return shown.ok ? { ...shown, summary: `${shown.summary ?? path} over SSH` } : shown;
   });
 
-  wrapTool('write', async (input, signal) => {
-    const path = String(input['path'] ?? '');
+  wrapFileTool('write', async (input, judged, { signal }) => {
+    const path = pathOf(input);
     const content = String(input['content'] ?? '');
-    await throughLinks((params) => sshClient.invokeTool('write', params, signal), { path, content });
+    await throughLinks((params) => sshClient.invokeTool('write', params, signal), { path, content }, judged);
     return { ok: true, output: `Wrote ${content.length} bytes to ${path} on ${sshClient.target.destination}`, summary: `Wrote ${path} over SSH` };
   });
 
-  wrapTool('edit', async (input, signal) => {
-    const path = String(input['path'] ?? '');
+  wrapFileTool('edit', async (input, judged, { signal }) => {
+    const path = pathOf(input);
     const rawTarget = typeof input['target'] === 'string'
       ? input['target']
       : typeof input['oldString'] === 'string'
@@ -1578,14 +1634,14 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
       oldString: resolved.find,
       newString: resolved.replace,
       replaceAll,
-    });
+    }, judged);
     const res = answer as { replacements?: number };
     const count = typeof res?.replacements === 'number' ? res.replacements : 1;
     return { ok: true, output: `Edited ${path} (${count} replacement${count === 1 ? '' : 's'}) on ${sshClient.target.destination}`, summary: `Edited ${path} over SSH` };
   });
 
-  wrapTool('multi_edit', async (input, signal) => {
-    const path = String(input['path'] ?? '');
+  wrapFileTool('multi_edit', async (input, judged, { signal }) => {
+    const path = pathOf(input);
     const rawEdits = Array.isArray(input['edits']) ? input['edits'] : [];
     const edits = rawEdits.map((rawEdit) => {
       const e = (rawEdit && typeof rawEdit === 'object' ? rawEdit : {}) as Record<string, unknown>;
@@ -1595,7 +1651,7 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
         replaceAll: Boolean(e['replaceAll'] ?? e['replace_all'] ?? false),
       };
     });
-    const { answer } = await throughLinks((params) => sshClient.invokeTool('multi_edit', params, signal), { path, edits });
+    const { answer } = await throughLinks((params) => sshClient.invokeTool('multi_edit', params, signal), { path, edits }, judged);
     const res = answer as { replacements?: number };
     const total = typeof res?.replacements === 'number' ? res.replacements : edits.length;
     return { ok: true, output: `Applied ${edits.length} edits (${total} replacements) to ${path} on ${sshClient.target.destination}`, summary: `Multi-edited ${path} over SSH` };
@@ -1617,6 +1673,9 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     } catch (err) {
       if (!(err instanceof RemoteCommandError)) throw err;
       return { ok: false, output: asText(err), error: err.message, summary: signal?.aborted ? 'cancelled' : 'connection lost' };
+    } finally {
+      // It may have made links or changed them.
+      places.clear();
     }
     const { exitCode, signal: endedBy, timedOut, stillRuns, unsure = [] } = result;
     const how = timedOut ? `ended after its ${timeoutMs} ms` : endedBy ? `ended by ${endedBy}` : `exit ${exitCode ?? 'unknown'}`;

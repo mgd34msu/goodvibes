@@ -121,32 +121,3 @@ export function isSensitiveWorkspaceFilePath(relPath: string): boolean {
   return false;
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/** Slice from the start of `text` without leaving an unpaired trailing UTF-16 high surrogate. */
-export function sliceUtf16SafeStart(text: string, maxLen: number): string {
-  if (maxLen <= 0) return '';
-  if (text.length <= maxLen) return text;
-  let end = maxLen;
-  if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1))) {
-    end -= 1;
-  }
-  return text.slice(0, end);
-}
-
-/** Slice from the end of `text` without leaving an unpaired leading UTF-16 low surrogate. */
-export function sliceUtf16SafeEnd(text: string, maxLen: number): string {
-  if (maxLen <= 0) return '';
-  if (text.length <= maxLen) return text;
-  let start = text.length - maxLen;
-  if (start < text.length && isLowSurrogate(text.charCodeAt(start))) {
-    start += 1;
-  }
-  return text.slice(start);
-}

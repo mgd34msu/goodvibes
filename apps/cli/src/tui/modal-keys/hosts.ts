@@ -1,47 +1,73 @@
 import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
 import {
+  emptyHost,
+  findHostByName,
   formatRouteTierBadge,
-  loadSavedHostProfiles,
+  HostNotPairedError,
+  hostToPair,
   normalizeDaemonWsUrl,
-  removeSavedHostProfile,
-  upsertSavedHostProfile,
+  reachedOver,
+  typedHostOf,
+} from '@goodvibes/client-runtime/hosts';
+import {
+  loadSavedHostProfiles,
   type CliHostSummary,
   type CliHostSwitchResult,
-  type SavedHostProfile,
 } from '../../cli-hosts.ts';
 import type { WorkspaceModalOptions } from '../../commands.ts';
+import { removeSavedHost, saveHostHere } from '../../saved-hosts.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import {
   filterHostModalEntries,
   HOST_ROUTE_TIERS,
+  type HostField,
   type HostModalEntry,
 } from '../modals/hosts.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
-import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { forgetDeletedSessions, goOnOnOtherService, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
-function deriveHostProfileId(label: string, url: string): string {
-  const fromLabel = label
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/\.{2,}/g, '.')
-    .replace(/^[-._]+|[-._]+$/g, '')
-    .slice(0, 64);
-  if (fromLabel.length > 0 && fromLabel !== '.' && fromLabel !== '..') {
-    return fromLabel;
+type HostsScreen = Extract<ActiveWorkspaceModal, { kind: 'hosts' }>;
+
+const TYPED_IN: readonly ('label' | 'url' | 'relayUrl' | 'pairingCode' | undefined)[] = ['label', 'url', 'relayUrl', undefined, undefined, 'pairingCode'];
+
+/** Changes the text of the row the cursor is on, when there is one to type. */
+function changeTyped(wm: HostsScreen, change: (typed: string) => string): void {
+  const row = TYPED_IN[wm.formField];
+  if (row !== undefined) wm.form = { ...wm.form, [row]: change(wm.form[row]) };
+  wm.statusNotice = undefined;
+}
+
+function goToField(tui: TuiSessionState, wm: HostsScreen, field: number): void {
+  const isNamed = wm.formField === 0 && wm.form.id === undefined && !wm.form.url && !wm.form.relayUrl;
+  const known = isNamed ? findHostByName(loadSavedHostProfiles(tui.dataDir), wm.form.label) : undefined;
+  if (known) wm.form = typedHostOf(known);
+  wm.formField = ((field + TYPED_IN.length) % TYPED_IN.length) as HostField;
+  wm.statusNotice = known ? `"${sanitizeDisplayText(known.label)}" is saved already. You are changing it.` : undefined;
+}
+
+export function leaveHostForm(wm: HostsScreen): void {
+  wm.saving?.abort();
+  wm.saving = undefined;
+  wm.mode = 'browse';
+  wm.formField = 0;
+  // What was typed for a new one is there again when the form opens.
+  wm.form = wm.form.id === undefined ? { ...wm.form, pairingCode: '' } : emptyHost();
+  wm.isWanted = undefined;
+  wm.statusNotice = undefined;
+}
+
+export function typeInHosts(actions: TuiSessionActions, wm: HostsScreen, text: string): void {
+  if (wm.confirmRemoveId || wm.saving) return;
+  if (wm.mode === 'form') {
+    changeTyped(wm, (typed) => typed + text);
+  } else {
+    wm.query += text;
+    wm.selectedIndex = 0;
+    wm.statusNotice = undefined;
   }
-  const norm = normalizeDaemonWsUrl(url);
-  if (norm) {
-    try {
-      const host = new URL(norm.httpBaseUrl).hostname.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 64);
-      if (host && host !== '.' && host !== '..') return host;
-    } catch {
-      // fall through
-    }
-  }
-  return `host-${Date.now().toString(36)}`;
+  actions.renderNow();
 }
 
 function mapSummaryToModalEntry(h: CliHostSummary): HostModalEntry {
@@ -113,7 +139,7 @@ export async function loadHostsForModal(tui: TuiSessionState): Promise<{
       ...(p.relayUrl ? { relayUrl: p.relayUrl } : {}),
       routeTier: p.routeTier,
       status: 'online',
-      powerState: 'online',
+      powerState: 'unknown',
       active: false,
       connection: 'disconnected',
       saved: true,
@@ -141,13 +167,7 @@ export async function openHostsWorkspaceModal(
     selectedIndex: activeIdx,
     ...(loaded.powerSummary ? { powerSummary: loaded.powerSummary } : {}),
     formField: 0,
-    form: {
-      label: '',
-      url: '',
-      relayUrl: '',
-      routeTier: 'tailnet',
-      isDefault: false,
-    },
+    form: emptyHost(),
   };
   actions.renderNow();
 }
@@ -157,16 +177,16 @@ function refreshHostsIntoModal(
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'hosts' }>,
   notice?: string,
-): void {
+): Promise<void> {
   const hostGen = tui.hostGen;
-  void loadHostsForModal(tui)
+  return loadHostsForModal(tui)
     .then((loaded) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
       wm.hosts = loaded.hosts;
       wm.powerSummary = loaded.powerSummary;
       const filtered = filterHostModalEntries(wm.hosts, wm.query);
       wm.selectedIndex = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex)) : 0;
-      wm.statusNotice = doneNotice(notice ?? `Refreshed ${loaded.hosts.length} host${loaded.hosts.length === 1 ? '' : 's'}`);
+      wm.statusNotice = doneNotice(notice ?? 'Loaded the hosts again');
       actions.renderNow();
     })
     .catch((err) => {
@@ -181,46 +201,39 @@ function submitHostForm(
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'hosts' }>,
 ): void {
-  const url = wm.form.url.trim();
-  const label = wm.form.label.trim();
-  const relayUrl = wm.form.relayUrl.trim();
-  if (!url) {
-    wm.statusNotice = failedNotice('Daemon URL is required (wss://... or loopback ws:// / http://)');
-    actions.renderNow();
-    return;
-  }
-  const id = deriveHostProfileId(label, url);
-  const profileInput: SavedHostProfile = {
-    id,
-    label: label || id,
-    url,
-    ...(relayUrl ? { relayUrl } : {}),
-    routeTier: wm.form.routeTier,
-    ...(wm.form.isDefault ? { isDefault: true } : {}),
-  };
-
-  const hostGen = tui.hostGen;
-  const savePromise = tui.deps.saveHostProfile
-    ? Promise.resolve(tui.deps.saveHostProfile(profileInput))
-    : Promise.resolve().then(() => upsertSavedHostProfile(tui.dataDir, profileInput));
-
-  void savePromise
-    .then(() => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.mode = 'browse';
-      wm.formField = 0;
-      wm.form = { label: '', url: '', relayUrl: '', routeTier: 'tailnet', isDefault: false };
-      refreshHostsIntoModal(tui, actions, wm, `Saved host "${sanitizeDisplayText(profileInput.label)}" to hosts.json (0600)`);
+  if (wm.saving) return;
+  const saving = new AbortController();
+  wm.saving = saving;
+  wm.statusNotice = wm.form.pairingCode.trim() ? 'Pairing with it… Esc stops that.' : undefined;
+  actions.renderNow();
+  void saveHostHere(tui.dataDir, wm.form, saving.signal)
+    .then((host) => {
+      if (tui.closed) return;
+      const notice = `Saved the host "${sanitizeDisplayText(host.label)}"`;
+      if (tui.activeWorkspaceModal !== wm) {
+        actions.setTransientStatus(notice);
+        return;
+      }
+      if (wm.saving !== saving) {
+        void refreshHostsIntoModal(tui, actions, wm, notice);
+        return;
+      }
+      const isWanted = wm.isWanted === true;
+      wm.form = emptyHost();
+      leaveHostForm(wm);
+      if (isWanted) triggerSwitchToHost(tui, actions, wm, { ...host, active: false });
+      else void refreshHostsIntoModal(tui, actions, wm, notice);
     })
     .catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      if (tui.closed || tui.activeWorkspaceModal !== wm || wm.saving !== saving) return;
+      wm.saving = undefined;
       wm.statusNotice = failure(err);
       actions.renderNow();
     });
 }
 
-/** Shows the machine the terminal works on now, with the session it was given there. */
-export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActions, res: CliHostSwitchResult): void {
+/** Shows the machine the terminal works on now, with the session it was given there, and what was said about that. */
+export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActions, res: CliHostSwitchResult, said?: string): void {
   tui.hostGen += 1;
   tui.modalGen += 1;
   tui.sessionSwitchGen += 1;
@@ -230,32 +243,35 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   tui.shownApprovalId = undefined;
   if (res.switchedSessionId) {
     actions.setSessionId(res.switchedSessionId);
+  } else {
+    goOnOnOtherService(tui);
   }
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
-  actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.resyncActiveSession(`Now on ${label} (${tier})`, said);
   actions.followCommits();
   actions.renderNow();
+  void forgetDeletedSessions(tui);
 }
 
 function triggerSwitchToHost(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'hosts' }>,
-  target: HostModalEntry,
+  target: Pick<HostModalEntry, 'id' | 'label' | 'active'>,
 ): void {
   if (tui.deps.sshActive) {
-    wm.statusNotice = failedNotice('Refused switching hosts while --ssh remote-only isolation is active');
+    wm.statusNotice = failedNotice('Another host cannot be chosen while GoodVibes works over --ssh.');
     actions.renderNow();
     return;
   }
   if (target.active) {
-    wm.statusNotice = `Already connected to ${sanitizeDisplayText(target.label)}`;
+    wm.statusNotice = `You are on ${sanitizeDisplayText(target.label)} already.`;
     actions.renderNow();
     return;
   }
   if (!tui.deps.switchHost) {
-    wm.statusNotice = failedNotice('Host switching requires an interactive multi-host controller');
+    wm.statusNotice = failedNotice('Another host cannot be chosen here.');
     actions.renderNow();
     return;
   }
@@ -275,6 +291,12 @@ function triggerSwitchToHost(
       if (tui.closed || tui.hostGen !== hostGen) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (tui.activeWorkspaceModal === wm) {
+        if (err instanceof HostNotPairedError && wm.mode === 'browse') {
+          wm.mode = 'form';
+          wm.form = hostToPair(loadSavedHostProfiles(tui.dataDir), err);
+          wm.formField = 5;
+          wm.isWanted = true;
+        }
         wm.statusNotice = failedNotice(msg);
       } else {
         actions.setTransientStatus(msg);
@@ -291,27 +313,27 @@ export function handleHostsModalKey(
   nav: ModalNav,
 ): void {
   if (wm.mode === 'form') {
+    if (wm.saving) return;
     if (nav === 'move-up' || (ev.name === 'tab' && ev.shift)) {
-      wm.formField = ((wm.formField + 4) % 5) as 0 | 1 | 2 | 3 | 4;
-      wm.statusNotice = undefined;
+      goToField(tui, wm, wm.formField - 1);
       actions.renderNow();
       return;
     }
     if (nav === 'move-down' || ev.name === 'tab') {
-      wm.formField = ((wm.formField + 1) % 5) as 0 | 1 | 2 | 3 | 4;
-      wm.statusNotice = undefined;
+      goToField(tui, wm, wm.formField + 1);
       actions.renderNow();
       return;
     }
     if (wm.formField === 3 && (nav === 'move-left' || nav === 'move-right' || ev.name === 'space' || ev.char === ' ')) {
-      const idx = HOST_ROUTE_TIERS.indexOf(wm.form.routeTier);
-      const delta = nav === 'move-left' ? HOST_ROUTE_TIERS.length - 1 : 1;
-      wm.form.routeTier = HOST_ROUTE_TIERS[(Math.max(0, idx) + delta) % HOST_ROUTE_TIERS.length]!;
+      const isBack = nav === 'move-left';
+      const over = reachedOver(wm.form);
+      const idx = over ? HOST_ROUTE_TIERS.indexOf(over) : isBack ? 0 : -1;
+      wm.form = { ...wm.form, routeTier: HOST_ROUTE_TIERS[(idx + (isBack ? HOST_ROUTE_TIERS.length - 1 : 1)) % HOST_ROUTE_TIERS.length]! };
       actions.renderNow();
       return;
     }
     if (wm.formField === 4 && (nav === 'move-left' || nav === 'move-right' || ev.name === 'space' || ev.char === ' ')) {
-      wm.form.isDefault = !wm.form.isDefault;
+      wm.form = { ...wm.form, isDefault: !wm.form.isDefault };
       actions.renderNow();
       return;
     }
@@ -320,27 +342,16 @@ export function handleHostsModalKey(
       return;
     }
     if (ev.name === 'backspace') {
-      if (wm.formField === 0) wm.form.label = deleteLastCodePoint(wm.form.label);
-      else if (wm.formField === 1) wm.form.url = deleteLastCodePoint(wm.form.url);
-      else if (wm.formField === 2) wm.form.relayUrl = deleteLastCodePoint(wm.form.relayUrl);
-      wm.statusNotice = undefined;
+      changeTyped(wm, deleteLastCodePoint);
       actions.renderNow();
       return;
     }
     if (ev.ctrl && ev.name === 'u') {
-      if (wm.formField === 0) wm.form.label = '';
-      else if (wm.formField === 1) wm.form.url = '';
-      else if (wm.formField === 2) wm.form.relayUrl = '';
+      changeTyped(wm, () => '');
       actions.renderNow();
       return;
     }
-    if (ev.char && !ev.ctrl && !ev.alt) {
-      if (wm.formField === 0) wm.form.label += ev.char;
-      else if (wm.formField === 1) wm.form.url += ev.char;
-      else if (wm.formField === 2) wm.form.relayUrl += ev.char;
-      wm.statusNotice = undefined;
-      actions.renderNow();
-    }
+    if (ev.char && !ev.ctrl && !ev.alt) typeInHosts(actions, wm, ev.char);
     return;
   }
 
@@ -352,14 +363,22 @@ export function handleHostsModalKey(
       // The next computer stands in its place then, and Enter would connect to it.
       const spendAgain = tui.onePress.spend();
       const hostGen = tui.hostGen;
-      const removePromise = tui.deps.removeHostProfile
-        ? Promise.resolve(tui.deps.removeHostProfile(removeId))
-        : Promise.resolve().then(() => removeSavedHostProfile(tui.dataDir, removeId));
-      void removePromise
-        .then(() => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          spendAgain();
-          refreshHostsIntoModal(tui, actions, wm, `Removed saved profile "${sanitizeDisplayText(removeId)}"`);
+      const label = sanitizeDisplayText(wm.hosts.find(({ id }) => id === removeId)?.label ?? removeId);
+      const removed = `Removed the host "${label}"`;
+      void removeSavedHost(tui.dataDir, removeId)
+        .then(async ({ isForgotten }) => {
+          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
+            spendAgain();
+            await refreshHostsIntoModal(tui, actions, wm, removed);
+          }
+          if (!isForgotten) return;
+          const told = await isForgotten
+            ? doneNotice(`${removed}. It no longer lets this computer in.`)
+            : `${removed}. It couldn't be reached, so this computer is still among its paired devices.`;
+          if (tui.closed) return;
+          if (tui.activeWorkspaceModal === wm && wm.mode === 'browse') wm.statusNotice = told;
+          else actions.setTransientStatus(told);
+          actions.renderNow();
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
@@ -370,7 +389,7 @@ export function handleHostsModalKey(
     }
     if (ev.name === 'n' || ev.char === 'n' || ev.char === 'N') {
       wm.confirmRemoveId = undefined;
-      wm.statusNotice = 'Cancelled removal';
+      wm.statusNotice = undefined;
       actions.renderNow();
     }
     return;
@@ -397,14 +416,19 @@ export function handleHostsModalKey(
     return;
   }
   if (ev.ctrl && ev.name === 'r') {
-    refreshHostsIntoModal(tui, actions, wm);
+    void refreshHostsIntoModal(tui, actions, wm);
     return;
   }
   if ((ev.ctrl && ev.name === 'd') || ev.name === 'delete') {
     const target = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!target) return;
     if (!target.saved) {
-      wm.statusNotice = failedNotice(`Host "${sanitizeDisplayText(target.id)}" is not a saved hosts.json profile`);
+      wm.statusNotice = failedNotice(`Only a host you added yourself can be removed. GoodVibes found "${sanitizeDisplayText(target.label)}" by itself.`);
+      actions.renderNow();
+      return;
+    }
+    if (target.active) {
+      wm.statusNotice = failedNotice(`"${sanitizeDisplayText(target.label)}" is in use here. Go on with another host before you remove it.`);
       actions.renderNow();
       return;
     }
@@ -433,12 +457,7 @@ export function handleHostsModalKey(
     actions.renderNow();
     return;
   }
-  if (ev.char && !ev.ctrl && !ev.alt) {
-    wm.query += ev.char;
-    wm.selectedIndex = 0;
-    wm.statusNotice = undefined;
-    actions.renderNow();
-  }
+  if (ev.char && !ev.ctrl && !ev.alt) typeInHosts(actions, wm, ev.char);
 }
 
 export function handleHostsModalHit(
@@ -464,8 +483,8 @@ export function handleHostsModalHit(
   }
   if (hitId.startsWith('host-field:') && wm.mode === 'form') {
     const idx = Number.parseInt(hitId.slice('host-field:'.length), 10);
-    if (idx >= 0 && idx <= 4) {
-      wm.formField = idx as 0 | 1 | 2 | 3 | 4;
+    if (idx >= 0 && idx < TYPED_IN.length) {
+      if (!wm.saving) goToField(tui, wm, idx);
       actions.renderNow();
       return true;
     }

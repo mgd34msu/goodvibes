@@ -394,7 +394,7 @@ describe('Encrypted Home Backup & Import', () => {
     put(from, 'worktrees/subagent-1/src/new.ts', 'not committed');
     put(from, 'worktrees/subagent-1/node_modules/left/index.js', 'again');
     symlinkSync('/nowhere/else', join(from, 'worktrees/subagent-1/shared'));
-    const cutOff = 'opened-files/file_1/0b0f0a0c-1111-4222-8333-444455556666.part';
+    const cutOff = 'opened-files/file_1/Offer.docx.goodvibes.tmp.4321.0123456789ab';
     put(from, 'opened-files/file_1/Offer.docx', 'changed');
     put(from, cutOff, 'cha');
     const profile = 'browser/profiles/default';

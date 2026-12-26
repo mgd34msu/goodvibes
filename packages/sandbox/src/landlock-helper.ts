@@ -6,6 +6,7 @@ import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
 /**
@@ -1471,12 +1472,12 @@ export function detectLandlockHelper(abiVersion: number): LandlockHelper | null 
   const calls = callsForLandlock(abiVersion);
   if (!calls) return found;
   const perl = [PERL, '-e', PERL_LANDLOCK, '--', calls.numbers];
-  const bun = [process.execPath, '-e', BUN_START, '--', BUN_LANDLOCK, calls.numbers];
+  const bun = [process.execPath, ...LEAVING_BUN_ARGS, '-e', BUN_START, '--', BUN_LANDLOCK, calls.numbers];
   const waiting = ['/bin/sh', '-c', SHELL_WAITS, 'sh', ...bun];
   const isFree = calls.unanswered === '';
   const helpers: readonly LandlockHelper[] = [
     ...(existsSync(PERL) ? [{ before: [...perl, calls.filter], reading: [...perl, calls.reading], alone: [...perl, calls.sockets], ...(isFree ? { quick: [...perl, ''] } : {}) }] : []),
-    { before: [...waiting, calls.filter], reading: [...waiting, calls.reading], alone: [...waiting, calls.sockets], ...(isFree ? { quick: [...bun, ''] } : {}) },
+    { before: [...waiting, calls.filter], reading: [...waiting, calls.reading], alone: [...waiting, calls.sockets], ...(isFree ? { quick: ['/bin/sh', '-c', SHELL_STARTS, 'sh', ...bun, ''] } : {}) },
   ];
   for (const helper of helpers) if (works(helper, abiVersion)) return (found = helper);
   return found;

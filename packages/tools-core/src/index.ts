@@ -22,23 +22,29 @@ import {
   hasOsContainmentBackend,
   isPathAtOrInside,
   JoinedOutput,
+  listenForPushes,
   openFolder,
   openInPlace,
   openOrMakeFolder,
+  OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
+  removeIfUnfinished,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startExpendable,
   startIn,
   temporaryPath,
   thoseInPlace,
   TO_READ,
+  watchMemory,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
+  type GitPush,
   type HeldFolder,
   type ResolvedDestination,
   type SafeRegex,
@@ -46,13 +52,12 @@ import {
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
-import { inspectWorkspacePath } from './behind-links.ts';
+import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
   isSensitiveWorkspaceFilePath,
   SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-  sliceUtf16SafeStart,
 } from './sensitive-files.ts';
 import {
   escapesWorkspaceRelative,
@@ -65,7 +70,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
@@ -94,7 +99,7 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
-export { inspectWorkspacePath, realPathOf, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
@@ -222,6 +227,13 @@ export interface ToolFile {
   readonly dataBase64: string;
 }
 
+/** What a call does, in the words the user is asked with, and to what. */
+export interface FoundTarget {
+  readonly label: string;
+  readonly targetPaths: readonly string[];
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
+}
+
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -231,6 +243,11 @@ export interface ToolExecutionContext {
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  /** What the call was judged for. `again` has it judged once more when it turns out to act on something else. */
+  readonly judged?: {
+    readonly targetPaths: readonly string[];
+    readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
+  } | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -330,14 +347,35 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
-  /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
-  describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
+  /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
+  readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
+  /**
+   * Human-readable activity label shown live in WebUI/Desktop/CLI.
+   * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   */
+  describeActivity(input: TInput, context?: ToolActivityContext): {
+    readonly label: string;
+    readonly detail?: string | undefined;
+    readonly command?: string | undefined;
+    readonly targetPaths?: readonly string[] | undefined;
+    readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
 export interface ToolActivityContext {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  /** Where a path leads that goes through a link on another computer, as far as that is known. */
+  readonly placeOf?: ((path: string) => string | undefined) | undefined;
+}
+
+/** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */
+function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string): ReturnType<CoreToolDefinition['describeActivity']> {
+  const { workspaceRoot, placeOf } = context ?? {};
+  const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
+  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path] };
 }
 
 /** What changed in a file. */
@@ -349,7 +387,7 @@ function shownChange(path: string, before: string, after: string): ToolOutput | 
 const MAX_LABEL_COMMAND_CHARS = 160;
 
 const shortCommand = (command: string): string =>
-  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${command.slice(0, MAX_LABEL_COMMAND_CHARS - 1)}…`);
+  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
@@ -615,6 +653,19 @@ export interface DelegateWaitResponse {
   readonly branchName?: string | undefined;
 }
 
+export interface EndedCommand {
+  readonly sessionId: string;
+  /** As the shell got it. None for code of another language. */
+  readonly text?: string | undefined;
+  readonly folder: string;
+  readonly startedAt: number;
+  readonly isDone: boolean;
+  /** The agent went on meanwhile. */
+  readonly isBackground?: boolean | undefined;
+  /** What every Git of it has pushed. Undefined when that can't be told, see `listenForPushes`. */
+  readonly pushes?: readonly GitPush[] | undefined;
+}
+
 export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
@@ -626,6 +677,8 @@ export function createBuiltinCoreTools(options?: {
   readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  /** Whether somebody wants to hear of a command that starts now, once it has ended. */
+  readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -865,7 +918,8 @@ export function createBuiltinCoreTools(options?: {
   const namesInFolder = async (realPath: string): Promise<string[]> => {
     const folder = openFolder(realPath);
     try {
-      return (await folder.entries()).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
+      return (await folder.entries()).filter((entry) => !removeIfUnfinished(join(realPath, entry.name)))
+        .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
     } finally {
       folder.close();
     }
@@ -946,9 +1000,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       content: z.string().describe('Full text content to write'),
     }),
-    describeActivity(input) {
-      return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         maxBytes: MAX_TEXT_READ_BYTES,
@@ -1035,9 +1087,8 @@ export function createBuiltinCoreTools(options?: {
       }).optional().describe('Location hints to disambiguate matches'),
       cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) =>
+      describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1270,9 +1321,7 @@ export function createBuiltinCoreTools(options?: {
         replaceAll: z.boolean().optional(),
       })).min(1).describe('Ordered list of edits to apply atomically'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1329,13 +1378,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
     describeActivity(input, actCtx) {
-      if (input.path) {
-        return {
-          label: `Undoing edit on ${input.path}`,
-          detail: input.path,
-          targetPaths: [input.path],
-        };
-      }
+      if (input.path) return describeChange(input.path, actCtx, (name) => `Undoing edit on ${name}`);
       const formatTarget = (absPath: string): string => {
         if (actCtx?.workspaceRoot) {
           try {
@@ -1519,6 +1562,7 @@ export function createBuiltinCoreTools(options?: {
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const folder = sessionState.folderOf(ctx.sessionId);
+      const tell = options?.whoWatches?.();
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContainedFn(resolveShellCommandArgv(input.command), {
@@ -1529,6 +1573,7 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.useSandbox ? { sessionFolder: folder } : {}),
+          ...(tell ? { pushesOf: folder } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -1548,6 +1593,10 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const durationMs = Date.now() - startedAt;
+      const isDone = res.exitCode === 0 && !res.timedOut && !res.aborted;
+      if (tell) {
+        void Promise.resolve(res.pushes).then((pushes) => tell({ sessionId: ctx.sessionId, text: input.command, folder: cwd, startedAt, isDone, pushes }));
+      }
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
       const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
       const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
@@ -1560,7 +1609,7 @@ export function createBuiltinCoreTools(options?: {
         {
           cmd: input.command,
           exit_code: res.exitCode,
-          success: res.exitCode === 0 && !res.timedOut && !res.aborted,
+          success: isDone,
           stdout: res.stdout,
           stderr: res.stderr,
           ...(res.wholeStdout ? { stdout_whole: res.wholeStdout } : {}),
@@ -1602,7 +1651,7 @@ export function createBuiltinCoreTools(options?: {
           output: rendered,
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
-            : `Exited with code ${res.exitCode}${netHint}`,
+            : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
           summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
@@ -1658,6 +1707,7 @@ export function createBuiltinCoreTools(options?: {
             } catch {
               continue;
             }
+            if (removeIfUnfinished(full)) continue;
             if (matches.length >= limit) {
               truncated = true;
               break;
@@ -1750,7 +1800,7 @@ export function createBuiltinCoreTools(options?: {
       }
       const maxMatches = input.maxMatches ?? 100;
       const formatLine = (l: string): string =>
-        l.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
+        l.length > MAX_GREP_LINE_CHARS ? `${firstChars(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
         const linesOfFiles = new Map<string, readonly string[]>();
@@ -1957,7 +2007,7 @@ export function createBuiltinCoreTools(options?: {
       maxResults: z.number().int().min(1).max(15).optional(),
     }),
     describeActivity(input) {
-      return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
+      return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'web_search tool input');
@@ -2107,7 +2157,7 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${firstChars(r.description ?? r.markdown ?? '', 400)}`);
         return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
@@ -2249,7 +2299,7 @@ export function createBuiltinCoreTools(options?: {
               .map((line, i) => ({ line: line.trim(), num: i + 1 }))
               .filter((l) => SYMBOL_LINE_RE.test(l.line))
               .slice(0, 12)
-              .map((l) => `  L${l.num}: ${l.line.slice(0, 100)}`);
+              .map((l) => `  L${l.num}: ${firstChars(l.line, 100)}`);
             entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
             if (entries.length >= maxFiles) return;
           }
@@ -2461,8 +2511,11 @@ export function createBuiltinCoreTools(options?: {
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
       const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
+      const tell = options?.whoWatches?.();
       let release: (() => readonly string[]) | undefined;
+      let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
+      let hasRunOut: ReturnType<typeof watchMemory>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2480,16 +2533,20 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
+        const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+        hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
+        hasRunOut = watchMemory();
+        proc = startIn(safeCwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
+          env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        }));
+        })));
       } catch (err) {
         release?.();
+        void hearPushes?.();
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -2531,13 +2588,20 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
-        const newFileNotes = release?.() ?? [];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
+        if (tell) {
+          const { sessionId, command: text, cwd: started, startedAt } = rec;
+          void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
+        }
         try {
           await drainPromise;
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) void output.add(Buffer.from(`${newFileNotes.join('\n')}\n`));
+        if (notes.length > 0) {
+          const said = output.text();
+          void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
+        }
         await output.finish();
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
@@ -2579,13 +2643,13 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${input.title.slice(0, 64)}`,
+        label: `Delegating subagent: ${firstChars(input.title, 64)}`,
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },
@@ -2662,6 +2726,19 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const plainReplTool = createReplTool(sessionState.replHistory, sessionState.folderOf);
+  const replTool: typeof plainReplTool = {
+    ...plainReplTool,
+    async execute(input, ctx) {
+      const tell = options?.whoWatches?.();
+      const startedAt = Date.now();
+      const res = await plainReplTool.execute(input, ctx);
+      // The code can have started programs.
+      tell?.({ sessionId: ctx.sessionId, folder: ctx.workspaceRoot, startedAt, isDone: res.ok });
+      return res;
+    },
+  };
+
   const coreTools: CoreToolDefinition[] = [
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
@@ -2677,7 +2754,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
-    createReplTool(sessionState.replHistory, sessionState.folderOf),
+    replTool,
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
@@ -2776,7 +2853,9 @@ export class ToolRegistry {
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
-    return repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    const repaired = await repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    await tool.beforeJudging?.(repaired.args, options?.signal).catch(() => { /* the call itself says what is wrong */ });
+    return repaired;
   }
 }
 

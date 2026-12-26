@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { errorTextIn, MAX_ERROR_TEXT_CHARS, readableErrorBody, type AttachmentRecord } from '@goodvibes/contracts';
+import { errorTextIn, firstChars, MAX_ERROR_TEXT_CHARS, readableErrorBody, type AttachmentRecord } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   type DriverSession,
@@ -31,6 +31,8 @@ import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
   addContextEdit?(edit: ContextEditInput): ContextEditEntry;
+  /** Does nothing when a summary has taken it in already. */
+  removeContextEdit?(editId: string): void;
   getContextEdits?(): readonly ContextEditEntry[];
   /** The model that answered last, and the tokens the next request takes. */
   contextUse?(): { readonly model: string; readonly usedTokens: number };
@@ -621,7 +623,7 @@ export function compactConversationHistory(
   if (dropped.length === 0) return messages;
   const summaryLines = dropped
     .slice(-12)
-    .map((m) => `[${m.role}] ${withoutUserMessages(m).replace(/\s+/g, ' ').slice(0, 160)}`);
+    .map((m) => `[${m.role}] ${firstChars(withoutUserMessages(m).replace(/\s+/g, ' '), 160)}`);
   const written = userMessagesSection(dropped, Math.floor(maxChars / 8));
   const summaryMessage: ConversationMessage = {
     role: 'user',
@@ -1050,7 +1052,7 @@ export function classifyOpenAiErrorStatus(err?: { readonly status?: unknown; rea
 /** What a proxy says in an answer that is none, sent as a success and without the `error` the formats have. */
 export function errorInAnswer(answer: Readonly<Record<string, unknown>>, secretValues: readonly string[]): string | undefined {
   const text = errorTextIn({ message: answer['message'], msg: answer['msg'], detail: answer['detail'] });
-  return text === undefined ? undefined : redactKnownValues(text, secretValues).slice(0, MAX_ERROR_TEXT_CHARS);
+  return text === undefined ? undefined : firstChars(redactKnownValues(text, secretValues), MAX_ERROR_TEXT_CHARS);
 }
 
 export async function buildHttpError(
@@ -1064,7 +1066,7 @@ export async function buildHttpError(
   const safeBody = redactKnownValues(rawBody, secretValues);
   const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
   const errorCode = extractErrorCodeFromBody(safeBody);
-  const shown = safeBody.trimStart().startsWith('<') ? readableErrorBody(safeBody) ?? 'a web page' : safeBody.slice(0, MAX_ERROR_TEXT_CHARS);
+  const shown = safeBody.trimStart().startsWith('<') ? readableErrorBody(safeBody) ?? 'a web page' : firstChars(safeBody, MAX_ERROR_TEXT_CHARS);
   return new ProviderHttpError(`${label} HTTP ${resp.status}: ${shown}`, {
     statusCode: resp.status,
     body: safeBody,

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
@@ -44,7 +44,7 @@ interface MessageWithFiles {
 
 /** As the end of a file's name, with room for what is put around it: most drives take 255 bytes. */
 function fileSafe(text: string): string {
-  const letters = [...text.replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(-120)];
+  const letters = [...lastChars(text.replace(/[^\p{L}\p{N}._-]+/gu, '_'), 120)];
   while (Buffer.byteLength(letters.join('')) > 180) letters.shift();
   return letters.join('');
 }
@@ -253,7 +253,7 @@ interface FileText {
 function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
   const end = text.lastIndexOf('\n', maxChars);
   const isLineCut = end <= 0;
-  return { text: isLineCut ? text.slice(0, maxChars).replace(/[\ud800-\udbff]$/, '') : text.slice(0, end), isWhole: false, isLineCut, lines };
+  return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines };
 }
 
 async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord, maxChars: number): Promise<FileText | undefined> {

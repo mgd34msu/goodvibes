@@ -210,7 +210,7 @@ export class TailscaleService {
     readonly httpsPort?: number | undefined;
     readonly path?: string | undefined;
     readonly allowFunnel?: boolean | undefined;
-  }): Promise<{ readonly enabled: boolean; readonly target: string; readonly output: string }> {
+  }): Promise<{ readonly enabled: boolean; readonly target: string; readonly address?: string | undefined; readonly output: string }> {
     if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
       throw new Error(`Invalid local port: ${input.port}`);
     }
@@ -268,7 +268,14 @@ export class TailscaleService {
       if (res.exitCode !== 0) {
         throw new Error(`tailscale serve failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout).trim()}`);
       }
-      return { enabled: true, target, output: redactLocalText(res.stdout).trim() };
+      const host = st.self?.dnsName;
+      return {
+        enabled: true,
+        target,
+        // Tailscale names it without the slash at its end, and pages find their files next to the address with it.
+        ...(host ? { address: `https://${host}${httpsPort === 443 ? '' : `:${httpsPort}`}${path.replace(/\/?$/, '/')}` } : {}),
+        output: redactLocalText(res.stdout).trim(),
+      };
     });
   }
 

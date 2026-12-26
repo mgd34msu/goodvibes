@@ -1,15 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import type { EventEnvelope, ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 import {
+  AdmissionBundleSchema,
   authorityDigest,
   buildSignedAuthorityDelta,
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,
   CLUSTER_ROLE_NAMES,
   ClusterGroupRuntime,
   ClusterKeyring,
-  createClusterModule,
   createEphemeralClusterSecretStore,
   FakeClusterClock,
   generateNodeKeyBundle,
@@ -796,7 +795,6 @@ describe('+ /fixes', () => {
     const clock = new FakeClusterClock(1_772_500_000_000);
     const dbA = openMemDb();
     const dbB = openMemDb();
-    const dbRpc = openMemDb();
     const storeA = createEphemeralClusterSecretStore();
     const storeB = createEphemeralClusterSecretStore();
 
@@ -814,7 +812,6 @@ describe('+ /fixes', () => {
       secretStore: storeB,
       transport: createNoopTransport(),
     });
-    const mod = createClusterModule(dbRpc, { nodeId: 'node-rpc', clock });
     let restartedB: ClusterGroupRuntime | null = null;
 
     try {
@@ -891,36 +888,11 @@ describe('+ /fixes', () => {
       expect(blankSignedNameRes.ok).toBe(false);
       expect(nodeB.getStatus().inGroup).toBe(false);
 
-      // 5. RPC cluster.group.join inputSchema rejects whitespace-only groupName, joinVerifier, and joinKeyFingerprint
-      const rpcs = new Map<string, RpcMethodRegistration>();
-      const ctx: ModuleContext = {
-        registerRpc: (def) => {
-          rpcs.set(def.method, def as RpcMethodRegistration);
-        },
-        publishEvent: () => ({ seq: 1, ts: clock.now(), event: { type: 'settings.updated' } }) as unknown as EventEnvelope,
-      };
-      await mod.setup(ctx);
-      const joinRpc = rpcs.get('cluster.group.join');
-      expect(joinRpc).toBeDefined();
-
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: keysB,
-          bundle: { ...admitB.bundle, groupName: '   ' },
-        }).success,
-      ).toBe(false);
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: keysB,
-          bundle: { ...admitB.bundle, joinVerifier: '  \t ' },
-        }).success,
-      ).toBe(false);
-      expect(
-        joinRpc!.inputSchema.safeParse({
-          nodeKeys: keysB,
-          bundle: { ...admitB.bundle, joinKeyFingerprint: '   ' },
-        }).success,
-      ).toBe(false);
+      // 5. What a new machine joins with may not have a blank groupName, joinVerifier, or joinKeyFingerprint
+      expect(AdmissionBundleSchema.safeParse(admitB.bundle).success).toBe(true);
+      for (const blank of [{ groupName: '   ' }, { joinVerifier: '  \t ' }, { joinKeyFingerprint: '   ' }]) {
+        expect(AdmissionBundleSchema.safeParse({ ...admitB.bundle, ...blank }).success).toBe(false);
+      }
 
       // 6. Valid padded bundle.groupName matching signed group name succeeds, persists trimmed name, and survives restart!
       const validJoin = nodeB.joinFromAdmissionBundle({
@@ -942,13 +914,11 @@ describe('+ /fixes', () => {
       expect(restartedB.getStatus().inGroup).toBe(true);
       expect(restartedB.getStatus().groupName).toBe('Cluster Alpha');
     } finally {
-      await mod.dispose?.();
       await nodeA.dispose();
       await nodeB.dispose();
       await restartedB?.dispose();
       dbA.close();
       dbB.close();
-      dbRpc.close();
     }
   });
 

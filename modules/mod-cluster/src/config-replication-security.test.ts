@@ -924,7 +924,7 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
       modDb3.close();
     }
 
-    // ClusterService stopMesh() always disposes mesh even if detachTransport throws, and connectMeshPeer checks wsMesh !== mesh
+    // ClusterService dispose() always disposes mesh even if detachTransport throws
     const svcDb = new Database(':memory:');
     const svc = new ClusterService(svcDb);
     try {
@@ -935,12 +935,10 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
         origDetach();
         throw new Error('detach-boom');
       };
-      expect(() => svc.stopMesh()).toThrow('detach-boom');
+      await expect(svc.dispose()).rejects.toThrow('detach-boom');
       // Mesh was still cleared & disposed in finally!
       expect(svc.getMeshStatus().listening).toBeNull();
-      (svc.group as unknown as { detachTransport: () => void }).detachTransport = origDetach;
     } finally {
-      await svc.dispose();
       svcDb.close();
     }
 

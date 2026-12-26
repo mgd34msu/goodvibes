@@ -2,7 +2,6 @@
  * Files and folders on another computer, for the agent's tool for reading: the lines of a text are looked for there, and
  * everything else is fetched in pieces and shown by the same functions as a file on this computer.
  */
-import { relative } from 'node:path/posix';
 import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
 import {
   fromColumn,
@@ -14,6 +13,7 @@ import {
   realPathOf,
   showFile,
   showFolder,
+  shownPlace,
   whyNotBehindLinks,
   wholeSize,
   type BehindLinks,
@@ -75,18 +75,30 @@ def behind_links(path):
       at = "/"
   return {"real": at, "isDead": False} if has_links else None
 
+def look_behind(path):
+  # Where the path leads, and in "folders" what it and each folder above it stand for: a rule can be for one of them.
+  if not isinstance(path, str) or "\x00" in path:
+    return None
+  behind = behind_links(path)
+  if behind and is_prot_gv(behind["real"]):
+    raise PermissionError("Refused symlink escape into .goodvibes/")
+  names = [name for name in path.split("/") if name not in ("", ".")]
+  if behind and not path.startswith("/") and ".." not in names:
+    leads = [(folder, behind_links(folder)) for folder in ("/".join(names[:n + 1]) for n in range(len(names)))]
+    behind["folders"] = {folder: there["real"] for folder, there in leads if there}
+  return behind
+
 def place_of(params):
   # The file or folder of a tool. For a path with a link in it the computer of the session decides whether the tool goes
-  # there, and then asks again with the real path.
+  # there, and then asks with the real path and the one it was called with.
   path = params["path"]
-  if params.get("asksBehindLinks") and isinstance(path, str) and "\x00" not in path:
-    behind = behind_links(path)
-    if behind:
-      if is_prot_gv(behind["real"]):
-        raise PermissionError("Refused symlink escape into .goodvibes/")
+  called_as = params.get("calledAs")
+  if params.get("asksBehindLinks"):
+    behind = look_behind(called_as or path)
+    if (behind and behind["real"]) != (os.path.normpath(os.path.join(ROOT, path)) if called_as else None):
       raise Behind(behind)
   full = check_gv_path(path)
-  if params.get("isReal") and os.path.realpath(full) != full:
+  if called_as and os.path.realpath(full) != full:
     raise PermissionError(called(params) + " leads somewhere else since a moment ago.")
   up = re.match(r"(?:.*/)?\.\.(?=/|$)", path, re.S)
   if up:
@@ -334,19 +346,59 @@ interface FileParams extends Record<string, unknown> {
   readonly path: string;
 }
 
+/** Where a path leads that goes through a link on the other computer. */
+export interface PlaceThere {
+  /** In the words of the user: from the workspace on where it is in there. */
+  readonly place: string;
+  /** The same for the path itself and for each folder above it that stands for another one. */
+  readonly placesThere: ReadonlyMap<string, string>;
+  /** Why the tools don't go there. */
+  readonly why: string | undefined;
+}
+
+/** What the program there says of a path it hasn't done anything with. */
+interface LookedBehind {
+  readonly behind: BehindLinks & { readonly folders?: Readonly<Record<string, string>> | undefined } | null;
+  readonly root: string;
+}
+
+/** `undefined`: the path leads to its own place, or to none at all. */
+export function placeThere(path: string, answer: unknown): PlaceThere | undefined {
+  const { behind, root } = answer as LookedBehind;
+  if (!behind || behind.isDead) return undefined;
+  const place = shownPlace(behind.real, root);
+  const folders = Object.entries(behind.folders ?? {}).map(([folder, real]) => [folder, shownPlace(real, root)] as const);
+  return { place, placesThere: new Map([...folders, [path.trim(), place]]), why: whyNotBehindLinks(path, behind, [root]) };
+}
+
+/** What the service has judged about a call whose path goes through a link on the other computer. */
+export interface JudgedCall {
+  /** Where the path led the last time, when the call was judged for that place too. */
+  readonly place: string | undefined;
+  /** The path leads to this place now, or to none but its own. Has the call judged for it, and throws when it may not go on. */
+  readonly found: (place: PlaceThere | undefined) => Promise<void>;
+}
+
 /**
  * Asks the program on the other computer to do something with a file. Of a path with a link in it that program only says
- * where it leads, and is asked again for the real path if the tools go there. `params`: what was asked in the end.
+ * where it leads, and is asked again for the real path if the tools and the user's rules go there. `params`: what was
+ * asked in the end.
  */
-export async function throughLinks<Params extends FileParams>(ask: (params: FileParams) => Promise<unknown>, params: Params): Promise<{ readonly answer: unknown; readonly params: FileParams & Params }> {
-  const answer = await ask({ ...params, asksBehindLinks: true });
-  const { behind, root } = answer as { readonly behind?: BehindLinks | undefined; readonly root: string };
-  if (!behind) return { answer, params };
+export async function throughLinks<Params extends FileParams>(ask: (params: FileParams) => Promise<unknown>, params: Params, judged: JudgedCall): Promise<{ readonly answer: unknown; readonly params: FileParams & Params }> {
   const { path } = params;
-  const why = whyNotBehindLinks(path, behind, [root]);
-  if (why !== undefined) throw new Error(why);
-  const real = { ...params, path: realPathOf(path, relative(root, behind.real) || '.'), isReal: true, calledAs: path };
-  return { answer: await ask(real), params: real };
+  let { place } = judged;
+  for (let tries = 0; tries < MOST_TRIES; tries += 1) {
+    const wanted = place === undefined ? params : { ...params, path: realPathOf(path, place), calledAs: path };
+    const answer = await ask({ ...wanted, asksBehindLinks: true });
+    const { behind, root } = answer as Partial<LookedBehind>;
+    if (behind === undefined || root === undefined) return { answer, params: wanted };
+    if (behind?.isDead) throw new Error(whyNotBehindLinks(path, behind, [root]));
+    const there = placeThere(path, answer);
+    if (there?.why !== undefined) throw new Error(there.why);
+    await judged.found(there);
+    place = there?.place;
+  }
+  throw new Error(`"${path}" leads somewhere else each time it is looked at.`);
 }
 
 type ReadThere = (params: FileParams, signal: AbortSignal | undefined) => Promise<unknown>;
@@ -383,7 +435,7 @@ async function fetchFile(ask: (part: { readonly from: number; readonly length: n
   }
 }
 
-type RemoteReader = (input: ReadInput, ctx: Pick<ToolExecutionContext, 'signal' | 'onProgress'>) => Promise<ToolRunOutput>;
+type RemoteReader = (input: ReadInput, ctx: Pick<ToolExecutionContext, 'signal' | 'onProgress'>, judged: JudgedCall) => Promise<ToolRunOutput>;
 
 /** `readThere` asks the program on the other computer, which `destination` names. */
 export function createRemoteReader(readThere: ReadThere, destination: string): RemoteReader {
@@ -399,13 +451,13 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
     kept = { key, bytes, timer };
   };
 
-  const read: RemoteReader = async (input, { signal, onProgress }) => {
+  const read: RemoteReader = async (input, { signal, onProgress }, judged) => {
     const { path } = input;
     const range = rangeOf(input);
     for (let tries = 1; ; tries += 1) {
       const { answer, params } = await throughLinks((wanted) => readThere(wanted, signal), {
         path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS, wholeSize: wholeSize(path), length: SMALLEST_PIECE,
-      });
+      }, judged);
       const found = answer as FoundFile | FoundFolder;
       if (found.isFolder) return showFolder(input, { lines: fromColumn(found.lines, range.column), total: found.totalLines });
       const { sizeBytes, state } = found;
@@ -439,9 +491,9 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
       if (!isChanged || tries === MOST_TRIES) return shown;
     }
   };
-  return async (input, ctx) => {
+  return async (input, ctx, judged) => {
     try {
-      return await read(input, ctx);
+      return await read(input, ctx, judged);
     } catch (err) {
       if (ctx.signal.aborted) throw err;
       return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };

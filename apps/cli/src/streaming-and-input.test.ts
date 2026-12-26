@@ -736,13 +736,13 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       snapshotId: `snap-${String(i).padStart(2, '0')}-abcdef`,
       createdAt: new Date().toISOString(),
       trigger: 'manual' as const,
-      beforeMessages: 20,
+      beforeMessages: 100 + i,
       afterMessages: 5,
       beforeTokens: 10_000,
       afterTokens: 2_000,
     }));
     const compLayer = buildCompactionModal({ entries: compEntries, selectedIndex: 25, cols: 100, rows: 22 });
-    expect(compLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('[manual] snap-25');
+    expect(compLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('· 125 → 5');
 
     const files = Array.from({ length: 25 }, (_, i) => ({ path: `src/file-${i}.ts`, added: 3, removed: 1 }));
     const chgLayer = buildChangesModal({ mode: 'workspace', scope: 'working', files, selectedIndex: 22, cols: 100, rows: 24 });

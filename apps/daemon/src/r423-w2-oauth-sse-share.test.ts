@@ -294,6 +294,7 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
       writeDiscoveryFile: false,
       webDistDir: webDist,
       managedPolicy: null,
+      ownRequestsAreUsers: true,
     });
 
     try {
@@ -319,16 +320,21 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         expect(scriptHtml).not.toContain('gv-local-bootstrap');
       }
 
-      // Guest share link navigations (`/?share=...` and `/share/...`) must NOT inject owner loopback bootstrap
+      // Pages opened with a link to a chat must NOT get the owner's loopback bootstrap
       const queryShareHtml = await (await fetch(`${daemon.url}/?share=tok_demo`, {
         headers: { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate' },
       })).text();
       expect(queryShareHtml).not.toContain('gv-local-bootstrap');
 
-      const pathShareHtml = await (await fetch(`${daemon.url}/share/tok_demo`, {
-        headers: { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate' },
-      })).text();
-      expect(pathShareHtml).not.toContain('gv-local-bootstrap');
+      // From any other address the browser goes to the page, which finds its files next to itself, below the path of a proxy too
+      for (const [asked, goal] of [
+        ['/share/tok_demo', '../#/share/tok_demo'],
+        ['/share/tok_demo/?a=1', '../../?a=1#/share/tok_demo'],
+        ['/chat', './'],
+      ] as const) {
+        const elsewhere = await fetch(`${daemon.url}${asked}`, { redirect: 'manual' });
+        expect([elsewhere.status, elsewhere.headers.get('location')]).toEqual([302, goal]);
+      }
 
       // Create and redeem a guest share link via JSON POST /api/share/redeem
       const proj = daemon.engine.upsertProject({ name: 'ShareProj', path: dir });

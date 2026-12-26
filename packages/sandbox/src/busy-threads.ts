@@ -2,6 +2,7 @@
  * Starts threads and ends them. Bun 1.3 comes down with the whole program when a thread is ended while it loads its files
  * (oven-sh/bun#41022), or while Bun does something for it in the background, such as reading a file.
  */
+import { shortenCrashFile } from './crash-file.ts';
 import { IS_ENDING, UNDERWAY } from './in-thread.ts';
 import { endWithout } from './program-end.ts';
 
@@ -15,6 +16,8 @@ const threads = new WeakMap<Worker, Thread>();
 
 /** Starts a thread that `endThread` can end at any time. What it does in the background goes through `inBackground`. */
 export function startThread(file: string | URL, options?: WorkerOptions): Worker {
+  // Most threads read files that somebody else has made, and one of those can bring down the whole program.
+  shortenCrashFile();
   const shared = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
   const settings: WorkerOptions & { readonly workerData: Int32Array } = { type: 'module', ...options, workerData: shared };
   const worker = new Worker(file, settings);

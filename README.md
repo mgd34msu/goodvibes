@@ -51,7 +51,7 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
 - **Local Web UI:** `goodvibes web --port 4878` and open `http://localhost:4878/`
 - **Local development:** `bun run validate` (19 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
-- **Uninstall binaries/shims (keeps `~/.goodvibes/`):** `./scripts/uninstall.sh`
+- **Uninstall the programs and the background service (keeps your data in `~/.goodvibes/`):** `curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/uninstall.sh | bash`, or `./scripts/uninstall.sh` in a Git checkout
 
 Full options and Desktop build prerequisites: [docs/installation.md](docs/installation.md).
 
@@ -72,7 +72,7 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 
 Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
-- `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `multi-provider synthetic`, `models`), and persisted default selection
+- `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `several providers`, `models`), and persisted default selection
 - `/settings` — configure Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System
 - `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane · `/hosts` — switch daemon hosts
 

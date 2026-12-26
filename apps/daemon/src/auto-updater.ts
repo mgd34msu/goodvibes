@@ -24,7 +24,7 @@ import {
 } from './boot-rollback.ts';
 import { reasonIn } from './checkout-update.ts';
 import { endInstallation, isUnfinished, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 
 export { compareVersions };
@@ -624,7 +624,7 @@ export class DaemonAutoUpdater {
       if (stopped || exitCode !== 0) {
         why = `does not run on this computer: ${stopped ? 'it does not answer' : reasonIn(stderr.replaceAll(`${path}: `, '')) ?? `it ended with ${exitCode}`}`;
       } else if (normalizeVersion(answer.split(/\s+/).at(-1) ?? '') !== version) {
-        why = `is not ${version}: it says ${answer ? `"${answer.slice(0, 100)}"` : 'nothing'}`;
+        why = `is not ${version}: it says ${answer ? `"${firstChars(answer, 100)}"` : 'nothing'}`;
       }
     } catch (err) {
       why = `cannot be started on this computer: ${err instanceof Error ? err.message : String(err)}`;

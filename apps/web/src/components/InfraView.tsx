@@ -15,7 +15,7 @@ import {
   type EnvironmentPoolRecord,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
 import type { SshHost } from '@goodvibes/contracts/ssh-runs';
 import {
   fetchClusterNodeRoutes,
@@ -723,7 +723,7 @@ export function InfraView(props: {
                       </button>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 11 }}>{p.url}</div>
-                    <div style={{ fontSize: 12 }}>{p.textExcerpt.slice(0, 220)}</div>
+                    <div style={{ fontSize: 12 }}>{firstChars(p.textExcerpt, 220)}</div>
                   </div>
                 ))}
               </div>

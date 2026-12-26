@@ -10,7 +10,9 @@
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/forge-github": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/policy": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
+    "@goodvibes/vcs-git": "workspace:*",
     "zod": "^3.24.2"
   }
 }

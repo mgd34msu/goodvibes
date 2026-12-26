@@ -7,6 +7,7 @@
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import {
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   isPathAtOrInside,
@@ -14,7 +15,6 @@ import {
   isPathStrictlyInside,
   listGoodVibesProductHomes,
   resolveRealOrParent,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { foldersOfPerson } from './session-folder.ts';
@@ -43,7 +43,7 @@ function isOpenToCommands(folder: string): boolean {
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
   if (folder.split('/').includes('.git')) return false;
   const closed = [
-    ...(realHome ? [...SEATBELT_DENIED_HOME_SUBPATHS, ...SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS].map((sub) => join(realHome, sub)) : []),
+    ...(realHome ? [...closedInHome(realHome), ...SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS].map((sub) => join(realHome, sub)) : []),
     ...listGoodVibesProductHomes(realHome),
     ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
     ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),

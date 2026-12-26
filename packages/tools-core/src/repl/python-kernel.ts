@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, lastChars, unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import {
   carryOverNewFiles,
@@ -718,7 +718,7 @@ export class PythonPtcKernelManager {
             const { value, done } = await reader.read();
             if (done) break;
             if (!value) continue;
-            session.stderrTail = (session.stderrTail + dec.decode(value, { stream: true })).slice(-8_192);
+            session.stderrTail = lastChars(session.stderrTail + dec.decode(value, { stream: true }), 8_192);
           }
         } catch {
           // Stream closed
@@ -1113,6 +1113,7 @@ export class PythonPtcKernelManager {
     const activity = tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
+      additionalWorkspaceRoots: wsRoots.additionalRoots,
     });
     const mode: PermissionMode =
       typeof this.options.permissionMode === 'function'
@@ -1217,7 +1218,7 @@ export function createPythonPtcTool(
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
     describeActivity(input) {
-      const firstLine = (input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
+      const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);
       return { label: `Python PTC: ${firstLine}` };
     },
     async execute(input, ctx) {

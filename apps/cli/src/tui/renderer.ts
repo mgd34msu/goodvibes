@@ -1,5 +1,7 @@
 import {
   AUTONOMY_LEVEL_SPECS,
+  cutAt,
+  firstChars,
   permissionModeToAutonomyLevel,
   shownMessage,
   type ApprovalRecord,
@@ -155,8 +157,8 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
         : ansiWrap(theme.danger, '✗');
   const duration = tool.finishedAt ? ansiWrap(theme.muted, ` (${Math.max(0, tool.finishedAt - tool.startedAt)}ms)`) : '';
   const safeLabel = sanitizeDisplayText(tool.label);
-  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, sanitizeDisplayText(tool.detail).slice(0, 180))}` : '';
-  const error = tool.error ? `\n    ${ansiWrap(theme.danger, sanitizeDisplayText(tool.error).slice(0, 180))}` : '';
+  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, firstChars(sanitizeDisplayText(tool.detail), 180))}` : '';
+  const error = tool.error ? `\n    ${ansiWrap(theme.danger, firstChars(sanitizeDisplayText(tool.error), 180))}` : '';
   return `  ${glyph} ${ansiWrap(theme.code, safeLabel)}${duration}${detail}${error}\n`;
 }
 
@@ -254,7 +256,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
 /** Render live queued follow-up messages visibly below the stream. */
 export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: TuiThemePalette = resolveTuiTheme()): string {
   if (items.length === 0) return '';
-  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${sanitizeDisplayText(shownMessage(q)).slice(0, 100)}`);
+  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${firstChars(sanitizeDisplayText(shownMessage(q)), 100)}`);
   return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
@@ -646,8 +648,9 @@ export class StreamingMarkdownRenderer {
     }
     // Bound newline-less streaming line buffer so pathological inputs cannot grow memory unboundedly
     while (this.buffer.length >= MAX_STREAM_LINE_BUFFER_CHARS) {
-      const forced = this.buffer.slice(0, MAX_STREAM_LINE_BUFFER_CHARS).replace(/\r$/, '');
-      this.buffer = this.buffer.slice(MAX_STREAM_LINE_BUFFER_CHARS);
+      const end = cutAt(this.buffer, MAX_STREAM_LINE_BUFFER_CHARS);
+      const forced = this.buffer.slice(0, end).replace(/\r$/, '');
+      this.buffer = this.buffer.slice(end);
       for (const row of this.renderCompleteLine(forced)) output.push(row);
     }
     return output;
@@ -727,17 +730,17 @@ export function renderAgentCockpitPane(
     readonly columns?: number | undefined;
   },
 ): string {
-  if (!open) return '[Agent/Autonomy cockpit collapsed]\n';
+  if (!open) return 'The fleet is no longer shown.\n';
   const theme = extras?.theme ?? resolveTuiTheme();
   const width = getTerminalWidth(extras?.columns);
-  const title = '─ Agent / Autonomy & Fleet Cockpit ';
+  const title = '─ Fleet ';
   const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
-    ? '│ No active subagents or external harnesses running.\n'
+    ? '│ No agent is at work.\n'
     : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(n.status)}] (${sanitizeDisplayText(n.driverId ?? n.kind)})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
-    ? `│ ${ansiWrap(theme.warning, `Pending Approvals (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`
+    ? `│ ${ansiWrap(theme.warning, `Waiting for your answer (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`
     : '';
   const footer = `${ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`)}\n`;
   return `${header}${body}${appBlock}${footer}`;

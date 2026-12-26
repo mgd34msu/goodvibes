@@ -1,11 +1,23 @@
-/** The place to cut a text at `index`: never between the two halves of one character. */
-function cutAt(text: string, index: number): number {
-  return /^[\ud800-\udbff][\udc00-\udfff]/.test(text.slice(Math.max(0, index - 1), index + 1)) ? index - 1 : index;
+/** The place to cut a text at `index`: never between the two halves of one character, such as an emoji. */
+export function cutAt(text: string, index: number): number {
+  const isBetween = index > 0 && index < text.length
+    && (text.charCodeAt(index - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(index) & 0xfc00) === 0xdc00;
+  return isBetween ? index - 1 : Math.max(0, index);
+}
+
+/** The beginning of a text, for a title, a line or a request that has no room for more. */
+export const firstChars = (text: string, maxChars: number): string => text.slice(0, cutAt(text, maxChars));
+
+/** The end of a text. */
+export function lastChars(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  const start = Math.max(0, text.length - maxChars);
+  return text.slice(cutAt(text, start) === start ? start : start + 1);
 }
 
 /** A title that is too long for its line. */
 export function shortTitle(title: string, maxChars: number): string {
-  return title.length > maxChars ? `${title.slice(0, cutAt(title, maxChars - 1))}…` : title;
+  return title.length > maxChars ? `${firstChars(title, maxChars - 1)}…` : title;
 }
 
 /**

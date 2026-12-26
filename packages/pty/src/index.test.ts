@@ -9,7 +9,7 @@ import {
   stripDangerousTerminalEscapesStreaming,
 } from './index.ts';
 import { wrapPipeFallbackWithSetsid } from './posix-orphans.ts';
-import { sliceTailSafeUtf16 } from './sanitizer.ts';
+import { lastChars } from '@goodvibes/contracts';
 
 describe('pty', () => {
   test('spawns interactive shell, captures output events, resizes, and terminates cleanly', async () => {
@@ -328,7 +328,7 @@ describe('pty', () => {
   test('preserves UTF-16 surrogate pairs across ring-buffer truncation and 16 KiB emitted chunk boundaries', async () => {
     // 1. Ring-buffer tail slicing never leaves an orphaned low surrogate at index 0
     // 9 ASCII chars + '😀' (2 UTF-16 units) + 8 ASCII chars = 19 chars; truncating to 9 chars would land on the low surrogate
-    expect(sliceTailSafeUtf16('aaaaaaaaa😀bbbbbbbb', 9)).toBe('bbbbbbbb');
+    expect(lastChars('aaaaaaaaa😀bbbbbbbb', 9)).toBe('bbbbbbbb');
 
     // 2. emitBoundedChunks across 16 KiB boundary never splits a surrogate pair across two pty.output events
     const emittedChunks: string[] = [];

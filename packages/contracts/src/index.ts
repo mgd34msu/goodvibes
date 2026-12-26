@@ -62,6 +62,7 @@ export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './spoken-text.ts';
+export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';

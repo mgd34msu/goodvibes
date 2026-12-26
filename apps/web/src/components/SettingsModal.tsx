@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  deletedKeyNote,
   DRIVER_IDS,
   KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
@@ -209,9 +210,9 @@ export function SettingsModal(props: {
     if (!client) return;
     const reqHostGen = hostGenRef.current;
     try {
-      await callWithStepUp('auth.subscription.logout', { provider });
+      const { inEnvironment } = await callWithStepUp<{ inEnvironment?: string }>('auth.subscription.logout', { provider });
       if (!isCurrentHost(client, reqHostGen)) return;
-      onNotify(`Signed out of ${name}.`, 'info');
+      onNotify((inEnvironment && deletedKeyNote(inEnvironment, { deleted: false, inEnvironment: true })) || `Signed out of ${name}.`, 'info');
       await refreshProviders();
     } catch (err) {
       if (isCurrentHost(client, reqHostGen)) notifyRpcErr(err);

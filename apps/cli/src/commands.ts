@@ -22,6 +22,8 @@ import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
+  type DeletedKey,
+  deletedKeyNote,
   DRIVER_IDS,
   eachListPage,
   keyHoldLine,
@@ -1568,8 +1570,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await ctx.client.call('secrets.delete', { key: args[1] });
-          ctx.write(`Deleted secret "${sanitizeDisplayText(args[1])}".\n`);
+          const res = await ctx.client.call<DeletedKey>('secrets.delete', { key: args[1] });
+          const said = [res.deleted ? `Deleted secret "${args[1]}".` : undefined, deletedKeyNote(args[1], res)].filter(Boolean).join(' ');
+          ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});

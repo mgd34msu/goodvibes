@@ -64,7 +64,7 @@ import {
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
-import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
+import { confirmDestructiveCliAction, deleteStoredKey, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export interface DoctorDbDiagnostics {
@@ -794,11 +794,11 @@ export async function handleDaemonManagementCommand(input: {
         prompt: `Delete encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      await client.call('secrets.delete', { key: parsed.subArgs[1] });
+      const note = await deleteStoredKey(client, parsed.subArgs[1]);
       out(
         parsed.output === 'json'
-          ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1] })}\n`
-          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`,
+          ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1], ...(note ? { note } : {}) })}\n`
+          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`,
       );
       return 0;
     }

@@ -1,15 +1,10 @@
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { redactExportInSteps } from '@goodvibes/redaction';
-import { doInSteps, requestHeld } from '@goodvibes/sandbox';
+import { requestHeld } from '@goodvibes/sandbox';
 import {
-  buildDefaultExportRedactionContext,
-  getPrincipalRedactionContext,
-  isPeerPrincipal,
+  authorizePrincipalRpc,
   isRelayedHttpRequest,
-  isRestrictedDevicePrincipal,
-  isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
@@ -383,36 +378,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       return withPanelHtmlSandbox(badRelayCode);
     }
 
-    const principal = authRes.principal;
-    if (isPeerPrincipal(principal) || isSessionScopedPrincipal(principal) || principal.kind === 'guest') {
-      return withPanelHtmlSandbox(
-        Response.json(
-          { ok: false, code: 'FORBIDDEN', message: 'Guest, peer-link, and single-session principals cannot access plugin panel HTML.' },
-          { status: 403 },
-        ),
-      );
-    }
-    if (principal.kind === 'user' && (principal.role !== 'admin' || principal.workspaceIds !== undefined)) {
-      return withPanelHtmlSandbox(
-        Response.json(
-          { ok: false, code: 'FORBIDDEN', message: `User role "${principal.role}" cannot access plugin panel HTML.` },
-          { status: 403 },
-        ),
-      );
-    }
-    if (principal.kind === 'device') {
-      const hasReadScope =
-        principal.scopes.includes('admin')
-        || principal.scopes.includes('session:read')
-        || principal.scopes.includes('*');
-      if (!hasReadScope) {
-        return withPanelHtmlSandbox(
-          Response.json(
-            { ok: false, code: 'FORBIDDEN', message: 'Paired device lacks "session:read" scope required for plugin panel HTML.' },
-            { status: 403 },
-          ),
-        );
-      }
+    const decision = authorizePrincipalRpc(authRes.principal, 'plugins.renderPanel');
+    if (!decision.ok) {
+      return withPanelHtmlSandbox(Response.json({ ok: false, code: 'FORBIDDEN', message: decision.message }, { status: 403 }));
     }
 
     const prefix = '/api/plugins/panel-html/';
@@ -453,12 +421,6 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const textFor = async (text: string): Promise<string> => isRestrictedDevicePrincipal(principal)
-      ? doInSteps(redactExportInSteps(text, getPrincipalRedactionContext(principal, buildDefaultExportRedactionContext({
-          profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-        }))), req.signal)
-      : text;
-
     const part = url.searchParams.get('part');
     if (part === 'style-sheet') {
       const styleSheet = daemon.pluginHost.panelStyleSheet(pluginId);
@@ -483,7 +445,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: await textFor(err instanceof Error ? err.message : String(err)) },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: err instanceof Error ? err.message : String(err) },
           { status: 500 },
         ),
       );
@@ -501,8 +463,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let hardenedHtml: string;
     try {
-      const html = await textFor(page.html);
-      hardenedHtml = await pageMadeSafe({ from: 'plugin', html, styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal);
+      hardenedHtml = await pageMadeSafe(
+        { from: 'plugin', html: page.html, styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal,
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const isTooLarge = err instanceof SandboxedHtmlTooLargeError;

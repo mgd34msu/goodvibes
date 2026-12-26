@@ -12,6 +12,7 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -56,6 +57,10 @@ interface ContractTaskRow {
 
 type AttemptRow = ContractAttemptView;
 
+const SUB_TABS: readonly WorkSubTab[] = ['contracts', 'automation', 'approvals', 'fleet', 'usage'];
+/** For an admin of some projects. */
+const LIMITED_SUB_TABS: readonly WorkSubTab[] = ['approvals', 'fleet'];
+
 /** Drawn again only when a chat changes, not with every other change on the page. */
 const ChatRows = memo(function ChatRows({ chats, onSelect }: {
   readonly chats: ClientRuntimeState['sessions'];
@@ -96,7 +101,10 @@ export function WorkView(props: {
   onSelect.current = onSelectSession;
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
-  const [subTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const isEverythingHere = mayDoEverything(state.rights);
+  const subTabs = isEverythingHere ? SUB_TABS : LIMITED_SUB_TABS;
+  const subTab = subTabs.includes(wantedSubTab) ? wantedSubTab : 'approvals';
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -386,10 +394,14 @@ export function WorkView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><Briefcase size={18} /> Work</h2>
-          <div className="gv-muted">Contracts that several agents try, automations, what waits for your answer, running agents and what they used.</div>
+          <div className="gv-muted">
+            {isEverythingHere
+              ? 'Contracts that several agents try, automations, what waits for your answer, running agents and what they used.'
+              : 'What waits for your answer, and the running agents.'}
+          </div>
         </div>
         <div className="gv-row-wrap">
-          {(['contracts', 'automation', 'approvals', 'fleet', 'usage'] as const).map((t) => (
+          {subTabs.map((t) => (
             <button
               key={t}
               type="button"
@@ -795,14 +807,16 @@ export function WorkView(props: {
               );
             })
           )}
-          <OutboxList
-            list="cut-off"
-            client={client}
-            call={callWithStepUp}
-            isConnected={state.connection === 'connected'}
-            nameOfChat={(id) => state.sessions.find((s) => s.id === id)?.title}
-            onNotify={onNotify}
-          />
+          {isEverythingHere && (
+            <OutboxList
+              list="cut-off"
+              client={client}
+              call={callWithStepUp}
+              isConnected={state.connection === 'connected'}
+              nameOfChat={(id) => state.sessions.find((s) => s.id === id)?.title}
+              onNotify={onNotify}
+            />
+          )}
         </div>
       )}</Tab>
 

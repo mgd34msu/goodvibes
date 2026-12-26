@@ -83,7 +83,8 @@ export function unlistedProgramModel(list: ProgramModels | undefined, model: str
 }
 
 /**
- * Sets a conversation's model and keeps it for the program; without one, the program's own default runs.
+ * Sets a conversation's model; without one, the program's own default runs. It is kept for the program's next
+ * conversations too, except on a connection that may use this one but not the settings (`isKept`).
  * Gives a line on what was set for the earlier model and the new one does not have.
  */
 export async function chooseProgramModel(
@@ -91,9 +92,10 @@ export async function chooseProgramModel(
   sessionId: string,
   { driverId, acpAgentId }: ProgramRef,
   modelId: string | undefined,
+  isKept = true,
 ): Promise<string | undefined> {
   const model = driverId === 'acp' && acpAgentId ? acpModel(acpAgentId, modelId) : modelId ?? null;
   const { notice } = await call('session.update', { sessionId, model }) as { readonly notice?: string };
-  await call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: modelId ?? null });
+  if (isKept) await call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: modelId ?? null });
   return notice;
 }

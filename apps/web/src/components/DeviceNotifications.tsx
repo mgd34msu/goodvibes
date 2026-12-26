@@ -4,6 +4,7 @@ import { Bell } from 'lucide-react';
 import type { GoodVibesClient, PairedDevice } from '@goodvibes/client-runtime';
 import { inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush, type BrowserPushState } from '../lib/push-client.ts';
 import { usePwaState } from '../lib/pwa.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field, WARNING } from './FormField.tsx';
@@ -31,6 +32,7 @@ export function DeviceNotifications({ client, deviceId, choice, onDevice, onNoti
 }) {
   const [state, setState] = useState<BrowserPushState>();
   const [asked, setAsked] = useState<'take' | 'end'>();
+  const isEverythingHere = mayDoEverything(useRights());
   const { isSecure, push, notifications } = useBrowserAbilities();
   const { swState, swError } = usePwaState();
   const { act, isBusy } = useAct(client, onNotify, () => {
@@ -78,7 +80,9 @@ export function DeviceNotifications({ client, deviceId, choice, onDevice, onNoti
         <strong className="gv-row"><Bell size={14} /> Notifications here</strong>
         <span className={`gv-pill ${state?.subscribed ? 'gv-pill-ok' : ''}`}>{stateLabel(state, isPossible)}</span>
       </div>
-      <div className="gv-muted" style={SMALL}>Questions from the agent and finished answers reach this device, also while GoodVibes is closed on it.</div>
+      <div className="gv-muted" style={SMALL}>
+        {isEverythingHere ? 'Questions from the agent and finished answers reach' : 'Finished answers reach'} this device, also while GoodVibes is closed on it.
+      </div>
       {isRefused && <div role="alert" style={WARNING}>The browser did not let GoodVibes set up what receives them: {swError}</div>}
       {isTaken && (
         <div className="gv-banner-warn" style={SMALL}>
@@ -99,7 +103,7 @@ export function DeviceNotifications({ client, deviceId, choice, onDevice, onNoti
         </button>
         {state?.subscribed && (
           <>
-            <button type="button" className="gv-btn" disabled={isOff} onClick={() => void test()}>Send a test</button>
+            {isEverythingHere && <button type="button" className="gv-btn" disabled={isOff} onClick={() => void test()}>Send a test</button>}
             <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setAsked('end')}>Switch them off</button>
           </>
         )}
@@ -109,7 +113,7 @@ export function DeviceNotifications({ client, deviceId, choice, onDevice, onNoti
         title={asked === 'take' ? 'Get Notifications From This Computer?' : 'Switch Notifications Off?'}
         message={asked === 'take'
           ? 'The other computer can no longer send any to this browser.'
-          : 'This device no longer hears of questions and finished answers while GoodVibes is closed on it.'}
+          : `This device no longer hears of ${isEverythingHere ? 'questions and ' : ''}finished answers while GoodVibes is closed on it.`}
         confirmLabel={asked === 'take' ? 'Get Them Here' : 'Switch Off'}
         danger
         onCancel={() => setAsked(undefined)}

@@ -6,6 +6,7 @@ import {
   begunMention,
   DeviceRemovedError,
   isUnknownMethod,
+  limitedLine,
   loadConnections,
   loadDecisionModel,
   providersWithoutList,
@@ -55,6 +56,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
 import {
   formatPluginPromptLines,
   formatQuestionLines,
@@ -443,14 +445,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const session = getActiveSession(tui);
     const hostGen = tui.hostGen;
     let list: ProgramModels | undefined;
+    const { rights } = tui.client.getState();
     const picking = openModalPicker({
       title: `${programTitle(program)}: models of your account`,
-      items: programModelItems(program, session, undefined, true),
+      items: programModelItems(program, session, undefined, true, rights),
       placeholder: 'Search the models',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void =>
-      showNewItems(opened, programModelItems(program, session, list, isAsking, loadError));
+      showNewItems(opened, programModelItems(program, session, list, isAsking, rights, loadError));
     loadPrograms(tui.client, program, (next, isAsking) => {
       list = next;
       show(isAsking);
@@ -746,6 +749,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>,
     force: boolean,
   ): void => {
+    const { rights } = tui.client.getState();
+    if (rights) {
+      wm.statusNotice = failedNotice(limitedLine(rights));
+      renderNow();
+      return;
+    }
     const hostGen = tui.hostGen;
     const ticket = ++tui.modelCatalogLoadSeq;
     wm.loadTicket = ticket;
@@ -1179,6 +1188,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    const { rights } = tui.client.getState();
+    if (rights && !hasScreen(rights, kind)) {
+      setTransientStatus(limitedLine(rights));
+      renderNow();
+      return;
+    }
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const openSessionId = tui.activeSessionId;
@@ -1316,7 +1331,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'settings') {
       const cur = getActiveSession(tui);
-      const { notRead, ask, stored } = reader();
+      const { notRead, ask, stored: read } = reader();
+      /** Otherwise only rows are shown that need none of this. */
+      const isEverythingHere = rights === undefined;
+      const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
       const [
         effortRes,
         compactRes,
@@ -1345,10 +1363,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         stored(SIGN_IN_SETTING),
         stored('display.showThinking'),
         stored('display.showUsage'),
-        ask('open:modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {})),
+        isEverythingHere ? ask('open:modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {})) : undefined,
         tui.client.call<DecisionModelState>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
-        ask('open:mcp', tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {})),
+        isEverythingHere ? ask('open:mcp', tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {})) : undefined,
         Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => ({
           id: `toggle:${option.key}`,
           category: 'Models',
@@ -1359,8 +1377,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: isSwitchOn(option, (await stored(option.key))?.value) ? 'on' : 'off',
         }))),
         stored(HISTORY_AS_TEXT.key),
-        ask('open:speech-language', tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING })),
-        ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))),
+        isEverythingHere ? ask('open:speech-language', tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING })) : undefined,
+        isEverythingHere ? ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))) : undefined,
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
@@ -1723,7 +1741,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const settings: Extract<ActiveWorkspaceModal, { kind: 'settings' }> = {
         kind: 'settings',
         sessionId: openSessionId,
-        entries: entries.map((entry) => {
+        entries: entries.filter(({ id }) => hasSetting(rights, id)).map((entry) => {
           const problem = notRead.get(entry.id)
             ?? (entry.settingKey === undefined ? undefined : notRead.get(moduleBehind(entry.settingKey) ? 'open:modules' : entry.settingKey));
           if (problem === undefined) return entry;
@@ -1741,7 +1759,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modulesTotal: optInMods?.length,
       };
       tui.activeWorkspaceModal = settings;
-      showVersions(tui, { renderNow }, settings);
+      if (isEverythingHere) showVersions(tui, { renderNow }, settings);
       syncSpinner();
       renderNow();
       return;
@@ -1864,7 +1882,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         || !Array.isArray(catRes.models)
         || Boolean(catRes.stale)
         || (catRes.sources?.modelsDev === 0 && catRes.sources?.liveProviders === 0);
-      if (needsRefresh) {
+      if (needsRefresh && rights === undefined) {
         triggerModelWorkspaceRefresh(nextModelModal, false);
       }
       return;
@@ -1951,7 +1969,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         selectedIndex: activeIdx,
       };
       renderNow();
-      showProgramSetups(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (rights === undefined) showProgramSetups(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 
@@ -2002,6 +2020,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         emptyMessage: data.emptyMessage,
         primaryHint: data.primaryHint,
         deleteHint: data.deleteHint,
+        isOnlyShown: data.isOnlyShown,
         items: data.items,
         query: opts?.initialQuery ?? '',
         selectedIndex: 0,
@@ -2113,9 +2132,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (before.startsWith('/') && !before.includes(' ')) {
       const partial = before.slice(1).toLowerCase();
-      const coreNames = tui.commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name)).map((c) => c.name);
+      const { rights } = tui.client.getState();
+      const coreNames = tui.commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(rights, c.name)).map((c) => c.name);
       const pluginNames = tui.pluginCommands.map((c) => c.name.trim().replace(/^\/+/, '').toLowerCase()).filter(Boolean);
-      const allKeys = [...new Set([...tui.slashMap.keys(), ...pluginNames])];
+      const ownKeys = [...tui.slashMap].filter(([, { name }]) => hasCommand(rights, name)).map(([key]) => key);
+      const allKeys = [...new Set([...ownKeys, ...pluginNames])];
       const pool = partial.length === 0 ? [...new Set([...coreNames, ...pluginNames])] : allKeys;
       const hits = pool.filter((k) => k.startsWith(partial));
       if (hits.length === 1) {
@@ -2540,8 +2561,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
       'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette',
     ]);
+    const { rights } = tui.client.getState();
     const items: PickerItem[] = [
-      { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: 'Autonomy, models, looks, memory, measurements and all the rest' },
+      { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: rights ? 'The settings of this chat, and the looks of this window' : 'Autonomy, models, looks, memory, measurements and all the rest' },
       { id: '__modal:autonomy', label: 'Autonomy Slider (/autonomy)', category: 'Screen', detail: AUTONOMY_LEVELS.join(' · ') },
       { id: '__modal:model', label: 'Models (/model)', category: 'Screen', detail: 'Choose the model that answers, with prices and how much it can read at once' },
       { id: '__modal:providers', label: 'Providers (/providers)', category: 'Screen', detail: 'Add keys and sign in to those whose models you use' },
@@ -2593,9 +2615,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })),
     ];
 
+    const isOwnAgent = getActiveSession(tui).driverId === 'native';
     const picked = await openModalPicker({
       title: 'Search and Actions',
-      items,
+      items: items.filter(({ id }) => hasMenuRow(rights, id, isOwnAgent)),
       placeholder: 'Search screens and /commands…',
     });
     if (!picked) return;

@@ -9,7 +9,6 @@ import {
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type HookRunWatcher,
-  type KeptRecording,
   type KeyPlaces,
   type ModuleContext,
   type ModuleManifest,
@@ -565,8 +564,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
-  /** What was dictated and is kept, each time that changes. */
-  readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+  /** Each time what was dictated and is kept has changed. */
+  readonly onRecordings?: (() => void) | undefined;
   readonly onVoiceReady?: ((voice: VoiceService) => void) | undefined;
   /** Each time a command on an SSH host begins, ends or goes from their list. */
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
@@ -1367,6 +1366,7 @@ export function createDefaultOptInCatalog(deps: {
             dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
             onChange: deps.onRecordings,
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+            hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           deps.serverOfToken,
         );

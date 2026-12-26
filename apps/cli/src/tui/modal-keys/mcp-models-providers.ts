@@ -13,6 +13,7 @@ import {
   type McpNotKept,
   type McpServerSignIn,
 } from '@goodvibes/contracts';
+import { keepChoice } from '../../limited-rights.ts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -1058,7 +1059,7 @@ export function handleDriversModalKey(
     void tui.client.call('session.update', { sessionId: targetSessionId, driverId: picked.id as DriverId })
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        void tui.client.call('settings.set', { key: 'drivers.default', value: picked.id }).catch(() => {});
+        void keepChoice(tui.client, 'drivers.default', picked.id).catch(() => {});
         actions.setTransientStatus(`This chat now uses ${picked.displayName}`);
       })
       .catch((err) => {

@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  askedElsewhereLine,
   backgroundWorkLine,
   elsewhereLine,
   endingLine,
@@ -314,6 +315,8 @@ export type ActiveWorkspaceModal =
       emptyMessage: string;
       primaryHint?: string | undefined;
       deleteHint?: string | undefined;
+      /** This connection can't make a new one. */
+      isOnlyShown?: boolean | undefined;
       items: ResourceInspectorItem[];
       /** In the list of hooks. */
       runningHooks?: readonly RunningHook[] | undefined;
@@ -1514,6 +1517,7 @@ export function keepSessionView(s: TuiSessionState): void {
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
 export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []): readonly string[] {
   s.live.flush();
+  s.unsentMails.flush();
   keepSessionView(s);
   const sessionIds = [...new Set([...before, ...s.entered.map(({ sessionId }) => sessionId)])];
   for (const sessionId of sessionIds) if (sessionId !== s.activeSessionId) keepDraft(s, sessionId, writtenIn(s, sessionId));
@@ -1609,6 +1613,7 @@ export function noteUnsent(s: TuiSessionState): void {
 export function noteUnsentNow(s: TuiSessionState): void {
   noteUnsent(s);
   s.live.flush();
+  s.unsentMails.flush();
   s.files.finish();
 }
 
@@ -2238,7 +2243,7 @@ export function describeRunning(s: TuiSessionState): string {
   if (isStopping(s.client.getState(), s.activeSessionId)) {
     return `Stopping… Press ${stopKey(s) === 'esc' ? 'Esc' : 'Ctrl+C'} again to end the program at once`;
   }
-  const elsewhere = shownElsewhere(s);
+  const elsewhere = shownElsewhere(s) ?? askedElsewhereLine(s.client.getState().rights, getActiveSession(s));
   if (elsewhere) return elsewhere;
   let calls = 0;
   let agents = 0;
@@ -2340,6 +2345,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
       reason,
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
       canRetry: asked !== undefined && !asked.ownTurn,
+      isLimited: s.client.getState().rights !== undefined,
       key: keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up'),
     }, theme, s.deps.noColor, s.getSize().cols);
   };

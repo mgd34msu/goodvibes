@@ -30,6 +30,7 @@ interface FolderTrust {
 }
 
 async function trustOf(client: GoodVibesClient, path: string): Promise<FolderTrust> {
+  if (client.getState().rights !== undefined) return { folder: path };
   const check = await client
     .call<{ path?: string; status?: FolderTrust['status'] }>('workspace.trust.status', { path, orProjectAbove: true })
     .catch(() => null);

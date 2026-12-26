@@ -34,7 +34,7 @@ import {
   type ModelCatalogRecord,
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
-import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
 import {
   canonicalizeMcpPinEndpoint,
@@ -48,9 +48,7 @@ import {
   type PinnableMcpTool,
 } from '@goodvibes/tools-core';
 import {
-  bindDualStackLoopbackCallbackServer, buildDefaultExportRedactionContext,
-  cleanRpcOutputForPrincipal,
-  getPrincipalRedactionContext,
+  bindDualStackLoopbackCallbackServer,
   isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
@@ -221,17 +219,29 @@ export function registerProviderRpcs(
           };
         });
       const programs = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
-      return {
-        // The models of a provider given to an outside program are the program's.
-        providers: [
-          ...baseProviders.map((p) => ({
-            ...p,
-            ...(SUBSCRIPTION_PROVIDERS.has(p.id) ? { accountModelsOnly: true } : {}),
-            ...((programs[p.id.toLowerCase()] ?? 'native') === 'native' ? {} : { defaultModels: [] }),
+      // The models of a provider given to an outside program are the program's.
+      const providers = [
+        ...baseProviders.map((p) => ({
+          ...p,
+          ...(SUBSCRIPTION_PROVIDERS.has(p.id) ? { accountModelsOnly: true } : {}),
+          ...((programs[p.id.toLowerCase()] ?? 'native') === 'native' ? {} : { defaultModels: [] }),
+        })),
+        ...pluginProviders,
+      ];
+      if (isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) {
+        // Enough to choose a model. Addresses and keys are for who may set a provider up.
+        return {
+          providers: providers.map((p) => ({
+            id: p.id,
+            ...('displayName' in p ? { displayName: p.displayName } : { name: p.name }),
+            configured: p.configured,
+            defaultModels: p.defaultModels,
+            ...('localOnly' in p ? { localOnly: p.localOnly } : {}),
+            ...('accountModelsOnly' in p ? { accountModelsOnly: p.accountModelsOnly } : {}),
           })),
-          ...pluginProviders,
-        ].map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)),
-      };
+        };
+      }
+      return { providers: providers.map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)) };
     },
   });
 
@@ -1127,24 +1137,18 @@ export function registerProviderRpcs(
     method: 'plugins.listPanels',
     riskClass: 'read',
     exposure: 'ui',
-    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden' },
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      const caller = assertPluginSurfaceCaller('list plugin panels');
-      const redactionCtx = isRestrictedDevicePrincipal(caller)
-        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
-        : undefined;
+      assertPluginSurfaceCaller('list plugin panels');
       return {
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
           panelId: panel.id,
-          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          title: panel.title,
           hasActions: panel.hasActions,
           ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
-          ...(panel.description !== undefined
-            ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
-            : {}),
+          ...(panel.description !== undefined ? { description: panel.description } : {}),
         })),
       };
     },
@@ -1224,9 +1228,9 @@ export function registerProviderRpcs(
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p, call) => {
-      const caller = assertPluginSurfaceCaller('render plugin panels');
+      assertPluginSurfaceCaller('render plugin panels');
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+      return sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables);
     },
   });
 
@@ -1240,8 +1244,8 @@ export function registerProviderRpcs(
       limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
     }),
     handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
-      const caller = assertPluginSurfaceCaller('render plugin panels');
-      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
+      assertPluginSurfaceCaller('render plugin panels');
+      return { rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) };
     },
   });
 

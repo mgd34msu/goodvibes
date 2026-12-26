@@ -26,6 +26,7 @@ import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import { lazy } from '../lib/lazy-part.ts';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
+import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
@@ -37,6 +38,7 @@ const AppAccountMenu = lazy(() =>
 export interface AppSidebarProps {
   readonly sidebarOpen: boolean;
   readonly isNarrowViewport: boolean;
+  readonly rights?: Rights;
   readonly destination: Destination;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
@@ -277,6 +279,7 @@ export function AppSidebar(props: AppSidebarProps) {
   const {
     sidebarOpen,
     isNarrowViewport,
+    rights,
     destination,
     connection,
     approvalsCount,
@@ -320,6 +323,8 @@ export function AppSidebar(props: AppSidebarProps) {
     return null;
   }
 
+  const navItems = NAV_ITEMS.filter(([id]) => hasDestination(rights, id));
+
   return (
     <aside className={`gv-sidebar ${sidebarOpen ? '' : 'rail'}`} aria-label="Primary Navigation">
       {sidebarOpen ? (
@@ -361,7 +366,7 @@ export function AppSidebar(props: AppSidebarProps) {
           </div>
 
           <nav className="gv-dest-nav" style={{ marginTop: 4 }}>
-            {NAV_ITEMS.map(([id, label, Icon]) => (
+            {navItems.map(([id, label, Icon]) => (
               <button
                 key={id}
                 type="button"
@@ -394,24 +399,26 @@ export function AppSidebar(props: AppSidebarProps) {
                 ))}
               </select>
             )}
-            <div className="gv-sidebar-workspace-row">
-              <input
-                className="gv-input"
-                style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
-                placeholder="Folder of a project"
-                aria-label="Folder of a project"
-                value={newProjectPath}
-                onChange={(e) => onChangeNewProjectPath(e.target.value)}
-              />
-              <button
-                type="button"
-                className="gv-btn"
-                style={{ padding: '4px 9px', fontSize: 12 }}
-                onClick={() => void onAddProject()}
-              >
-                Add
-              </button>
-            </div>
+            {mayDoEverything(rights) && (
+              <div className="gv-sidebar-workspace-row">
+                <input
+                  className="gv-input"
+                  style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
+                  placeholder="Folder of a project"
+                  aria-label="Folder of a project"
+                  value={newProjectPath}
+                  onChange={(e) => onChangeNewProjectPath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  style={{ padding: '4px 9px', fontSize: 12 }}
+                  onClick={() => void onAddProject()}
+                >
+                  Add
+                </button>
+              </div>
+            )}
             <ImportButton className="gv-nav-item" iconSize={15} />
           </div>
 
@@ -512,7 +519,7 @@ export function AppSidebar(props: AppSidebarProps) {
             </button>
           </div>
           <nav className="gv-dest-nav" style={{ marginTop: 6 }}>
-            {NAV_ITEMS.map(([id, label, Icon]) => (
+            {navItems.map(([id, label, Icon]) => (
               <button
                 key={id}
                 type="button"
@@ -535,6 +542,7 @@ export function AppSidebar(props: AppSidebarProps) {
         {accountMenuOpen && (
           <Suspense fallback={null}>
             <AppAccountMenu
+              rights={rights}
               activeProjectName={activeProjectName}
               connection={connection}
               approvalsCount={approvalsCount}

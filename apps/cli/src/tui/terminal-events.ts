@@ -5,8 +5,9 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
+import { keepChoice } from '../limited-rights.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
@@ -497,7 +498,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 actions.closeModal(null);
                 actions.setThemeId(target.id);
-                void tui.client.call('settings.set', { key: 'display.theme', value: target.id }).catch(() => {});
+                void keepChoice(tui.client, 'display.theme', target.id).catch(() => {});
                 actions.setTransientStatus(`Theme: ${target.name}`);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
@@ -1371,6 +1372,11 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'mode.cycle') {
+    const { rights } = tui.client.getState();
+    if (rights) {
+      actions.setTransientStatus(limitedLine(rights));
+      return;
+    }
     const curLevel = getCurrentAutonomyLevel(tui);
     const curIdx = AUTONOMY_LEVELS.indexOf(curLevel);
     const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;

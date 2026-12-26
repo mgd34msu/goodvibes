@@ -29,7 +29,7 @@ import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
 import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { forgetUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
+import { unsentMail, unsentMailIds } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
@@ -161,6 +161,10 @@ export function MailPage(props: {
   /** The mail that is being sent or saved, by what it is kept as. */
   const [busy, setBusy] = useState<{ readonly id: string; readonly with: MailBusy }>();
   const [toDelete, setToDelete] = useState<Mail>();
+  /** The drafts that are being deleted here, together with what was typed into them. */
+  const beingDeleted = useRef(new Set<string>());
+  /** What became of texts whose draft is gone. It stays until the person has read it. */
+  const [saidOfTyped, setSaidOfTyped] = useState<readonly string[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   /** The list for which older mails are on their way from the mail server, and the last one they were asked for. */
   const [askingFor, setAskingFor] = useState<string>();
@@ -176,6 +180,7 @@ export function MailPage(props: {
     back();
     setBusy(undefined);
     setToDelete(undefined);
+    setSaidOfTyped([]);
     setIsSyncing(false);
     setAskingFor(undefined);
     setAskFailed(undefined);
@@ -278,6 +283,15 @@ export function MailPage(props: {
     if (mail && gen === visit.current) setOpened({ kind: 'mail', mail, isLoading: false });
   };
   useReadingByItself(client, isConnected, props.changes, () => void readOpenedAgain());
+  /** What was typed into a draft and left there isn't lost when that draft is sent or deleted elsewhere. */
+  const keepTyped = async ({ isChanged }: WhyRead): Promise<void> => {
+    if (!client) return;
+    const openId = opened && keptAs(opened);
+    // At a change only what this page has: another tab may just be typing the rest
+    const ids = unsentMailIds(hostId, isChanged !== true).filter((id) => ![NEW_MAIL, openId, busy?.id].includes(id) && !beingDeleted.current.has(id));
+    await filesOfMails.keepTyped(unwrapStepUpRawClient(client), ids.map((id) => mailInWork(hostId, id)), (text) => setSaidOfTyped((said) => [...said, text]));
+  };
+  useReadingByItself(client, isConnected, props.changes, (why) => void keepTyped(why), opened && keptAs(opened));
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });
@@ -295,8 +309,9 @@ export function MailPage(props: {
    * the drafts any more, or has another text now, is closed with it.
    */
   const drop = useStableCallback((id: string, isDraftOver = false): void => {
-    filesOfMails.forget(mailInWork(hostId, id));
-    forgetUnsentMail(hostId, id);
+    const over = mailInWork(hostId, id);
+    filesOfMails.forget(over);
+    over.forget();
     if (!opened || keptAs(opened) !== id) return;
     if (opened.kind === 'new' || (isDraftOver && opened.mail.folder === 'drafts')) back();
     else setWritten(undefined);
@@ -317,6 +332,7 @@ export function MailPage(props: {
   };
   const remove = async ({ id }: Mail): Promise<void> => {
     setToDelete(undefined);
+    beingDeleted.current.add(id);
     await run(async (c) => {
       const remark = await deleteDraft(c, id);
       filesOfMails.discard(c, mailInWork(hostId, id));
@@ -326,6 +342,7 @@ export function MailPage(props: {
       if (remark) onNotify(remark, 'info');
       await loadMails();
     });
+    beingDeleted.current.delete(id);
   };
   const sync = async (): Promise<void> => {
     setIsSyncing(true);
@@ -372,6 +389,12 @@ export function MailPage(props: {
   return (
     <div className="gv-dest-grid">
       <div ref={columnRef} className="gv-card">
+        {saidOfTyped.length > 0 && (
+          <div className="gv-banner-warn gv-row-between" role="status" style={{ gap: 8, marginBottom: 12 }}>
+            <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{saidOfTyped.map((text, i) => <div key={i}>{text}</div>)}</div>
+            <button type="button" className="gv-btn" onClick={() => setSaidOfTyped([])}>Done</button>
+          </div>
+        )}
         {opened && (
           <>
             <div className="gv-row-between">

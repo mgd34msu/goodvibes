@@ -1,5 +1,5 @@
 import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
-import type { CommitRun, CommitState } from '@goodvibes/contracts';
+import type { CommitRun, CommitState, LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -86,28 +86,35 @@ export interface CommitView {
   readonly hooksNote?: string | undefined;
   /** There are hooks that run once the folder is trusted. */
   readonly canTrust?: boolean | undefined;
+  /** This connection may look at the changes, and not stage, undo or commit them. */
+  readonly isOnlyShown?: boolean | undefined;
 }
 
 export function commitViewOf(wm: {
   readonly commitRun?: CommitRun | undefined;
   readonly commitReport?: readonly string[] | undefined;
   readonly commitState?: CommitState | undefined;
-}): CommitView {
+}, rights: LimitedRights | undefined): CommitView {
   const { commitRun: run, commitReport: report, commitState: state } = wm;
-  return { run, report, hooksNote: state ? commitHooksLine(state) : undefined, canTrust: Boolean(state?.hooks.length) && !state?.isTrusted };
+  return {
+    run,
+    report,
+    hooksNote: state ? commitHooksLine(state) : undefined,
+    canTrust: rights === undefined && Boolean(state?.hooks.length) && !state?.isTrusted,
+    isOnlyShown: rights !== undefined,
+  };
 }
 
 /** Whether there is a hook to stop. */
 export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(run && (run.hook || run.isStopping));
 
 const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
-  ...(canStopCommit(commit?.run) ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
+  ...(canStopCommit(commit?.run) && !commit?.isOnlyShown ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
   ['tab', 'scope'],
-  ['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'],
-  ['r', 'revert'],
+  ...(commit?.isOnlyShown ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
   ['c', 'comment'],
-  ['g', 'commit'],
+  ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
   ['m', 'reviewed'],
   ['←→', 'scroll'],
   ['shift+←→', 'page'],

@@ -12,6 +12,7 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
+import { keepChoice } from '../../limited-rights.ts';
 import { modelNames, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
@@ -192,7 +193,7 @@ export function activateSettingsEntry(
     if (entry.id === 'cycle:theme') {
       const prevThemeId = tui.themeId;
       actions.setThemeId(nextChoice);
-      void tui.client.call('settings.set', { key: 'display.theme', value: nextChoice })
+      void keepChoice(tui.client, 'display.theme', nextChoice)
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           tellOutcome(tui, actions, wm, doneNotice, `${entry.label}: ${nextChoice}`);
@@ -208,7 +209,7 @@ export function activateSettingsEntry(
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          void tui.client.call('settings.set', { key: 'drivers.default', value: nextChoice }).catch(() => {});
+          void keepChoice(tui.client, 'drivers.default', nextChoice).catch(() => {});
           tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
         })
         .catch((err) => {
@@ -454,7 +455,7 @@ export function handleThemeModalKey(
     actions.closeModal(null);
     if (chosen) {
       actions.setThemeId(chosen.id);
-      void tui.client.call('settings.set', { key: 'display.theme', value: chosen.id }).catch(() => {});
+      void keepChoice(tui.client, 'display.theme', chosen.id).catch(() => {});
       actions.setTransientStatus(`Theme: ${chosen.name}`);
     }
   }

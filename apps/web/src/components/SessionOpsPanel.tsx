@@ -2,6 +2,7 @@
 import { ArrowRightLeft, GitBranch, Layers, Link2, Users } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
+import { mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ChatBranches } from './ChatBranches.tsx';
@@ -24,13 +25,16 @@ const TABS = [
 
 export function SessionOpsPanel({ client, state, activeSessionId, onSelectSession, onNotify }: {
   readonly client: GoodVibesClient | null;
-  readonly state: Pick<ClientRuntimeState, 'connection' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'roomChanges'>;
+  readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'roomChanges'>;
   readonly activeSessionId?: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: Notify;
 }) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
-  const [tab, setTab] = usePlaceState<(typeof TABS)[number][0]>('chat.tools', 'chat');
+  const [wantedTab, setTab] = usePlaceState<(typeof TABS)[number][0]>('chat.tools', 'chat');
+  const tabs = TABS.filter(([id]) =>
+    id === 'move' ? mayDoEverything(state.rights) : id !== 'links' || mayWorkInProjects(state.rights));
+  const tab = tabs.some(([id]) => id === wantedTab) ? wantedTab : 'chat';
   const isConnected = state.connection === 'connected';
   const session = state.sessions.find(({ id }) => id === activeSessionId);
   const all = { client, call: callWithStepUp, isConnected, onNotify };
@@ -38,7 +42,7 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
   return (
     <div className="gv-dest-stack" data-testid="session-ops-panel">
       <div className="gv-row-wrap" style={{ gap: 6 }}>
-        {TABS.map(([id, label, Icon]) => (
+        {tabs.map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
             <Icon size={12} /> {label}
           </button>

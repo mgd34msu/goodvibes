@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
@@ -190,17 +190,19 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
     if (!adminBlocked.ok) expect(adminBlocked.code).toBe('FORBIDDEN_OWNER_ONLY');
 
     // Wildcard '*' satisfies session:read & session:write ONLY — never exec, network, or admin
-    expect(authorizePrincipalRpc(wildcardDevice, 'plugins.listPanels')).toEqual({ ok: true });
-    expect(authorizePrincipalRpc(wildcardDevice, 'plugins.invokePanelAction')).toEqual({ ok: true });
+    expect(authorizePrincipalRpc(wildcardDevice, 'providers.list')).toEqual({ ok: true });
+    expect(authorizePrincipalRpc(wildcardDevice, 'turn.send')).toEqual({ ok: true });
     const execDenied = authorizePrincipalRpc(wildcardDevice, 'pty.create');
     expect(execDenied.ok).toBe(false);
     if (!execDenied.ok) expect(execDenied.code).toBe('FORBIDDEN_MISSING_SCOPE');
     const netDenied = authorizePrincipalRpc(wildcardDevice, 'providers.discoverModels');
     expect(netDenied.ok).toBe(false);
     if (!netDenied.ok) expect(netDenied.code).toBe('FORBIDDEN_MISSING_SCOPE');
-    const adminDenied = authorizePrincipalRpc(wildcardDevice, 'plugins.list');
-    expect(adminDenied.ok).toBe(false);
-    if (!adminDenied.ok) expect(adminDenied.code).toBe('FORBIDDEN_ADMIN_REQUIRED');
+    for (const method of ['plugins.list', 'plugins.listPanels', 'plugins.invokePanelAction', 'secrets.list', 'memory.list', 'contracts.create']) {
+      const adminDenied = authorizePrincipalRpc(wildcardDevice, method);
+      expect(adminDenied.ok, method).toBe(false);
+      if (!adminDenied.ok) expect(adminDenied.code).toBe('FORBIDDEN_ADMIN_REQUIRED');
+    }
 
     // Peer & session-scoped enforcement for plugins.listPanels
     const peerDenied = authorizePrincipalRpc(peerDevice, 'plugins.listPanels');
@@ -290,14 +292,12 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
     expect(authorizePrincipalRpc(readDevice, 'stepup.registration.begin', undefined, () => false).ok).toBe(false);
     expect(authorizePrincipalRpc(peerDevice, 'stepup.registration.begin', undefined, () => true).ok).toBe(false);
 
-    // Policy map explicitly covers plugins.listPanels and keeps admin plugin methods strictly admin
-    expect(RPC_AUTH_POLICY_MAP['plugins.listPanels']).toEqual({
-      access: 'scoped',
-      requiredScopes: ['session:read'],
-      peerAllowed: false,
-      sessionScoped: 'forbidden',
-    });
+    // Policy map keeps the plugins' pages and admin plugin methods strictly admin
     for (const adminPluginRpc of [
+      'plugins.listPanels',
+      'plugins.renderPanel',
+      'plugins.panelRows',
+      'plugins.invokePanelAction',
       'plugins.status',
       'plugins.list',
       'plugins.reload',
@@ -315,8 +315,7 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
   test('enforces live daemon scope matrix for plugins.listPanels, admin plugin RPCs, peer/continuation blocks, and gateway methods', async () => {
     const dir = makeTmp('gv-p2-w8-plugins-');
     const dataDir = join(dir, 'data');
-    const homePathTitle = `Host Panel ${homedir()}/private-repo/secret.env`;
-    installPanelAndGatewayPlugin(dataDir, 'p2w8-demo', homePathTitle);
+    installPanelAndGatewayPlugin(dataDir, 'p2w8-demo', 'Host Panel');
 
     const daemon = await startDaemon({
       host: '127.0.0.1',
@@ -401,10 +400,10 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
       expect(contRes.ok).toBe(true);
       const continuationToken = contRes.result!.continuationToken;
 
-      // 1. Paired session:read device CAN call plugins.listPanels and receives ONLY sanitized descriptors
+      // 1. A device with full rights gets the plugins' pages, and no host/VM internals with them
       const listPanelsRes = await callRpc<{
         readonly panels: ReadonlyArray<Record<string, unknown>>;
-      }>(daemon.url, readToken, 'plugins.listPanels', {});
+      }>(daemon.url, adminToken, 'plugins.listPanels', {});
       expect(listPanelsRes.ok).toBe(true);
       expect(listPanelsRes.status).toBe(200);
       const panels = listPanelsRes.result?.panels ?? [];
@@ -414,20 +413,20 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
       expect(panel['panelId']).toBe('metrics');
       expect(panel['hasActions']).toBe(true);
       expect(typeof panel['title']).toBe('string');
-      // Sanitized: host home directory path must NOT leak in panel title, and no host/VM internals returned
-      expect(String(panel['title'])).not.toContain(homedir());
       expect(Object.keys(listPanelsRes.result ?? {})).toEqual(['panels']);
       expect(Object.keys(panel).sort()).toEqual(['hasActions', 'panelId', 'pluginId', 'title']);
 
-      // 2. Paired session:read device CAN call plugins.renderPanel
-      const renderRes = await callRpc<{ readonly content?: string }>(daemon.url, readToken, 'plugins.renderPanel', {
+      // 2. It CAN call plugins.renderPanel
+      const renderRes = await callRpc<{ readonly content?: string }>(daemon.url, adminToken, 'plugins.renderPanel', {
         panelId: 'p2w8-demo:metrics',
       });
       expect(renderRes.ok).toBe(true);
       expect(renderRes.result?.content).toContain('metrics-body-ok');
 
-      // 3. Paired session:read device CANNOT call admin plugin RPCs
+      // 3. Paired session:read device CANNOT call plugin RPCs
       for (const adminCall of [
+        { method: 'plugins.listPanels', params: {} },
+        { method: 'plugins.renderPanel', params: { panelId: 'p2w8-demo:metrics' } },
         { method: 'plugins.status', params: {} },
         { method: 'plugins.list', params: {} },
         { method: 'plugins.reload', params: {} },

@@ -1,7 +1,7 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
 import { MAILS } from './kept-names.ts';
-import { forgetText, hearWindows, keepText, keptText, tellWindows } from './own-copies.ts';
+import { forgetText, hearWindows, keepText, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
 import { alsoForgotten } from './safe-browser.ts';
 
 /** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */
@@ -28,6 +28,13 @@ export function unsentMail(hostId: string, id: string): UnsentMail | undefined {
   const key = storageKey(hostId, id);
   if (!typed.has(key)) kept.set(key, keptText(key) ?? '');
   return parse(textOf(key));
+}
+
+/** The ids of the mails that were typed in this window, and with `isAll` of those of other windows too, also of closed ones. */
+export function unsentMailIds(hostId: string, isAll: boolean): readonly string[] {
+  const prefix = storageKey(hostId, '');
+  const here = [...typed].flatMap((key) => (key.startsWith(prefix) ? [key.slice(prefix.length)] : []));
+  return [...new Set([...here, ...keptIn(prefix).filter((id) => isAll || ownCopy(prefix + id) !== null)])];
 }
 
 export function keepUnsentMail(hostId: string, id: string, mail: UnsentMail): void {

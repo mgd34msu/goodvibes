@@ -245,11 +245,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         ['session:read'],
       );
 
-      expect((await callRpc(daemon.url, readDevice.bearerToken, 'cache.metrics', {})).ok).toBe(true);
-
-      const deniedWriteOnly = await callRpc(daemon.url, writeOnlyDevice.bearerToken, 'cache.metrics', {});
-      expect(deniedWriteOnly.ok).toBe(false);
-      expect(deniedWriteOnly.message ?? '').toMatch(/session:read/i);
+      for (const device of [readDevice, writeOnlyDevice]) {
+        const denied = await callRpc(daemon.url, device.bearerToken, 'cache.metrics', {});
+        expect(denied.ok).toBe(false);
+        expect(denied.message ?? '').toMatch(/lacks "admin" scope/i);
+      }
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'cache.metrics', {});
       expect(deniedPeer.ok).toBe(false);
@@ -807,14 +807,14 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(registered.ok).toBe(true);
       const targetId = registered.result!.id;
 
-      // Owner and session:read device can call preview.list; peer cannot
+      // Owner can call preview.list; a device without full rights and a peer cannot
       const ownerList = await callRpc<{ readonly targets: PreviewTargetRecord[] }>(daemon.url, daemon.token, 'preview.list', {});
       expect(ownerList.ok).toBe(true);
       expect(ownerList.result?.targets.some((t) => t.id === targetId)).toBe(true);
 
-      const roList = await callRpc<{ readonly targets: PreviewTargetRecord[] }>(daemon.url, readOnlyDevice.bearerToken, 'preview.list', {});
-      expect(roList.ok).toBe(true);
-      expect(roList.result?.targets.some((t) => t.id === targetId)).toBe(true);
+      const roList = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.list', {});
+      expect(roList.ok).toBe(false);
+      expect(roList.message ?? '').toMatch(/lacks "admin" scope/i);
 
       const peerPreviewList = await callRpc(daemon.url, peerToken, 'preview.list', {});
       expect(peerPreviewList.ok).toBe(false);
@@ -827,11 +827,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         title: 'Denied',
       });
       expect(roRegister.ok).toBe(false);
-      expect(roRegister.message ?? '').toMatch(/session:write/i);
+      expect(roRegister.message ?? '').toMatch(/lacks "admin" scope/i);
 
       const roRemove = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.remove', { id: targetId });
       expect(roRemove.ok).toBe(false);
-      expect(roRemove.message ?? '').toMatch(/session:write/i);
+      expect(roRemove.message ?? '').toMatch(/lacks "admin" scope/i);
 
       // Owner removes preview target cleanly
       const removed = await callRpc<{ readonly removed: boolean; readonly targets: PreviewTargetRecord[] }>(

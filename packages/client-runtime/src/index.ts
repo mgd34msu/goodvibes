@@ -61,6 +61,7 @@ export {
   applySessionDetail,
   applySessionEvent,
   applyShellSnapshot,
+  askedElsewhereLine,
   backgroundWorkLine,
   createInitialClientState,
   elsewhereLine,
@@ -77,6 +78,7 @@ export {
   type SessionSignalSummary,
   type SessionSuspensionSummary,
 } from './state-reducer.ts';
+export { limitedLine, whenLoaded } from './limited-rights.ts';
 
 export {
   GoodVibesRpcError,

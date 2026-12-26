@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -11,9 +11,22 @@ export interface StartedIn {
   readonly startIn?: string | undefined;
 }
 
+type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions'>;
+
+const lastProject = ({ projects, sessions }: Worked): Worked['projects'][number] | undefined =>
+  projects.find(({ id }) => id === sessions[0]?.projectId) ?? projects[0];
+
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
-export function projectToStartIn(client: Pick<GoodVibesClient, 'call'>, folder: string): Promise<StartedIn> {
-  return client.call<StartedIn>('project.upsert', { name: basename(folder) || 'workspace', path: folder, orProjectAbove: true });
+export async function projectToStartIn(client: Pick<GoodVibesClient, 'call' | 'getState'>, folder: string): Promise<StartedIn> {
+  const state = client.getState();
+  if (state.rights === undefined) {
+    return client.call<StartedIn>('project.upsert', { name: basename(folder) || 'workspace', path: folder, orProjectAbove: true });
+  }
+  // It may not add a project, and sees the folders of those there are without the name of the user in them.
+  const last = lastProject(state);
+  const project = last?.path === folder ? last : state.projects.find(({ path }) => path === folder) ?? last;
+  if (!project) throw new Error(`${limitedLine(state.rights)} There is no project yet. Open one on the computer GoodVibes runs on.`);
+  return project;
 }
 
 /**
@@ -21,17 +34,16 @@ export function projectToStartIn(client: Pick<GoodVibesClient, 'call'>, folder: 
  * was worked in last.
  */
 export async function placeOnHost(
-  client: Pick<GoodVibesClient, 'call'>,
-  { projects, sessions }: Pick<ReturnType<Client['getState']>, 'projects' | 'sessions'>,
+  client: Pick<GoodVibesClient, 'call' | 'getState'>,
+  worked: Worked,
   folder: string,
 ): Promise<{ readonly folder: string; readonly isSame: boolean }> {
-  const there = await client
+  const there = client.getState().rights !== undefined ? undefined : await client
     .call<{ path?: string; exists?: boolean; home?: string }>('workspace.trust.status', { path: folder, orProjectAbove: true })
     .catch(() => undefined);
   // GoodVibes before 4.5.0 only says which project the folder is in.
-  if (there?.exists ?? projects.some(({ path }) => path === there?.path)) return { folder, isSame: true };
-  const last = projects.find(({ id }) => id === sessions[0]?.projectId) ?? projects[0];
-  return { folder: last?.path ?? there?.home ?? folder, isSame: false };
+  if (there?.exists ?? worked.projects.some(({ path }) => path === there?.path)) return { folder, isSame: true };
+  return { folder: lastProject(worked)?.path ?? there?.home ?? folder, isSame: false };
 }
 
 /** What a new session in it is made with. */

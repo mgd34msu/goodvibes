@@ -883,6 +883,8 @@ export class CliMultiHostController {
 
   async refreshFromClusterRoutes(): Promise<CliHostsListResult> {
     this.readSavedHosts();
+    // Which other computers there are is told only where everything may be done.
+    if (this.client.getState().rights) return { source: 'local-only', hosts: this.listHosts() };
     try {
       const res = await this.client.call<ClusterRoutesSnapshot>('cluster.routes', {});
       const routes = Array.isArray(res?.routes) ? res.routes : [];

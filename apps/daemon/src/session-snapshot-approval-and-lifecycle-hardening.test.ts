@@ -955,7 +955,6 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const driversStatus = await rpc<{
       readonly drivers: ReadonlyArray<{
         readonly id: string;
-        readonly e2eTestingPaused?: boolean;
         readonly capabilities?: { readonly steer?: boolean; readonly rollback?: boolean };
       }>;
     }>(
@@ -967,7 +966,6 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(driversStatus.ok).toBe(true);
     const agyStatus = driversStatus.result!.drivers.find((d) => d.id === 'antigravity');
     expect(agyStatus).toBeDefined();
-    expect(agyStatus?.e2eTestingPaused).toBe(false);
     expect(agyStatus?.capabilities?.steer).toBe(true);
     expect(agyStatus?.capabilities?.rollback).toBe(false);
 

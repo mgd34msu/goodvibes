@@ -924,7 +924,6 @@ export interface DriverModalEntry {
   readonly installed: boolean;
   readonly authenticated?: boolean | undefined;
   readonly signInUnknown?: boolean | undefined;
-  readonly e2eTestingPaused?: boolean | undefined;
   readonly active?: boolean | undefined;
   readonly models?: readonly string[] | undefined;
   /** For a program GoodVibes can install and update. */
@@ -983,9 +982,9 @@ export function buildDriversModal(input: {
     markFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
     label: d.displayName,
     desc: d.id,
-    right: d.e2eTestingPaused ? 'paused' : d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
-    rightFg: d.e2eTestingPaused ? tokens.warning : d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
-    muted: !d.installed || Boolean(d.e2eTestingPaused),
+    right: d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
+    rightFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
+    muted: !d.installed,
     selected: idx === clamped,
     hitId: `drv:${idx}`,
   }));
@@ -1025,9 +1024,8 @@ export function buildDriversModal(input: {
             { text: `Authenticated: ${focused.authenticated ? 'yes' : focused.signInUnknown ? 'not known' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
             ...setupLines,
             ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
-            ...(focused.e2eTestingPaused
-              ? [{ text: '' }, { text: 'Paused: live Antigravity execution is disabled until Google clarifies Terms of Service.', style: { fg: tokens.warning } }]
-              : [{ text: '' }, { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } }]),
+            { text: '' },
+            { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } },
           ]
         : input.isNotLoaded ? [] : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
     ];

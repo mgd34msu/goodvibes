@@ -212,8 +212,7 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
-  if (e2eTestingPaused) return 'paused';
+function driverBadge({ installed, authenticated, signInUnknown }: DriverStatusRecord): string {
   if (!installed) return 'missing';
   if (authenticated) return 'ready';
   return signInUnknown ? 'installed' : 'unauth';
@@ -1315,12 +1314,6 @@ export function ChatView(props: {
     }
   };
 
-  // Filter out paused drivers from quick-switch unless already active on the current session
-  const quickSwitchDrivers = DRIVER_IDS.filter((id) => {
-    const st = drivers.find((d) => d.id === id);
-    return !st?.e2eTestingPaused || activeSession?.driverId === id;
-  });
-
   const activeDriverId: DriverId = activeSession?.driverId ?? defaultDriver;
   const selectedAcpAgentId = useMemo(() => {
     return activeDriverId === 'acp' ? acpSelection(activeSession?.model).acpAgentId ?? '' : '';
@@ -2307,7 +2300,7 @@ export function ChatView(props: {
                   })();
                 }}
               >
-                {quickSwitchDrivers.map((id) => {
+                {DRIVER_IDS.map((id) => {
                   const st = drivers.find((d) => d.id === id);
                   return (
                     <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>

@@ -165,8 +165,6 @@ const SCOPED_WRITE_PEER_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
  */
 export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Object.freeze({
   'approval.resolve': ADMIN_SESSION_REQUIRED_RELAY,
-  'auth.deviceFlow.poll': ADMIN_FORBIDDEN_RELAY,
-  'auth.deviceFlow.start': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.configure': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.revokeUser': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.status': SCOPED_READ_FORBIDDEN,

@@ -71,9 +71,6 @@ import { isAntigravityAtLeast, MIN_ANTIGRAVITY_ACP_VERSION, parseAntigravityVers
 
 export { isAntigravityAuthMethod } from './auth.ts';
 
-export const ANTIGRAVITY_TESTING_NOTE =
-  'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
-
 /** It unpacks itself when it starts, which takes some machines more than a minute. */
 const START_LIMIT_MS = 90_000;
 const SILENCE_LIMIT_MS = 15 * 60_000;
@@ -154,8 +151,6 @@ export function antigravityProfilePaths(baseHome: string, profile?: string): Ant
 export class AntigravityAgentDriver implements AgentDriver {
   readonly id = 'antigravity' as const;
   readonly displayName = 'Antigravity (agy)';
-  readonly e2eTestingPaused = false;
-  readonly testingNote = ANTIGRAVITY_TESTING_NOTE;
   readonly capabilities = { streaming: true, tools: true, steer: true, rollback: false, usageProbe: true } as const;
   /** Absent with a stand-in, and where nothing may look for a real one. */
   readonly installer: ProgramInstaller | undefined;
@@ -348,8 +343,6 @@ export class AntigravityAgentDriver implements AgentDriver {
     const acp = new AcpAgentDriver({
       id: this.id,
       displayName: this.displayName,
-      e2eTestingPaused: false,
-      testingNote: ANTIGRAVITY_TESTING_NOTE,
       env: this.options.env,
       command: [this.program.path, ...this.acpArgs(), '--log-file', logFile],
       buildEnv: (env, sessionEnv) => ({
@@ -520,8 +513,6 @@ export class AntigravityAgentDriver implements AgentDriver {
       authenticated: found !== undefined && state !== undefined,
       ...(found ? { binaryPath: found.path } : {}),
       ...(found?.version ? { version: found.version } : {}),
-      e2eTestingPaused: false,
-      testingNote: ANTIGRAVITY_TESTING_NOTE,
       models: state?.models.map(({ id }) => id) ?? [],
       capabilities: this.capabilities,
     };

@@ -585,8 +585,6 @@ export interface ProgramRecordFolders {
 export interface AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly capabilities: DriverStatusRecord['capabilities'];
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;

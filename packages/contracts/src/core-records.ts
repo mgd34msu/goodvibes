@@ -562,8 +562,6 @@ export const DriverStatusRecordSchema = z.object({
   signInUnknown: z.boolean().optional(),
   version: z.string().optional(),
   binaryPath: z.string().optional(),
-  e2eTestingPaused: z.boolean().optional(),
-  testingNote: z.string().optional(),
   models: z.array(z.string()),
   capabilities: z.object({
     streaming: z.boolean(),

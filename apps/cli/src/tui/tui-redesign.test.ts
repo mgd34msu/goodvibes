@@ -870,7 +870,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
               drivers: [
                 { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true },
                 { id: 'codex', displayName: 'Codex CLI', installed: true, authenticated: true },
-                { id: 'antigravity', displayName: 'Antigravity', installed: false, e2eTestingPaused: true },
+                { id: 'antigravity', displayName: 'Antigravity', installed: false },
               ],
             };
           }
@@ -1047,16 +1047,13 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
-      // 3. `/drivers`: opens interactive Drivers modal, blocks antigravity, switches to codex live!
+      // 3. `/drivers`: opens interactive Drivers modal, switches to codex live!
       ctrl!.feedInput('/drivers\r');
       await flushMicrotasks();
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Agent Drivers & Harnesses');
       expect(gridText(ctrl!)).not.toContain('more lines');
-      ctrl!.feedInput('\x1b[B\x1b[B\r'); // move to antigravity -> blocked
-      await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('paused');
-      ctrl!.feedInput('\x1b[A\r'); // move up to codex -> switches driver
+      ctrl!.feedInput('\x1b[B\r'); // move down to codex -> switches driver
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'session.update' && c.params['driverId'] === 'codex')).toBe(true);
       expect(calls.some((c) => c.method === 'settings.set' && c.params['key'] === 'drivers.default' && c.params['value'] === 'codex')).toBe(true);

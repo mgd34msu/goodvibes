@@ -1014,11 +1014,6 @@ export function handleDriversModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     const picked = wm.drivers[wm.selectedIndex];
     if (!picked) return;
-    if (picked.e2eTestingPaused) {
-      wm.statusNotice = failedNotice(`${picked.displayName} driver is currently paused.`);
-      actions.renderNow();
-      return;
-    }
     if (tui.deps.sshActive && picked.id !== 'native') {
       wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
       actions.renderNow();

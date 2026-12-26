@@ -1743,7 +1743,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'drivers') {
       const { answer, problem } = await answered('The programs', tui.client.call<{
-        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
+        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; models?: readonly string[] }>;
       }>('drivers.status', {}));
       if (isStaleOpen()) return;
       const curDriver = getActiveSession(tui).driverId;

@@ -655,11 +655,6 @@ export function SettingsModal(props: {
                       </select>
                     </div>
                   ))}
-                  {state.drivers.some((d) => d.e2eTestingPaused) && (
-                    <div className="gv-banner-warn">
-                      One or more CLI harnesses are currently paused by runtime policy.
-                    </div>
-                  )}
                 </div>
 
                 <ProgramSwitches title="Conversations with Outside Programs" switches={PROGRAM_SWITCHES} {...storedSettings}>

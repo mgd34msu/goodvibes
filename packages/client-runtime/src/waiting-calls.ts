@@ -89,5 +89,8 @@ export function waitingLine({ name, since }: WaitingWork, connection: ClientRunt
   return `${state}${name && `: ${name}`} · ${formatRunning(now - since)}`;
 }
 
+/** GoodVibes was told to end, and still works until something is over. */
+export const endingLine = ({ endsAfter }: Pick<ClientRuntimeState, 'endsAfter'>): string | undefined => endsAfter && `GoodVibes is ending. ${endsAfter}`;
+
 /** What the control beside it says. The work of most calls goes on without somebody who waits for it. */
 export const stopWaitingLabel = ({ canStop }: WaitingWork): string => (canStop ? 'Stop' : 'Stop waiting');

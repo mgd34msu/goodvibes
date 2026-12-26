@@ -560,7 +560,9 @@ export class GoodVibesClient {
     }
   }
 
-  private setState(next: ClientRuntimeState, immediate = false): void {
+  private setState(state: ClientRuntimeState, immediate = false): void {
+    // The service that answers next is not the one that was ending.
+    const next = state.endsAfter !== undefined && state.connection !== 'connected' ? { ...state, endsAfter: undefined } : state;
     if (next.connection !== this.transport.state.connection) this.options.onBeforeNews?.();
     this.transport.state = next;
     const mode = this.options.stateFlushMode ?? 'sync';

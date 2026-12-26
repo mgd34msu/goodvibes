@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   backgroundWorkLine,
   elsewhereLine,
+  endingLine,
   formatRunning,
   isOfService,
   isStopping,
@@ -1268,6 +1269,8 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
 /** The line about what takes long, with the key that ends it: a command typed with `!`, or what GoodVibes works on. */
 export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
   const st = s.client.getState();
+  const ending = endingLine(st);
+  if (ending !== undefined) return { text: sanitizeDisplayText(ending) };
   const work = waitingWork(st.waitingCalls);
   const command = s.typedCommands.get(s.activeSessionId);
   if (command) return shownCommand(s, command, work.length);

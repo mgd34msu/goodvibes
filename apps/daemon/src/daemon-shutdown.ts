@@ -35,6 +35,16 @@ import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
 /** The modules end the programs and connections they have; each of those has a time of its own to go. */
 const MODULES_END_WITHIN_MS = 60_000;
+/** Whoever waits for less than this needs no explanation. */
+const SAY_AFTER_MS = 1_000;
+
+/** Before GoodVibes ends, another machine takes over its chats. */
+export interface ChatsHandover {
+  /** The machines that may take them, by name. */
+  readonly to: string;
+  /** Settles once one of them answers the chats, or none can. */
+  readonly done: Promise<void>;
+}
 
 export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
@@ -132,8 +142,8 @@ export function createDaemonStopper(deps: {
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
   readonly channelReplies: Pick<ChannelReplies, 'allSent'>;
-  /** Settles once another machine answers the chats; undefined when there is no need to wait for that. */
-  readonly handOverChats: () => Promise<void> | undefined;
+  /** Undefined when there is no need to wait for another machine. */
+  readonly handOverChats: () => ChatsHandover | undefined;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
@@ -354,17 +364,41 @@ export function createDaemonStopper(deps: {
       try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
     })();
   };
-  const handedOver = (): Promise<void> | undefined => {
+  const handover = (): ChatsHandover | undefined => {
     try {
       return handOverChats();
     } catch {
       return undefined;
     }
   };
+  /**
+   * Everything still runs until then, but whoever looks from outside sees at once that this GoodVibes ends. Told once more
+   * to end, it waits no longer: a message without an answer is answered after the next start.
+   */
+  const untilHandedOver = async ({ to, done }: ChatsHandover): Promise<void> => {
+    const waitsFor = `Waiting until ${to} answers your chats…`;
+    try { cleanupRefs.homeLock?.noteService('ending', waitsFor); } catch { /* ignore */ }
+    // Whatever it installed now would start GoodVibes again.
+    try { autoUpdater.stop(); } catch { /* ignore */ }
+    sink.setEndsAfter(waitsFor);
+    auth.broadcastCustomEvent({ type: 'service.ending', waitsFor }, { adminOnly: true });
+    const say = setTimeout(() => {
+      console.error(process.stderr.isTTY ? `${waitsFor} To end it at once, press Ctrl+C again.` : waitsFor);
+    }, SAY_AFTER_MS);
+    let endNow = (): void => {};
+    const isToldAgain = new Promise<void>((resolve) => { endNow = resolve; });
+    // Closing a terminal window sends this one, more than once.
+    const stayOn = (): void => {};
+    process.on('SIGINT', endNow).on('SIGTERM', endNow).on('SIGHUP', stayOn);
+    await Promise.race([done.catch(() => {}), isToldAgain]);
+    process.off('SIGINT', endNow).off('SIGTERM', endNow).off('SIGHUP', stayOn);
+    clearTimeout(say);
+  };
   let stopPromise: Promise<void> | null = null;
   return () => {
-    // Everything still runs until another machine has taken over.
-    stopPromise ??= handedOver()?.catch(() => {}).then(stop) ?? stop();
+    if (stopPromise) return stopPromise;
+    const handsOver = handover();
+    stopPromise = handsOver ? untilHandedOver(handsOver).catch(() => {}).then(stop) : stop();
     return stopPromise;
   };
 }

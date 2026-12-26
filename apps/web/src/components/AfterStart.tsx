@@ -1,6 +1,6 @@
 /** What the page needs, but not before it is there. It is loaded once the page has nothing else to do. */
 import { useEffect, useState } from 'react';
-import { stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { endingLine, stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { X } from 'lucide-react';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
@@ -42,6 +42,11 @@ function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readon
   ));
 }
 
+function Ending({ store }: { readonly store: ClientStore }) {
+  const line = useClientStore(store, endingLine);
+  return line === undefined ? null : <div className="gv-toast info" role="status"><span>{line}</span></div>;
+}
+
 export function AfterStart({ client, computer, store, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** The computer that is on screen. */
@@ -51,5 +56,10 @@ export function AfterStart({ client, computer, store, onNotify }: {
 }) {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
-  return <WaitingCalls store={store} onNotify={onNotify} />;
+  return (
+    <>
+      <Ending store={store} />
+      <WaitingCalls store={store} onNotify={onNotify} />
+    </>
+  );
 }

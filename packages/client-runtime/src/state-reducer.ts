@@ -82,6 +82,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
+  readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -449,6 +451,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    endsAfter: snap.endsAfter,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -1704,6 +1707,8 @@ export function applySessionEvent(
       return { ...state, programAccounts: ev.programAccounts };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'service.ending':
+      return { ...state, endsAfter: ev.waitsFor };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

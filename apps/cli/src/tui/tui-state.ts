@@ -89,7 +89,8 @@ import type {
 } from './modals.ts';
 import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
-import type { MailScreen } from './modals/mail.ts';
+import type { Mail, MailScreen } from './modals/mail.ts';
+import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -365,6 +366,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
+      mails: PagedRows<Mail>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */

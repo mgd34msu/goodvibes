@@ -859,9 +859,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'kanban.cards.move': SCOPED_WRITE_FORBIDDEN,
   'kanban.cards.release': SCOPED_WRITE_FORBIDDEN,
   'kanban.triage.ingest': ADMIN_FORBIDDEN_RELAY,
-  'skills.promoteProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.promoteProposal': ADMIN_FORBIDDEN_RELAY,
   'skills.proposals.list': ADMIN_FORBIDDEN_RELAY,
-  'skills.rejectProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.rejectProposal': ADMIN_FORBIDDEN_RELAY,
 });
 
 /**

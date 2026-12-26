@@ -2412,7 +2412,7 @@ export function createSkillsModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
-    readonly isNonOwnerCaller?: (() => boolean) | undefined;
+    readonly lacksFullRights?: (() => boolean) | undefined;
     readonly projectRoot?: string | undefined;
     readonly projectRoots?: readonly string[] | undefined;
     readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -2473,7 +2473,7 @@ export function createSkillsModule(
           isNonOwnerSession: options?.isNonOwnerSession,
           isSessionExposed: options?.isSessionExposed,
           isSessionTainted: options?.isSessionTainted,
-          isNonOwnerCaller: options?.isNonOwnerCaller,
+          lacksFullRights: options?.lacksFullRights,
           onChanged: options?.onProposalsChanged,
         },
       }).dispose;

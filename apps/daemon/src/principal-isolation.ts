@@ -610,7 +610,10 @@ export function authorizePrincipalRpc(
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
   if (policy.access === 'admin') {
-    return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`);
+    return denyRpcAuth(
+      'FORBIDDEN_ADMIN_REQUIRED',
+      `This device was paired without full rights: it lacks "admin" scope required for "${method}". Do it on the computer GoodVibes runs on, or pair the device again and allow admin actions.`,
+    );
   }
   const requiredScopes = policy.requiredScopes ?? [];
   if (requiredScopes.length === 0) {

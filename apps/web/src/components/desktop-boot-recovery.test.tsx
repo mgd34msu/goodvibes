@@ -547,6 +547,16 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
       expect(doc.body.textContent).toContain('[103] Error: EADDRINUSE 127.0.0.1:4878');
       expect(reconnects).toEqual([]);
 
+      // A service that is only starting is no failure
+      await act(async () => {
+        win.dispatchEvent(
+          new CustomEvent('goodvibes:daemon-waiting', { detail: { message: 'GoodVibes is starting (process 77)…' } }),
+        );
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('GoodVibes is starting (process 77)…');
+      expect(doc.body.textContent).not.toContain('Desktop Boot Recovery');
+
       // Successful restart discovers local daemon and triggers reconnect
       restartShouldSucceed = true;
       await act(async () => {
@@ -724,7 +734,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       }
       if (cmd === 'open_deep_link') return '#/work';
       if (cmd === 'open_new_window') return 'goodvibes-win-2';
-      if (cmd === 'start_local_daemon') return 'Started goodvibes-daemon';
+      if (cmd === 'start_local_daemon') return { ok: true, message: 'Started goodvibes-daemon (pid 7)', logPath: '', tailLines: [], daemonAlive: true };
       return null;
     });
 

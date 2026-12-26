@@ -80,7 +80,7 @@ import {
   TAR_OTHER_SHORT_VALUE_FLAGS_FOR_F,
   type ProductReachResult,
   extractCommandCandidatesFromRawInput,
-  maskOwnWorktree,
+  maskOwnFolders,
 } from './product-reach-paths.ts';
 
 export function isDynamicAssignmentLhs(word: ShellWord | undefined, token: string): boolean {
@@ -506,7 +506,7 @@ export function checkSystemdWorkingDirArg(
 ): ProductReachResult | null {
   const cleaned = rawVal.startsWith('-') ? rawVal.slice(1) : rawVal;
   if (!cleaned) return null;
-  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(cleaned, gvHomes))) {
+  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(cleaned, gvHomes))) {
     return { reachesProduct: true, reason: `systemd-run ${label} references GoodVibes state directory.` };
   }
   const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
@@ -556,7 +556,7 @@ export function checkSystemdPropertyArg(
     }
     for (const entry of splitSystemdEnvironmentTokens(propVal)) {
       if (!entry) continue;
-      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(entry, gvHomes))) {
+      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(entry, gvHomes))) {
         return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
       }
       const parts = entry.split(':');
@@ -565,7 +565,7 @@ export function checkSystemdPropertyArg(
         if (idx >= 2 && (rawPart === 'rbind' || rawPart === 'norbind')) continue;
         const cleaned = rawPart.replace(/^[-+]+/, '').trim();
         if (!cleaned) continue;
-        if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(cleaned, gvHomes))) {
+        if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(cleaned, gvHomes))) {
           return { reachesProduct: true, reason: `systemd-run property "${propName}" references GoodVibes state directory.` };
         }
         const norm = normalizeCandidatePath(cleaned, cmdBase, homeDir);
@@ -762,7 +762,7 @@ export function checkRawInputEnvObject(
     if (typeof value !== 'string') {
       return { reachesProduct: true, reason: `Non-string environment value for "${label}.${key}" in tool payload.` };
     }
-    const named = maskOwnWorktree(value, gvHomes);
+    const named = maskOwnFolders(value, gvHomes);
     if (
       PRODUCT_HOME_LITERAL_RE.test(named)
       || PRODUCT_ENV_MARK_RE.test(value)
@@ -807,7 +807,7 @@ function checkPlainEnvironmentSetting(
   for (const text of texts) {
     if (typeof text !== 'string') continue;
     if (
-      PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(text, gvHomes))
+      PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))
       || GOODVIBES_HOME_VAR_RE.test(text)
       || cmdBaseDirs.some((baseDir) => shellPathCandidateReachesHomes(text, baseDir, gvHomes, homeDir, false))
     ) {
@@ -865,7 +865,7 @@ export function checkRawInputEnv(
 }
 
 export function checkLiteralResourceText(text: string, gvHomes: readonly string[] = []): ProductReachResult | null {
-  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(text, gvHomes))) {
+  if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))) {
     return { reachesProduct: true, reason: 'Command references GoodVibes state home (~/.goodvibes).' };
   }
   if (PRODUCT_ENV_MARK_RE.test(text)) {

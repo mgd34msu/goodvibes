@@ -94,6 +94,10 @@ export interface ClientRuntimeState {
   readonly purchaseChanges?: number | undefined;
   /** The same for the mails. */
   readonly mailChanges?: number | undefined;
+  /** The same for the calendar, with its connected calendars and feeds. */
+  readonly calendarChanges?: number | undefined;
+  /** The same for the dates to remember, plans and gift ideas. */
+  readonly occasionChanges?: number | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -1096,6 +1100,10 @@ export function applySessionEvent(
       return { ...state, purchaseChanges: (state.purchaseChanges ?? 0) + 1 };
     case 'mail.updated':
       return { ...state, mailChanges: (state.mailChanges ?? 0) + 1 };
+    case 'calendar.updated':
+      return { ...state, calendarChanges: (state.calendarChanges ?? 0) + 1 };
+    case 'occasions.updated':
+      return { ...state, occasionChanges: (state.occasionChanges ?? 0) + 1 };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.

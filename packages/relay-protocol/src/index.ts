@@ -1,3 +1,5 @@
+export * from './base64url.ts';
+export * from './address.ts';
 export * from './crypto.ts';
 export * from './handshake.ts';
 export * from './protocol.ts';

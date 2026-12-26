@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -12,12 +12,12 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
+import { asSyncError, CalendarSyncError, refusedSync } from './sync-errors.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
-/** A large feed takes its time. It is given up when it sends nothing for a while, or takes too long in all. */
+/** A large feed takes its time. It is given up when it sends nothing for a while. */
 const FEED_SILENCE_MS = 30_000;
-const FEED_LOAD_MS = 150_000;
 /** How far the size of a feed that is too large is counted. */
 const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
 
@@ -109,6 +109,50 @@ export interface MicrosoftGraphListing {
   readonly completeOtherwise: boolean;
 }
 
+export const NEW_TOKEN = 'Connect this calendar again with a new access token.';
+
+/** The answer to the question what has changed in a calendar since it was read. `mark` is for the next time. */
+export interface SyncNews {
+  readonly isNew: boolean;
+  readonly mark: string | null;
+}
+
+interface GraphPage {
+  readonly value?: GraphEventPayload[];
+  readonly '@odata.nextLink'?: string;
+  /** On the last page: where to ask later for what has changed since. */
+  readonly '@odata.deltaLink'?: string;
+}
+
+interface GraphMark {
+  readonly link: string;
+  /** The link knows the events of a fixed stretch of time. From then on that lies too far back. */
+  readonly until: number;
+}
+
+const GRAPH_CHANGES_MS = 30 * 86_400_000;
+/** Events that are asked for changes come with their whole texts, so there are fewer of them on a page. */
+const GRAPH_CHANGES_PAGE_SIZE = 50;
+const MAX_GRAPH_CHANGES_PAGES = 400;
+
+function readGraphMark(mark: string | null): GraphMark | undefined {
+  try {
+    const { link, until } = JSON.parse(mark ?? '{}') as Partial<GraphMark>;
+    return typeof link === 'string' && typeof until === 'number' ? { link, until } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Such an address is followed with the account's token, so it has to be Microsoft's own. */
+function graphAddress(raw: string): string {
+  const parsed = assertSafePublicHttpsUrl(raw);
+  if (parsed.origin !== 'https://graph.microsoft.com' || !parsed.pathname.startsWith('/v1.0/')) {
+    throw new Error('Microsoft names an address outside Microsoft Graph for more of the calendar, so it was not read.');
+  }
+  return parsed.toString();
+}
+
 const GRAPH_PAGE_SIZE = 250;
 const MAX_GRAPH_VIEW_PAGES = 100;
 const MAX_GRAPH_EVENTS_PAGES = 8;
@@ -166,7 +210,29 @@ function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: stri
   return redactKnownValues(maskedUrls, urlSecrets);
 }
 
-const SAFE_CALENDAR_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Stands before the version of a feed whose server gives none: a digest of its text, and the time the server names for it. */
+const OWN_FEED_VERSION = 'text:';
+
+const headerText = (raw: string | null | undefined): string => raw?.replace(/[\r\n\0]+/g, '').trim() ?? '';
+
+function feedVersion(resp: Response, pieces: readonly string[]): string {
+  const etag = headerText(resp.headers.get('etag'));
+  if (etag) return etag;
+  const digest = createHash('sha256');
+  for (const piece of pieces) digest.update(piece);
+  return `${OWN_FEED_VERSION}${digest.digest('hex')} ${headerText(resp.headers.get('last-modified'))}`.trimEnd();
+}
+
+/** Asks the server for the feed only when it is another than the one with this version. */
+function ifFeedChanged(version: string | undefined): Record<string, string> {
+  const known = headerText(version);
+  if (!known) return {};
+  if (!known.startsWith(OWN_FEED_VERSION)) return { 'if-none-match': known };
+  const time = known.slice(known.indexOf(' ') + 1);
+  return known.includes(' ') ? { 'if-modified-since': time } : {};
+}
+
+const SAFE_CALENDAR_TENANT_ID_RE =/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
  * H-17: Validate Microsoft OAuth tenantId path segments before constructing URLs.
@@ -249,6 +315,12 @@ export class CalendarAccountRegistry {
     private readonly dnsLookupFn?: DnsLookupFn,
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
+    private readonly on: {
+      /** The list of accounts and feeds, or what one of them brought, is another now. */
+      readonly changed: () => void;
+      /** An account or a feed was added, or has a new sign-in. */
+      readonly connected: (id: string) => void;
+    } = { changed: () => {}, connected: () => {} },
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -372,6 +444,9 @@ export class CalendarAccountRegistry {
     }
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.inflightRefresh.delete(id);
+    // It can be another calendar behind the same address now.
+    if (hasTable(this.db, 'mod_calendar_sync_marks')) this.db.query('UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source = ?').run(id);
+    this.on.connected(id);
     return this.getAccount(id)!;
   }
 
@@ -409,10 +484,13 @@ export class CalendarAccountRegistry {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.inflightRefresh.delete(id);
     this.secretStore?.delete(`calendar.account.${id}`);
-    return this.db.transaction(() => {
+    const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE account_id = ?').run(id);
+      if (hasTable(this.db, 'mod_calendar_sync_marks')) this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ?').run(id);
       return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
     })();
+    this.on.changed();
+    return removed;
   }
 
   private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -664,7 +742,7 @@ export class CalendarAccountRegistry {
     return task;
   }
 
-  private async publicRequest(
+  async publicRequest(
     rawUrl: string,
     init: {
       readonly method?: string | undefined;
@@ -688,7 +766,8 @@ export class CalendarAccountRegistry {
         ...(init.body !== undefined ? { body: init.body } : {}),
         ...(init.signal ? { signal: init.signal } : {}),
       });
-      if (resp.status >= 300 && resp.status < 400) {
+      // 304 says that a feed has not changed.
+      if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
       }
@@ -715,7 +794,7 @@ export class CalendarAccountRegistry {
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
     }
-    if (!creds) throw new Error(`No credentials stored for calendar account "${accountId}"`);
+    if (!creds) throw new CalendarSyncError('refused', 'No access token is stored for this calendar. Connect it again with one.');
     if (unresolvedFields.includes('accessToken')) {
       throw new Error(`Refused OAuth token use for calendar account "${accountId}": unresolved secret reference for accessToken.`);
     }
@@ -732,7 +811,7 @@ export class CalendarAccountRegistry {
     }
     if (!creds.refreshToken || !creds.clientId) {
       if (creds.accessToken) return creds.accessToken;
-      throw new Error(`Calendar account "${accountId}" OAuth token expired and no refresh_token/client_id is configured`);
+      throw new CalendarSyncError('refused', 'The access token of this calendar has expired. Connect it again with a new one.');
     }
     let tokenUrl: string;
     if (acc.tokenEndpoint) {
@@ -765,7 +844,12 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Calendar OAuth refresh failed: HTTP ${resp.status}`);
+      const provider = acc.provider === 'google-oauth' ? 'Google' : 'Microsoft';
+      if (resp.status === 400) {
+        // That is how both say that a sign-in was taken back or has run out.
+        throw new CalendarSyncError('refused', `${provider} does not accept the sign-in of this calendar any more. Connect it again.`);
+      }
+      throw refusedSync(provider, resp.status, 'Connect this calendar again.');
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
     this.assertNotDisposed();
@@ -951,37 +1035,61 @@ export class CalendarAccountRegistry {
     const items: GraphEventPayload[] = [];
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
-      const resp = await this.publicRequest(url, {
-        requireHttps: true,
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: 'application/json',
-          prefer: 'outlook.timezone="UTC"',
-        },
-        signal: this.combineSignal(15_000),
-      });
-      this.assertNotDisposed();
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
-      }
-      const data = (await readBoundedJsonStrict(resp, MAX_GRAPH_PAGE_BYTES, 'Microsoft Graph calendar')) as {
-        value?: GraphEventPayload[];
-        '@odata.nextLink'?: string;
-      };
-      this.assertNotDisposed();
+      const data = await this.readGraphPage(token, url, 'outlook.timezone="UTC"');
+      if (!data) throw refusedSync('Microsoft', 410, NEW_TOKEN);
       if (!Array.isArray(data.value)) return { items, complete: false };
       items.push(...data.value);
       const next = data['@odata.nextLink'];
       if (!next) return { items, complete: true };
-      // The next address is followed with the account's token, so it has to be Microsoft's own.
-      const parsed = assertSafePublicHttpsUrl(next);
-      if (parsed.origin !== 'https://graph.microsoft.com' || !parsed.pathname.startsWith('/v1.0/')) {
-        throw new Error('Microsoft Graph calendar sync failed: the next page is at an address outside Microsoft Graph');
-      }
-      url = parsed.toString();
+      url = graphAddress(next);
     }
     return { items, complete: false };
+  }
+
+  /** `null` when Microsoft does not know any more what this address asks for. */
+  private async readGraphPage(token: string, url: string, prefer: string): Promise<GraphPage | null> {
+    const resp = await this.publicRequest(url, {
+      requireHttps: true,
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json', prefer },
+      signal: this.combineSignal(15_000),
+    });
+    this.assertNotDisposed();
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      if (resp.status === 410) return null;
+      throw refusedSync('Microsoft', resp.status, NEW_TOKEN);
+    }
+    const page = (await readBoundedJsonStrict(resp, MAX_GRAPH_PAGE_BYTES, 'Microsoft Graph calendar')) as GraphPage;
+    this.assertNotDisposed();
+    return page;
+  }
+
+  /**
+   * Whether anything in the account's calendar has changed since `mark` was given (`calendarView/delta`). Without a mark, or
+   * with one that ran out, every event is gone through once; from then on it is one request with a short answer.
+   */
+  async microsoftGraphNews(accountId: string, mark: string | null, now = Date.now()): Promise<SyncNews> {
+    this.assertNotDisposed();
+    const token = await this.resolveFreshAccessToken(accountId, now, 'msgraph-oauth');
+    const known = readGraphMark(mark);
+    const isAsked = known !== undefined && now < known.until;
+    const until = isAsked ? known.until : now + GRAPH_CHANGES_MS;
+    const isoAt = (ms: number): string => encodeURIComponent(new Date(ms).toISOString());
+    let url = isAsked
+      ? graphAddress(known.link)
+      : `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${isoAt(now - 30 * 86_400_000)}&endDateTime=${isoAt(until + 400 * 86_400_000)}`;
+    let isNew = !isAsked;
+    for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
+      const page = await this.readGraphPage(token, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
+      if (page === null && isAsked) return this.microsoftGraphNews(accountId, null, now);
+      const next = page?.['@odata.nextLink'];
+      const last = page?.['@odata.deltaLink'];
+      if (!Array.isArray(page?.value) || (!next && !last)) break;
+      if (page.value.length > 0) isNew = true;
+      if (!next) return { isNew, mark: JSON.stringify({ link: graphAddress(last!), until } satisfies GraphMark) };
+      url = graphAddress(next);
+    }
+    return { isNew: true, mark: null };
   }
 
   /**
@@ -1188,6 +1296,7 @@ export class CalendarAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       throw err;
     }
+    this.on.connected(id);
     return { id, label, maskedUrl, calendarId };
   }
 
@@ -1211,6 +1320,7 @@ export class CalendarAccountRegistry {
     })();
     if (removed) {
       this.secretStore?.delete(`calendar.subscription.${id}`);
+      this.on.changed();
     }
     return removed;
   }
@@ -1243,8 +1353,8 @@ export class CalendarAccountRegistry {
   }
 
   /**
-   * Fetch an ICS subscription using `If-None-Match` conditional GET (returns `notModified: true` on HTTP 304).
-   * Pass `options.deferCommit: true` to defer persisting the new ETag until after local ICS import succeeds.
+   * Fetch an ICS subscription, or only learn that it is the same as at the last sync (`notModified`).
+   * Pass `options.deferCommit: true` to defer persisting its new version until after local ICS import succeeds.
    */
   async fetchSubscriptionIcs(
     subscriptionId: string,
@@ -1280,36 +1390,35 @@ export class CalendarAccountRegistry {
       throw new Error(`Subscription URL for "${subscriptionId}" contains an unresolved secret reference`);
     }
     this.assertNotDisposed();
-    const cleanSubEtag = sub.etag?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     const stalled = new AbortController();
-    const patience = setTimeout(() => stalled.abort(new Error('The address of this calendar stopped answering')), FEED_SILENCE_MS);
+    const patience = setTimeout(() => stalled.abort(), FEED_SILENCE_MS);
     let resp: Response;
     let icsPieces: readonly string[] = [];
     try {
       resp = await this.publicRequest(rawUrl, {
         requireHttps: true,
-        headers: cleanSubEtag ? { 'if-none-match': cleanSubEtag } : {},
-        signal: AbortSignal.any([stalled.signal, this.combineSignal(FEED_LOAD_MS)]),
+        headers: ifFeedChanged(sub.etag),
+        signal: this.disposeSignal ? AbortSignal.any([stalled.signal, this.disposeSignal]) : stalled.signal,
       });
       if (resp.ok) icsPieces = await this.readFeedText(resp, `"${sub.label}"`, () => patience.refresh());
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl));
+      throw stalled.signal.aborted
+        ? new CalendarSyncError('unreachable', 'The address of this feed stopped answering.')
+        : asSyncError(err, scrubSubscriptionErrorMessage(msg, rawUrl));
     } finally {
       clearTimeout(patience);
     }
     this.assertNotDisposed();
-    if (resp.status === 304) {
+    if (!resp.ok && resp.status !== 304) {
       await resp.body?.cancel().catch(() => {});
-      this.assertNotDisposed();
+      throw refusedSync('The server of this feed', resp.status, 'Follow it again with its new address.');
+    }
+    const etag = resp.ok ? feedVersion(resp, icsPieces) : sub.etag;
+    if (etag === sub.etag && etag !== undefined) {
       this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
-      return { notModified: true, calendarId: sub.calendarId, label: sub.label, ...(sub.etag ? { etag: sub.etag } : {}) };
+      return { notModified: true, calendarId: sub.calendarId, label: sub.label, etag };
     }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`ICS subscription fetch failed: HTTP ${resp.status}`);
-    }
-    const etag = resp.headers.get('etag')?.replace(/[\r\n\0]+/g, '').trim() || undefined;
     if (!options?.deferCommit) {
       this.commitSubscriptionSync(subscriptionId, etag);
     }

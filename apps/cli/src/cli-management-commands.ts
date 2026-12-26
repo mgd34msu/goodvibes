@@ -48,6 +48,7 @@ import {
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
+import { homeHolder, quickCheck } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
@@ -151,10 +152,8 @@ export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagn
     const jmRow = db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
     journalMode = jmRow?.journal_mode ? jmRow.journal_mode.toLowerCase() : null;
 
-    const qcRow = db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
-    const quickCheck = qcRow?.quick_check?.trim() ?? 'unknown';
-    const isOk = quickCheck.toLowerCase() === 'ok';
-    const integrityWarning = isOk ? null : quickCheck;
+    const found = quickCheck(db);
+    const isOk = found.toLowerCase() === 'ok';
 
     let runtimeEpoch: number | null = null;
     let fts5Enabled: boolean | undefined;
@@ -187,8 +186,8 @@ export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagn
       journalMode,
       ...(runtimeEpoch !== null ? { runtimeEpoch } : {}),
       ...(fts5Enabled !== undefined ? { fts5Enabled } : {}),
-      quickCheck,
-      integrityWarning,
+      quickCheck: found,
+      integrityWarning: isOk ? null : found,
       healthy: isOk,
     };
   } catch (err) {
@@ -209,6 +208,8 @@ export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagn
 async function collectDoctorDbDiagnostics(
   dataDir: string,
   discovery: Awaited<ReturnType<typeof readLiveDiscovery>>,
+  /** Shows a line in the place of the one before. */
+  tell: ((line: string) => void) | undefined,
 ): Promise<DoctorDbDiagnostics> {
   const dbPath = join(dataDir, 'goodvibes.db');
   if (discovery) {
@@ -238,10 +239,6 @@ async function collectDoctorDbDiagnostics(
         const integrityWarning = typeof rec['integrityWarning'] === 'string' && rec['integrityWarning'].trim().length > 0
           ? rec['integrityWarning'].trim()
           : null;
-        const quickCheck = typeof rec['quickCheck'] === 'string' && rec['quickCheck'].trim().length > 0
-          ? rec['quickCheck'].trim()
-          : (integrityWarning ?? 'ok');
-        const healthy = integrityWarning === null && quickCheck.toLowerCase() === 'ok';
         return {
           source: 'daemon',
           dbPath,
@@ -253,9 +250,9 @@ async function collectDoctorDbDiagnostics(
           ...(fts5Enabled !== undefined ? { fts5Enabled } : {}),
           ...(readWorkerEnabled !== undefined ? { readWorkerEnabled } : {}),
           ...(archivedThroughSeq !== undefined ? { archivedThroughSeq } : {}),
-          quickCheck,
+          quickCheck: integrityWarning ?? (rec['isToBeChecked'] === true ? null : 'ok'),
           integrityWarning,
-          healthy,
+          healthy: integrityWarning === null,
         };
       }
     } catch {
@@ -264,7 +261,12 @@ async function collectDoctorDbDiagnostics(
       rpcClient.disconnect();
     }
   }
-  return readOfflineDbDiagnosticsReadOnly(dataDir);
+  tell?.('Reading the whole database to see whether it is damaged…');
+  try {
+    return readOfflineDbDiagnosticsReadOnly(dataDir);
+  } finally {
+    tell?.('');
+  }
 }
 
 export async function handleDoctorCommand(input: {
@@ -362,7 +364,7 @@ export async function handleDoctorCommand(input: {
     || Boolean(parsed.strict)
     || (subView !== 'routing' && subView !== 'hooks');
   const dbDiagnostics = shouldCollectDbDiagnostics
-    ? await collectDoctorDbDiagnostics(dataDir, discovery)
+    ? await collectDoctorDbDiagnostics(dataDir, discovery, process.stderr.isTTY ? (line) => errOut(`\r\x1b[K${line}`) : undefined)
     : undefined;
   const acpPresets = discoverAcpPresets();
   const agyInstalled = Boolean(resolveHarnessBinary('agy'));
@@ -469,16 +471,17 @@ export async function handleDoctorCommand(input: {
     const dbLine = !dbDiagnostics || dbDiagnostics.source === 'absent'
       ? `  Database:  not initialized yet (${sanitizeDisplayText(join(dataDir, 'goodvibes.db'))})`
       : dbDiagnostics.healthy
-        ? `  Database:  ok (source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')}${dbDiagnostics.synchronousMode ? `, sync=${sanitizeDisplayText(dbDiagnostics.synchronousMode)}` : ''}${dbDiagnostics.runtimeEpoch !== null && dbDiagnostics.runtimeEpoch !== undefined ? `, epoch=${dbDiagnostics.runtimeEpoch}` : ''})`
+        ? `  Database:  ${dbDiagnostics.quickCheck === null ? 'being checked, since GoodVibes was not closed the last time' : 'ok'} (source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')}${dbDiagnostics.synchronousMode ? `, sync=${sanitizeDisplayText(dbDiagnostics.synchronousMode)}` : ''}${dbDiagnostics.runtimeEpoch !== null && dbDiagnostics.runtimeEpoch !== undefined ? `, epoch=${dbDiagnostics.runtimeEpoch}` : ''})`
         : `  Database:  INTEGRITY ISSUE (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'check failed')}; source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')})`;
     const acpPresetSummary = acpPresets
       .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
       .join(', ');
+    const holder = discovery ? null : homeHolder(dataDir);
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,

@@ -23,7 +23,8 @@ import {
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
-import { fileAtHand, filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
+import { fileAtHand } from '../lib/file-at-hand.ts';
+import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';

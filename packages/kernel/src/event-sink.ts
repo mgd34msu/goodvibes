@@ -2260,6 +2260,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     `).all(sessionId).map(({ id }) => id);
   }
 
+  /** The messages of all branches of a session, in the order they came. */
+  messageIds(sessionId: string): string[] {
+    this.flushStreamingDeltas([sessionId]);
+    return this.db.query<{ id: string }, [string]>('SELECT id FROM messages WHERE session_id = ? ORDER BY created_at, rowid').all(sessionId).map(({ id }) => id);
+  }
+
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
@@ -2330,18 +2336,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /**
-   * Writes the messages of a session that is not there yet, and what the tools gave back (compressed with
-   * zstd). They can be very many, so other work goes on in between. Nobody is shown them before
-   * `importSession` adds the session; when that does not happen, `clearImport` takes them away. `claim`
-   * notes elsewhere that they are being stored, together with the first of them.
+   * Writes messages of a session that is not there yet, and what the tools gave back (compressed with
+   * zstd). They can be very many, so other work goes on in between, and they can come one part after the
+   * other. Nobody is shown them before `importSessions` adds the session; when that does not happen,
+   * `clearImport` takes them away. `claim` notes elsewhere that they are being stored, together with the
+   * first of them.
    */
   async storeAhead(
     sessionId: string,
     messages: readonly MessageRecord[],
     toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
-    claim: () => void,
+    claim: () => void = () => {},
   ): Promise<void> {
-    const insertOutput = this.db.query('INSERT INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+    const insertOutput = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
     const storeMessage = (message: MessageRecord): void => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt);
     await this.stepwise.run((function* () {
       claim();
@@ -2350,32 +2357,42 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     })());
   }
 
+  /** A text between the messages of a session that clients are not told of yet. */
+  storeNote(note: SessionNote): void {
+    this.applyProjection({ type: 'session.noted', note }, note.createdAt);
+  }
+
   /**
-   * Adds a session whose messages are stored already. Clients are told of the session; its messages they
-   * read when it is opened. `alongside` writes what belongs to it elsewhere; when it throws, there is no
-   * session.
+   * Adds sessions whose messages are stored already, all of them or none. Clients are told of the sessions;
+   * the messages they read when one is opened. `alongside` writes what belongs to them elsewhere; when it
+   * throws, there is no session.
    */
-  importSession(
+  importSessions(
     imported: {
-      /** Given when the session's project is new. */
+      /** Given when the project of the sessions is new. */
       readonly project?: ProjectRecord | undefined;
-      readonly session: SessionRecord;
-      readonly note?: SessionNote | undefined;
+      /** Each after the one it belongs to. An agent is one that a reply of that session started. */
+      readonly sessions: ReadonlyArray<{ readonly session: SessionRecord; readonly isAgent?: boolean | undefined }>;
+      /** What else clients are told of. */
+      readonly events?: readonly CommitEntry[] | undefined;
     },
     alongside: () => void,
   ): void {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    const { project, session, note } = imported;
+    const { project, sessions, events = [] } = imported;
+    const setAgent = this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?');
     this.commitRaw(
       [
         ...(project ? [{ event: { type: 'project.upserted' as const, project } }] : []),
-        { event: { type: 'session.created', session }, sessionId: session.id },
+        // The reply that started an agent names it already.
+        ...sessions.map(({ session }) => ({ event: { type: 'session.created' as const, session }, sessionId: session.id })),
+        ...events,
       ],
       [],
       undefined,
       () => {
-        if (note) this.applyProjection({ type: 'session.noted', note }, note.createdAt);
+        for (const { session, isAgent } of sessions) if (isAgent) setAgent.run(session.id);
         alongside();
       },
     );
@@ -2391,9 +2408,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.stepwise.run(writes);
   }
 
-  /** Takes away what `storeAhead` has written for a session that was never added. */
+  /** Takes away what was stored ahead for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
-    const removals = (['messages', 'tool_outputs'] as const).map((table) => this.db.query(
+    const tables = ['messages', 'tool_outputs', 'conversation_parts', 'session_notes', 'branch_summaries', 'context_edits'] as const;
+    const removals = tables.map((table) => this.db.query(
       `DELETE FROM ${table} WHERE rowid = (SELECT rowid FROM ${table} WHERE session_id = ?1 LIMIT 1) AND ?1 NOT IN (SELECT id FROM sessions)`,
     ));
     await this.stepwise.run((function* () {

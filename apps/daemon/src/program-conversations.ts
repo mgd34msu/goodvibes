@@ -21,7 +21,6 @@ import {
   type ProgramConversation,
   type ProgramModel,
   type ProjectRecord,
-  type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import {
@@ -386,13 +385,10 @@ export class ProgramConversations {
         updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
       };
       const note = this.whatIsMissing(program, read, unusable);
-      sink.importSession(
-        {
-          ...(isNewProject ? { project } : {}),
-          session,
-          ...(note ? { note: { id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
-        },
+      sink.importSessions(
+        { ...(isNewProject ? { project } : {}), sessions: [{ session }] },
         () => {
+          if (note) sink.storeNote({ id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt });
           conversations.takeOver(sessionId, key, {
             place: programAccounts.conversationPlace(program),
             cwd: project.path,

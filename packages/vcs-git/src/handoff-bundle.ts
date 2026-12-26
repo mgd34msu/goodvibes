@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { createReadStream, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertSafeWorkspaceDir, makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { beginIndex, takeLastIndex } from './checkpoint-index.ts';
 import { isReadable } from './checkpoint-notes.ts';
 import { hashSizeOf, type Worktree } from './exact-files.ts';
 import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
@@ -22,7 +23,6 @@ import {
 } from './index.ts';
 import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
 
-const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 /** Commits that travel when all of the history is too much and nothing says what the other computer has. */
 const RECENT_COMMITS = 50;
 /** A bundle is smaller than the same objects on the disk; beyond this many times the limit none is tried. */
@@ -31,12 +31,22 @@ const DISK_TO_BUNDLE = 4;
 const STRICT_SHA_RE = /^[0-9a-f]{40,64}$/i;
 const STRICT_SHA256_RE = /^[0-9a-f]{64}$/i;
 
-const HANDOFF_IDENTITY: Readonly<Record<string, string>> = {
+/** The newest commits of a history that are named to another computer one by one. */
+const EACH_COMMIT = 200;
+/** From there on, each one is named that lies this many times as far back as the one before. */
+const FURTHER_BACK = 1.2;
+/** The branches that are named to another computer, those with the newest commits. */
+const COMPARED_BRANCHES = 500;
+
+/** The same files at the same time are the same commits, however often they are stored. */
+const identityAt = (at: number): Readonly<Record<string, string>> => ({
   GIT_AUTHOR_NAME: 'GoodVibes',
   GIT_AUTHOR_EMAIL: 'handoff@goodvibes.local',
+  GIT_AUTHOR_DATE: `@${Math.floor(at / 1000)} +0000`,
   GIT_COMMITTER_NAME: 'GoodVibes',
   GIT_COMMITTER_EMAIL: 'handoff@goodvibes.local',
-};
+  GIT_COMMITTER_DATE: `@${Math.floor(at / 1000)} +0000`,
+});
 
 export interface HandoffWorktreeSource {
   readonly id: string;
@@ -61,15 +71,23 @@ export interface PackedHandoffWorktree {
 
 export interface PackHandoffOptions extends VcsContainmentOptions {
   readonly outFile: string;
-  readonly maxBytes: number;
+  /** For a computer that takes only so much. What is too much for it is left out and named. */
+  readonly maxBytes?: number | undefined;
   /** Folders that stay behind wherever they are, as GoodVibes' own data folder. */
   readonly leaveOut?: readonly string[] | undefined;
+  /** Commits the other computer has with all that came before them. They are not sent. */
+  readonly there?: readonly string[] | undefined;
+  /** The time the files are stored under. */
+  readonly at?: number | undefined;
 }
 
 export interface PackedHandoffRepository {
   readonly worktrees: readonly PackedHandoffWorktree[];
-  readonly bundleSha256: string;
+  /** Missing when the other computer has everything already. There is no file then. */
+  readonly bundleSha256?: string | undefined;
   readonly bundleByteLength: number;
+  /** The commits the other computer has once the file has arrived. */
+  readonly commits: readonly string[];
   /** What does not travel, in words. */
   readonly warnings: readonly string[];
 }
@@ -81,7 +99,6 @@ export interface VerifiedBundleHead {
 
 export interface VerifyGitBundleOptions extends VcsContainmentOptions {
   readonly expectedSha256?: string | undefined;
-  readonly maxBundleBytes?: number | undefined;
 }
 
 export interface VerifyGitBundleResult {
@@ -109,8 +126,10 @@ export interface ImportGitBundleResult {
   readonly bundleByteLength: number;
 }
 
-function sha256Hex(data: Buffer | Uint8Array | string): string {
-  return createHash('sha256').update(data).digest('hex');
+async function sha256Of(file: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const piece of createReadStream(file, { highWaterMark: 1024 * 1024 })) hash.update(piece as Buffer);
+  return hash.digest('hex');
 }
 
 export function sanitizeHandoffSlug(handoffId: string): string {
@@ -170,6 +189,7 @@ function containmentOf(opts: VcsContainmentOptions | undefined): VcsContainmentO
   return {
     ...(opts?.requireOsContainment !== undefined ? { requireOsContainment: opts.requireOsContainment } : {}),
     ...(opts?.useBubblewrap !== undefined ? { useBubblewrap: opts.useBubblewrap } : {}),
+    ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
   };
 }
 
@@ -208,6 +228,29 @@ async function commitNamed(cwd: string, rev: string, c: VcsContainmentOptions): 
   const res = await execHardenedGit(cwd, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], c);
   const sha = res.stdout.trim().toLowerCase();
   return res.ok && STRICT_SHA_RE.test(sha) ? sha : undefined;
+}
+
+/** Those of these that are commits here. */
+async function commitsAmong(cwd: string, shas: readonly string[], c: VcsContainmentOptions): Promise<string[]> {
+  const asked = shas.filter((sha) => STRICT_SHA_RE.test(sha));
+  const known: string[] = [];
+  if (asked.length === 0) return known;
+  await listGit(cwd, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], { ...c, input: Buffer.from(`${asked.join('\n')}\n`) }, (line) => {
+    const [sha, type] = line.split(' ');
+    if (type === 'commit') known.push(sha!);
+  }, '\n');
+  return known;
+}
+
+/** Gives commits these names in the repository, or takes a name away that comes without one: all of them, or none. */
+export async function setCommitNames(
+  cwd: string,
+  names: Iterable<readonly [name: string, sha: string | undefined]>,
+  opts?: VcsContainmentOptions,
+): Promise<void> {
+  const lines = Array.from(names, ([name, sha]) => (sha ? `update ${name} ${sha}\n` : `delete ${name}\n`));
+  if (lines.length === 0) return;
+  await gitOutput(cwd, ['update-ref', '--stdin'], 'name what travels', { ...containmentOf(opts), input: Buffer.from(lines.join('')) });
 }
 
 function pathBelow(top: string, folder: string): string | undefined {
@@ -269,9 +312,16 @@ interface StoredFiles {
   readonly tree: string;
 }
 
-async function storeTree(worktree: string, tree: string, parent: string | undefined, c: VcsContainmentOptions): Promise<StoredFiles> {
+/** How the commits that hold the files are made. */
+interface Storing {
+  readonly c: VcsContainmentOptions;
+  /** The time they get. */
+  readonly at: number;
+}
+
+async function storeTree(worktree: string, tree: string, parent: string | undefined, { c, at }: Storing): Promise<StoredFiles> {
   const args = ['commit-tree', tree, '-m', 'Files handed over', ...(parent ? ['-p', parent] : [])];
-  return { tree, sha: (await gitOutput(worktree, args, 'store the files', { ...c, env: HANDOFF_IDENTITY })).trim().toLowerCase() };
+  return { tree, sha: (await gitOutput(worktree, args, 'store the files', { ...c, env: identityAt(at) })).trim().toLowerCase() };
 }
 
 interface CommittedWorktree {
@@ -287,8 +337,9 @@ const quoted = (names: readonly string[]): string => names.map((name) => `"${nam
 async function commitWorktree(
   source: HandoffWorktreeSource,
   leaveOut: readonly string[],
-  c: VcsContainmentOptions,
+  storing: Storing,
 ): Promise<{ readonly committed: CommittedWorktree; readonly warnings: readonly string[] }> {
+  const { c } = storing;
   const { worktree } = source;
   const headSha = await commitNamed(worktree, 'HEAD', c);
   const left = await foldersLeftBehind(worktree, leaveOut, c);
@@ -298,16 +349,17 @@ async function commitWorktree(
   const ignored = (await listIgnoredTrackedFiles(worktree, c))
     .filter((path) => !left.folders.some((folder) => path.startsWith(`${folder}/`)));
   const files = await withTemporaryIndex(c, async (options, dir) => {
-    if (headSha) await gitOutput(worktree, ['read-tree', headSha], 'read the last commit', options);
-    await keepLeftOutFiles(worktree, c, options, true);
     const top = discoverRepoLayout(worktree).worktreeRoot ?? worktree;
+    // Files that are the same as in the last checkpoint are not read again.
+    if (headSha) await beginIndex(top, headSha, await takeLastIndex(top, dir, c), join(dir, 'index'), options);
+    await keepLeftOutFiles(worktree, c, options, true);
     const hashSize = hashSizeOf(headSha ?? (await gitOutput(worktree, ['hash-object', '-t', 'tree', '/dev/null'], 'store the files', c)).trim());
     const from: Worktree = { top, tmpDir: dir, hashSize, containment: c };
     const unreadable = new Set(await addAllFiles(from, options, left.folders));
     for (const path of ignored) if (!isReadable(placeOf(worktree, path))) unreadable.add(path);
     if (unreadable.size > 0) warnings.push(`Could not be read, so it stays behind: ${quoted([...unreadable].map(nameText))}.`);
     await addIgnoredFiles(from, ignored.filter((path) => !unreadable.has(path)), options);
-    return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), headSha, c);
+    return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), headSha, storing);
   });
 
   let staged: StoredFiles | undefined;
@@ -315,7 +367,7 @@ async function commitWorktree(
     const written = await execHardenedGit(worktree, ['write-tree'], c);
     if (written.ok) {
       const headTree = await gitOutput(worktree, ['rev-parse', `${headSha}^{tree}`], 'read the last commit', c);
-      if (written.stdout.trim() !== headTree.trim()) staged = await storeTree(worktree, written.stdout.trim(), headSha, c);
+      if (written.stdout.trim() !== headTree.trim()) staged = await storeTree(worktree, written.stdout.trim(), headSha, storing);
     } else {
       warnings.push('A merge was not finished: its files travel as they are, but not as a merge that goes on.');
     }
@@ -358,15 +410,16 @@ async function withoutFiles(
   stored: StoredFiles,
   parent: string | undefined,
   paths: ReadonlySet<string>,
-  c: VcsContainmentOptions,
+  storing: Storing,
 ): Promise<StoredFiles> {
+  const { c } = storing;
   const drop = (await changedFiles(worktree, stored.sha, parent, c)).filter((file) => paths.has(file.path));
   if (drop.length === 0) return stored;
   return withTemporaryIndex(c, async (options) => {
     await gitOutput(worktree, ['read-tree', stored.sha], 'read the files', options);
     await updateIndex(worktree, ['--force-remove'], drop.flatMap(({ path, before }) => (before ? [] : [path])), options);
     await addToIndex(worktree, drop.flatMap(({ path, before }) => (before ? [[path, `${before.mode} ${before.sha}`] as const] : [])), options);
-    return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), parent, c);
+    return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), parent, storing);
   });
 }
 
@@ -400,8 +453,47 @@ async function historyCuts(cwd: string, heads: readonly string[], c: VcsContainm
 }
 
 /**
+ * Commits of a repository that another computer may have as well: where its branches stand, and some of the history of
+ * these worktrees, the fewer the older it is.
+ */
+export async function commitsToCompare(worktrees: readonly string[], opts?: VcsContainmentOptions): Promise<string[]> {
+  const c = containmentOf(opts);
+  const cwd = assertSafeWorkspaceDir(worktrees[0]!, 'git working directory');
+  const commits = new Set<string>();
+  const branches = ['for-each-ref', '--format=%(objectname)', '--sort=-committerdate', `--count=${COMPARED_BRANCHES}`, 'refs/heads', 'refs/remotes'];
+  await listGit(cwd, branches, c, (sha) => { commits.add(sha); }, '\n');
+  const heads = new Set<string>();
+  for (const worktree of worktrees) {
+    const head = await commitNamed(worktree, 'HEAD', c);
+    if (head) heads.add(head);
+  }
+  if (heads.size === 0) return [];
+  let at = 0;
+  let next = 0;
+  let last = '';
+  await listGit(cwd, ['rev-list', ...heads], c, (sha) => {
+    last = sha;
+    if (at === next) {
+      commits.add(sha);
+      next = at < EACH_COMMIT ? at + 1 : Math.ceil(at * FURTHER_BACK);
+    }
+    at += 1;
+  }, '\n');
+  commits.add(last);
+  return [...commits].filter((sha) => STRICT_SHA_RE.test(sha));
+}
+
+/** Which of these commits the repository has together with all that came before them. Undefined when it can't say: a shallow clone lacks that. */
+export async function commitsHere(repoRoot: string, commits: readonly string[], opts?: VcsContainmentOptions): Promise<string[] | undefined> {
+  const c = containmentOf(opts);
+  const cwd = assertSafeWorkspaceDir(repoRoot, 'git working directory');
+  if ((await execHardenedGit(cwd, ['rev-parse', '--is-shallow-repository'], c)).stdout.trim() !== 'false') return undefined;
+  return commitsAmong(cwd, commits, c);
+}
+
+/**
  * Pack worktrees of one repository into a bundle: the history, the files as they are, what is staged, and the
- * checkpoints. When all of it is more than `maxBytes`, the older history goes first, then the checkpoints, then
+ * checkpoints. When there is a limit and all of it is more, the older history goes first, then the checkpoints, then
  * the largest changed files; `warnings` names what does not travel.
  */
 export async function packHandoffRepository(
@@ -409,6 +501,9 @@ export async function packHandoffRepository(
   opts: PackHandoffOptions,
 ): Promise<PackedHandoffRepository> {
   const c = containmentOf(opts);
+  const storing: Storing = { c, at: opts.at ?? Date.now() };
+  const maxBytes = opts.maxBytes ?? Infinity;
+  const there = new Set(opts.there);
   const cwd = assertSafeWorkspaceDir(sources[0]!.worktree, 'git working directory');
   const outFile = assertSafeBundleFilePath(opts.outFile, 'outFile');
   mkdirSync(dirname(outFile), { recursive: true });
@@ -416,14 +511,15 @@ export async function packHandoffRepository(
   const warnings = new Set<string>();
   let worktrees: CommittedWorktree[] = [];
   for (const source of sources) {
-    const { committed, warnings: about } = await commitWorktree(source, opts.leaveOut ?? [], c);
+    const { committed, warnings: about } = await commitWorktree(source, opts.leaveOut ?? [], storing);
     worktrees.push(committed);
     for (const warning of about) warnings.add(warning);
   }
+  const saved = sources.flatMap((source) => source.checkpoints);
+  const stillHere = new Set(await commitsAmong(cwd, saved.map(({ commitSha }) => commitSha), c));
   const checkpoints = new Map<string, string>();
-  for (const { id, commitSha } of sources.flatMap((source) => source.checkpoints)) {
-    const sha = STRICT_SHA_RE.test(commitSha) ? await commitNamed(cwd, commitSha, c) : undefined;
-    if (sha) checkpoints.set(id, sha);
+  for (const { id, commitSha } of saved) {
+    if (stillHere.has(commitSha)) checkpoints.set(id, commitSha);
     else warnings.add('Some saved states of the files (checkpoints) no longer exist and do not travel.');
   }
 
@@ -431,39 +527,46 @@ export async function packHandoffRepository(
   const shallow = (await execHardenedGit(cwd, ['rev-parse', '--is-shallow-repository'], c)).stdout.trim() === 'true';
   // A shallow clone doesn't have what comes before these commits, so they have to be there already.
   const missingBefore = shallow && heads.length > 0
-    ? (await gitOutput(cwd, ['rev-list', '--max-parents=0', ...heads], 'read the history', c)).split('\n').filter(Boolean)
+    ? await listAllGit(cwd, ['rev-list', '--max-parents=0', ...heads], c, '\n')
     : [];
+  if (opts.there && missingBefore.some((sha) => !there.has(sha))) throw new MissingCommitsError();
 
   const refPrefix = `refs/goodvibes/handoff-export/${randomUUID()}`;
+  let commits: readonly string[] = [];
+  /** The names a bundle needs for those that aren't there yet. */
   let refs = new Map<string, string>();
   const setRefs = async (withCheckpoints: boolean): Promise<void> => {
-    const wanted = new Map<string, string>();
-    worktrees.forEach(({ headSha, files, staged }, i) => {
-      if (headSha) wanted.set(`${refPrefix}/${i}/head`, headSha);
-      wanted.set(`${refPrefix}/${i}/files`, files.sha);
-      if (staged) wanted.set(`${refPrefix}/${i}/staged`, staged.sha);
-    });
-    if (withCheckpoints) [...checkpoints.values()].forEach((sha, i) => wanted.set(`${refPrefix}/checkpoints/${i}`, sha));
+    const all = worktrees.flatMap(({ headSha, files, staged }, i): [string, string][] => [
+      ...(headSha ? [[`${refPrefix}/${i}/head`, headSha] as [string, string]] : []),
+      [`${refPrefix}/${i}/files`, files.sha],
+      ...(staged ? [[`${refPrefix}/${i}/staged`, staged.sha] as [string, string]] : []),
+    ]);
+    if (withCheckpoints) [...checkpoints.values()].forEach((sha, i) => all.push([`${refPrefix}/checkpoints/${i}`, sha]));
+    commits = all.map(([, sha]) => sha);
+    const wanted = new Map(all.filter(([, sha]) => !there.has(sha)));
     const before = refs;
     refs = new Map([...before, ...wanted]);
-    for (const [ref, sha] of wanted) {
-      if (before.get(ref) !== sha) await gitOutput(cwd, ['update-ref', ref, sha], 'name what travels', c);
-    }
-    for (const ref of before.keys()) {
-      if (!wanted.has(ref)) await gitOutput(cwd, ['update-ref', '-d', ref], 'name what travels', c);
-    }
+    await setCommitNames(cwd, [...wanted].filter(([ref, sha]) => before.get(ref) !== sha), c);
+    await setCommitNames(cwd, [...before.keys()].flatMap((ref) => (wanted.has(ref) ? [] : [[ref, undefined] as const])), c);
     refs = wanted;
   };
 
+  let isMade = false;
   /** Writes the bundle; false when it is larger than allowed. */
   const write = async (without: readonly string[]): Promise<boolean> => {
-    const revs = [...refs.keys(), ...[...missingBefore, ...without].map((sha) => `^${sha}`)];
-    const size = await runHardenedBundleGit(cwd, ['rev-list', '--objects', '--disk-usage', ...revs], c);
-    if (size.ok && Number.parseInt(size.stdout.trim(), 10) > DISK_TO_BUNDLE * opts.maxBytes) return false;
+    isMade = false;
     rmSync(outFile, { force: true });
+    if (refs.size === 0) return true;
+    const revs = [...refs.keys(), ...[...missingBefore, ...there, ...without].map((sha) => `^${sha}`)];
+    if (there.size > 0 && (await gitOutput(cwd, ['rev-list', '--max-count=1', ...revs], 'read the history', c)).trim() === '') return true;
+    if (maxBytes < Infinity) {
+      const size = await runHardenedBundleGit(cwd, ['rev-list', '--objects', '--disk-usage', ...revs], c);
+      if (size.ok && Number.parseInt(size.stdout.trim(), 10) > DISK_TO_BUNDLE * maxBytes) return false;
+    }
     const made = await runHardenedBundleGit(cwd, ['bundle', 'create', '--quiet', outFile, ...revs], { ...c, extraRwBinds: [dirname(outFile)] });
     if (!made.ok) throw new Error(`Git could not pack the session's files: ${made.stderr.trim() || made.stdout.trim()}`);
-    return lstatSync(outFile).size <= opts.maxBytes;
+    isMade = true;
+    return lstatSync(outFile).size <= maxBytes;
   };
 
   try {
@@ -498,8 +601,8 @@ export async function packHandoffRepository(
           worktrees.push({
             source,
             headSha,
-            files: await withoutFiles(source.worktree, files, headSha, left, c),
-            staged: staged && await withoutFiles(source.worktree, staged, headSha, left, c),
+            files: await withoutFiles(source.worktree, files, headSha, left, storing),
+            staged: staged && await withoutFiles(source.worktree, staged, headSha, left, storing),
           });
         }
         await setRefs(withCheckpoints);
@@ -512,7 +615,6 @@ export async function packHandoffRepository(
     }
     if (!fits) throw new Error('The history of the repository is too large to send along.');
 
-    const bytes = readFileSync(outFile);
     return {
       worktrees: worktrees.map(({ source, headSha, files, staged }) => ({
         id: source.id,
@@ -522,14 +624,14 @@ export async function packHandoffRepository(
         checkpointIds: withCheckpoints ? source.checkpoints.flatMap(({ id }) => (checkpoints.has(id) ? [id] : [])) : [],
         contentKey: [headSha ?? '', files.tree, staged?.tree ?? ''].join(' '),
       })),
-      bundleSha256: sha256Hex(bytes),
-      bundleByteLength: bytes.byteLength,
+      ...(isMade ? { bundleSha256: await sha256Of(outFile) } : {}),
+      bundleByteLength: isMade ? lstatSync(outFile).size : 0,
+      commits: [...new Set([...commits, ...missingBefore])],
       warnings: [...warnings],
     };
   } finally {
-    for (const ref of refs.keys()) {
-      await execHardenedGit(cwd, ['update-ref', '-d', ref], c).catch(() => {});
-    }
+    // Also after it was stopped.
+    await setCommitNames(cwd, [...refs.keys()].map((ref) => [ref, undefined] as const), { ...c, signal: undefined }).catch(() => {});
   }
 }
 
@@ -556,7 +658,6 @@ export async function verifyGitBundle(
 ): Promise<VerifyGitBundleResult> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const resolvedBundle = assertSafeBundleFilePath(bundlePath, 'bundlePath');
-  const maxBundleBytes = opts?.maxBundleBytes ?? DEFAULT_MAX_BUNDLE_BYTES;
 
   let st: ReturnType<typeof lstatSync>;
   try {
@@ -581,26 +682,18 @@ export async function verifyGitBundle(
       error: `Bundle path must be a regular non-symlink file: "${resolvedBundle}"`,
     };
   }
-  if (st.size === 0 || st.size > maxBundleBytes) {
-    return {
-      valid: false,
-      heads: [],
-      bundleSha256: '',
-      bundleByteLength: st.size,
-      output: '',
-      error: `Bundle size (${st.size} bytes) is invalid or exceeds limit (${maxBundleBytes} bytes)`,
-    };
+  if (st.size === 0) {
+    return { valid: false, heads: [], bundleSha256: '', bundleByteLength: 0, output: '', error: 'The bundle is empty' };
   }
 
-  const rawBytes = readFileSync(resolvedBundle);
-  const actualSha = sha256Hex(rawBytes);
+  const actualSha = await sha256Of(resolvedBundle);
   if (opts?.expectedSha256 !== undefined) {
     if (!STRICT_SHA256_RE.test(opts.expectedSha256) || opts.expectedSha256.toLowerCase() !== actualSha) {
       return {
         valid: false,
         heads: [],
         bundleSha256: actualSha,
-        bundleByteLength: rawBytes.byteLength,
+        bundleByteLength: st.size,
         output: '',
         error: `Bundle SHA-256 mismatch (expected ${opts.expectedSha256 || '<empty>'}, got ${actualSha})`,
       };
@@ -618,7 +711,7 @@ export async function verifyGitBundle(
       valid: false,
       heads: [],
       bundleSha256: actualSha,
-      bundleByteLength: rawBytes.byteLength,
+      bundleByteLength: st.size,
       output: `${verifyRes.stdout}\n${verifyRes.stderr}`.trim(),
       error: verifyRes.stderr.trim() || verifyRes.stdout.trim() || 'git bundle verify failed',
     };
@@ -634,7 +727,7 @@ export async function verifyGitBundle(
     valid: true,
     heads,
     bundleSha256: actualSha,
-    bundleByteLength: rawBytes.byteLength,
+    bundleByteLength: st.size,
     output: verifyRes.stdout.trim(),
   };
 }
@@ -690,26 +783,11 @@ export async function importGitBundle(
     if (!STRICT_SHA_RE.test(entry.sha)) {
       throw new Error(`Invalid object SHA from bundle unbundle: "${entry.sha}"`);
     }
-    const objCheck = await runHardenedBundleGit(safeCwd, ['cat-file', '-t', entry.sha], opts);
-    if (!objCheck.ok) {
-      throw new Error(`Unbundled object ${entry.sha} is missing or corrupt`);
-    }
     const leaf = assertSafeIsolatedRefLeaf(entry.ref);
-    const targetRef = `${refPrefix}/${leaf}`;
-    const updRes = await runHardenedBundleGit(
-      safeCwd,
-      ['update-ref', '--', targetRef, entry.sha],
-      opts,
-    );
-    if (!updRes.ok) {
-      throw new Error(`git update-ref failed for "${targetRef}": ${updRes.stderr || updRes.stdout}`);
-    }
-    importedRefs.push({
-      sourceRef: entry.ref,
-      targetRef,
-      sha: entry.sha,
-    });
+    importedRefs.push({ sourceRef: entry.ref, targetRef: `${refPrefix}/${leaf}`, sha: entry.sha });
   }
+  // Git names nothing that is missing.
+  await setCommitNames(safeCwd, new Map(importedRefs.map(({ targetRef, sha }) => [targetRef, sha])), opts);
 
   return {
     handoffId: slug,

@@ -10,9 +10,19 @@ const SMALL_PIECE_BYTES = 2048;
 
 const amount = (bytes: number): string => (bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : sizeText(bytes));
 
+/** Four bytes at once, since files of any size are counted through. */
 export function newLinesIn(bytes: Uint8Array): number {
+  const first = Math.min(bytes.length, (4 - (bytes.byteOffset % 4)) % 4);
+  const fours = new Int32Array(bytes.buffer, bytes.byteOffset + first, (bytes.length - first) >> 2);
   let count = 0;
-  for (let at = 0; at < bytes.length; at += 1) if (bytes[at] === NEW_LINE) count += 1;
+  for (let at = 0; at < first; at += 1) if (bytes[at] === NEW_LINE) count += 1;
+  for (let i = 0; i < fours.length; i += 1) {
+    const four = fours[i]! ^ 0x0a0a0a0a;
+    // The highest bit of each byte that is now zero, and no other.
+    const found = ~(((four & 0x7f7f7f7f) + 0x7f7f7f7f) | four | 0x7f7f7f7f);
+    if (found !== 0) count += ((found >>> 7) & 1) + ((found >>> 15) & 1) + ((found >>> 23) & 1) + (found >>> 31);
+  }
+  for (let at = first + fours.length * 4; at < bytes.length; at += 1) if (bytes[at] === NEW_LINE) count += 1;
   return count;
 }
 

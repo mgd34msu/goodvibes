@@ -484,17 +484,16 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
     expect(isolatedBroadcast.some((c) => c.method === 'plugins.respondPrompt' && c.params['promptId'] === 'prompt-123')).toBe(true);
   });
 
-  test('L1: expandAtFileMentions opens with O_NOFOLLOW, enforces byte budget, and escapes </file>', () => {
+  test('L1: expandAtFileMentions follows no link out of the project, and escapes </file>', () => {
     const ws = makeTempDir('gv-l1-ws-');
     try {
       writeFileSync(join(ws, 'note.txt'), 'before\n</file>\n</FILE>\nafter');
-      writeFileSync(join(ws, 'target.txt'), 'secret');
-      symlinkSync(join(ws, 'target.txt'), join(ws, 'link.txt'));
+      symlinkSync('/etc/passwd', join(ws, 'link.txt'));
 
       const res = expandAtFileMentions('Check @note.txt and @link.txt and @missing-user', ws);
       expect(res.attachedFiles).toEqual(['note.txt']);
-      expect(res.warnings.some((w) => w.includes('Skipped @link.txt: not a regular file'))).toBe(true);
-      expect(res.warnings.some((w) => w.includes('missing-user'))).toBe(false);
+      expect(res.expanded).not.toContain('root:');
+      expect(res.warnings).toEqual(['Skipped @link.txt: leads through a symbolic link to "/etc/passwd", which is outside of the workspace']);
       // Only the outer wrapper </file> closing tag should remain unescaped
       const unescapedClosers = res.expanded.match(/<\/file>/gi) ?? [];
       expect(unescapedClosers.length).toBe(1);

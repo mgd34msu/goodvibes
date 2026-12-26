@@ -19,7 +19,6 @@ import {
   createMcpAutonomousElicitationHandler,
   createPythonPtcTool,
   dereferenceSecretRefArgs,
-  expandWorkspaceAtFileMentions,
   InMemoryCodemodeJournal,
   isPathInsideReadOnlyRoot,
   mcpElicitationGateToolName,
@@ -65,7 +64,7 @@ afterEach(() => {
   }
 });
 
-describe('Multi-workspace read-only containment & @file expansion hardening', () => {
+describe('Multi-workspace read-only containment', () => {
   test('blocks writes/edits/multi_edit to nested readOnlyWorkspaceRoots via relative and absolute paths', async () => {
     const repo = makeTempDir('gv-nested-ro-');
     const vendorDir = join(repo, 'vendor');
@@ -137,30 +136,6 @@ describe('Multi-workspace read-only containment & @file expansion hardening', ()
     const res = await artifactsTool.execute({ action: 'write', name: 'notes.md', content: 'hello' }, ctx);
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/read-only/i);
-  });
-
-  test('expandWorkspaceAtFileMentions expands attached roots while blocking sensitive files', () => {
-    const primary = makeTempDir('gv-at-primary-');
-    const secondary = makeTempDir('gv-at-secondary-');
-    mkdirSync(join(secondary, 'src'), { recursive: true });
-    writeFileSync(join(primary, '.env'), 'SECRET=1\n', 'utf8');
-    writeFileSync(join(secondary, 'credentials.json'), '{"key":"nope"}\n', 'utf8');
-    writeFileSync(join(secondary, 'src', 'index.ts'), 'export const ok = 123;\n', 'utf8');
-
-    const res = expandWorkspaceAtFileMentions(
-      'Inspect @.env @credentials.json and @src/index.ts',
-      primary,
-      64 * 1024,
-      8,
-      undefined,
-      [secondary],
-    );
-    expect(res.attachedFiles).toEqual(['src/index.ts']);
-    expect(res.expanded).toContain('export const ok = 123;');
-    expect(res.expanded).not.toContain('SECRET=1');
-    expect(res.expanded).not.toContain('"key":"nope"');
-    expect(res.warnings.some((w) => w.includes('@.env') && w.includes('sensitive'))).toBe(true);
-    expect(res.warnings.some((w) => w.includes('@credentials.json') && w.includes('sensitive'))).toBe(true);
   });
 });
 

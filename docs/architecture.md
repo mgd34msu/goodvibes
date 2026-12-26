@@ -42,7 +42,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 
-- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, `@file` expansion, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
+- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
 - `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
 - `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
 - `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.

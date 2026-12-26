@@ -3450,7 +3450,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, async () => {
           if (tui.closed) return;
           const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
-          const { content } = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
+          const content = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`), true);
           onSend(content);
           await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
             ...messageHooks,

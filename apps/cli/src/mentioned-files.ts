@@ -1,9 +1,10 @@
 /** Files that are named with `@` in a message: their names while they are typed, and what of them goes to the agent. */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { mentionsIn, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { fileInMessage, fileLeftOut } from '@goodvibes/contracts';
 import type { ProjectFiles } from '@goodvibes/daemon';
-import { amountText, assertWithinWorkspace, newLinesIn, resolvePathThroughSymlinks, shownParts, startSizeOf } from '@goodvibes/sandbox';
+import { amountText, newLinesIn, resolvePathThroughSymlinks, shownParts, startSizeOf } from '@goodvibes/sandbox';
+import { findNamedFile, sameFileAs, whyUnreadable } from '@goodvibes/tools-core';
 import { isOnThisComputer } from './session-folder.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { FILES_OVER_SSH } from './tui/setting-switches.ts';
@@ -50,28 +51,15 @@ export async function findFilesHere(
 
 const FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
-/** Undefined when there is no such file, so that the `@` stands for something else. */
-function withFile<T>(name: string, folder: string, use: (fd: number, size: number) => T): { readonly value: T } | { readonly problem: string } | undefined {
-  try {
-    assertWithinWorkspace(folder, name);
-  } catch {
-    return { problem: `Blocked @${name}: outside workspace root` };
-  }
+/** What of a file goes along: up to `shown` bytes. A string says why nothing does. */
+function textFrom(path: string, shown: number, canRead: boolean): FileText | string {
   let fd: number | undefined;
   try {
-    const path = resolve(folder, name);
-    if (constants.O_NOFOLLOW === undefined && lstatSync(path).isSymbolicLink()) return { problem: `Skipped @${name}: not a regular file` };
     fd = openSync(path, FLAGS);
     const stats = fstatSync(fd);
-    if (stats.isFile()) return { value: use(fd, stats.size) };
-    return { problem: `Skipped @${name}: ${stats.isDirectory() ? 'a folder' : 'not a regular file'}` };
+    return stats.isFile() ? textOf(fd, stats.size, shown, canRead) ?? 'not a text' : 'not a regular file';
   } catch (err) {
-    const code = err instanceof Error && 'code' in err ? err.code : undefined;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ENAMETOOLONG') return undefined;
-    const reason = code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' ? 'not a regular file'
-      : code === 'EACCES' || code === 'EPERM' ? "GoodVibes isn't allowed to read it"
-      : err instanceof Error ? err.message : String(err);
-    return { problem: `Skipped @${name}: ${reason}` };
+    return whyUnreadable(err);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
@@ -106,12 +94,6 @@ function textOf(fd: number, size: number, shown: number, canRead: boolean): File
   return { text: `${start.replace(/\n$/, '')}\n[Left out here: ${missing}. ${rest}]\n${last.toString('utf8')}`, isCut: true, size };
 }
 
-const inAttribute = (text: string): string => text
-  .replace(/&/g, '&amp;')
-  .replace(/"/g, '&quot;')
-  .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;');
-
 /**
  * A message with the files behind it that are named in it. When they are longer together than `upTo` bytes, the short ones
  * go along whole and the long ones share what is left. `canRead` says whether the agent has access to them itself.
@@ -120,20 +102,31 @@ export function expandAtFileMentions(
   prompt: string,
   cwd: string,
   { upTo = SHOWN_TOGETHER, canRead = true }: { readonly upTo?: number | undefined; readonly canRead?: boolean | undefined } = {},
-): { readonly expanded: string; readonly attachedFiles: readonly string[]; readonly warnings: readonly string[] } {
+): {
+  readonly expanded: string;
+  readonly attachedFiles: readonly string[];
+  readonly warnings: readonly string[];
+  readonly shortened: readonly string[];
+} {
   const warnings: string[] = [];
+  const shortened: string[] = [];
+  const missing: string[] = [];
+  const leaveOut = (name: string, why: string): void => {
+    warnings.push(`Skipped @${name}: ${why}`);
+    missing.push(fileLeftOut(name, why));
+  };
   /** By their paths, so that each goes along once. */
   const files = new Map<string, { readonly name: string; readonly size: number }>();
   const seen = new Set<string>();
   for (const names of mentionsIn(prompt)) {
     for (const name of names) {
-      const path = resolve(cwd, name);
-      if (seen.has(path)) break;
-      const found = withFile(name, cwd, (_, size) => size);
+      if (seen.has(name)) break;
+      const found = findNamedFile(cwd, name);
       if (!found) continue;
-      seen.add(path);
-      if ('problem' in found) warnings.push(found.problem);
-      else files.set(path, { name, size: found.value });
+      seen.add(name);
+      const known = typeof found === 'object' ? files.get(found.path) : undefined;
+      if (typeof found === 'string' || known) leaveOut(name, known ? sameFileAs(known.name) : String(found));
+      else files.set(found.path, { name, size: found.size });
       break;
     }
   }
@@ -149,38 +142,37 @@ export function expandAtFileMentions(
   const attachedFiles: string[] = [];
   const blocks: string[] = [];
   for (const [path, { name }] of files) {
-    const read = withFile(name, cwd, (fd, size) => textOf(fd, size, shares.get(path) ?? 0, canRead));
-    if (!read) continue;
-    if ('problem' in read) {
-      warnings.push(read.problem);
+    const read = textFrom(path, shares.get(path) ?? 0, canRead);
+    if (typeof read === 'string') {
+      leaveOut(name, read);
       continue;
     }
-    if (!read.value) {
-      warnings.push(`Skipped @${name}: binary file`);
-      continue;
-    }
-    const { text, isCut, size } = read.value;
+    const { text, isCut, size } = read;
     if (isCut) {
       const rest = canRead ? 'and reads the rest itself' : 'and has no access to the rest, because it works on another computer';
-      warnings.push(`@${name} (${amountText(size)}) is too long to go along whole. The agent gets its beginning and its end, ${rest}.`);
+      shortened.push(`@${name} (${amountText(size)}) is too long to go along whole. The agent gets its beginning and its end, ${rest}.`);
     }
     attachedFiles.push(name);
-    blocks.push(`<file path="${inAttribute(name)}">\n${text.replace(/<\/file>/gi, '<\\/file>')}\n</file>`);
+    blocks.push(fileInMessage(name, text));
   }
-  return { expanded: [prompt, ...blocks].join('\n\n'), attachedFiles, warnings };
+  return { expanded: [prompt, ...missing, ...blocks].join('\n\n'), attachedFiles, warnings, shortened };
 }
 
-/** What the agent gets for a message that was typed. Without a folder, its tools work on the computer behind `--ssh`. */
+/**
+ * What the agent gets for a message that was typed. Without a folder, its tools work on the computer behind `--ssh`.
+ * `isShown`: the message will be shown with the files it came with and those it only names.
+ */
 export async function withMentionedFiles(
   client: GoodVibesClient,
   sessionId: string,
   text: string,
   folder: string | undefined,
   say: (note: string) => void,
-): Promise<{ readonly content: string; readonly attachedFiles: readonly string[] }> {
+  isShown: boolean,
+): Promise<string> {
   if (folder === undefined) {
     if (mentionsIn(text).length > 0) say(FILES_OVER_SSH);
-    return { content: text, attachedFiles: [] };
+    return text;
   }
   const canRead = isOnThisComputer(client);
   let result = expandAtFileMentions(text, folder, { canRead });
@@ -189,6 +181,6 @@ export async function withMentionedFiles(
     const upTo = 2 * ((await contextWindowOf(client, sessionId)) ?? Infinity);
     if (upTo < SHOWN_TOGETHER) result = expandAtFileMentions(text, folder, { canRead, upTo });
   }
-  for (const warning of result.warnings) say(stripAllAnsi(warning));
-  return { content: result.expanded, attachedFiles: result.attachedFiles };
+  for (const note of [...(isShown ? [] : result.warnings), ...result.shortened]) say(stripAllAnsi(note));
+  return result.expanded;
 }

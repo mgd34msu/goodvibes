@@ -49,6 +49,7 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
@@ -1197,7 +1198,7 @@ export function ChatView(props: {
     // Once this page was left, the reason is inside
     const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
     putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
-      text: content,
+      text: shownMessage({ content }),
       files: attachments,
       failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
       sentAt,
@@ -1207,8 +1208,10 @@ export function ChatView(props: {
   const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    const editedId = list[msgIndex]?.id;
+    const message = list[msgIndex];
+    const editedId = message?.id;
     if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
+    const content = withOtherText(message.content, newText.trim());
     // A reply that is asked for again sends the message as it was
     const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
     if (change?.isBusy) return;
@@ -1258,12 +1261,12 @@ export function ChatView(props: {
       try {
         await callWithStepUp('turn.send', {
           sessionId: targetBranch.id,
-          content: newText.trim(),
+          content,
           ...(attachments?.length ? { attachments } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
         isSent = true;
       } catch (err) {
-        putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
+        putBack(targetBranch.id, { content, attachments }, sentAt, err);
       }
       isInBranch = true;
       if (change) endEdited(editedId);
@@ -1462,10 +1465,11 @@ export function ChatView(props: {
   const handleToggleTool = useCallback((callId: string) => {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
-  const handleStartEditMsg = useCallback(({ id, content, createdAt }: MessageRecord) => {
+  const handleStartEditMsg = useCallback((message: MessageRecord) => {
+    const { id, createdAt } = message;
     // With what it was changed to while it was still in the queue
     const inQueue = editedRef.current[id];
-    setEdited(id, { ...(inQueue ?? { text: content, isUntouched: true }), isQueued: false, createdAt });
+    setEdited(id, { ...(inQueue ?? { text: shownMessage(message), isUntouched: true }), isQueued: false, createdAt });
   }, [setEdited]);
   const handleChangeEditingText = useCallback(({ id, createdAt }: MessageRecord, text: string) => {
     setEdited(id, { text, isQueued: false, createdAt });
@@ -1971,7 +1975,7 @@ export function ChatView(props: {
                 await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
-                  content: changed.trim(),
+                  content: withOtherText(item.content, changed.trim()),
                 });
                 endEdited(item.id, changed);
               } catch (err) {
@@ -2021,7 +2025,7 @@ export function ChatView(props: {
                         className="gv-btn"
                         onClick={() => {
                           pressedEditRef.current = item.id;
-                          setEdited(item.id, { text: item.content, isQueued: true, createdAt: item.createdAt, isUntouched: true });
+                          setEdited(item.id, { text: shownMessage(item), isQueued: true, createdAt: item.createdAt, isUntouched: true });
                         }}
                       >
                         Edit

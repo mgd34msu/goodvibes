@@ -1,5 +1,5 @@
 import { describeLeftAlone, nameOfProgram, type RestoreAnswer } from '@goodvibes/client-runtime';
-import { firstChars, type CheckpointRecord } from '@goodvibes/contracts';
+import { firstChars, shownMessage, type CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
@@ -43,7 +43,7 @@ function normalizeCliTreeNodes(raw: readonly SessionTreeNodeSummary[]): Normaliz
       ...(typeof node.parentId === 'string' ? { parentId: node.parentId } : {}),
       ...(typeof node.branchId === 'string' ? { branchId: node.branchId } : {}),
       ...(typeof role === 'string' ? { role } : {}),
-      ...(typeof content === 'string' ? { content } : {}),
+      ...(typeof content === 'string' ? { content: shownMessage({ role: role ?? 'assistant', content }) } : {}),
     });
   }
   return out;

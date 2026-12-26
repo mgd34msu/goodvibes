@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy';
-import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpStdioPluginClient, McpStdioServer, nameForModels, ownToolName, ToolRegistry } from './index.ts';
+import { createBuiltinCoreTools, McpStdioPluginClient, McpStdioServer, nameForModels, ownToolName, ToolRegistry } from './index.ts';
 
 describe('tools-core', () => {
   test('every tool goes to models under a name all providers take, and a call comes back to that tool and no other', () => {
@@ -210,11 +210,6 @@ for await (const chunk of Bun.stdin.stream()) {
       const missEdit = await editTool.execute({ path: 'big.txt', target: 'not-present', replacement: 'x' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
       expect(missEdit.ok).toBe(false);
       expect(missEdit.error).toContain('Re-read');
-
-      const atExp = expandWorkspaceAtFileMentions('Inspect @big.txt and @../outside.txt', root);
-      expect(atExp.attachedFiles).toEqual(['big.txt']);
-      expect(atExp.expanded).toContain('<file path="big.txt">');
-      expect(atExp.warnings.some((w) => w.includes('outside workspace'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -399,15 +394,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(artHuge.ok).toBe(false);
       expect(artHuge.error).toMatch(/exceeds/i);
 
-      // #9b: expandWorkspaceAtFileMentions walks every path component with lstatSync (blocking symlinked intermediate dirs)
-      mkdirSync(join(root, 'realdir'), { recursive: true });
-      writeFileSync(join(root, 'realdir', 'secret.txt'), 'hidden-content\n', 'utf8');
-      symlinkSync(join(root, 'realdir'), join(root, 'linkdir'));
-      const expanded = expandWorkspaceAtFileMentions('Check @linkdir/secret.txt and @realdir/secret.txt', root);
-      expect(expanded.attachedFiles).toEqual(['realdir/secret.txt']);
-      expect(expanded.warnings.some((w) => w.includes('@linkdir/secret.txt') && w.includes('symlinks'))).toBe(true);
-
-      // #9c: grepTool rejects unsafe globs (leading /, leading -, or .. segments)
+      // #9b: grepTool rejects unsafe globs (leading /, leading -, or .. segments)
       for (const badGlob of ['/etc/*', '-e', '../secret', 'src/../secret', '!/etc/passwd']) {
         const badRes = await grepTool.execute({ query: 'original', glob: badGlob }, ctx);
         expect(badRes.ok).toBe(false);

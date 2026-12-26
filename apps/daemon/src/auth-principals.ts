@@ -1400,6 +1400,8 @@ export interface BrowserSessionEntry {
   readonly principalKey: string;
   readonly deviceId?: string | undefined;
   readonly expiresAt: number;
+  /** The cookie the browser had until it was given this one. It ends with this one when the browser signs out. */
+  readonly before?: string | undefined;
 }
 
 /** The sign-in a share link gives a browser. It stands beside the browser's own, which it leaves alone. */
@@ -1467,6 +1469,7 @@ export interface DaemonAuthManager {
   revokePrincipalSessions(principalKey: string): void;
   revokeCookieConnections(cookieId: string): void;
   endBrowserSession(cookieId: string): void;
+  replacedBrowserSession(req: Request): string | undefined;
   isCookieSessionAlive(cookieId: string | undefined): boolean;
   revokeBrowserSessions(deviceId?: string, authKind?: DeviceAuthKind): void;
   resolveTokenPrincipal(candidate: string | null): AuthPrincipal | null;
@@ -1637,6 +1640,12 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     browserSessions.delete(cookieId);
     deps.shareSignIns?.forget(cookieId);
     revokeCookieConnections(cookieId);
+  };
+
+  /** For the cookie a browser is given now: the one it has. Other tabs may still be connected with that, so it isn't ended yet. */
+  const replacedBrowserSession = (req: Request): string | undefined => {
+    const cookieId = readCookieValue(req, 'gv_session');
+    return cookieId && browserSessions.has(cookieId) ? cookieId : undefined;
   };
 
   const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
@@ -2373,6 +2382,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     revokePrincipalSessions,
     revokeCookieConnections,
     endBrowserSession,
+    replacedBrowserSession,
     isCookieSessionAlive,
     revokeBrowserSessions,
     resolveTokenPrincipal,

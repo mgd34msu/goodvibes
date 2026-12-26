@@ -12,6 +12,7 @@ import {
   type TerminalBackendPreference,
   type TerminalDisposable,
 } from '../lib/terminal-backend.ts';
+import { TerminalInput } from '../lib/terminal-input.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 export function XtermTerminal(props: {
@@ -37,6 +38,7 @@ export function XtermTerminal(props: {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel, cancelAll } = useStepUpRpc(client);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const backendRef = useRef<TerminalBackend | null>(null);
+  const inputRef = useRef<TerminalInput | null>(null);
   const exitedRef = useRef(false);
   const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 80, rows: 24 });
   const [exitedCode, setExitedCode] = useState<number | null>(null);
@@ -56,6 +58,11 @@ export function XtermTerminal(props: {
     let unsubEvents: (() => void) | null = null;
     let unsubState: (() => void) | null = null;
     let hydrateGen = 0;
+    const input = new TerminalInput(
+      (data) => callWithStepUp('pty.write', { ptyId, data }),
+      (err) => { if (!disposed && !isStepUpCancelledError(err)) onNotify(errMsg(err), 'error'); },
+    );
+    inputRef.current = input;
 
     void createBackend({
       convertEol: isNativePty === false,
@@ -170,11 +177,7 @@ export function XtermTerminal(props: {
 
       dataDisposable = backend.onData((data) => {
         if (disposed || exitedRef.current || suppressingReplayOnData) return;
-        void callWithStepUp('pty.write', { ptyId, data }).catch((err) => {
-          if (!disposed && !isStepUpCancelledError(err)) {
-            onNotify(errMsg(err), 'error');
-          }
-        });
+        input.write(data);
       });
 
       hydrateFromDaemon(true);
@@ -216,33 +219,9 @@ export function XtermTerminal(props: {
     backendRef.current?.setConvertEol(isNativePty === false);
   }, [isNativePty]);
 
-  const mountedRef = useRef(true);
-  const activeClientRef = useRef<GoodVibesClient>(client);
-  activeClientRef.current = client;
-  const activePtyIdRef = useRef<string>(ptyId);
-  activePtyIdRef.current = ptyId;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   const sendSeq = (seq: string): void => {
     if (exitedRef.current) return;
-    const reqClient = client;
-    const reqPtyId = ptyId;
-    void callWithStepUp('pty.write', { ptyId: reqPtyId, data: seq }).catch((err) => {
-      if (
-        mountedRef.current
-        && activeClientRef.current === reqClient
-        && activePtyIdRef.current === reqPtyId
-        && !isStepUpCancelledError(err)
-      ) {
-        onNotify(errMsg(err), 'error');
-      }
-    });
+    inputRef.current?.write(seq);
     backendRef.current?.focus();
   };
 

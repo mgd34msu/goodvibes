@@ -19,8 +19,10 @@ interface SkillChange {
   readonly createdAt: number;
 }
 
-export function SkillHistory({ client, skillId, project, name, isDbBacked, onRolledBack, onNotify }: {
+export function SkillHistory({ client, news, skillId, project, name, isDbBacked, onRolledBack, onNotify }: {
   readonly client: GoodVibesClient | null;
+  /** Another number whenever a skill changed. */
+  readonly news: number | undefined;
   readonly skillId: string;
   /** Empty for a skill of all projects. */
   readonly project: string;
@@ -31,7 +33,7 @@ export function SkillHistory({ client, skillId, project, name, isDbBacked, onRol
 }) {
   const [goingBackTo, setGoingBackTo] = useState<SkillChange>();
   const { run } = useClientCalls(client, onNotify, () => setGoingBackTo(undefined));
-  const { list: changes, reading, load } = useListReading<SkillChange & { readonly id: string }>(client, client !== null, undefined, async (call, { limit, offset }) => {
+  const { list: changes, reading, load } = useListReading<SkillChange & { readonly id: string }>(client, client !== null, news, async (call, { limit, offset }) => {
     // A service up to 4.4.0 gives no total
     const { entries = [], total = entries.length } = await call('skills.ledger', { skillId, project, limit, offset }) as { entries?: readonly SkillChange[]; total?: number };
     return { items: entries.map((entry) => ({ ...entry, id: entry.entryId })), total };
@@ -47,10 +49,7 @@ export function SkillHistory({ client, skillId, project, name, isDbBacked, onRol
 
   return (
     <div className="gv-dest-stack" style={{ gap: 6, marginTop: 8 }} data-testid={`skill-ledger-panel-${skillId}`}>
-      <div className="gv-row-between">
-        <span className="gv-section-label">History{reading?.isShown ? ` (${changes.total})` : ''}</span>
-        <button type="button" className="gv-btn" onClick={() => load()}>Refresh</button>
-      </div>
+      <span className="gv-section-label">History{reading?.isShown ? ` (${changes.total})` : ''}</span>
       <ReadingLine reading={reading} what="The changes" onLoad={load} />
       {changes.items.length === 0 ? (
         isRead(reading) && <div className="gv-muted" style={{ fontSize: 12 }}>No change was recorded yet.</div>

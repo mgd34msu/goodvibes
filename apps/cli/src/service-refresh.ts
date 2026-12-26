@@ -9,6 +9,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
 import { runCommand } from '@goodvibes/driver-core';
 import { homeHolder } from '@goodvibes/kernel';
+import { programOnMac } from '@goodvibes/sandbox';
 import {
   isSpawnedPidAlive,
   readLiveDiscovery,
@@ -20,9 +21,9 @@ import {
   type DiscoveryFile,
 } from './cli-daemon-bootstrap.ts';
 import { SUBCOMMAND_ALIASES } from './cli-args.ts';
+import { launchdJob } from './launchd.ts';
 import { completeServiceEntry, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 
-const LAUNCHD_LABEL = 'dev.goodvibes.daemon';
 const LOOK_MS = 100;
 const IDLE_LOOK_MS = 1_000;
 
@@ -51,9 +52,11 @@ async function output(argv: readonly string[]): Promise<string> {
 /** What runs as this process. The system names the file by what became of it: replaced, or kept as the version before. */
 async function lookAt(pid: number): Promise<RunningProgram> {
   if (process.platform !== 'linux') {
-    const file = await output(['ps', '-o', 'comm=', '-p', String(pid)]);
+    // Both begin with what the program was called with, which need not be a path.
+    const called = await output(['ps', '-o', 'comm=', '-p', String(pid)]);
     const all = await output(['ps', '-ww', '-o', 'args=', '-p', String(pid)]);
-    return { pid, file: existsSync(file) ? realpathSync(file) : file, args: all.slice(file.length).split(' ').filter(Boolean) };
+    const file = programOnMac(pid)?.replace(/\.previous$/, '') ?? called;
+    return { pid, file: existsSync(file) ? realpathSync(file) : file, args: all.slice(called.length).split(' ').filter(Boolean) };
   }
   const texts = (name: string): string[] => readFileSync(`/proc/${pid}/${name}`, 'utf8').split('\0').filter(Boolean);
   const env = texts('environ').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const);
@@ -187,10 +190,10 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
   let now: DiscoveryFile | undefined;
   if (isKeptBySystemd) {
     now = await restartUnit(dataDir, pid, say);
-  } else if (process.platform === 'darwin' && (await output(['launchctl', 'list', LAUNCHD_LABEL]).catch(() => '')).includes(`"PID" = ${pid};`)) {
+  } else if (process.platform === 'darwin' && (await launchdJob())?.pid === pid) {
     // launchd starts it again whenever it ends.
     await endProcess(pid, say);
-    now = await untilNewRuns(dataDir, pid, () => true, IDLE_LOOK_MS, say);
+    now = await untilNewRuns(dataDir, pid, async () => await launchdJob() !== undefined, IDLE_LOOK_MS, say);
   } else if (old.env && isDaemonSupervised(old.env, process.platform, pid)) {
     say(`GoodVibes ${service.version} still runs, and is kept running by a service of yours. Restart that to use ${GOODVIBES_VERSION}.`);
     return 0;

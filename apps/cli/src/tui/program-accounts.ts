@@ -280,14 +280,15 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
     title: account.name,
     lines,
     rows: [
-      ...(account.isOn && canInstall ? [{ id: 'install', label: 'Install it', run: (visit: AccountsVisit) => visit.install(account) }] : []),
+      ...(account.isOn && canInstall ? [{ id: 'install', label: 'Install it', decides: true, run: (visit: AccountsVisit) => visit.install(account) }] : []),
       ...(account.isOn && status && status.methods.length > 0
-        ? [{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', run: (visit: AccountsVisit) => visit.signIn(account) }]
+        ? [{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
         : []),
       ...(account.isOn && status?.canSignOut
         ? [{
             id: 'sign-out',
             label: 'Sign out',
+            decides: true,
             run: (visit: AccountsVisit) => visit.attempt(async () => {
               await signOutOfProgram(visit.call, account);
               await visit.readStatus(account);
@@ -297,7 +298,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
       ...(account.isOn && account.canReadAgain
         ? [{ id: 'read-again', label: 'Read the password manager again', run: (visit: AccountsVisit) => visit.attempt(() => visit.read(true)) }]
         : []),
-      { id: 'on', label: 'Use this program', right: account.isOn ? 'on' : 'off', run: (visit) => visit.turn(account, !account.isOn) },
+      { id: 'on', label: 'Use this program', right: account.isOn ? 'on' : 'off', decides: true, run: (visit) => visit.turn(account, !account.isOn) },
       ...(account.isOn && project
         ? [{
             id: 'project',
@@ -706,7 +707,7 @@ export function handleProgramAccountsKey(
     if (account) visit.turn(account, !account.isOn);
     return;
   }
-  if (pressOnPage(screen, shownView(tui, screen), visit, ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, () => shownView(tui, screen), visit, ev, nav)) actions.renderNow();
 }
 
 export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, text: string): void {

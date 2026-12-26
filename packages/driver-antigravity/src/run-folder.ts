@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { isMakerRunning, removeTreeSync } from '@goodvibes/sandbox';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 const FOLDER_PREFIX = 'agy-';
@@ -35,15 +35,6 @@ function removeUnpacked({ folder, unpacked }: Pick<RunRecord, 'folder' | 'unpack
     rmdirSync(folder);
   } catch {
     // It is gone already, or the conversation has left something in it.
-  }
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err instanceof Error && 'code' in err && err.code === 'EPERM';
   }
 }
 
@@ -107,7 +98,8 @@ export function removeLeftRuns(paths: Pick<AntigravityProfilePaths, 'profileDir'
     const file = join(runsFolder(paths), name);
     try {
       const { pid, folder, unpacked } = JSON.parse(readFileSync(file, 'utf8')) as Partial<RunRecord>;
-      if (typeof pid === 'number' && isRunning(pid)) continue;
+      // The record was written once the program ran.
+      if (typeof pid === 'number' && isMakerRunning(pid, file)) continue;
       if (typeof folder === 'string' && basename(folder).startsWith(FOLDER_PREFIX)) {
         removeUnpacked({ folder, unpacked });
       }

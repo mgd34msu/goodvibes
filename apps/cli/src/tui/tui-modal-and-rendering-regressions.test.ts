@@ -546,9 +546,11 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       await ctrl!.openWorkspaceModal('providers');
       await flushMicrotasks();
 
-      // Press Ctrl+X twice to arm and confirm credential removal
-      ctrl!.feedInput('\x18');
-      ctrl!.feedInput('\x18');
+      // Ctrl+X asks first and then removes, but not while it is held down. F9 in between makes them two presses.
+      ctrl!.feedInput('\x18\x18');
+      await flushMicrotasks(24);
+      expect(harness.calls.some((c) => c.method === 'secrets.delete')).toBe(false);
+      ctrl!.feedInput('\x1b[20~\x18');
       await flushMicrotasks(24);
 
       const deletedKeys = harness.calls

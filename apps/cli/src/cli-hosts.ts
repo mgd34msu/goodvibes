@@ -258,7 +258,7 @@ export function validateSavedHostProfile(raw: {
 /** Load persisted saved host profiles from `<dataDir>/hosts.json` (never loads raw plaintext secrets). */
 export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
   const filePath = getSavedHostsFilePath(dataDir);
-  const rawText = readRegularPrivateFile(filePath, 1024 * 1024);
+  const rawText = readRegularPrivateFile(filePath);
   if (rawText === null) return [];
   let parsed: unknown;
   try {

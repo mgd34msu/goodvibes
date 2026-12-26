@@ -1,6 +1,7 @@
 import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { harnessSearchPath } from '@goodvibes/driver-core';
 import { endProgram } from '@goodvibes/sandbox';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
@@ -205,7 +206,16 @@ export function formatDaemonStartupLines(input: {
   return lines;
 }
 
+/**
+ * launchd, systemd and the desktop app start the service with a short search path, on which the commands of the agent
+ * would find neither Homebrew's programs nor those in the user's own folders.
+ */
+export function completeSearchPath(): void {
+  process.env['PATH'] = harnessSearchPath(process.env);
+}
+
 export async function runDaemonCli(): Promise<void> {
+  completeSearchPath();
   const rawPort = process.env['GOODVIBES_PORT'];
   const parsedPort = rawPort !== undefined ? Number.parseInt(rawPort, 10) : Number.NaN;
   const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 4878;
@@ -253,8 +263,8 @@ export async function runDaemonCli(): Promise<void> {
   } catch (err) {
     if (err instanceof BootRollbackTriggeredError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
-      // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`SuccessfulExit: false`)
-      // to immediately relaunch the restored `.previous` binary.
+      // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)
+      // to relaunch the restored `.previous` binary.
       relaunchWhenUnwatched();
       endProgram(75);
     }

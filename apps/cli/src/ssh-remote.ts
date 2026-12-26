@@ -27,6 +27,7 @@ import {
   type RemoteCommandAnswer,
   type RemoteCommandResult,
   type RemoteOutputListener,
+  unsureWords,
 } from './ssh-commands.ts';
 import {
   PYTHON_SSH_PTY_KEEPER_DISPATCH,
@@ -379,7 +380,7 @@ def handle(req):
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
     if method == "end_run":
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ended": end_run(params["runId"], int(params["pid"]), params["requests"])}})
+      send({"jsonrpc": "2.0", "id": rid, "result": end_run(params["runId"], int(params["pid"]), params["requests"], float(params["seconds"]))})
       return
     if method == "read":
       THIS_READ.rid = rid
@@ -1024,8 +1025,22 @@ interface Line {
   lastHeardAt: number;
   /** What its program there is called, once it has answered. */
   run?: { readonly runId: string; readonly pid: number } | undefined;
-  /** Whether the commands it was lost with have ended there. */
-  haveEnded?: Promise<boolean | undefined> | undefined;
+  /** What became of the commands it was lost with. */
+  afterLoss?: Promise<AfterLoss> | undefined;
+}
+
+/** The commands of a lost connection. Whether they have ended is undefined when it couldn't be asked. */
+interface AfterLoss {
+  readonly ended?: boolean | undefined;
+  readonly unsure: readonly string[];
+}
+
+/** The program of a lost connection, and which of its commands are to be ended. The first of them began at `since`. */
+interface LeftRun {
+  readonly runId: string;
+  readonly pid: number;
+  readonly requests: readonly number[];
+  readonly since: number;
 }
 
 interface PendingCall {
@@ -1033,6 +1048,7 @@ interface PendingCall {
   readonly resolve: (v: unknown) => void;
   readonly reject: (e: Error) => void;
   readonly isCommand: boolean;
+  readonly sentAt: number;
   readonly onOutput?: RemoteOutputListener | undefined;
   /** Until the listener has taken all that came so far. */
   passed: Promise<void>;
@@ -1056,7 +1072,7 @@ export class SshToolShimClient {
   private hasConnected = false;
   private connecting: Promise<void> | undefined;
   /** Commands of lost connections, to be ended as soon as there is another one. */
-  private left: { readonly runId: string; readonly pid: number; readonly requests: readonly number[] }[] = [];
+  private left: LeftRun[] = [];
   /** The folder there for outputs that are too long to be shown. It goes when this is closed. */
   private readonly outputs = randomUUID();
 
@@ -1115,7 +1131,17 @@ export class SshToolShimClient {
       throw new Error(`${msg}${suffix}`);
     }
     this.hasConnected = true;
-    for (const run of this.left.splice(0)) void this.callRaw('end_run', run).catch(() => { this.left.push(run); });
+    for (const run of this.left.splice(0)) void this.endRun(run).catch(() => {});
+  }
+
+  private async endRun(run: LeftRun): Promise<AfterLoss> {
+    const { since, ...left } = run;
+    try {
+      return await this.callRaw('end_run', { ...left, seconds: (Date.now() - since) / 1_000 }) as AfterLoss;
+    } catch (err) {
+      this.left.push(run);
+      throw err;
+    }
   }
 
   /** Has a connection again after one was lost. */
@@ -1126,17 +1152,18 @@ export class SshToolShimClient {
     return this.connecting;
   }
 
-  /** Whether the commands of a lost connection have ended there. Undefined when that can't be found out. */
-  private async endLeft({ run }: Line, requests: readonly number[]): Promise<boolean | undefined> {
-    if (!run || this.closed) return undefined;
+  /** Ends the commands of a lost connection. */
+  private async endLeft({ run }: Line, requests: readonly number[], since: number): Promise<AfterLoss> {
+    const unknown = { unsure: [] };
+    if (!run || this.closed) return unknown;
+    const left = { ...run, requests, since };
     try {
       await this.connect();
-      const { ended } = await this.callRaw('end_run', { ...run, requests }) as { readonly ended: boolean | null };
-      return ended ?? undefined;
     } catch {
-      this.left.push({ ...run, requests });
-      return undefined;
+      this.left.push(left);
+      return unknown;
     }
+    return this.endRun(left).catch(() => unknown);
   }
 
   private async readStderrLoop(line: Line): Promise<void> {
@@ -1186,8 +1213,8 @@ export class SshToolShimClient {
       const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
       if (this.line === line) this.line = undefined;
       const calls = [...this.pending].filter(([, call]) => call.line === line);
-      const commands = calls.filter(([, call]) => call.isCommand).map(([id]) => id);
-      if (commands.length > 0) line.haveEnded = this.endLeft(line, commands);
+      const commands = calls.filter(([, call]) => call.isCommand);
+      if (commands.length > 0) line.afterLoss = this.endLeft(line, commands.map(([id]) => id), Math.min(...commands.map(([, { sentAt }]) => sentAt)));
       for (const [id, call] of calls) {
         this.pending.delete(id);
         call.reject(new LostLineError(detail));
@@ -1263,6 +1290,7 @@ export class SshToolShimClient {
         resolve: (result) => void call.passed.then(() => resolve(result)),
         reject: (err) => void call.passed.then(() => reject(err)),
         isCommand: how.isCommand ?? false,
+        sentAt: Date.now(),
         onOutput: how.onOutput,
         passed: Promise.resolve(),
         taken: 0,
@@ -1331,19 +1359,25 @@ export class SshToolShimClient {
     try {
       const result = readRemoteCommand(await answer as RemoteCommandAnswer);
       if (!result.stopped) return result;
+      const { stillRuns, unsure = [] } = result;
+      const stopped = stillRuns ? `Stopped, but something it has started on ${host} could not be ended and still runs there.` : 'Stopped.';
       throw new RemoteCommandError(
-        result.stillRuns ? `Stopped, but something it has started on ${host} could not be ended and still runs there.` : 'Stopped.',
-        !result.stillRuns,
+        unsure.length > 0 ? `${stopped} ${unsureWords(unsure, host)}` : stopped,
+        stillRuns ? false : unsure.length > 0 ? undefined : true,
         result.stdout,
         result.stderr,
       );
     } catch (err) {
       if (!(err instanceof LostLineError)) throw err;
-      const hasEnded = await line.haveEnded;
+      const { ended, unsure = [] } = await line.afterLoss ?? {};
+      const hasEnded = ended && unsure.length > 0 ? undefined : ended;
       const what = signal?.aborted ? 'Stopped, but the connection' : 'The connection';
-      const now = hasEnded ? 'It has been ended there.'
-        : hasEnded === false ? 'Something of it could not be ended and still runs there.'
-        : 'It could not be found out whether it still runs there.';
+      const now = [
+        ended ? 'It has been ended there.'
+          : ended === false ? 'Something of it could not be ended and still runs there.'
+          : 'It could not be found out whether it still runs there.',
+        ...(unsure.length > 0 ? [unsureWords(unsure, host)] : []),
+      ].join(' ');
       throw new RemoteCommandError(hasEnded && signal?.aborted ? 'Stopped.' : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
     } finally {
       clearInterval(silence);
@@ -1580,7 +1614,7 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
       if (!(err instanceof RemoteCommandError)) throw err;
       return { ok: false, output: asText(err), error: err.message, summary: signal?.aborted ? 'cancelled' : 'connection lost' };
     }
-    const { exitCode, signal: endedBy, timedOut, stillRuns } = result;
+    const { exitCode, signal: endedBy, timedOut, stillRuns, unsure = [] } = result;
     const how = timedOut ? `ended after its ${timeoutMs} ms` : endedBy ? `ended by ${endedBy}` : `exit ${exitCode ?? 'unknown'}`;
     const isDone = exitCode === 0 && !timedOut;
     return {
@@ -1591,7 +1625,8 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
         error: `${timedOut
           ? `It was ended because it took longer than timeoutMs (${timeoutMs}). Without timeoutMs it runs until it is done.`
           : endedBy ? `The remote command was ended by ${endedBy}.` : `Remote command exited with status ${exitCode}`
-        }${stillRuns ? ' Something it has started could not be ended and still runs there.' : ''}`,
+        }${stillRuns ? ' Something it has started could not be ended and still runs there.' : ''}${
+          unsure.length > 0 ? ` ${unsureWords(unsure, sshClient.target.destination)}` : ''}`,
       }),
     };
   }, {

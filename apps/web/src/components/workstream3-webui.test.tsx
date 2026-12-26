@@ -132,7 +132,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const hooksHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
     );
-    expect(hooksHtml).toContain('Hook runner type');
+    expect(hooksHtml).toContain('How it decides');
     expect(hooksHtml).toContain('Rule (pattern)');
     expect(hooksHtml).toContain('Command');
     expect(hooksHtml).toContain('HTTP');

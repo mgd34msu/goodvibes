@@ -129,6 +129,7 @@ function isCaptureUnavailableError(err: unknown): boolean {
   const msg = errMsg(err).toLowerCase();
   return (
     msg.includes('no program that can record')
+    || msg.includes('could not be started')
     || msg.includes('no microphone')
     || msg.includes('enoent')
     || msg.includes('disabled')

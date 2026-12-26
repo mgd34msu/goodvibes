@@ -224,10 +224,13 @@ describe('CLI & TUI surface hardening and isolation', () => {
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'approval.resolve')).toBe(false);
 
-      // Second `w` after >= 250ms confirms persistent workspace scope
+      // Second `w` after >= 250ms confirms persistent workspace scope, once no more of it comes as from a key held down
       fakeNow += 200;
       ctrl!.feedInput('w');
-      await flushMicrotasks();
+      const givenUpAt = performance.now() + 5_000;
+      while (!calls.some((c) => c.method === 'approval.resolve') && performance.now() < givenUpAt) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
       const resolveCall = calls.find((c) => c.method === 'approval.resolve');
       expect(resolveCall?.params).toEqual({
         approvalId: 'app-burst-1',

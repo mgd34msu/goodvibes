@@ -1596,6 +1596,7 @@ export function ChatView(props: {
               key="compaction-restore-inline"
               client={client}
               sessionId={activeSessionId}
+              isConnected={connection === 'connected'}
               messageCount={messages.length}
               disabled={isTurnActive}
               handoffText={compactionHandoff}

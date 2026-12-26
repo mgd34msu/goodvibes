@@ -14,63 +14,65 @@ export type SettingsSection =
 
 export const SETTINGS_SECTION_META: Readonly<Record<SettingsSection, { readonly title: string; readonly subtitle: string }>> = {
   harnesses: {
-    title: 'Harnesses & Routing',
-    subtitle: 'Choose your default driver and concurrent per-provider CLI harnesses.',
+    title: 'Programs',
+    subtitle: 'Who does the work: GoodVibes itself, or Claude Code, Codex and others.',
   },
   providers: {
-    title: 'Providers & API Keys',
-    subtitle: 'Manage subscriptions, OAuth logins, encrypted API keys, and reasoning effort.',
+    title: 'Providers',
+    subtitle: 'Your subscriptions, keys and connections to models.',
   },
   permissions: {
-    title: 'Permissions & Jev',
-    subtitle: 'Autonomy level, permission mode, System One decisions endpoint, and hard-deny rails.',
+    title: 'Permissions',
+    subtitle: 'What the agent may do by itself, and what it never does.',
   },
   voice: {
     title: 'Voice',
     subtitle: 'What writes down your speech and reads answers aloud, the language you speak, and the wake word.',
   },
   remote: {
-    title: 'Remote & QR Pairing',
-    subtitle: 'Pair mobile devices or remote browsers over your reachable daemon origin.',
+    title: 'Remote access',
+    subtitle: 'Use GoodVibes from your phone or another computer.',
   },
   modules: {
     title: 'Modules',
-    subtitle: 'Enable or disable opt-in GoodVibes platform extensions.',
+    subtitle: 'Switch parts of GoodVibes on and off.',
   },
   plugins: {
-    title: 'Plugins & Bundles',
-    subtitle: 'Manage sandboxed plugins, capability bundles, content-bound trust tiers, and signed catalogs.',
+    title: 'Plugins',
+    subtitle: 'Add plugins, and choose which of them you trust.',
   },
   appearance: {
-    title: 'Appearance & Theme',
-    subtitle: 'Switch between Light, Dark, Auto, and GoodVibes Neon themes or adjust density.',
+    title: 'Appearance',
+    subtitle: 'Theme, spacing and motion.',
   },
   diagnostics: {
-    title: 'Daemon Diagnostics & Health',
-    subtitle: 'Live daemon status, transport fanout metrics, RPC latencies, and provider health holds.',
+    title: 'Diagnostics',
+    subtitle: 'How GoodVibes is running, updates, power and single sign-on.',
   },
   migration: {
-    title: 'v3 Import & System',
-    subtitle: 'Read-only migration from GoodVibes v3 and desktop runtime diagnostics.',
+    title: 'Import and desktop app',
+    subtitle: 'Bring over your data from GoodVibes 3, and set up the desktop app.',
   },
 };
 
+/** `keywords` are in small letters, as what is typed is compared. */
 export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   readonly section: SettingsSection;
   readonly title: string;
   readonly keywords: string;
 }> = [
-  { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage tool rounds maxToolRounds unlimited' },
-  { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
+  { section: 'harnesses', title: 'Which program does the work', keywords: 'harness driver program routing claude codex opencode muse acp antigravity subscription quota usage tool rounds steps unlimited install update' },
+  { section: 'harnesses', title: 'ACP agents and context windows', keywords: 'acp agent add remove context window size tokens of a model' },
+  { section: 'providers', title: 'Keys and subscriptions', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort sign in' },
   { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },
-  { section: 'permissions', title: 'Permission mode, decision model and its fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
-  { section: 'voice', title: 'Voice, Speech Services & Wake Word', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe dictation read aloud wake word language' },
-  { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
-  { section: 'modules', title: 'Opt-In Platform Modules', keywords: 'module enable disable email calendar browser schedules triggers watchers contracts' },
-  { section: 'plugins', title: 'Sandboxed Plugins, Bundles, Trust & Signed Catalog', keywords: 'plugin bundle trust tier verify reload unload catalog marketplace quickjs sandbox' },
-  { section: 'appearance', title: 'Theme, Density & Motion', keywords: 'theme dark light neon auto density compact comfortable reduced motion appearance' },
-  { section: 'diagnostics', title: 'Daemon Diagnostics, Transport Metrics & Provider Health', keywords: 'diagnostics health status metrics latency p95 boot timing websocket sse transport provider holds' },
-  { section: 'migration', title: 'GoodVibes v3 Import & Desktop Diagnostics', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
+  { section: 'permissions', title: 'Autonomy, rules and the decision model', keywords: 'permission mode autonomy jev system one decision model fallback endpoint keyless local never-run never run rules allow deny untrusted exposure' },
+  { section: 'voice', title: 'Voice, speech services and wake word', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe dictation read aloud wake word language' },
+  { section: 'remote', title: 'Connect a phone or another computer', keywords: 'remote pair pairing qr code mobile phone device token handoff' },
+  { section: 'modules', title: 'Modules', keywords: 'module enable disable switch email calendar browser schedules triggers watchers contracts' },
+  { section: 'plugins', title: 'Plugins', keywords: 'plugin bundle skill hook trust tier verify reload unload catalog marketplace quickjs sandbox' },
+  { section: 'appearance', title: 'Theme, spacing and motion', keywords: 'theme dark light neon auto density spacing compact comfortable reduced motion appearance' },
+  { section: 'diagnostics', title: 'Diagnostics and updates', keywords: 'diagnostics health status metrics latency p95 boot timing websocket sse transport provider holds update version power sleep single sign-on oidc sso' },
+  { section: 'migration', title: 'Import from GoodVibes 3, desktop app', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
 ];
 
 export interface ModuleEntry {

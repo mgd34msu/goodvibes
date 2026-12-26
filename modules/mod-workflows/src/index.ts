@@ -9,6 +9,7 @@ import {
   defineModule,
   firstChars,
   projectAskedOrFrom,
+  shortTitle,
   StartedFromSchema,
   unrefTimer,
   userTimeZone,
@@ -31,7 +32,7 @@ import {
   type WorkflowStepPlacement,
 } from './placement.ts';
 import { isNamedIn, type WorkflowStarter } from './starters.ts';
-import { compileSafeRegex, Pace, type SafeRegex } from '@goodvibes/sandbox';
+import { doInSteps, Pace, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 
 export * from './placement.ts';
 export type { WorkflowStarter } from './starters.ts';
@@ -240,18 +241,19 @@ export function sortWorkflowSteps(steps: readonly WorkflowStepDef[]): WorkflowSt
   return ordered;
 }
 
-/**
- * Compile a user-supplied workflow condition regex into a guaranteed linear-time
- * Thompson NFA (`SafeRegex`) — eliminates exponential and polynomial ReDoS by construction.
- */
-export function compileSafeWorkflowRegex(pattern: string): SafeRegex {
-  return compileSafeRegex(pattern, { ignoreCase: true, label: 'Workflow condition regex' });
+/** Throws when it can't be used. */
+function patternOf({ value = '' }: WorkflowCondition): SafeRegex {
+  const pattern = safeRegexOrWhy(value, { ignoreCase: true });
+  if (typeof pattern === 'string') throw new Error(`Its condition can't use the pattern "${shortTitle(value, 80)}": ${pattern}.`);
+  return pattern;
 }
 
-function evaluateCondition(
+/** Throws when its pattern can't be used, and when it is stopped in the middle of a long output. */
+async function evaluateCondition(
   cond: WorkflowCondition,
   stepResults: ReadonlyMap<string, WorkflowStepResult>,
-): boolean {
+  stop: AbortSignal,
+): Promise<boolean> {
   const target = stepResults.get(cond.stepId);
   if (!target) return false;
   if (cond.op === 'failed') return target.status === 'failed';
@@ -264,14 +266,8 @@ function evaluateCondition(
       return out.trim() === (cond.value ?? '').trim();
     case 'contains':
       return out.includes(cond.value ?? '');
-    case 'matches': {
-      const pattern = cond.value ?? '';
-      try {
-        return compileSafeWorkflowRegex(pattern).test(out.slice(0, 16_384));
-      } catch {
-        return false;
-      }
-    }
+    case 'matches':
+      return doInSteps(patternOf(cond).testSteps(out), stop);
   }
 }
 
@@ -666,7 +662,11 @@ export class WorkflowEngine {
         }
       }
       if (step.when?.op === 'matches') {
-        compileSafeWorkflowRegex(step.when.value ?? '');
+        try {
+          patternOf(step.when);
+        } catch (err) {
+          throw new Error(`Workflow step "${step.id}": ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
     for (const step of def.steps) {
@@ -1107,11 +1107,6 @@ export class WorkflowEngine {
       throw new Error(`Corrupt workflow definition snapshot for run "${runId}"`);
     }
     sortWorkflowSteps(candidate.steps);
-    for (const step of candidate.steps) {
-      if (step.when?.op === 'matches') {
-        compileSafeWorkflowRegex(step.when.value ?? '');
-      }
-    }
     return snapshotWorkflowDefinition({
       id: candidate.id,
       name: candidate.name,
@@ -1935,9 +1930,21 @@ export class WorkflowEngine {
             continue;
           }
 
-          if (step.when && !evaluateCondition(step.when, stepState)) {
+          let isMet = true;
+          let problem: string | undefined;
+          try {
+            if (step.when) isMet = await evaluateCondition(step.when, stepState, controller.signal);
+          } catch (err) {
+            problem = err instanceof Error ? err.message : String(err);
+          }
+          if (controller.signal.aborted) {
+            // The next round ends it like the others.
+            progressed = true;
+            continue;
+          }
+          if (!isMet || problem !== undefined) {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: 'skipped', attempts: 0, error: 'Condition not met', finishedAt: Date.now() });
+            finishStep({ stepId, status: problem === undefined ? 'skipped' : 'failed', attempts: 0, error: problem ?? 'Condition not met', finishedAt: Date.now() });
             progressed = true;
             continue;
           }

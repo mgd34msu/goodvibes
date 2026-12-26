@@ -1807,7 +1807,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
         }>(ctx, 'mod-skills', 'skills.list', { project });
         if (res.skills.length === 0) { ctx.write('There are no skills yet. `/skills discover` looks for them.\n'); return; }
         for (const s of res.skills) {
@@ -1815,6 +1815,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const en = s.enabled === false ? 'off' : 'on';
           const where = s.project ? 'this project' : 'all projects';
           ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) ctx.write(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       },
     }),

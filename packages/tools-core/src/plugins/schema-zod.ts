@@ -434,7 +434,7 @@ export interface PluginRuntimeStatus {
   readonly version: string;
   readonly trustTier: PluginTrustTier;
   readonly state: PluginRuntimeState;
-  /** Why it is not active. Of an active one, why its hooks that run a command do not run. */
+  /** Why it is not active. Of an active one, what of its hooks doesn't work. */
   readonly reason?: string | undefined;
   /** This version did not start, and the one before goes on running. */
   readonly olderRuns?: boolean | undefined;

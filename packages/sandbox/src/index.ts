@@ -79,6 +79,8 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  safeRegexOrWhy,
+  type SafeRegexOptions,
 } from './safe-regex.ts';
 export { beforeIn, PatternScan } from './pattern-scan.ts';
 export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';

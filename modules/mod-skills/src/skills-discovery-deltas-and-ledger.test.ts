@@ -162,18 +162,18 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       reg.setGovernance(sCrash.id, { reviewState: 'approved', enabled: true });
 
       // 1. Trigger matching (substring + SafeRegex, ignores unapproved & unsafe regex triggers)
-      const m1 = matchTriggeredSkills('Please help deploy release v4.2 today', reg.list());
+      const m1 = await matchTriggeredSkills(`${'Some log lines. '.repeat(5_000)}Please help deploy release v4.2 today`, reg.list());
       expect(m1.length).toBe(1);
       expect(m1[0]!.skill.id).toBe('deploy-release');
       expect(m1[0]!.matchedTriggers).toEqual(['deploy', '/release\\s+v\\d+\\.\\d+/i']);
       expect(m1[0]!.skill.inlineContent).toBeUndefined();
 
-      const m2 = matchTriggeredSkills('Got a SIGSEGV in worker process', reg.list());
+      const m2 = await matchTriggeredSkills('Got a SIGSEGV in worker process', reg.list());
       expect(m2.map((m) => m.skill.id)).toEqual(['crash-debug']);
       expect(m2[0]!.matchedTriggers).toEqual(['regex:sig(segv|abrt)']);
 
       // ReDoS-style input against SafeRegex trigger runs cleanly without hanging
-      const mReDoS = matchTriggeredSkills(`${'a'.repeat(5000)}!`, reg.list());
+      const mReDoS = await matchTriggeredSkills(`${'a'.repeat(5000)}!`, reg.list());
       expect(mReDoS).toEqual([]);
 
       // 2. Progressive-disclosure <available_skills> index

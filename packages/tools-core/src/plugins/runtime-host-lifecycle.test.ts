@@ -251,22 +251,22 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     try {
       // Direct predicate unit coverage
       expect(
-        matchesHookPackPredicate(
+        await matchesHookPackPredicate(
           { tool: 'write_file', path: 'src/**/*.ts', regex: '/secret/i' },
-          { toolName: 'write_file', path: 'src/app/config.ts', summary: 'Write SECRET value' },
+          { toolName: 'write_file', path: 'src/app/config.ts', summary: `${'Much before it. '.repeat(10_000)}Write SECRET value` },
           'pre-tool',
           'write_file',
         ),
       ).toBe(true);
       expect(
-        matchesHookPackPredicate(
+        await matchesHookPackPredicate(
           { tool: 'write_file', path: 'src/**/*.ts' },
           { toolName: 'write_file', path: 'docs/readme.md' },
           'pre-tool',
           'write_file',
         ),
       ).toBe(false);
-      const isProd = (path: string): boolean => matchesHookPackPredicate(
+      const isProd = (path: string): Promise<boolean> => matchesHookPackPredicate(
         { tool: 'write', path: 'config/prod.yml' },
         { cwd: root, input: { path } },
         'pre-tool',
@@ -274,9 +274,9 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         () => ['/srv/attached'],
       );
       for (const path of ['config/prod.yml', './config/prod.yml', 'src/../config/prod.yml', join(root, 'config/prod.yml'), '/srv/attached/config/prod.yml']) {
-        expect(isProd(path), path).toBe(true);
+        expect(await isProd(path), path).toBe(true);
       }
-      for (const path of ['config/dev.yml', 'src/config/prod.yml', '/srv/other/config/prod.yml']) expect(isProd(path), path).toBe(false);
+      for (const path of ['config/dev.yml', 'src/config/prod.yml', '/srv/other/config/prod.yml']) expect(await isProd(path), path).toBe(false);
 
       installBundle(
         ecosystemDir,

@@ -463,7 +463,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       const res = await invokeAdminRpc<PluginStatusResponse>('plugins.reload', { id: key });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       const { state = 'error', reason } = res.plugins?.find((entry) => pluginKeyOf(entry) === key) ?? {};
-      onNotify(pluginStateSentence(plugin.id, state, reason), state === 'active' ? 'success' : 'error');
+      onNotify(pluginStateSentence(plugin.id, state, reason), state === 'active' && !reason ? 'success' : 'error');
     });
   };
 
@@ -568,6 +568,10 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           `Saved, but "${cleanId}" still doesn't run${updated.reason ? `: ${updated.reason}` : '.'}`,
           'error',
         );
+        return;
+      }
+      if (updated?.state === 'active' && updated.reason) {
+        onNotify(pluginStateSentence(cleanId, 'active', updated.reason), 'error');
         return;
       }
       onNotify(`"${cleanId}": ${TRUST_MEANINGS[tier]}`, 'success');

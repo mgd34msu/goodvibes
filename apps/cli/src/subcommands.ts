@@ -1258,7 +1258,7 @@ export async function handleExtendedSubcommand(input: {
       );
     }
     const res = await ensureModuleRpc<{
-      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
     }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
@@ -1272,6 +1272,7 @@ export async function handleExtendedSubcommand(input: {
           const en = s.enabled === false ? 'disabled' : 'enabled';
           const where = s.project ? 'this project' : 'all projects';
           out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) out(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       }
     }

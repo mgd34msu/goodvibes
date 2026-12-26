@@ -2164,12 +2164,10 @@ export {
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
-  relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
-  type RelaunchDaemonDetachedOptions,
-  type RelaunchDaemonDetachedResult,
 } from './relaunch.ts';
 export type { ServiceStart } from './service-start.ts';
+export { relaunchUntilItRuns } from './start-watched.ts';
 export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

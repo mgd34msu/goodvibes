@@ -51,6 +51,7 @@ export class StoppedError extends Error {}
 export type RefusalCode =
   | 'ANSWERS_WRONG'
   | 'APPROVAL_NEEDED'
+  | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
   | 'FORBIDDEN'
   | 'NO_ADDRESS'

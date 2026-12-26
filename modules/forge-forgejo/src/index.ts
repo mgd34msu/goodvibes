@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   addressNotSaved,
+  BranchNotThereError,
   cantBe,
   cantBeRead,
   defineModule,
@@ -311,7 +312,12 @@ export class ForgejoService {
     let commit: string | undefined;
     // Forgejo hands them out in pages of 30 or, asked for more, 50.
     for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
-      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`);
+      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`).catch(async (err: unknown) => {
+        if (!(err instanceof ServiceRefusedError) || err.status !== 404) throw err;
+        // Says the same of a repository that the token may not see.
+        await this.request<unknown>(`/api/v1/repos/${o}/${r}`);
+        throw new BranchNotThereError('Forgejo', ref.trim());
+      });
       if (isRecord(data) && typeof data['sha'] === 'string') commit = data['sha'];
       const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
       const known = new Set(statuses.map((s) => s['context']));

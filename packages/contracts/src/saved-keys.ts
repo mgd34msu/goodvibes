@@ -73,11 +73,19 @@ export class SignInNeededError extends RefusedError {
 const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
 
 export class ServiceRefusedError extends RefusedError {
-  constructor(service: string, readonly status: number) {
-    super(
-      NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED',
-      `${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`,
-    );
+  /** `said` is the reason that the service gave. */
+  constructor(service: string, readonly status: number, said?: string) {
+    const refusal = said === undefined
+      ? REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')
+      : `refused this: ${said.replace(/\.$/, '')}`;
+    super(NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED', `${service} ${refusal} (HTTP ${status}).`);
+  }
+}
+
+/** A branch that is asked for is only on this computer so far. */
+export class BranchNotThereError extends RefusedError {
+  constructor(service: string, branch: string) {
+    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} yet.`);
   }
 }
 

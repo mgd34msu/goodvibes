@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  BranchNotThereError,
   defineModule,
   firstChars,
   type GoodVibesModule,
@@ -434,18 +435,42 @@ function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): str
 /** GitHub hides or refuses this; asking less often would not help. */
 class GitHubForbiddenError extends SignInNeededError {}
 
-/** GitHub counts what it is asked in an hour: 60 times without a token, several thousand with one. */
-function overLimitError(headers: Headers, hasToken: boolean): RefusedError {
-  const resetsAt = Number(headers.get('x-ratelimit-reset')) * 1000;
-  const waitMs = headers.has('retry-after') ? Number(headers.get('retry-after')) * 1000 : resetsAt - Date.now();
-  const minutes = Number.isFinite(waitMs) ? Math.max(1, Math.ceil(waitMs / 60_000)) : 60;
-  const again = `It answers again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
-  return hasToken
+const inMinutes = (waitMs: number): string => {
+  const minutes = Math.max(1, Math.ceil(waitMs / 60_000));
+  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+};
+
+/** How long GitHub says to wait, in seconds or until a date. */
+function retryAfterMs({ headers }: Response): number | undefined {
+  const said = headers.get('retry-after');
+  if (said === null) return undefined;
+  const waitMs = /^\d+$/.test(said.trim()) ? Number(said) * 1000 : Date.parse(said) - Date.now();
+  return Number.isFinite(waitMs) ? waitMs : undefined;
+}
+
+const isHourSpent = ({ headers }: Response): boolean => headers.get('x-ratelimit-remaining') === '0';
+
+/**
+ * GitHub counts what it is asked in an hour, 60 times without a token and several thousand with one, and how much it is
+ * asked at once. Over either limit it answers with 429, or with 403 as for what a token may not do. Any other number is
+ * about the request itself, also when that was the last one of the hour.
+ */
+const isOverLimit = (resp: Response, said: string | undefined): boolean =>
+  isHourSpent(resp) || resp.headers.has('retry-after') || /\brate limit\b/i.test(said ?? '');
+
+function overLimitError(resp: Response, hasToken: boolean): RefusedError {
+  const resetsAt = isHourSpent(resp) ? Number(resp.headers.get('x-ratelimit-reset')) * 1000 : 0;
+  const waitMs = retryAfterMs(resp) ?? (resetsAt > 0 ? resetsAt - Date.now() : undefined);
+  const again = waitMs === undefined ? 'Try again later.' : `It answers again in ${inMinutes(waitMs)}.`;
+  return hasToken || !isHourSpent(resp)
     ? new RefusedError('SERVICE_REFUSED', `GitHub was asked too often. ${again}`)
     : new SignInNeededError(`GitHub was asked too often: without a token it answers only 60 times an hour. ${again}`);
 }
 
-/** Why GitHub can't do what is asked, in its own words: that the branch has no new commits, for example. */
+/** Where the number alone doesn't say it: what the token lacks, an empty repository, or a branch that has no new commits. */
+const SAYS_WHY: ReadonlySet<number> = new Set([403, 409, 422]);
+
+/** Why GitHub can't do what is asked, in its own words. */
 async function saidBy(resp: Response): Promise<string | undefined> {
   const said = await readBoundedJsonStrict(resp, MAX_REFUSAL_BYTES, 'GitHub refusal').catch(() => undefined) as
     { readonly message?: unknown; readonly errors?: unknown } | null | undefined;
@@ -455,17 +480,16 @@ async function saidBy(resp: Response): Promise<string | undefined> {
 }
 
 async function refusalOf(resp: Response, token: string | undefined): Promise<RefusedError> {
-  const { status, headers } = resp;
+  const { status } = resp;
   const hasToken = token !== undefined;
-  const said = status === 422 ? await saidBy(resp) : undefined;
-  if (said !== undefined) {
-    const reason = redactKnownValues(said, hasToken ? [token] : []).replace(/\.$/, '');
-    return new RefusedError('SERVICE_REFUSED', `GitHub refused this: ${reason} (HTTP ${status}).`);
-  }
-  await resp.body?.cancel().catch(() => {});
-  if (headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after')) return overLimitError(headers, hasToken);
-  if (status !== 403 && status !== 404) return new ServiceRefusedError('GitHub', status);
-  if (hasToken) return new GitHubForbiddenError(new ServiceRefusedError('GitHub', status).message);
+  const said = SAYS_WHY.has(status) ? await saidBy(resp) : undefined;
+  if (said === undefined) await resp.body?.cancel().catch(() => {});
+  const refused = new ServiceRefusedError('GitHub', status, said && redactKnownValues(said, hasToken ? [token] : []));
+  if (status === 429 || (status === 403 && isOverLimit(resp, said))) return overLimitError(resp, hasToken);
+  const waitMs = status >= 500 ? retryAfterMs(resp) : undefined;
+  if (waitMs !== undefined) return new RefusedError(refused.code, `${refused.message} It expects to answer again in ${inMinutes(waitMs)}.`);
+  if (status !== 403 && status !== 404) return refused;
+  if (hasToken) return new GitHubForbiddenError(refused.message);
   return new GitHubForbiddenError(status === 404
     ? `GitHub finds nothing there, or shows it only with a token, as for a private repository (HTTP ${status}).`
     : `GitHub shows this only with a token (HTTP ${status}).`);
@@ -1144,7 +1168,9 @@ export class GitHubForgeService {
       const hasFailed = c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion);
       if (hasFailed && c.app?.slug === GITHUB_ACTIONS_APP && c.check_suite?.id !== undefined) failedJobs.set(check, c);
       return check;
-    }));
+    })).catch((err: unknown) => {
+      throw err instanceof ServiceRefusedError && err.status === 422 ? new BranchNotThereError('GitHub', trimmedRef) : err;
+    });
     if (options?.verdict && failedJobs.size > 0) {
       const suiteIds = [...new Set([...failedJobs.values()].map((c) => c.check_suite?.id ?? 0))];
       const verdicts = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.judgeFailedJob(owner, repo, id)] as const)));

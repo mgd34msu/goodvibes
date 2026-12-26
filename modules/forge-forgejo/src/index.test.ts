@@ -162,7 +162,7 @@ describe('forge-forgejo', () => {
       { FORGEJO_API_BASE: 'https://attacker.example/api/v1' },
       { vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.listPullRequests('acme', 'app')).rejects.toThrow(/ambient process\.env FORGEJO_API_BASE/i);
+    await expect(svcBlocked.listPullRequests('acme', 'app')).rejects.toThrow('only set where GoodVibes was started (FORGEJO_API_BASE)');
     expect(requestedUrls).toEqual([]);
 
     const svcPinned = new ForgejoService(
@@ -202,7 +202,7 @@ describe('forge-forgejo', () => {
     ];
 
     for (const svc of badCases) {
-      await expect(svc.listPullRequests('acme', 'app')).rejects.toThrow(/contains invalid control characters/i);
+      await expect(svc.listPullRequests('acme', 'app')).rejects.toThrow('has a line break in it');
     }
     expect(fetchCalls).toBe(0);
   });
@@ -223,7 +223,7 @@ describe('forge-forgejo', () => {
         hasVaultKey: (k) => k === 'FORGEJO_TOKEN' || k === 'FORGEJO_API_BASE',
       },
     );
-    await expect(svcUnresolved.listPullRequests('acme', 'app')).rejects.toThrow(/FORGEJO_API_BASE is configured in the vault/i);
+    await expect(svcUnresolved.listPullRequests('acme', 'app')).rejects.toThrow("can't be read from where it is kept (FORGEJO_API_BASE)");
     expect(seenUrls).toEqual([]);
 
     const svc = new ForgejoService(mockFetch, { FORGEJO_API_BASE: 'https://git.corp.example', FORGEJO_TOKEN: tok });

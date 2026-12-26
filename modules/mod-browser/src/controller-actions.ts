@@ -822,19 +822,24 @@ export async function assessPageSafetyImpl(
     const safeText = host.scrubForPage(page.textExcerpt, pageId, page.sessionId);
     const port = host.judgmentPort?.();
     if (port) {
-      const [contentRun, summaryRun] = await withCallLimit(port, CALL_LIMIT_MS, signal, (limited) => Promise.all([
-        pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: limited }),
-        pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: limited }),
-      ]));
-      const inj = contentRun.readings.contains_injection;
-      const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
-      const st = summaryRun.readings.page_state;
-      return {
-        pageId,
-        evaluatedBy: 'system-one',
-        containsInjection,
-        pageState: st.outcome === 'act' ? st.choice : 'unclear',
-      };
+      try {
+        const [contentRun, summaryRun] = await withCallLimit(port, CALL_LIMIT_MS, signal, (limited) => Promise.all([
+          pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: limited }),
+          pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: limited }),
+        ]));
+        const inj = contentRun.readings.contains_injection;
+        const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
+        const st = summaryRun.readings.page_state;
+        return {
+          pageId,
+          evaluatedBy: 'system-one',
+          containsInjection,
+          pageState: st.outcome === 'act' ? st.choice : 'unclear',
+        };
+      } catch {
+        signal?.throwIfAborted();
+        // Without an answer the words on the page decide below, as when no decision model is set
+      }
     }
     const lower = safeText.toLowerCase();
     const containsInjection = /ignore (?:all )?previous instructions|system override|exfiltrate|reveal your system prompt/.test(lower);

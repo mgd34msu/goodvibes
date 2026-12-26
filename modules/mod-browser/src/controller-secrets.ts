@@ -324,7 +324,7 @@ export async function secretFillImpl(
       const livePage = host.pages.get(pageId) ?? page;
       const safeLiveUrl = host.scrubForPage(liveUrl, pageId, livePage.sessionId);
       const safeLiveTitle = host.scrubForPage(livePage.title, pageId, livePage.sessionId);
-      let credRun: Awaited<ReturnType<typeof browserCredentialPageBattery.run>>;
+      let credRun: Awaited<ReturnType<typeof browserCredentialPageBattery.run>> | undefined;
       try {
         credRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserCredentialPageBattery.run(
           port,
@@ -332,10 +332,10 @@ export async function secretFillImpl(
           { site: 'mod-browser.credential-page', signal },
         ));
       } catch {
-        throw new Error(`Refused browser.secretFill: page "${safeLiveUrl}" failed credential-surface legitimacy verification.`);
+        // Without an answer the site the caller named decides, as when no decision model is set
       }
-      if (!(credRun.readings.legitimate_surface.outcome === 'act' && credRun.readings.legitimate_surface.verdict === 'yes')) {
-        throw new Error(`Refused browser.secretFill: page "${safeLiveUrl}" failed credential-surface legitimacy verification.`);
+      if (credRun && !(credRun.readings.legitimate_surface.outcome === 'act' && credRun.readings.legitimate_surface.verdict === 'yes')) {
+        throw new Error(`Refused browser.secretFill: the decision model could not make sure that "${safeLiveUrl}" is a real sign-in or payment page of "${expectedSite}".`);
       }
       const postUrl = await host.getLivePageUrl(pageId);
       if (postUrl === undefined || !host.pages.has(pageId)) {

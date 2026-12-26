@@ -478,6 +478,7 @@ export class ClusterService {
         {
           nodeId: localNodeId,
           ...(localRec ? { loadScore: localRec.loadScore, powerState: localRec.powerState } : {}),
+          takesParts: true,
           sentAt: this.clock ? this.clock.now() : Date.now(),
         },
         '*',

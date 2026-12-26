@@ -19,8 +19,9 @@ import type {
   ClusterService,
   JobClaimFrame,
   JobControlFrame,
+  JobDeltaFrame,
+  JobHeartbeatFrame,
   JobResultFrame,
-  MeshExecutionFrame,
 } from '@goodvibes/mod-cluster';
 import { leftOff } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
@@ -724,16 +725,18 @@ export class JobsHere {
     if (this.isForAnother(frame)) this.leases.keepResult(outcome);
     if (!this.svc.isPeerReachableOnMesh(frame.ownerNodeId)) return;
     try {
-      this.leases.sendResult(this.svc.group, frame.ownerNodeId, outcome, frame.takesParts === true);
+      this.leases.sendResult(this.svc.group, frame.ownerNodeId, outcome);
     } catch {
       // It is sent again when that machine can be reached.
     }
   }
 
-  private send(ownerNodeId: string, frame: MeshExecutionFrame): boolean {
+  private send(ownerNodeId: string, frame: JobHeartbeatFrame | JobDeltaFrame | JobResultFrame): boolean {
     if (!this.svc.isPeerReachableOnMesh(ownerNodeId)) return false;
     try {
-      this.clusterRt.sendMeshExecutionFrame(this.svc.group, frame, ownerNodeId);
+      // What the agent has written may be long. That the job goes on gets past it.
+      if (frame.kind === 'job.delta') this.leases.sendAbout(this.svc.group, frame, frame, ownerNodeId, { isKept: true });
+      else this.clusterRt.sendMeshExecutionFrame(this.svc.group, frame, ownerNodeId);
       return true;
     } catch {
       return false;

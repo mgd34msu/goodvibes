@@ -672,6 +672,7 @@ export function stripCalibratedBands(port: JudgmentPort): JudgmentPort {
     ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
     ...(port.health !== undefined ? { health: () => port.health!() } : {}),
     ...(port.callLimitMs !== undefined ? { callLimitMs: port.callLimitMs } : {}),
+    ...(port.takes !== undefined ? { takes: port.takes } : {}),
     revision: () => (port.revision?.() ?? 0) + 1_000_000 + salt,
   };
 }

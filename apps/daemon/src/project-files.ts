@@ -55,14 +55,14 @@ const PLACES = 6;
 const DEPTHS = 32;
 
 /** Where the paths begin that hold `query`, the likeliest first and those higher up before those further down. */
-async function searchList({ names, search }: FileList, query: string, signal: AbortSignal): Promise<readonly number[]> {
+async function searchList({ names, search }: FileList, query: string, signal: AbortSignal | undefined): Promise<readonly number[]> {
   const pace = new Pace();
   const wanted = inSmallLetters(query);
   const found: number[][] = Array.from({ length: PLACES * DEPTHS }, () => []);
   for (let at = wanted ? search.indexOf(wanted) : 1, end; at >= 0 && at < names.length; at = wanted ? search.indexOf(wanted, end) : end + 1) {
     if (pace.isDue()) {
       await pace.rest();
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
     }
     const start = names.lastIndexOf('\0', at - 1) + 1;
     end = names.indexOf('\0', at);
@@ -124,7 +124,7 @@ class ListedFolder {
 
   constructor(private readonly folder: string, private readonly containment: VcsContainmentOptions) {}
 
-  async find(wanted: WantedFiles, signal: AbortSignal): Promise<FoundFiles> {
+  async find(wanted: WantedFiles, signal: AbortSignal | undefined): Promise<FoundFiles> {
     this.asking += 1;
     clearTimeout(this.unasked);
     try {
@@ -138,7 +138,7 @@ class ListedFolder {
     }
   }
 
-  private async answer({ query, offset, limit, wait }: WantedFiles, signal: AbortSignal): Promise<FoundFiles> {
+  private async answer({ query, offset, limit, wait }: WantedFiles, signal: AbortSignal | undefined): Promise<FoundFiles> {
     const age = (): number => (performance.now() - this.madeAt) / Math.max(1, this.tookMs);
     // Nobody asked for a while, so it is about to end.
     if (this.making && this.stop.signal.aborted) await orAborted(this.making, signal);
@@ -158,7 +158,7 @@ class ListedFolder {
     const files: string[] = [];
     let next = offset;
     while (files.length < limit && next < starts.length) {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const some = starts.slice(next, next + limit - files.length).map((start) => names.slice(start, names.indexOf('\0', start)));
       next += some.length;
       const isThere = await Promise.all(some.map((path) => this.isThere(path)));
@@ -175,7 +175,7 @@ class ListedFolder {
   }
 
   /** `starts` are the places in `names` where the paths begin that were found. */
-  private async search(query: string, signal: AbortSignal): Promise<{ readonly names: string; readonly starts: readonly number[] }> {
+  private async search(query: string, signal: AbortSignal | undefined): Promise<{ readonly names: string; readonly starts: readonly number[] }> {
     if (this.problem !== undefined) throw this.problem;
     const { list, found } = this;
     if (!list) return { names: '', starts: [] };
@@ -255,7 +255,7 @@ export class ProjectFiles {
 
   constructor(private readonly containment: VcsContainmentOptions) {}
 
-  async find(folder: string, wanted: WantedFiles, signal: AbortSignal): Promise<FoundFiles> {
+  async find(folder: string, wanted: WantedFiles, signal: AbortSignal | undefined): Promise<FoundFiles> {
     const known = this.folders.get(folder) ?? { listed: new ListedFolder(folder, this.containment) };
     this.folders.set(folder, known);
     clearTimeout(known.forget);

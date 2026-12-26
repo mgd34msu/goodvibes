@@ -1,3 +1,4 @@
+import type { DeviceRemovedAnswer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -224,6 +225,8 @@ export interface RelayReachabilityControllerOptions {
     options?: { readonly pinnedAddresses?: readonly string[] | undefined },
   ) => Promise<RelaySocket>;
   readonly verifyRelayCode?: ((code: string) => boolean) | undefined;
+  /** What is said when a code that isn't accepted is one of a device that was removed. */
+  readonly answerToRemovedDevice?: ((code: string) => DeviceRemovedAnswer | undefined) | undefined;
   readonly dispatchLocalRequest: (req: {
     readonly method: string;
     readonly path: string;
@@ -625,6 +628,7 @@ export class RelayReachabilityController {
         const createdReg = new RelayDaemonRegistration({
           identity,
           verifyRelayCode: this.options.verifyRelayCode,
+          answerToRemovedDevice: this.options.answerToRemovedDevice,
           dispatchLocalRequest: this.options.dispatchLocalRequest,
           maxPipes: this.options.maxPipes,
           maxInFlightRequests: this.options.maxInFlightRequests,

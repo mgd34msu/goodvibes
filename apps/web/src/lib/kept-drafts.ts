@@ -3,7 +3,7 @@
  * once, so it is here from the start. All else about it is in `drafts.ts`, which comes with the chat.
  */
 import { isOfService, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { safeGetLocalStorage, safeRemoveLocalStorage, withBrowserStore } from './safe-browser.ts';
+import { forgetStored, safeGetLocalStorage, safeRemoveLocalStorage, storedIn, withBrowserStore } from './safe-browser.ts';
 
 export const TEXT_PREFIX = 'gv_draft:';
 export const SENT_PREFIX = 'gv_sent:';
@@ -24,24 +24,16 @@ export function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectSto
  */
 export const untilFilesAreKept = (): Promise<unknown> => withFiles('readwrite', (store) => store.count());
 
-/** What the names that begin with `prefix` go on with. */
-export function storedIn(prefix: string): readonly string[] {
-  try {
-    return Object.keys(window.localStorage).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-  } catch {
-    // No storage, so nothing is kept in it.
-    return [];
-  }
-}
-
 /** The service whose session something was written in, if that is known. */
 export const serviceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
 
-let forgetShown = (_sessionId?: string): void => {};
-/** Has `forget` called for what the page itself still holds of a session, or of all of them when none is named. */
-export function alsoForget(forget: (sessionId?: string) => void): void {
-  forgetShown = forget;
+type Forget = (sessionId?: string, serviceId?: string) => void;
+const forgetters: Forget[] = [];
+/** Has `forget` called for what the page itself still holds: of a session, else of a service, else of all of them. */
+export function alsoForget(forget: Forget): void {
+  forgetters.push(forget);
 }
+const forgetShown: Forget = (...of) => forgetters.forEach((forget) => forget(...of));
 
 export function forgetDraft(sessionId: string): void {
   for (const prefix of PREFIXES) safeRemoveLocalStorage(prefix + sessionId);
@@ -54,6 +46,15 @@ export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, se
   if (isOfService(client.getState().serviceId, { service: serviceOf(sessionId) }, hasOthers)) forgetDraft(sessionId);
 }
 
+/** This service has removed this device. */
+export async function forgetDraftsOf(serviceId: string, hasOthers: boolean): Promise<void> {
+  forgetShown(undefined, serviceId);
+  const withFile = await withFiles('readonly', (store) => store.getAllKeys()) ?? [];
+  for (const sessionId of new Set([...PREFIXES.flatMap(storedIn), ...withFile.map(String)])) {
+    if (isOfService(serviceId, { service: serviceOf(sessionId) }, hasOthers)) forgetDraft(sessionId);
+  }
+}
+
 let signedOutAt = -Infinity;
 /** Whether somebody has signed out since `time`. What was under way then isn't kept any more. */
 export const hasSignedOutSince = (time: number): boolean => signedOutAt > time;
@@ -61,7 +62,7 @@ export const hasSignedOutSince = (time: number): boolean => signedOutAt > time;
 /** For a sign-out. */
 export function forgetAllDrafts(): void {
   signedOutAt = performance.now();
-  for (const prefix of PREFIXES) for (const key of storedIn(prefix)) safeRemoveLocalStorage(prefix + key);
+  for (const prefix of PREFIXES) forgetStored(prefix);
   void withFiles('readwrite', (store) => store.clear());
   forgetShown();
 }

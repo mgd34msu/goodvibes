@@ -22,7 +22,7 @@ import {
   type MailSender,
   type UnsentMail,
 } from '@goodvibes/client-runtime';
-import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
+import { mailRemarks, sendingRemark, type MailState } from '@goodvibes/contracts';
 import { fileAtHand } from '../lib/file-at-hand.ts';
 import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
@@ -54,7 +54,7 @@ const MAIL_FOLDERS: ReadonlyArray<{ readonly id: MailFolder; readonly name: stri
 
 /** How much of each mail the list shows; the whole text comes with opening it. */
 const MAIL_PREVIEW_CHARS = 180;
-interface Mail {
+interface Mail extends MailState {
   readonly id: string;
   readonly folder: MailFolder;
   readonly fromAddr: string;
@@ -67,8 +67,9 @@ interface Mail {
   readonly inReplyTo?: string | undefined;
   readonly receivedAt: number;
   readonly attachments?: readonly MailAttachment[] | undefined;
-  readonly isIncomplete?: boolean | undefined;
 }
+
+const isOwn = ({ folder }: Mail): boolean => folder === 'sent' || folder === 'drafts';
 
 const NO_MAILS: readonly Mail[] = [];
 
@@ -92,7 +93,7 @@ interface MailRowActions {
 }
 
 const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRowActions & { readonly mail: Mail }) {
-  const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
+  const remark = sendingRemark(mail);
   return (
     <div className="gv-card" data-row={mail.id}>
       <div className="gv-row-between">
@@ -100,8 +101,9 @@ const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRo
         <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
       </div>
       <div className="gv-muted" style={{ fontSize: 12 }}>
-        {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {MAIL_TIME.format(mail.receivedAt)}
+        {isOwn(mail) ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {MAIL_TIME.format(mail.receivedAt)}
       </div>
+      {remark && <div className="gv-muted">{remark}</div>}
       <div>{mail.body}</div>
       <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
     </div>
@@ -126,7 +128,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
         {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {MAIL_TIME.format(mail.receivedAt)}
       </div>
-      {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
+      {mailRemarks(mail).map((remark) => <div key={remark} className="gv-muted">{remark}</div>)}
       {isLoading
         ? <div className="gv-muted">Loading…</div>
         : <MailContent client={client} body={mail.body} attachments={mail.attachments} onNotify={onNotify} />}
@@ -267,6 +269,15 @@ export function MailPage(props: {
     if (!isHere && gen === visit.current) back();
   };
   const openListed = useStableCallback((mail: Mail) => void showMail(mail));
+  /** What became of an own mail shows by itself while it stands open. */
+  const readOpenedAgain = async (): Promise<void> => {
+    if (!client || opened?.kind !== 'mail' || opened.isLoading || !isOwn(opened.mail)) return;
+    const gen = visit.current;
+    // One that is not here any more stays open until it is left
+    const mail = await unwrapStepUpRawClient(client).call<Mail>('email.read', { id: opened.mail.id }).catch(() => undefined);
+    if (mail && gen === visit.current) setOpened({ kind: 'mail', mail, isLoading: false });
+  };
+  useReadingByItself(client, isConnected, props.changes, () => void readOpenedAgain());
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });

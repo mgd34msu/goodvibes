@@ -2,9 +2,10 @@
 import { useState } from 'react';
 import { Fingerprint } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { aboutRemovingPasskey, PASSKEY_WORDS, passkeysOf, removePasskey, sinceDay, type Passkey } from '@goodvibes/client-runtime/own-keys';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { registerPasskey, type Passkey } from '../lib/register-passkey.ts';
+import { registerPasskey } from '../lib/register-passkey.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -45,9 +46,7 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
   const elsewhere = localhostAddress();
 
   const readPasskeys = (why: WhyRead): Promise<void> => (
-    read<{ readonly credentials: readonly Passkey[] }>('passkeys', 'stepup.credentials.list', {}, ({ credentials }) => {
-      setPasskeys(credentials.filter(({ revokedAt }) => !revokedAt));
-    }, why)
+    read<{ readonly credentials: readonly Passkey[] }>('passkeys', 'stepup.credentials.list', {}, (answer) => setPasskeys(passkeysOf(answer)), why)
   );
   const readWhen = (why: WhyRead): Promise<void> => load('when', async (from, isNewest) => {
     const [scope, former] = await Promise.all(['remote.stepUpScope', 'remote.requireStepUpForMutations'].map((key) => (
@@ -84,9 +83,7 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
   return (
     <div className="gv-card" data-testid="passkeys">
       <strong className="gv-row"><Fingerprint size={13} /> Passkeys</strong>
-      <div className="gv-muted" style={SMALL}>
-        With one, a device can only change something here after you have confirmed it with your finger, your face or the PIN of that device.
-      </div>
+      <div className="gv-muted" style={SMALL}>{PASSKEY_WORDS.about}</div>
       <Field label="Ask for it">
         <select
           className="gv-select"
@@ -108,7 +105,7 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             {passkey.label}
             {passkey.createdAt !== undefined && (
-              <span className="gv-muted"> since {new Date(passkey.createdAt).toLocaleDateString([], { dateStyle: 'medium' })}</span>
+              <span className="gv-muted"> {sinceDay(passkey.createdAt)}</span>
             )}
           </span>
           <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setRemoving(passkey)}>Remove</button>
@@ -138,7 +135,7 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
       <ConfirmDialog
         open={removing !== undefined}
         title="Remove This Passkey?"
-        message={`"${removing?.label ?? ''}" no longer confirms anything here. The browser it was made in may still offer it.`}
+        message={removing ? aboutRemovingPasskey(removing) : ''}
         confirmLabel="Remove"
         danger
         onCancel={() => setRemoving(undefined)}
@@ -147,9 +144,9 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
           setRemoving(undefined);
           if (!passkey) return;
           void act(async () => {
-            await call('stepup.credentials.remove', { credentialId: passkey.credentialId });
+            const said = await removePasskey(call, passkey);
             void readPasskeys({ isChanged: true });
-            return `The passkey "${passkey.label}" is removed.`;
+            return said;
           });
         }}
       />

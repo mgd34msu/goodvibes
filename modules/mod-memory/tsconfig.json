@@ -24,6 +24,9 @@
       "path": "../../packages/redaction"
     },
     {
+      "path": "../../packages/sandbox"
+    },
+    {
       "path": "../../packages/tools-core"
     }
   ]

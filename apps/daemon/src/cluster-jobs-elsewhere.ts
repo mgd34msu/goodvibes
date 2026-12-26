@@ -15,7 +15,6 @@ import type {
 } from '@goodvibes/mod-cluster';
 import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
 import { z } from 'zod';
-import { shortenAgentText } from './after-restart.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { machineName } from './mesh-asker.ts';
 import { noteReadOutside } from './workflow-sources.ts';
@@ -43,6 +42,8 @@ const TO_AGENT = 'rsteer_';
 const RESULT_FOR = 'rtold_';
 /** Begins the id of the message that brings that agent the result. */
 const LATE_RESULT = 'rlater_';
+/** So much of the result is in that message. Of a longer one there is the beginning, the end and a file with all of it. */
+const MAX_SHOWN_CHARS = 32 * 1024;
 export const BETWEEN_REPLIES = '\n\n';
 /** For an agent here that waited for one whose machine was lost. */
 export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
@@ -885,12 +886,12 @@ export class JobsElsewhere {
   /** Whoever was told that the agent was lost gets what became of it. */
   private giveLateResult(agent: AgentElsewhere, isDone: boolean, failure: string | undefined): void {
     const end = isDone ? `${this.labelOf(agent.nodeId)} has handed it over now. This is its answer:` : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
-    this.tellWaiting(agent.sessionId, `${LATE_RESULT}${agent.jobId}`, isDone ? 'finished' : 'failed', `${end}\n\n${shortenAgentText(agent.text) || '(nothing)'}`);
+    this.tellWaiting(agent.sessionId, `${LATE_RESULT}${agent.jobId}`, isDone ? 'finished' : 'failed', end, agent.text || '(nothing)');
   }
 
-  /** Whoever was told that the agent was lost hears more of it, as a message to work on. */
-  private tellWaiting(sessionId: string, messageId: string, result: 'finished' | 'failed', text: string): void {
-    const { sink, engine, exposure, policy, narrowSessionCeiling } = this.daemon;
+  /** Whoever was told that the agent was lost hears more of it, as a message to work on. `written` is what the agent wrote. */
+  private tellWaiting(sessionId: string, messageId: string, result: 'finished' | 'failed', text: string, written = ''): void {
+    const { sink, engine, exposure, policy, narrowSessionCeiling, tools, live } = this.daemon;
     const title = sink.getSession(sessionId)?.title;
     for (const { id } of sink.listNotes(sessionId)) {
       const parentId = id.startsWith(RESULT_FOR) ? id.slice(RESULT_FOR.length) : '';
@@ -900,21 +901,27 @@ export class JobsElsewhere {
       exposure.inherit(sessionId, parentId);
       policy.taintLedger.inherit(sessionId, parentId);
       narrowSessionCeiling(parentId, sessionId);
-      try {
-        engine.startOwnTurn(parentId, {
-          messageId: `${messageId}_${parentId}`,
-          driverId: parent.driverId,
-          reason: { isHeld: false, causes: [{ kind: 'helper', result, ...ownTurnName(title) }] },
-          content: `About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`,
-        });
-      } catch (err) {
-        engine.addNote({
-          sessionId: parentId,
-          id: messageId,
-          text: `The agent "${title}" is over, but this session could not go on with its result: ${err instanceof Error ? err.message : String(err)}`,
-          tone: 'error',
-        });
-      }
+      const tell = (shown: string): void => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        try {
+          engine.startOwnTurn(parentId, {
+            messageId: `${messageId}_${parentId}`,
+            driverId: parent.driverId,
+            reason: { isHeld: false, causes: [{ kind: 'helper', result, ...ownTurnName(title) }] },
+            content: [`About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`, shown].filter(Boolean).join('\n\n'),
+          });
+        } catch (err) {
+          engine.addNote({
+            sessionId: parentId,
+            id: messageId,
+            text: `The agent "${title}" is over, but this session could not go on with its result: ${err instanceof Error ? err.message : String(err)}`,
+            tone: 'error',
+          });
+        }
+      };
+      // Only GoodVibes' own agent finds the file with all of a long text. Another program gets the text itself.
+      if (written.length <= MAX_SHOWN_CHARS || parent.driverId !== 'native') tell(written);
+      else void tools.answerForModel(written, MAX_SHOWN_CHARS, parentId).catch(() => written).then(tell);
     }
   }
 

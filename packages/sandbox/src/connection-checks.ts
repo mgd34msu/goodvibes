@@ -25,8 +25,18 @@ export const LIBRARIES = process.platform === 'darwin'
   ? ['/usr/lib/libSystem.B.dylib']
   : ['libc.so.6', 'libc.musl-x86_64.so.1', 'libc.musl-aarch64.so.1'];
 
+/**
+ * What the system tells about a connection, in numbers of eight bytes: on Linux how many bytes the other side has, on macOS
+ * how many went out, and how many of them a second time.
+ */
+const SAID_OF_CONNECTION = process.platform === 'darwin' ? 0x106 : 11;
+const takenBytes = (said: BigUint64Array): bigint => (process.platform === 'darwin' ? said[8]! - said[9]! : said[15]!);
+
+type AskForAddress = (fd: number, address: Uint8Array, length: Uint32Array) => number;
+
 interface SocketCalls {
-  readonly getpeername: (fd: number, address: Uint8Array, length: Uint32Array) => number;
+  readonly getpeername: AskForAddress;
+  readonly getsockname: AskForAddress;
   readonly setsockopt: (fd: number, level: number, option: number, value: Int32Array, length: number) => number;
   readonly getsockopt: (fd: number, level: number, option: number, value: Int32Array, length: Uint32Array) => number;
   readonly ioctl: (fd: number, request: number, value: Int32Array) => number;
@@ -41,12 +51,14 @@ function socketCalls(): SocketCalls | null {
     try {
       const { symbols } = dlopen(library, {
         getpeername: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+        getsockname: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
         setsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
         getsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
         ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       });
       calls = {
         getpeername: (fd, address, length) => symbols.getpeername(fd, address, length),
+        getsockname: (fd, address, length) => symbols.getsockname(fd, address, length),
         setsockopt: (fd, level, option, value, length) => symbols.setsockopt(fd, level, option, value, length),
         getsockopt: (fd, level, option, value, length) => symbols.getsockopt(fd, level, option, value, length),
         ioctl: (fd, request, value) => symbols.ioctl(fd, request, value),
@@ -67,9 +79,11 @@ interface Peer {
 
 const MAPPED = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 
-function peerOf(fd: number, { getpeername }: SocketCalls): Peer | undefined {
+const peerOf = (fd: number, { getpeername }: SocketCalls): Peer | undefined => endOf(fd, getpeername);
+
+function endOf(fd: number, ask: AskForAddress): Peer | undefined {
   const raw = new Uint8Array(128);
-  if (getpeername(fd, raw, new Uint32Array([raw.length])) !== 0) return undefined;
+  if (ask(fd, raw, new Uint32Array([raw.length])) !== 0) return undefined;
   const family = process.platform === 'darwin' ? raw[1] : raw[0]! | (raw[1]! << 8);
   const port = (raw[2]! << 8) | raw[3]!;
   if (family === AF_INET) return { address: String([...MAPPED, ...raw.subarray(4, 8)]), port };
@@ -85,7 +99,12 @@ function asPeer(address: string, port: number): Peer {
 }
 
 function openFiles(): number[] {
-  return readdirSync(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd').map(Number);
+  try {
+    return readdirSync(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd').map(Number);
+  } catch {
+    // This program may open no further file, not even this list.
+    return [];
+  }
 }
 
 /**
@@ -146,4 +165,32 @@ export function checkConnectionsTo(address: string, port: number, proxyPort?: nu
     isFound = true;
   }
   return isFound;
+}
+
+/**
+ * Tells at each call whether the other side has got more since the call before, on the connections of this program that are
+ * open to `address` and `port`, or to the port of a proxy, at the first call. Bun doesn't say how far a request has come.
+ */
+export function takingAt(address: string, port: number, proxyPort?: number): () => boolean {
+  const { address: wanted } = asPeer(address, port);
+  /** The bytes that arrived, by the connection's port on this side. The number of a closed file is given to the next one. */
+  let before: ReadonlyMap<number, bigint> | undefined;
+  return () => {
+    const native = socketCalls();
+    if (!native) return false;
+    const now = new Map<number, bigint>();
+    for (const fd of openFiles()) {
+      const peer = peerOf(fd, native);
+      if (!peer || !((peer.port === port && peer.address === wanted) || peer.port === proxyPort)) continue;
+      const own = endOf(fd, native.getsockname)?.port;
+      const said = new Int32Array(64);
+      if (own === undefined || (before && !before.has(own))) continue;
+      if (native.getsockopt(fd, IPPROTO_TCP, SAID_OF_CONNECTION, said, new Uint32Array([said.byteLength])) === 0) {
+        now.set(own, takenBytes(new BigUint64Array(said.buffer)));
+      }
+    }
+    const hasMore = [...now].some(([own, bytes]) => bytes > (before?.get(own) ?? 0n));
+    if (now.size > 0) before = now;
+    return hasMore;
+  };
 }

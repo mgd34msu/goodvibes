@@ -17,7 +17,11 @@ export function useInPlaceOfList(opened: string | undefined, openerOf: (id: stri
   const cameFrom = useRef<{ readonly id: string; readonly pageTop: number }>(undefined);
   const page = (): Element | null | undefined => columnRef.current?.closest('.gv-dest-root');
 
+  const lastOpened = useRef<string>(undefined);
   useLayoutEffect(() => {
+    // Only its tab was opened again
+    if (lastOpened.current === opened) return;
+    lastOpened.current = opened;
     if (opened !== undefined) {
       // The top of the column may be scrolled away
       const column = columnRef.current;

@@ -1,26 +1,30 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type {
-  AcpAgentRecord,
-  AttachmentRecord,
-  BranchSummaryRecord,
-  CheckpointRecord,
-  CodemodeJournalEntry,
-  CodemodeRunRecord,
-  CodemodeRunStatus,
-  DriverId,
-  FleetNodeRecord,
-  MessagePart,
-  MessageRecord,
-  SessionEvent,
-  SessionRecord,
-  SessionWorkspaceRoot,
-  ToolActivitySummary,
-  TurnSignalRecord,
-  TurnSuspensionRecord,
-  TurnSuspensionStatus,
-  TurnUsage,
+import {
+  failureInWords,
+  firstChars,
+  sentParts,
+  type AcpAgentRecord,
+  type AttachmentRecord,
+  type BranchSummaryRecord,
+  type CheckpointRecord,
+  type CodemodeJournalEntry,
+  type CodemodeRunRecord,
+  type CodemodeRunStatus,
+  type DriverId,
+  type FleetNodeRecord,
+  type MessagePart,
+  type MessageRecord,
+  type SessionEvent,
+  type SessionRecord,
+  type SessionWorkspaceRoot,
+  type ToolActivitySummary,
+  type TurnSignalRecord,
+  type TurnSuspensionRecord,
+  type TurnSuspensionStatus,
+  type TurnUsage,
 } from '@goodvibes/contracts';
+import { deleteChatSummaries } from './chat-summaries.ts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
@@ -64,6 +68,16 @@ export interface RawCheckpointRowWithGroup {
   readonly created_at: number;
 }
 
+/** Why a reply failed also stands at the end of its text. Up to 4.4.0 both had the answer of the provider as it came. */
+function whyItFailed({ content, error }: RawMessageRowWithTree): Pick<MessageRecord, 'content' | 'error'> {
+  if (!error) return { content };
+  const said = failureInWords(error);
+  return {
+    content: said !== error && content.endsWith(error) ? `${firstChars(content, content.length - error.length)}${said}` : content,
+    error: said,
+  };
+}
+
 export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
   return {
     id: r.id,
@@ -72,7 +86,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.parent_id ? { parentId: r.parent_id } : {}),
     ...(r.branch_id ? { branchId: r.branch_id } : {}),
     role: r.role as MessageRecord['role'],
-    content: r.content,
+    ...whyItFailed(r),
     ...(r.thinking ? { thinking: r.thinking } : {}),
     ...(r.driver_id ? { driverId: r.driver_id as DriverId } : {}),
     deliveryState: r.delivery_state as MessageRecord['deliveryState'],
@@ -81,7 +95,6 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.parts_json ? { parts: JSON.parse(r.parts_json) as MessagePart[] } : {}),
     ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
     ...(r.model ? { model: r.model } : {}),
-    ...(r.error ? { error: r.error } : {}),
     ...(r.is_steered ? { isSteered: true } : {}),
     ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     createdAt: r.created_at,
@@ -766,14 +779,18 @@ function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTre
 
 /** With `previewChars` a message comes with the beginning of its text and without its tools, thoughts and files. */
 export function getSessionTreeInDb(db: Database, sessionId: string, previewChars?: number): SessionMessageTree {
+  const contentOf = db.query<{ content: string }, [string]>('SELECT content FROM messages WHERE id = ?');
   const rows = previewChars === undefined
     ? db.query<RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
-    : db.query<RawMessageRowWithTree, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at
+    : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at,
+        role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
-    `).all(previewChars, sessionId);
+    `).all(previewChars, sessionId).map((row) => (row.has_more
+      ? { ...row, content: firstChars(sentParts(contentOf.get(row.id)?.content ?? row.content).text, previewChars) }
+      : row));
   const allMessages = rows.map(rowToMessageWithTree);
 
   const sessRow = db.query<{ active_leaf_id: string | null }, [string]>(
@@ -989,6 +1006,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
   deleteModelConversation(db, sessionId);
   deleteNotes(db, sessionId);
+  deleteChatSummaries(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------

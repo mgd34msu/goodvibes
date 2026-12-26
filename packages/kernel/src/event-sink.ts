@@ -266,6 +266,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Another thread for what may take long, searches and waiting for the disk, so that it holds up nobody who opens a conversation. */
   private readonly longWorker: SqliteReadWorkerClient | null;
   private lastLongJob: Promise<unknown> = Promise.resolve();
+  /** And one for what the modules read from their large tables. */
+  private readonly moduleWorker: SqliteReadWorkerClient | null;
   /** And one that reads the whole file, which takes a minute for a few GB. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
@@ -278,7 +280,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
-  private readonly serviceId: string | undefined;
+  readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -358,6 +360,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.readWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     const longWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     this.longWorker = longWorker;
+    this.moduleWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     this.checkWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
     if (this.isToBeChecked && !isRead) this.noteCheck(quickCheck(this.db));
@@ -877,7 +880,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** Whether one of the threads that read has started. Each starts with the first request for it. */
   isReadWorkerRunning(): boolean {
-    return !this.closed && [this.readWorker, this.longWorker].some((worker) => worker?.isRunning() === true);
+    return !this.closed && [this.readWorker, this.longWorker, this.moduleWorker].some((worker) => worker?.isRunning() === true);
   }
 
   setRetentionPolicy(policy: Partial<EventRetentionPolicy>): EventRetentionPolicy {
@@ -972,7 +975,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
-      for (const worker of [this.readWorker, this.longWorker, this.checkWorker]) worker?.close();
+      for (const worker of [this.readWorker, this.longWorker, this.moduleWorker, this.checkWorker]) worker?.close();
       this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
@@ -995,7 +998,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush
     } finally {
       this.deltaCoalescer.clearTimers();
-      const haveLetGo = await Promise.all([this.readWorker, this.longWorker, this.checkWorker]
+      const haveLetGo = await Promise.all([this.readWorker, this.longWorker, this.moduleWorker, this.checkWorker]
         .map((worker) => worker?.closeAsync(workerAckTimeoutMs) ?? true));
       this.noteClosing();
       if (this.journalMode === 'wal') {
@@ -1529,6 +1532,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'queue.edited':
         this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
           .run(event.content, event.itemId, event.sessionId);
+        if (event.attachments) {
+          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        }
         break;
       case 'queue.deleted':
       case 'queue.dequeued':
@@ -2853,6 +2860,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     }
     const words = this.fts5Enabled ? wordsOf(this.db, 'messages_fts') : undefined;
     return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), words, onBroken);
+  }
+
+  /** The rows of texts and numbers that a query of a module finds, read in the thread for those, or here when there is none. */
+  async readApart<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal): Promise<Iterable<Row>> {
+    if (this.closed) throw new Error('EventSink is closed');
+    if (this.moduleWorker) {
+      try {
+        return await this.moduleWorker.rows<Row>(sql, params, signal);
+      } catch (err) {
+        if (signal?.aborted || this.moduleWorker.isClosed()) throw err;
+      }
+    }
+    return this.db.query<Row, SQLQueryBindings[]>(sql).all(...params);
   }
 
   /**

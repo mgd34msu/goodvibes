@@ -10,12 +10,15 @@ import {
   SINGLE_EMAIL_RE,
 } from './headers-and-attachments.ts';
 import { NO_SIGN_IN, refusedByServer } from './imap.ts';
+import { addressOnTheWay, isAscii } from './mail-address.ts';
 import { assertFits, MailEndUnknownError } from './mail-handover.ts';
 import { composeRfc5322Message, type ComposedMail } from './mime.ts';
 import {
+  ConnectionOverError,
   connectPinnedMailSocket,
   createLineSocketReader,
   mailServerSilent,
+  MAX_REASON_CHARS,
   noConnection,
   resolveSafeMailDestination,
 } from './pinned-transport.ts';
@@ -23,8 +26,8 @@ import {
 /** Some servers let a sender wait before they answer. This is how long they may (RFC 5321, 4.5.3.2). */
 const SMTP_ANSWER_MS = 5 * 60_000;
 
-/** So much of what the server says is shown. */
-const MAX_REASON_CHARS = 400;
+/** While a mail is on its way, whatever the server says is its refusal. */
+const A_LINE = /\n/;
 
 interface SmtpAnswer {
   readonly code: number;
@@ -75,7 +78,8 @@ export async function sendViaSmtp(config: {
   const subject = assertNoHeaderInjection(config.subject, 'subject');
   const mail = config.mail ?? composeRfc5322Message({ from: fromAddr, to, subject, body: config.body });
   assertSignInIsRead(config.user, config.pass);
-  if (!SINGLE_EMAIL_RE.test(fromAddr)) throw new Error('Invalid SMTP sender address');
+  const sentFrom = SINGLE_EMAIL_RE.test(fromAddr) ? addressOnTheWay(fromAddr) : undefined;
+  if (sentFrom === undefined) throw new Error('Invalid SMTP sender address');
   const port = Math.max(1, Math.min(65535, Math.floor(config.port)));
   const useImplicitTls = port === 465;
 
@@ -94,6 +98,7 @@ export async function sendViaSmtp(config: {
   }
 
   let io: ReturnType<typeof createLineSocketReader> | null = null;
+  let isAllSent = false;
   try {
     io = createLineSocketReader(sock, { silenceMs: SMTP_ANSWER_MS, signal: config.signal });
     const greet = await io.readSmtpResponse();
@@ -161,8 +166,17 @@ export async function sendViaSmtp(config: {
     const size = ehlo.lines.map((line) => /^250[ -]SIZE\b *(\d*)/i.exec(line)).find((found) => found !== null);
     if (Number(size?.[1])) assertFits('The mail server', mail, Number(size?.[1]));
 
+    // RFC 6531. A server that does not offer it would refuse such an address, or make another one of it.
+    const inOtherLetters = [{ address: fromAddr, sentTo: sentFrom }, ...mailboxes].filter(({ sentTo }) => !isAscii(sentTo)).map(({ address }) => address);
+    if (inOtherLetters.length > 0 && !ehlo.lines.some((line) => /^250[ -]SMTPUTF8\b/i.test(line))) {
+      throw new Error(`The mail server takes no address with other letters than a to z before the @, as in ${inOtherLetters.join(', ')}. The mail did not go out.`);
+    }
+
     // Some servers want the name and the password only one after the other.
-    const waysIn = ehlo.lines.flatMap((line) => /^250[ -]AUTH[ =](.*)$/i.exec(line)?.[1]?.toUpperCase().split(' ') ?? []);
+    const waysIn = ehlo.lines.flatMap((line) => /^250[ -]AUTH[ =](.*)$/i.exec(line)?.[1]?.trim().toUpperCase().split(/ +/) ?? []);
+    if (waysIn.length > 0 && !waysIn.includes('PLAIN') && !waysIn.includes('LOGIN')) {
+      throw new Error(`The mail server takes no password, only a sign-in with ${[...new Set(waysIn)].join(' or ')}. The mail did not go out. A mailbox at Gmail or Outlook sends without SMTP when it is connected as one of those.`);
+    }
     const password = inBase64(config.pass);
     const both = inBase64(`\u0000${config.user}\u0000${config.pass}`);
     const words = waysIn.includes('LOGIN') && !waysIn.includes('PLAIN')
@@ -177,13 +191,13 @@ export async function sendViaSmtp(config: {
     if (signIn.code !== 235) throw refusal(NO_SIGN_IN, signIn, [config.pass, password, both]);
 
     // Also told how large the mail is, the server can refuse it before it is sent.
-    io.sendLine(`MAIL FROM:<${fromAddr}>${size ? ` SIZE=${mail.sizeBytes}` : ''}`);
+    io.sendLine(`MAIL FROM:<${sentFrom}>${size ? ` SIZE=${mail.sizeBytes}` : ''}${inOtherLetters.length > 0 ? ' BODY=8BITMIME SMTPUTF8' : ''}`);
     const mailRes = await io.readSmtpResponse();
     if (mailRes.code !== 250) throw refusal(NOT_TAKEN, mailRes);
 
     // Nothing is sent when one of them is refused, so that a second try reaches nobody twice.
-    for (const { address } of mailboxes) {
-      io.sendLine(`RCPT TO:<${address}>`);
+    for (const { address, sentTo } of mailboxes) {
+      io.sendLine(`RCPT TO:<${sentTo}>`);
       const rcptRes = await io.readSmtpResponse();
       if (rcptRes.code !== 250 && rcptRes.code !== 251) {
         throw refusal(`did not take the mail for ${address}, so it was sent to nobody`, rcptRes);
@@ -194,18 +208,24 @@ export async function sendViaSmtp(config: {
     const dataRes = await io.readSmtpResponse();
     if (dataRes.code !== 354) throw refusal(NOT_TAKEN, dataRes);
 
-    await io.sendAll(withDoubledDots(mail.pieces()));
+    // Without its end the server sends nothing of the mail.
+    if (!await io.sendAll(withDoubledDots(mail.pieces()), A_LINE)) throw refusal(NOT_TAKEN, await io.readSmtpResponse());
     await config.onLastStep?.();
+    if (io.breaksOff(A_LINE)) throw refusal(NOT_TAKEN, await io.readSmtpResponse());
+    isAllSent = true;
     let doneRes: SmtpAnswer;
     try {
-      await io.sendAll(['\r\n.\r\n']);
+      await io.sendAll(['\r\n.\r\n'], A_LINE);
       doneRes = await io.readSmtpResponse();
     } catch (err) {
       throw new MailEndUnknownError(err instanceof Error ? err.message : String(err), 'See whether it arrived before you send it again.');
     }
     if (doneRes.code !== 250) throw refusal(NOT_TAKEN, doneRes);
-    io.sendLine('QUIT');
+    try { io.sendLine('QUIT'); } catch { /* the mail is out */ }
     return { messageId: mail.messageId };
+  } catch (err) {
+    if (err instanceof ConnectionOverError && !isAllSent) throw new Error(`${err.message.replace(/\.$/, '')}. The mail did not go out.`, { cause: err });
+    throw err;
   } finally {
     try { io?.detach(); } catch { /* ignore */ }
     try { sock.destroy(); } catch { /* ignore */ }

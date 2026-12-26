@@ -4,10 +4,11 @@ import { pipeline, type Readable } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { checkConnectionsTo } from './connection-checks.ts';
+import { checkConnectionsTo, takingAt } from './connection-checks.ts';
 import { lookUpName, type FoundAddresses } from './name-lookup.ts';
 import { Pace } from './pace.ts';
 import { unrefTimer } from './spawn.ts';
+import { sayWhatArrives } from './until-silent.ts';
 import { abortReason, keepRunning, withinLimit } from './within-limit.ts';
 
 const RESTRICTED_HOSTS = new Set([
@@ -823,6 +824,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
     }
 
     if (init?.body !== undefined) {
+      sayWhatArrives(takingAt(pinnedAddress, port, proxyPort(isHttps)));
       req.write(init.body);
     }
     req.end();
@@ -975,7 +977,7 @@ export async function pinnedHttpsFetch(
 ): Promise<Response> {
   const fetchFn: PinnedHttpsFetchImpl = options?.fetchImpl ?? fetch;
   const usePinnedRealSocket = options?.fetchImpl === undefined;
-  const signal = options?.signal ?? AbortSignal.timeout(30_000);
+  const signal = options?.signal;
   const dest: ResolvedDestination = options?.dnsLookupFn || usePinnedRealSocket
     ? await resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true, signal })
     : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
@@ -998,7 +1000,7 @@ export async function pinnedHttpsFetch(
         redirect: 'manual',
         ...(options?.headers !== undefined ? { headers: options.headers } : {}),
         ...(fetchBody !== undefined ? { body: fetchBody } : {}),
-        signal,
+        ...(signal ? { signal } : {}),
       });
 
   if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {

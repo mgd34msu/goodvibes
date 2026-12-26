@@ -757,7 +757,8 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const wtDir = mkdtempSync(join(tmpdir(), 'gv-git-wt-ws-'));
       try {
         const realGitDir = join(wtDir, '.git-dir');
-        mkdirSync(realGitDir, { recursive: true });
+        for (const name of ['objects', 'refs']) mkdirSync(join(realGitDir, name), { recursive: true });
+        writeFileSync(join(realGitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
         writeFileSync(join(realGitDir, 'config'), baseCfg, 'utf8');
 
         // Trailing space before newline must fail closed (differential with C Git)

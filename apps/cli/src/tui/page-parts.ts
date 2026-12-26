@@ -25,6 +25,13 @@ export function askFirst({ title, about, label, back, act }: {
   };
 }
 
+/** The page of a part of GoodVibes that is switched off. */
+export const switchedOff = (about: string, run: () => void): View<unknown> => ({
+  title: '',
+  lines: [{ text: about }],
+  rows: [{ id: 'on', label: 'Switch it on', decides: true, run }],
+});
+
 /** Copies a text and says whether it worked. */
 export function copyText({ writeStdout, cwd }: TuiSessionState, text: string, what: string, say: (notice: string) => void): void {
   void copyToClipboard(text, { writeTerminal: writeStdout, cwd })

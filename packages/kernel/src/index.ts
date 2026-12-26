@@ -40,8 +40,11 @@ export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
+export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
 export {
   addModelMessages,
+  besideThatGoes,
+  besideTogether,
   changeModelMessages,
   copyModelConversation,
   dropSummaries,
@@ -156,9 +159,11 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
+export { RunPlaces, type LeavePlace, type RunGroup } from './run-places.ts';
 export { ClientPace, GONE_AFTER_MS, TOLD_SOON, type UnreadBytes } from './client-pace.ts';
 export { keepTextsWhole } from './whole-texts.ts';
 export { clearWaiting, waitingFolder } from './waiting-on-disk.ts';
-export { matchOfWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts } from './word-index.ts';
+export { TableReads, type ReadApart } from './table-reads.ts';
+export { matchOfWord, queryForWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts, type RowWithWord } from './word-index.ts';
 export { WebSocketOutbox, type BackpressureSocketLike } from './ws-outbox.ts';
 export { encodeWebSocketMessage, sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';

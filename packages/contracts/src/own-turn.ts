@@ -94,11 +94,6 @@ export function ownTurnText({ causes }: OwnTurnReason, program: string): string 
   return `${causes.length} ${kind}: ${counts.join(', ')}`;
 }
 
-/** What people read of a stored message. Of an own turn that is its line, not what the program was sent. */
-export function shownMessage({ content, ownTurn }: { readonly content: string; readonly ownTurn?: OwnTurnReason | undefined }): string {
-  return ownTurn && !ownTurn.isHeld ? ownTurnText(ownTurn, 'The program') : content;
-}
-
 /** The names the line leaves something out of, whole. */
 export function ownTurnDetail({ causes }: OwnTurnReason): string | undefined {
   const isCounted = causes.length > MAX_NAMED_CAUSES || (causes.length > 1 && causes.some(({ name }) => !name));

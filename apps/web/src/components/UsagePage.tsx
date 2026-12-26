@@ -50,6 +50,7 @@ function storedChoice(): Choice {
   };
 }
 
+const idsOf = ({ id, formerIds = [] }: UsageMachine): readonly string[] => [id, ...formerIds];
 const without = (all: readonly string[], name: string): string[] => all.filter((other) => other !== name);
 
 export default function UsagePage(props: {
@@ -73,8 +74,9 @@ export default function UsagePage(props: {
   };
 
   const { measure, period, table } = choice;
-  const machines = props.machines.filter(({ id }) => !choice.hiddenMachines.includes(id));
-  const machineKey = machines.map(({ id, isReachable }) => `${id} ${isReachable}`).join('\n');
+  const isHidden = (machine: UsageMachine): boolean => idsOf(machine).some((id) => choice.hiddenMachines.includes(id));
+  const machines = props.machines.filter((machine) => !isHidden(machine));
+  const machineKey = machines.map(({ id, connection, isReachable }) => `${id} ${connection} ${isReachable}`).join('\n');
   const request = useMemo(() => usagePeriod(period, openedAt, deviceTimeZone()), [period, openedAt]);
 
   useEffect(() => {
@@ -103,15 +105,17 @@ export default function UsagePage(props: {
       <Segments label="Period" value={period} options={USAGE_PERIODS.map((name) => [name, USAGE_PERIOD_NAMES[name]] as const)} onChange={(next) => change({ period: next })} />
       {props.machines.length > 1 && (
         <div className="gv-row-wrap" role="group" aria-label="Machines">
-          {props.machines.map(({ id, name }) => (
-            <label key={id} className="gv-check-label">
+          {props.machines.map((machine) => (
+            <label key={machine.id} className="gv-check-label">
               <input
-                type="checkbox" checked={!choice.hiddenMachines.includes(id)}
+                type="checkbox" checked={!isHidden(machine)}
                 onChange={() => change({
-                  hiddenMachines: choice.hiddenMachines.includes(id) ? without(choice.hiddenMachines, id) : [...choice.hiddenMachines, id],
+                  hiddenMachines: isHidden(machine)
+                    ? choice.hiddenMachines.filter((id) => !idsOf(machine).includes(id))
+                    : [...choice.hiddenMachines, machine.id],
                 })}
               />
-              {name}
+              {machine.name}
             </label>
           ))}
         </div>

@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePathThroughSymlinks, temporaryFolderOf } from '@goodvibes/sandbox';
+import { temporaryFolderOf } from '@goodvibes/sandbox';
 import { getWrapperValueFlags, type WalkedProgram } from './shell-ast/command-walk.ts';
 import {
   expandShellBraces as expandShellBracesUnified,
@@ -17,7 +17,7 @@ import {
 } from './shell-ast/fetch-write-flags.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { collectProgramSameCommandWrites, resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
 

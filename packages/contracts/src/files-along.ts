@@ -32,6 +32,7 @@ export function eventWithFilesUpTo(envelope: EventEnvelope, room: number): Event
       const item = withFilesUpTo(event.item, room);
       return item === event.item ? envelope : { ...envelope, event: { ...event, item } };
     }
+    case 'queue.edited':
     case 'turn.tool_result': {
       const light = withFilesUpTo(event, room);
       return light === event ? envelope : { ...envelope, event: light };

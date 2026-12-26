@@ -43,7 +43,7 @@ export function containsOneUseSecretRef(value: unknown, depth = 0): boolean {
     const trimmed = value.trim();
     if (!trimmed) return false;
     return (
-      trimmed.toLowerCase().startsWith(ONE_USE_SECRET_REF_PREFIX)
+      trimmed.slice(0, ONE_USE_SECRET_REF_PREFIX.length).toLowerCase() === ONE_USE_SECRET_REF_PREFIX
       || ONE_USE_SECRET_REF_WITH_AUTH_PREFIX_RE.test(trimmed)
       || ONE_USE_SECRET_REF_ANY_RE.test(trimmed)
     );

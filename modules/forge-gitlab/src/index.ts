@@ -4,6 +4,7 @@ import {
   cantBeRead,
   chatsOf,
   defineModule,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   isNotReadable,
@@ -638,7 +639,7 @@ export function createGitLabForgeModule(
         }),
         activityLabel: (i) => {
           const { projectPath } = i as { readonly projectPath?: string };
-          return `Listing GitLab MRs${projectPath ? ` (${projectPath})` : ''}`.slice(0, 120);
+          return firstChars(`Listing GitLab MRs${projectPath ? ` (${projectPath})` : ''}`, 120);
         },
         execute: async (i, toolCtx) => {
           const chat = chats.ofTool(toolCtx.sessionId);

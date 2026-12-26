@@ -9,6 +9,7 @@ import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
 import { WARNING } from './FormField.tsx';
@@ -98,7 +99,7 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
     changesRead.current = changes;
     if (isConnected) void load();
   }, [isConnected, changes]);
-  useEffect(() => { setDrawn(LIST_PAGE_ROWS); }, [client, asked]);
+  useOnChange([client, asked], () => setDrawn(LIST_PAGE_ROWS));
 
   const events = seen[asked] ?? NO_EVENTS;
   const rows = events.slice(0, drawn);

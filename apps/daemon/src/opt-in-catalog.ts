@@ -21,6 +21,7 @@ import {
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
+import type { ReadApart } from '@goodvibes/kernel';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -496,6 +497,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly writeLarge?: ((write: () => void) => void) | undefined;
   /** Does many writes, one small piece of `writes` after the other. */
   readonly writeInSteps?: ((writes: Iterator<void>) => Promise<void>) | undefined;
+  /** Reads what takes long in a thread. */
+  readonly readApart?: ReadApart | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -602,10 +605,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
-  readonly onPromptTrigger?: ((
-    outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
-    context: import('@goodvibes/mod-triggers').PromptTriggerDispatchContext,
-  ) => Promise<void> | void) | undefined;
+  readonly onPromptTrigger?: ((chat: import('@goodvibes/mod-triggers').TriggeredChat) => Promise<void> | void) | undefined;
   readonly onConsolidationReceipt?: ((receipt: import('@goodvibes/mod-memory').MemoryConsolidationReceipt, formatted: string) => void) | undefined;
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
@@ -639,6 +639,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
+  /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
+  readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
@@ -945,6 +947,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-knowledge', async () => {
@@ -965,6 +968,7 @@ export function createDefaultOptInCatalog(deps: {
         onReady: deps.onKnowledgeReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-schedules', async () => {
@@ -999,8 +1003,10 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
-        ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
+        onPromptTrigger: deps.onPromptTrigger,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
+        whenStarted: deps.whenStarted,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-ci-watch', async () => {
@@ -1292,6 +1298,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         warmSecrets: warmExternalSecrets,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1320,6 +1327,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1351,6 +1359,7 @@ export function createDefaultOptInCatalog(deps: {
             onChange: deps.onRecordings,
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
           },
+          deps.serverOfToken,
         );
         deps.onRecordingsReady?.(service.recordings);
         return service;
@@ -1385,6 +1394,7 @@ export function createDefaultOptInCatalog(deps: {
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
+          serverOfToken: deps.serverOfToken,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),
@@ -1939,7 +1949,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('secrets-1password', async () => {
       const { createOnePasswordModule, OnePasswordService } = await import('@goodvibes/secrets-1password');
       const inner = createOnePasswordModule(
-        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
+        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys, serverOfToken: deps.serverOfToken }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
       );
       return {

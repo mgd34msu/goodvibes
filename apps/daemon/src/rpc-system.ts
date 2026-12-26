@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,6 +13,7 @@ import {
   isHistoryTokens,
   isProgramChoiceKey,
   isPurchaseWait,
+  NOT_DONE_ON_DEVICE,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
@@ -25,8 +25,8 @@ import {
   type DriverId,
   type ModuleContext,
   type PermissionMode,
-  unrefTimer,
   USAGE_SWITCHES,
+  type WhyNotDone,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
@@ -53,13 +53,15 @@ import {
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
-import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
+import type { DaemonContext } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
+import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
-import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
+import { LentDeviceSchema } from './lent-devices.ts';
+import { lateAnswerLine } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
@@ -229,8 +231,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     activeDriverSessions,
     pausedFleetSessions,
     phoneCommandStore,
-    pendingPhoneCommands,
-    phoneCommandResults,
+    lentDevices,
+    deviceRequests,
     failedBootModules,
     optInMap,
     moduleLifecycleLocks,
@@ -255,11 +257,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
 
   /** Settings and permission rules as a device with limited rights gets them. */
-  const withoutSecretsAndIdentity = <T>(value: T): T =>
-    redactValue(value, 'log', buildDefaultExportRedactionContext({
+  const withoutSecretsAndIdentity = <T>(value: T): T => {
+    const context = buildDefaultExportRedactionContext({
       secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-    })) as T;
+    });
+    // A long list comes whole: cleaned as one value, it would be cut as in a log.
+    return (Array.isArray(value) ? value.map((entry) => redactValue(entry, 'log', context)) : redactValue(value, 'log', context)) as T;
+  };
 
   ctx.registerRpc({
     method: 'calls.follow',
@@ -349,7 +354,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       wait: z.boolean().optional(),
     }),
     handler: ({ cwd, query = '', limit = 120, offset = 0, wait = false }, call) =>
-      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call.signal),
+      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call?.signal),
   });
 
   ctx.registerRpc({
@@ -458,8 +463,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const raw = { rules: policy.listRules() };
-      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
+      const rules = policy.listRules();
+      return { rules: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(rules) : rules };
     },
   });
 
@@ -514,8 +519,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const raw = { patterns: policy.listNeverRunPatterns() };
-      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
+      const patterns = policy.listNeverRunPatterns();
+      return { patterns: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(patterns) : patterns };
     },
   });
 
@@ -746,95 +751,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (caller && !isAdminPrincipal(caller)) {
         throw new Error('Forbidden: requires admin scope to dispatch phone commands');
       }
-      const createdAt = clockNow();
-      const commandId = `phcmd_${createdAt.toString(36)}_${randomBytes(4).toString('hex')}`;
-      const timeoutMs = p.timeoutMs ?? 15_000;
-      const expiresAtMs = createdAt + timeoutMs;
-      phoneCommandStore.insertPending({
-        commandId,
-        deviceId: p.deviceId,
-        command: p.command,
-        ...(p.args ? { args: p.args } : {}),
-        issuedAtMs: createdAt,
-        expiresAtMs,
-      });
-      if (live.remoteAccessService) {
-        void live.remoteAccessService.dispatchPush({
-          deviceId: p.deviceId,
-          title: 'The agent asks this phone for something',
-          body: 'Open GoodVibes to answer it.',
-          data: {
-            kind: 'phone.command',
-            commandId,
-            deviceId: p.deviceId,
-            command: p.command,
-            ...(p.args ? { args: p.args } : {}),
-            issuedAtMs: createdAt,
-            expiresAtMs,
-          },
-        }).catch(() => {});
-      }
-      const resultPromise = new Promise<PhoneCommandResultRecord>((resolveCmd) => {
-        const timer = setTimeout(() => {
-          pendingPhoneCommands.delete(commandId);
-          const timedOutAt = clockNow();
-          if (!live.daemonStopped && !sink.isClosed()) {
-            try {
-              phoneCommandStore.markExpired(commandId, timedOutAt);
-            } catch {
-              // ignore if DB closed during shutdown
-            }
-          }
-          resolveCmd({
-            commandId,
-            deviceId: p.deviceId,
-            command: p.command,
-            ok: false,
-            error: NO_PHONE_ANSWER,
-            completedAt: timedOutAt,
-          });
-        }, timeoutMs);
-        unrefTimer(timer);
-        pendingPhoneCommands.set(commandId, {
-          commandId,
-          deviceId: p.deviceId,
-          command: p.command,
-          ...(p.args ? { args: p.args } : {}),
-          createdAt,
-          resolve: resolveCmd,
-          timer,
-        });
-      });
-      // Immediately deliver live `phone.command` over connected WS & SSE streams targeting this device (and owner)
-      auth.broadcastCustomEvent(
-        {
-          type: 'phone.command',
-          event: 'phone.command',
-          commandId,
-          deviceId: p.deviceId,
-          command: p.command,
-          ...(p.args ? { args: p.args } : {}),
-          issuedAtMs: createdAt,
-          expiresAtMs,
-          createdAt,
-        },
-        { targetDeviceId: p.deviceId },
-      );
-      if (p.awaitResult) {
-        const res = await resultPromise;
-        return { dispatched: true, ...res };
-      }
-      return {
-        dispatched: true,
-        event: 'phone.command',
-        commandId,
-        deviceId: p.deviceId,
-        command: p.command,
-        ...(p.args ? { args: p.args } : {}),
-        issuedAtMs: createdAt,
-        expiresAtMs,
-        createdAt,
-      };
+      const request = deviceRequests.send({ deviceId: p.deviceId, command: p.command, args: p.args, lastsMs: p.timeoutMs ?? 15_000 });
+      const answered = deviceRequests.waitFor(request);
+      return { dispatched: true, ...(p.awaitResult ? await answered : requestForDevice(request)) };
     },
   });
 
@@ -853,17 +772,58 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const caller = requestPrincipalStorage.getStore();
       assertPhoneCommandCaller(caller, 'list pending phone commands');
       const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
-      const commands = phoneCommandStore.listPending(targetDeviceId, clockNow()).map((c) => ({
-        event: 'phone.command' as const,
-        commandId: c.commandId,
-        deviceId: c.deviceId,
-        command: c.command,
-        ...(c.args ? { args: c.args } : {}),
-        issuedAtMs: c.issuedAtMs,
-        expiresAtMs: c.expiresAtMs,
-        createdAt: c.issuedAtMs,
-      }));
-      return { commands };
+      const pending = phoneCommandStore.listPending(targetDeviceId, clockNow());
+      if (targetDeviceId !== undefined) deviceRequests.seenBy(pending);
+      return { commands: pending.map(requestForDevice) };
+    },
+  });
+
+  /** A device speaks for itself only. */
+  const deviceSpokenFor = (deviceId: string): string => {
+    const caller = requestPrincipalStorage.getStore();
+    assertPhoneCommandCaller(caller, 'lend a device to the agent');
+    if (caller && isPeerPrincipal(caller)) throw new Error('Forbidden: another computer cannot lend a device to the agent');
+    if (caller?.kind === 'device' && !isAdminPrincipal(caller) && caller.deviceId !== deviceId) {
+      throw new Error('Forbidden: a device can only lend itself to the agent');
+    }
+    return deviceId;
+  };
+
+  ctx.registerRpc({
+    method: 'phone.lent',
+    riskClass: 'read',
+    description: 'List the devices the user has lent to the agent',
+    inputSchema: z.object({}).optional(),
+    handler: async () => {
+      const caller = requestPrincipalStorage.getStore();
+      assertPhoneCommandCaller(caller, 'list the devices lent to the agent');
+      const devices = lentDevices.list();
+      if (caller?.kind !== 'device') return { devices };
+      const { deviceId } = caller;
+      return { deviceId, devices: isAdminPrincipal(caller) ? devices : devices.filter((device) => device.deviceId === deviceId) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'phone.lend',
+    riskClass: 'write',
+    description: 'Lend a device to the agent, or change its name or what is never allowed on it',
+    inputSchema: LentDeviceSchema,
+    handler: async (device) => {
+      lentDevices.lend({ ...device, deviceId: deviceSpokenFor(device.deviceId) });
+      return { ok: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'phone.takeBack',
+    riskClass: 'write',
+    description: 'Take a device back that was lent to the agent',
+    inputSchema: z.object({ deviceId: z.string().min(1) }),
+    handler: async ({ deviceId }) => {
+      const isTakenBack = lentDevices.takeBack(deviceSpokenFor(deviceId));
+      if (isTakenBack) deviceRequests.takenBack(deviceId);
+      return { ok: true, isTakenBack };
     },
   });
 
@@ -902,12 +862,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     const caller = requestPrincipalStorage.getStore();
     assertPhoneCommandCaller(caller, 'report phone command results');
     const nowMs = clockNow();
-    const pending = pendingPhoneCommands.get(p.commandId);
     const stored = phoneCommandStore.get(p.commandId, nowMs);
-    if (!pending && !stored) {
-      throw new Error(`Unknown phone command "${p.commandId}"`);
-    }
-    const trackedOwnerDeviceId = pending?.deviceId ?? stored!.deviceId;
+    if (!stored) throw new Error(lateAnswerLine('expired'));
+    const trackedOwnerDeviceId = stored.deviceId;
     if (caller?.kind === 'device') {
       if (isPeerPrincipal(caller)) {
         throw new Error(`Forbidden: peer link "${caller.deviceId}" cannot report phone command results`);
@@ -919,33 +876,31 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         throw new Error(`Forbidden: device "${caller.deviceId}" cannot report command result as device "${p.deviceId}"`);
       }
     }
-    if (stored && stored.status !== 'pending') {
-      throw new Error(lateAnswerLine(stored.status));
-    }
-    const ownerDeviceId = caller?.kind === 'device'
-      ? caller.deviceId
-      : trackedOwnerDeviceId;
-    const persisted = phoneCommandStore.recordResult({
+    if (stored.status !== 'pending') throw new Error(lateAnswerLine(stored.status));
+    const { record } = phoneCommandStore.recordResult({
       commandId: p.commandId,
-      deviceId: ownerDeviceId,
-      command: pending?.command ?? stored!.command,
+      deviceId: trackedOwnerDeviceId,
+      command: stored.command,
       ok: p.ok,
       ...(p.output !== undefined ? { output: p.output } : {}),
       ...(p.error !== undefined ? { error: p.error } : {}),
       completedAt: nowMs,
     });
-    const record: PhoneCommandResultRecord = persisted.record;
-    if (pending) {
-      clearTimeout(pending.timer);
-      pendingPhoneCommands.delete(p.commandId);
-      pending.resolve(record);
-    }
-    phoneCommandResults.push(record);
-    while (phoneCommandResults.length > 128) {
-      phoneCommandResults.shift();
-    }
-    return { ok: true, resolved: Boolean(pending) || persisted.resolvedPending, result: record };
+    deviceRequests.answered(record);
+    return { ok: true };
   };
+
+  ctx.registerRpc({
+    method: 'phone.decline',
+    riskClass: 'write',
+    description: 'Tell the agent why a device did not do what it was asked for',
+    inputSchema: z.object({
+      commandId: z.string().min(1),
+      why: z.enum(['never', 'notAllowed', 'notPossible', 'notSent', 'gone', 'unknown'] satisfies readonly WhyNotDone[]),
+      deviceId: z.string().min(1).optional(),
+    }),
+    handler: async ({ why, ...request }) => handlePhoneCommandResult({ ...request, ok: false, error: NOT_DONE_ON_DEVICE[why] }),
+  });
 
   ctx.registerRpc({
     method: 'phone.commandResult',

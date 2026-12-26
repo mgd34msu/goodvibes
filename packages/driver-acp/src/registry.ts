@@ -9,6 +9,7 @@ import { isAcpAgentAllowed, type ManagedPolicy } from '@goodvibes/policy';
 import {
   pinnedHttpsFetch,
   readBoundedJsonStrict,
+  requestUntilSilent,
   type DnsLookupFn,
   type PinnedHttpsFetchImpl,
   type spawnContainedProcess,
@@ -371,16 +372,16 @@ export class DynamicAcpRegistry {
     manifestUrl: string,
     options?: { readonly signal?: AbortSignal | undefined; readonly registerAccepted?: boolean | undefined },
   ): Promise<AcpRegistryFetchResult> {
-    const resp = await pinnedHttpsFetch(manifestUrl, {
+    const resp = await requestUntilSilent(new URL(manifestUrl).host, (signal) => pinnedHttpsFetch(manifestUrl, {
       method: 'GET',
       headers: {
         accept: 'application/json',
         'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       },
-      signal: options?.signal,
+      signal,
       ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
       ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-    });
+    }), options?.signal);
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`The list could not be loaded. The server answered with HTTP ${resp.status}.`);

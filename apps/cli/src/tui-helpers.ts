@@ -1,16 +1,20 @@
+import type { FileInMessage, OutputInMessage, SentParts } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
-export const attachedFilesNotice = (files: readonly string[]): string =>
-  `[attached ${files.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]`;
+export type NamedInMessage = Pick<FileInMessage, 'name' | 'isCut' | 'missing'>;
 
-/** What was typed in a message as it was sent, apart from the output of `!` commands before it and the attached files after it. */
-export function readSentPrompt(content: string): { readonly text: string; readonly outputs: string; readonly attachedFiles: readonly string[] } {
-  const [before = ''] = /^(?:<shell_context command="[^"]*" exitCode="[^"]*">\n[\s\S]*?\n<\/shell_context>\n\n)+/.exec(content) ?? [];
-  const typed = content.slice(before.length);
-  const outputs = before.trimEnd();
-  const filesAt = typed.endsWith('\n</file>') ? typed.search(/\n\n<file path="[^"\n]*">\n/) : -1;
-  if (filesAt < 0) return { text: typed, outputs, attachedFiles: [] };
-  const attachedFiles = [...typed.slice(filesAt).matchAll(/(?:^|<\/file>)\n\n<file path="([^"\n]*)">\n/g)].map((m) =>
-    m[1]!.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
-  return { text: typed.slice(0, filesAt), outputs, attachedFiles };
+/** Which files a message came with, and which it only names. Nothing without files. */
+export function filesNotice(files: readonly NamedInMessage[]): string {
+  if (files.length === 0) return '';
+  const named = (list: readonly NamedInMessage[]): string => list.map(({ name, isCut, missing }) =>
+    `@${sanitizeDisplayText(name)}${missing === undefined ? isCut ? ' (only its beginning)' : '' : ` (${sanitizeDisplayText(missing)})`}`).join(', ');
+  const [along, leftOut] = [files.filter(({ missing }) => missing === undefined), files.filter(({ missing }) => missing !== undefined)];
+  return `[${[along.length > 0 && `attached ${named(along)}`, leftOut.length > 0 && `not attached ${named(leftOut)}`].filter(Boolean).join('; ')}]`;
 }
+
+const outputsNotice = (outputs: readonly OutputInMessage[]): string =>
+  (outputs.length === 0 ? '' : `[with the output of ${outputs.map(({ command }) => `!${sanitizeDisplayText(command)}`).join(', ')}]`);
+
+/** What came with a message beside the words that were typed. */
+export const withItNotice = ({ outputs, files }: Pick<SentParts, 'outputs' | 'files'>): string =>
+  [outputsNotice(outputs), filesNotice(files)].filter(Boolean).join('\n');

@@ -160,6 +160,39 @@ export interface KeptBesideMessages {
 }
 
 const NOTE_COLUMNS = 'id, after_message_id, tone, text, created_at';
+type NoteRow = [id: string, afterMessageId: string | null, tone: string, text: string, createdAt: number];
+const noteRow = (note: string): NoteRow => JSON.parse(note) as NoteRow;
+
+/** The rows that go when of all messages only `staying` stay. */
+export function besideThatGoes(kept: KeptBesideMessages, staying: ReadonlyArray<{ readonly id: string; readonly turnId?: string | undefined }>): KeptBesideMessages {
+  const ids = new Set(staying.map(({ id }) => id));
+  const turnIds = new Set(staying.map(({ turnId }) => turnId));
+  return {
+    toolOutputs: kept.toolOutputs.filter(([turnId]) => !turnIds.has(turnId)),
+    modelMessages: kept.modelMessages.filter(([turnId]) => !turnIds.has(turnId)),
+    contextEdits: kept.contextEdits.filter(({ targetMessageId }) => targetMessageId === undefined || !ids.has(targetMessageId)),
+    notes: kept.notes.filter((note) => {
+      const [, afterMessageId] = noteRow(note);
+      return afterMessageId !== null && !ids.has(afterMessageId);
+    }),
+  };
+}
+
+/**
+ * The rows that went, together with those a session has now, which count where both have one. `placeOf` says after which
+ * message a note of now comes.
+ */
+export function besideTogether(gone: KeptBesideMessages, now: KeptBesideMessages, placeOf: (messageId: string, createdAt: number) => string | undefined): KeptBesideMessages {
+  return {
+    toolOutputs: [...gone.toolOutputs, ...now.toolOutputs],
+    modelMessages: [...gone.modelMessages, ...now.modelMessages],
+    contextEdits: [...gone.contextEdits, ...now.contextEdits],
+    notes: [...gone.notes, ...now.notes.map((note) => {
+      const [id, afterMessageId, tone, text, createdAt] = noteRow(note);
+      return JSON.stringify([id, afterMessageId === null ? null : placeOf(afterMessageId, createdAt) ?? null, tone, text, createdAt]);
+    })],
+  };
+}
 
 export function readKeptBesideMessages(db: Database, sessionId: string): KeptBesideMessages {
   const text = (body: Uint8Array): string => Buffer.from(body).toString('base64');
@@ -186,7 +219,7 @@ export function putBackBesideMessages(db: Database, sessionId: string, kept: Kep
     for (const [turnId, seq, summaryId, body] of kept.modelMessages) part.run(sessionId, turnId, seq, summaryId, Buffer.from(body, 'base64'));
     addContextEdits(db, sessionId, kept.contextEdits);
     const note = db.query(`INSERT OR IGNORE INTO session_notes (session_id, ${NOTE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)`);
-    for (const row of kept.notes) note.run(sessionId, ...(JSON.parse(row) as [string, string | null, string, string, number]));
+    for (const row of kept.notes) note.run(sessionId, ...noteRow(row));
     db.query(
       'DELETE FROM tool_outputs WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL)',
     ).run(sessionId, sessionId);

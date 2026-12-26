@@ -497,8 +497,10 @@ export async function autoCommitContractWorktree(
   }
 
   try {
+    // What Git can't take in is missing in the commit, so the attempt can't be verified, but everything else is kept.
+    let leftOut: string | undefined;
     try {
-      await stageFiles(safeWorktreePath, ['.'], { requireOsContainment });
+      leftOut = await stageFiles(safeWorktreePath, ['.'], { requireOsContainment });
     } catch (err) {
       return { ok: false, reason: `Failed to stage contract attempt changes: ${err instanceof Error ? err.message : String(err)}` };
     }
@@ -521,6 +523,8 @@ export async function autoCommitContractWorktree(
       submodules: [],
       env: identityEnv,
     });
+    // With that left out there may be nothing to commit.
+    if (leftOut !== undefined && (commitRes.ok || commitRes.exitCode === 1)) return { ok: false, reason: leftOut };
     if (!commitRes.ok) {
       return {
         ok: false,

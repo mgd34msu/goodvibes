@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { BranchSummaryRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { shownMessage } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -47,7 +48,7 @@ export const messagesAsOf = ({ status, updatedAt }: SessionRecord): number => (s
 
 /** The branches, the one that was used last first, and the messages of the one that is shown, oldest first. */
 export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { readonly branches: readonly Branch[]; readonly shown: readonly TreeMessage[] } {
-  const byId = new Map(nodes.map(({ message }) => [message.id, message]));
+  const byId = new Map(nodes.map(({ message }) => [message.id, { ...message, content: shownMessage(message) }]));
   const parentOf = new Map<string, string>();
   const children = new Map<string, number>();
   let before: string | undefined;
@@ -80,7 +81,7 @@ export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { read
       summary: summaries.findLast(({ leafMessageId }) => leafMessageId === message.id)?.summary,
     }];
   }).sort((a, b) => b.end.createdAt - a.end.createdAt);
-  return { branches, shown: activeLeafId ? pathTo(activeLeafId) : nodes.map(({ message }) => message) };
+  return { branches, shown: activeLeafId ? pathTo(activeLeafId) : [...byId.values()] };
 }
 
 export function ChatBranches({ client, call, isConnected, session, onNotify }: {

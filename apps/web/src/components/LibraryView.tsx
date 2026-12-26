@@ -29,6 +29,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -195,6 +196,7 @@ export function LibraryView(props: {
   const bookmarkList = bookmarks.list;
   const { readings, load, read } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
+  const shown = client && isTabOff ? undefined : tab;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -367,7 +369,7 @@ export function LibraryView(props: {
         </div>
       </div>
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -378,9 +380,9 @@ export function LibraryView(props: {
         >
           {WHEN_OFF[tab]}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {tab === 'memory' && (
+          {shown === 'memory' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Memory</strong>
@@ -428,7 +430,7 @@ export function LibraryView(props: {
             </div>
           )}
 
-          {tab === 'knowledge' && (
+          <Tab id="knowledge" shown={shown}>{shown === 'knowledge' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Write an Entry</strong>
@@ -545,9 +547,9 @@ export function LibraryView(props: {
                 </>
               )}
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'skills' && (
+          <Tab id="skills" shown={shown}>{shown === 'skills' && (
             <div className="gv-dest-stack">
               <div className="gv-card">
                 <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
@@ -727,9 +729,9 @@ export function LibraryView(props: {
                 <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'templates' && (
+          {shown === 'templates' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Prompt to Use Again</strong>
@@ -814,7 +816,7 @@ export function LibraryView(props: {
             </div>
           )}
 
-          {tab === 'bookmarks' && (
+          {shown === 'bookmarks' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add Bookmark</strong>
@@ -857,7 +859,6 @@ export function LibraryView(props: {
             </div>
           )}
         </>
-      )}
 
       {renderModalTpl && renderInModalPortal(
         <div

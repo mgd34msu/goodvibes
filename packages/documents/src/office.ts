@@ -1,8 +1,8 @@
 /** What a Word, Excel or PowerPoint file says, without its looks. Of a long one it comes piece by piece. */
 import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions } from './archive.ts';
 import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './blocks.ts';
-import { dateStyle, shownDate, type DateStyle } from './dates.ts';
 import { drawnIn } from './drawings.ts';
+import { numberStyle, shownNumber, type NumberStyle } from './numbers.ts';
 import { mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
 import { attribute, decodeXmlEntities, elementsIn, isOn, readXml, relationId, rootTag, withoutRawTexts, XmlReader } from './xml.ts';
 
@@ -189,10 +189,10 @@ function columnOf(cell: string): number | undefined {
   return column === 0 ? undefined : column - 1;
 }
 
-/** How each cell style shows a number, if it shows it as a date. */
-function dateStyles(xml: string): readonly (DateStyle | undefined)[] {
+/** What the numbers in the cells of each style are, where they are more than a number. */
+function numberStyles(xml: string): readonly (NumberStyle | undefined)[] {
   const formats = new Map<number, string>();
-  const styles: Array<DateStyle | undefined> = [];
+  const styles: Array<NumberStyle | undefined> = [];
   let isOfCells = false;
   readXml(xml, {
     wantsText: false,
@@ -201,7 +201,7 @@ function dateStyles(xml: string): readonly (DateStyle | undefined)[] {
       else if (name === 'numFmt') formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
       else if (name === 'xf' && isOfCells) {
         const id = Number(attribute(tag, 'numFmtId') ?? '0');
-        styles.push(dateStyle(id, formats.get(id)));
+        styles.push(numberStyle(id, formats.get(id)));
       }
     },
     close: (name) => { if (name === 'cellXfs') isOfCells = false; },
@@ -291,7 +291,7 @@ export class Workbook {
     private readonly relations: ReadonlyMap<string, Relation>,
     private readonly sheets: ReadonlyArray<{ readonly name: string; readonly path: string }>,
     private readonly shared: readonly string[],
-    private readonly styles: readonly (DateStyle | undefined)[],
+    private readonly styles: readonly (NumberStyle | undefined)[],
     private readonly startsIn1904: boolean,
   ) {}
 
@@ -316,7 +316,7 @@ export class Workbook {
       // As they are, each would keep the whole piece it comes from in memory.
       for (const text of texts.join('\0').split('\0', texts.length)) shared.push(text);
     }
-    const styles = dateStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
+    const styles = numberStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
     return new Workbook(archive, relations, sheets, shared, styles, said.some(({ tag }) => /^(?:1|true|on)$/.test(attribute(tag, 'date1904') ?? '')));
   }
 
@@ -433,9 +433,7 @@ export class Workbook {
     if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
     if (type !== '' && type !== 'n') return raw;
-    const style = this.styles[Number(shortAttribute(attributes, 's') || '0')];
-    const serial = Number(raw);
-    return style && Number.isFinite(serial) ? shownDate(serial, style, this.startsIn1904) : raw;
+    return shownNumber(raw, this.styles[Number(shortAttribute(attributes, 's') || '0')], this.startsIn1904);
   }
 }
 

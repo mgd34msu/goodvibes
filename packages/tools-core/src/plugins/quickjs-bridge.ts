@@ -15,14 +15,15 @@ import {
   toQuickJsValue,
   type QuickJsIntrinsics,
 } from '../quickjs-values.ts';
+import { UnderWay } from './host-calls.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import {
   LIMITED_PLUGIN_MEMORY_BYTES,
   LIMITED_PLUGIN_STACK_BYTES,
   LIMITED_PLUGIN_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
   MAX_REFUSAL_REGISTRY_ENTRIES,
   MAX_UI_PROMPT_WAIT_MS,
+  tooLargeForPlugin,
   type LoadLimitedPluginOptions,
 } from './validators.ts';
 
@@ -53,16 +54,21 @@ function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpV
   }
 }
 
+/** For an answer of the user, for a file, a request or a program, or for those who listen to an event. */
+export type PluginWait = 'prompt' | 'host' | 'event';
+
 export interface QuickJsVmSession {
   readonly ctx: QuickJSContext;
   readonly isDisposed: () => boolean;
   readonly isCpuQuarantined: () => boolean;
   readonly isHostOom: () => boolean;
   readonly getCpuQuarantineReason: () => string | undefined;
-  readonly getActiveUiPromptWaits: () => number;
-  readonly beginUiPromptWait: () => () => void;
-  readonly getActiveHostIoWaits: () => number;
-  readonly beginHostIoWait: () => () => void;
+  /** Ends what the plugin has begun: files, requests and programs. */
+  readonly ended: AbortController;
+  readonly underWay: UnderWay;
+  readonly getActiveWaits: (kind: PluginWait) => number;
+  /** The script only waits from now on, until what this gives is called. That isn't counted as its own time. */
+  readonly beginWait: (kind: PluginWait) => () => void;
   readonly registerPendingDeferred: (deferred: QuickJSDeferredPromise, releaseWait?: () => void) => void;
   readonly hasPendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
   readonly deletePendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
@@ -71,6 +77,10 @@ export interface QuickJsVmSession {
   readonly dumpVm: (handle: QuickJSHandle) => unknown;
   /** Copy of a value to save or pass on. Throws when it isn't complete. */
   readonly takeVm: (handle: QuickJSHandle) => unknown;
+  /** Copy of a value to pass on. Throws when it is too large. */
+  readonly takeSent: (handle: QuickJSHandle, what: string) => unknown;
+  /** Copy of a text, however long it is. */
+  readonly takeText: (handle: QuickJSHandle, what: string) => string;
   readonly toQuickJsValue: (value: unknown) => QuickJSHandle;
   readonly newSafeError: (message: string) => QuickJSHandle | null;
   readonly returnSafeError: (message: string) => QuickJSHandle | { error: QuickJSHandle };
@@ -121,14 +131,16 @@ export async function createQuickJsVmSession(
     1,
     Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS),
   );
-  const maxHostIoWaitMs = Math.max(timeoutMs, MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS + 5_000);
+  const ended = new AbortController();
+  const underWay = options.interruptBuf ? new UnderWay(new Int32Array(options.interruptBuf, 4, 1)) : new UnderWay();
   let disposed = false;
   let cpuQuarantined = false;
   let cpuQuarantineReason: string | undefined;
   let activeDeadline = 0;
   let deadlineTripped = false;
-  let activeUiPromptWaits = 0;
-  let activeHostIoWaits = 0;
+  const waits: Record<PluginWait, number> = { prompt: 0, host: 0, event: 0 };
+  /** How many waits are over. The time of the script, and the time for an answer, count anew after each. */
+  let waitsOver = 0;
   const waitStateListeners = new Set<() => void>();
 
   interface ActiveCpuBudget {
@@ -222,23 +234,35 @@ export async function createQuickJsVmSession(
     return isLongNumber(value) ? value.rawJSON : value;
   };
 
-  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean): unknown => {
+  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean, what: string): unknown => {
     let missing: string | undefined;
     const value = safeDumpVm(ctx, handle, {
       intrinsics,
       checkInterrupted: isInterrupted,
-      onMissing: (what, tooLarge) => {
-        if (tooLarge || !onlyTooLarge) missing ??= what;
+      onMissing: (part, tooLarge) => {
+        if (tooLarge || !onlyTooLarge) missing ??= part;
       },
     });
-    if (missing !== undefined) {
-      throw new Error(`${onlyTooLarge ? 'What the plugin returned' : 'The value'} can't be passed on whole: it contains ${missing}.`);
-    }
+    if (missing !== undefined) throw new Error(`${what} can't be passed on whole: it contains ${missing}.`);
     return value;
   };
-  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false);
+  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false, 'The value');
+  const takeSent = (handle: QuickJSHandle, what: string): unknown => takeComplete(handle, true, what);
   /** What a function of the plugin returned. */
-  const takeResult = (handle: QuickJSHandle): unknown => takeComplete(handle, true);
+  const takeResult = (handle: QuickJSHandle): unknown => takeSent(handle, 'What the plugin returned');
+  const takeText = (handle: QuickJSHandle, what: string): string => {
+    let isWhole = true;
+    const text = readQuickJsValue(ctx, handle, {
+      intrinsics,
+      maxStringChars: Infinity,
+      maxTotalChars: Infinity,
+      onMissing: () => {
+        isWhole = false;
+      },
+    });
+    if (typeof text !== 'string' || !isWhole) throw tooLargeForPlugin(what);
+    return text;
+  };
 
   // Tamper-resistant bootstrap: lock Promise intrinsics and capture genuine Array.isArray / Promise.prototype.then before guest runs
   {
@@ -434,11 +458,11 @@ export async function createQuickJsVmSession(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    activeUiPromptWaits = 0;
-    activeHostIoWaits = 0;
+    waits.prompt = waits.host = waits.event = 0;
     waitStateListeners.clear();
     activeCpuBudgets.clear();
     const disposeErr = new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" disposed`);
+    ended.abort(disposeErr);
     for (const reject of [...disposeRejectors]) {
       try { reject(disposeErr); } catch { /* ignore */ }
     }
@@ -765,7 +789,6 @@ export async function createQuickJsVmSession(
       }
     }
 
-    type WaitBucket = 'ui' | 'host_io' | 'cpu';
     const waitStartNow = performance.now();
     let remainingCpuMs = Math.max(
       0,
@@ -874,21 +897,26 @@ export async function createQuickJsVmSession(
           onDisposeReject = failWait;
           disposeRejectors.add(failWait);
 
-          const currentBucket = (): WaitBucket =>
-            activeUiPromptWaits > 0 ? 'ui' : activeHostIoWaits > 0 ? 'host_io' : 'cpu';
+          // What a request or a program takes isn't limited here
+          const currentBucket = (): PluginWait | 'cpu' =>
+            waits.host > 0 ? 'host' : waits.event > 0 ? 'event' : waits.prompt > 0 ? 'prompt' : 'cpu';
 
-          let activeBucket: WaitBucket = currentBucket();
+          let activeBucket = currentBucket();
           let bucketStartMs = performance.now();
-          let uiWaitElapsedMs = 0;
-          let hostIoWaitElapsedMs = 0;
+          let promptWaitElapsedMs = 0;
           let cpuIdleElapsedMs = 0;
+          let waitsOverBefore = waitsOver;
 
           const flushBucketElapsed = (now: number): void => {
             const delta = Math.max(0, now - bucketStartMs);
             bucketStartMs = now;
-            if (activeBucket === 'ui') uiWaitElapsedMs += delta;
-            else if (activeBucket === 'host_io') hostIoWaitElapsedMs += delta;
-            else cpuIdleElapsedMs += delta;
+            if (waitsOver > waitsOverBefore) {
+              waitsOverBefore = waitsOver;
+              promptWaitElapsedMs = 0;
+              cpuIdleElapsedMs = 0;
+              remainingCpuMs = timeoutMs;
+            } else if (activeBucket === 'prompt') promptWaitElapsedMs += delta;
+            else if (activeBucket === 'cpu') cpuIdleElapsedMs += delta;
           };
 
           const rescheduleTimer = (): void => {
@@ -900,23 +928,17 @@ export async function createQuickJsVmSession(
             const now = performance.now();
             flushBucketElapsed(now);
             activeBucket = currentBucket();
+            if (activeBucket === 'host' || activeBucket === 'event') return;
 
-            let waitMs: number;
-            let timeoutError: string;
-            if (activeBucket === 'ui') {
-              waitMs = maxUiPromptWaitMs - uiWaitElapsedMs;
-              timeoutError = `Plugin "${options.pluginId}" UI prompt wait timed out after ${maxUiPromptWaitMs}ms`;
-            } else if (activeBucket === 'host_io') {
-              waitMs = maxHostIoWaitMs - hostIoWaitElapsedMs;
-              timeoutError = `Plugin "${options.pluginId}" host I/O wait timed out after ${maxHostIoWaitMs}ms`;
-            } else {
-              waitMs = remainingCpuMs - cpuIdleElapsedMs;
-              timeoutError = `Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`;
-            }
+            const isPrompt = activeBucket === 'prompt';
+            const waitMs = isPrompt ? maxUiPromptWaitMs - promptWaitElapsedMs : remainingCpuMs - cpuIdleElapsedMs;
             if (waitMs <= 0) {
+              const timeoutError = isPrompt
+                ? `Plugin "${options.pluginId}" UI prompt wait timed out after ${maxUiPromptWaitMs}ms`
+                : `Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`;
               const err = new Error(timeoutError);
               failWait(err);
-              if (activeBucket === 'cpu') {
+              if (!isPrompt) {
                 quarantineOnCpuExhaustion(timeoutError);
               } else if (activeCpuBudgets.size <= 1) {
                 cancelPendingDeferreds();
@@ -1320,27 +1342,18 @@ export async function createQuickJsVmSession(
     isCpuQuarantined: () => cpuQuarantined,
     isHostOom: () => hostOom,
     getCpuQuarantineReason: () => cpuQuarantineReason,
-    getActiveUiPromptWaits: () => activeUiPromptWaits,
-    beginUiPromptWait: () => {
+    ended,
+    underWay,
+    getActiveWaits: (kind) => waits[kind],
+    beginWait: (kind) => {
       let active = true;
-      activeUiPromptWaits += 1;
+      waits[kind] += 1;
       notifyWaitStateChanged();
       return () => {
         if (!active) return;
         active = false;
-        activeUiPromptWaits = Math.max(0, activeUiPromptWaits - 1);
-        notifyWaitStateChanged();
-      };
-    },
-    getActiveHostIoWaits: () => activeHostIoWaits,
-    beginHostIoWait: () => {
-      let active = true;
-      activeHostIoWaits += 1;
-      notifyWaitStateChanged();
-      return () => {
-        if (!active) return;
-        active = false;
-        activeHostIoWaits = Math.max(0, activeHostIoWaits - 1);
+        waits[kind] = Math.max(0, waits[kind] - 1);
+        waitsOver += 1;
         notifyWaitStateChanged();
       };
     },
@@ -1354,6 +1367,8 @@ export async function createQuickJsVmSession(
     },
     dumpVm,
     takeVm,
+    takeSent,
+    takeText,
     toQuickJsValue: toVmValue,
     newSafeError,
     returnSafeError,

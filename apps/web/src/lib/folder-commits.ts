@@ -3,8 +3,8 @@ import {
   COMMIT_NOT_BEGUN, commitAndWatch, commitDoneLine, followCommit, parseBegunCommit, splitCommitError, StoppedWaitingError,
   type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import type { CommitOutcome, CommitRun, CommitState } from '@goodvibes/contracts';
-import { keysOf } from './begun-commits.ts';
+import type { CommitOutcome, CommitRun, CommitState, StageResult } from '@goodvibes/contracts';
+import { COMMITS } from './kept-names.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
@@ -22,6 +22,9 @@ export interface CommitView {
   /** The message of the last commit when it was refused. */
   readonly refusedMessage: string;
 }
+
+/** The commits that were begun in this browser and have not ended yet stand there, each under its folder. */
+const keysOf = (computer: string): string => `${COMMITS}${encodeURIComponent(computer)}:`;
 
 /** Which computer a client leads to. */
 const computers = new WeakMap<GoodVibesClient, string>();
@@ -114,8 +117,9 @@ export class FolderCommits {
     this.set({ isCommitting: true, run: null, outcome: null, wasFollowed: false, refusedMessage: '' });
     let outcome: CommitOutcome;
     try {
-      if (stageAll) await this.client.call('git.stage', { cwd: this.cwd, paths: ['.'] });
-      outcome = { id: '', result: await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep) };
+      const staged = stageAll ? await this.client.call<StageResult>('git.stage', { cwd: this.cwd, paths: ['.'] }) : undefined;
+      const result = await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep);
+      outcome = { id: '', result: staged?.leftOut ? { ...result, leftOut: staged.leftOut } : result };
     } catch (err) {
       outcome = { id: '', error: err instanceof StoppedWaitingError ? COMMIT_NOT_BEGUN : errMsg(err) };
     }

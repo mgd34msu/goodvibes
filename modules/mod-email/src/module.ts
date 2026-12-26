@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, fileSizeText, firstChars, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece,
+  chatsOf, defineModule, fileSizeText, firstChars, mailRemarks, mailTextWithFiles, PDF_QUESTION, sendingRemark, textPiece,
   type FoundFile, type GoodVibesModule, type OpenedFile,
 } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
@@ -81,6 +81,8 @@ export function createEmailModule(
         'mod_email_cursors',
         'mod_email_walks',
         'mod_email_gone_drafts',
+        'mod_email_sendings',
+        'mod_email_missing_copies',
         'mod_email_expectations',
       ]);
       disposed = false;
@@ -157,7 +159,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.send',
         riskClass: 'admin',
-        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder. With stillIn the draft it was sent from is still being deleted there; email.drafts.gone waits for it',
+        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder. With stillIn the draft it was sent from is still being deleted there; email.drafts.gone waits for it. draftSavedAt is the time of the draft as it was before the sender; one that says something else since is kept (draftStays)',
         inputSchema: z.object({
           to: z.string().trim().min(1),
           subject: z.string().trim().min(1),
@@ -174,6 +176,7 @@ export function createEmailModule(
           })).optional(),
           ...CHANGED_FILES,
           draftId: z.string().trim().min(1).optional(),
+          draftSavedAt: z.number().optional(),
         }),
         handler: async (p, call) => {
           chats.ofCall();
@@ -241,7 +244,8 @@ export function createEmailModule(
               ...messages.map((m) => {
                 const names = m.attachments?.map((a) => a.filename).join(', ');
                 const isOwn = m.folder === 'sent' || m.folder === 'drafts';
-                return `[${m.id}] (${m.folder}) ${mailDate(m.receivedAt)} | From: ${m.fromAddr}${isOwn ? ` | To: ${m.toAddr}` : ''}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
+                const remark = sendingRemark(m);
+                return `[${m.id}] (${m.folder}) ${mailDate(m.receivedAt)} | From: ${m.fromAddr}${isOwn ? ` | To: ${m.toAddr}` : ''}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}${remark === undefined ? '' : ` | ${remark}`}`;
               }),
             ].join('\n'),
             detail: hasOlder ? `${offset + 1}-${next} of ${total}+ emails` : messages.length === total ? `${total} emails` : `${offset + 1}-${next} of ${total} emails`,
@@ -273,7 +277,7 @@ export function createEmailModule(
             ...(account ? [`Account: ${account}`] : []),
             `Date: ${mailDate(m.receivedAt)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`,
             `Subject: ${m.subject}`,
-            ...(m.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
+            ...mailRemarks(m),
             ...(m.attachments ? ['Attachments:'] : []),
             ...(m.attachments ?? []).map((a) => (a.link
               ? `- ${a.filename} (not in the mail but kept online: ${a.link})`

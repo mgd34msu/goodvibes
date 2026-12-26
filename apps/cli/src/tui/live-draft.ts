@@ -89,6 +89,8 @@ function* writePaste(folder: string, block: PasteBlock): Steps {
   yield* privateFile(path, block.content, LABEL);
 }
 
+const sessionIn = (name: string): string => decodeURIComponent(name.slice(0, name.lastIndexOf('@')));
+
 /** Each app has a folder of its own for each session, named after its process. */
 export class LiveDrafts {
   private readonly sessions = new Map<string, OwnSession>();
@@ -145,19 +147,24 @@ export class LiveDrafts {
 
   /** What there is, from this app or another one. */
   kept(): readonly KeptOfChat[] {
-    return filesIn(this.folder).map((name) => ({ sessionId: decodeURIComponent(name.slice(0, name.lastIndexOf('@'))), service: this.serviceOf(name) }));
+    return filesIn(this.folder).map((name) => ({ sessionId: sessionIn(name), service: this.serviceOf(name) }));
   }
 
   /** The session is gone, and what was written in it as well. */
   *forget({ sessionId, service }: KeptOfChat): Steps {
-    const own = this.nameOf(sessionId);
-    for (const name of [...this.leftIn(sessionId), own]) {
-      if (this.serviceOf(name) !== service) continue;
-      yield* remove(join(this.folder, name));
-      if (name !== own) continue;
-      this.sessions.delete(sessionId);
-      this.changed.delete(sessionId);
-    }
+    for (const name of [...this.leftIn(sessionId), this.nameOf(sessionId)]) if (this.serviceOf(name) === service) yield* this.drop(name, sessionId);
+  }
+
+  /** This computer has nothing to do with the service any more. What another app that runs has written there goes as well. */
+  *forgetService(service: string): Steps {
+    for (const name of filesIn(this.folder)) if (this.serviceOf(name) === service) yield* this.drop(name, sessionIn(name));
+  }
+
+  private *drop(name: string, sessionId: string): Steps {
+    yield* remove(join(this.folder, name));
+    if (name !== this.nameOf(sessionId)) return;
+    this.sessions.delete(sessionId);
+    this.changed.delete(sessionId);
   }
 
   private serviceOf(name: string): string | undefined {

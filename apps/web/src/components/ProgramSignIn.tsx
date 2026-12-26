@@ -26,6 +26,7 @@ import {
 } from '@goodvibes/contracts/programs';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -65,7 +66,7 @@ interface SignInView {
   readonly opened: Set<string>;
 }
 
-/** Follows a sign-in while the view is open. Closing the view does not end it. */
+/** Follows a sign-in while the view is open. Closing the view does not end it, and it goes on where its tab is opened again. */
 export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: ProgramSignIn) => void): SignInFlow {
   const [signIn, setSignIn] = useState<ProgramSignIn>();
   const [problem, setProblem] = useState<string>();
@@ -73,14 +74,22 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
   const view = useRef<SignInView | null>(null);
   const latestOnOver = useRef(onOver);
   latestOnOver.current = onOver;
+  const latest = useRef(signIn);
+  latest.current = signIn;
+  const latestClient = useRef(client);
+  latestClient.current = client;
 
+  useOnChange([client], () => {
+    latest.current = undefined;
+    setSignIn(undefined);
+    setProblem(undefined);
+    setStarting(false);
+  });
   useEffect(() => {
     if (!client) return undefined;
     const current: SignInView = { client, opened: new Set<string>() };
     view.current = current;
-    setSignIn(undefined);
-    setProblem(undefined);
-    setStarting(false);
+    if (latest.current) void follow(latest.current, false);
     return () => { if (view.current === current) view.current = null; };
   }, [client]);
 
@@ -116,7 +125,7 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
       await work(at.client);
       return true;
     } catch (err) {
-      if (view.current === at && !isStepUpCancelledError(err)) setProblem(errMsg(err));
+      if (latestClient.current === at.client && !isStepUpCancelledError(err)) setProblem(errMsg(err));
       return false;
     }
   };
@@ -127,10 +136,12 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
     isStarting,
     begin: (start) => {
       setStarting(true);
-      void attempt(async () => {
-        const at = view.current;
+      void attempt(async (at) => {
         const begun = await start();
-        if (view.current === at) void follow(begun, true);
+        if (latestClient.current !== at) return;
+        if (view.current) void follow(begun, true);
+        // Followed as soon as its tab is opened again
+        else setSignIn(begun);
       }).finally(() => setStarting(false));
     },
     resume: (running) => void follow(running, false),

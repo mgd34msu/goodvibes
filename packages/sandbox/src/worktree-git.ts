@@ -1,8 +1,10 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { isGitDir } from './git-dir.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
+import { changeIn } from './worktree-check.ts';
 
 /** A Git folder outside of the folders a command is shown. */
 export interface GitFolder {
@@ -190,7 +192,7 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     lstatSync(pointer);
   } catch {
     // Nor further up than a Git folder itself, such as that of a submodule. `.git` belongs to the folder it is in.
-    return basename(top) !== '.git' && ['HEAD', 'objects', 'refs'].every((name) => existsSync(join(top, name))) ? null : undefined;
+    return basename(top) !== '.git' && isGitDir(top) ? null : undefined;
   }
   try {
     const found = statSync(pointer, { throwIfNoEntry: false });
@@ -198,8 +200,7 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     if (found.isDirectory()) {
       const own = realpathSync(pointer);
       if (!isPathAtOrInside(own, top)) return null;
-      const [head, common, objects, refs] = ['HEAD', 'commondir', 'objects', 'refs'].map((name) => existsSync(join(own, name)));
-      if (!head || (!common && !(objects && refs))) return undefined;
+      if (!isGitDir(own)) return undefined;
       return isGitFolder(own) ? { project: own, own } : null;
     }
     const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];
@@ -279,11 +280,12 @@ function fixedParts(project: string, own: string): readonly string[] | null {
     const hooks = join(project, 'hooks');
     const config = join(project, 'config');
     const fixed = [hooks, config, ...(own === project ? [] : [join(own, 'commondir'), join(own, 'gitdir')])];
-    // What is missing is made empty: a command could put its own there.
-    if (!existsSync(hooks)) mkdirSync(hooks);
+    // What is missing is made empty: a command could put its own there. One of another session may be at work there now.
+    if (!existsSync(hooks)) changeIn(project, (folder) => folder.folder('hooks', 'make').close());
     const separateSettings = hasSeparateSettings(project);
-    for (const file of new Set([join(project, 'config.worktree'), join(own, 'config.worktree')])) {
-      if (separateSettings && !existsSync(file)) writeFileSync(file, '', { flag: 'wx' });
+    for (const each of new Set([project, own])) {
+      const file = join(each, 'config.worktree');
+      if (separateSettings && !existsSync(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
       if (existsSync(file)) fixed.push(file);
     }
     // The submodules have hooks and settings of their own in there.

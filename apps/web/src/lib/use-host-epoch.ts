@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { useIsThere } from './use-on-change.ts';
 
 export interface HostEpochToken {
   readonly client: GoodVibesClient | null;
@@ -17,14 +18,15 @@ export interface HostEpochGuard {
  * Shared staleness guard for operator panels across host switches and session switches.
  * Advances the epoch and invokes `onReset` whenever `client` or `scopeKey` changes, and
  * invalidates all in-flight completions on unmount so stale Host A responses never bleed into Host B.
+ * What comes back while another tab is shown still counts.
  */
 export function useHostEpoch(
   client: GoodVibesClient | null,
   scopeKey?: string | undefined,
   onReset?: (() => void) | undefined,
 ): HostEpochGuard {
-  const mountedRef = useRef(true);
   const epochRef = useRef(0);
+  const mountedRef = useIsThere(() => { epochRef.current += 1; });
   const clientRef = useRef<GoodVibesClient | null>(client);
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const prevScopeRef = useRef<string | undefined>(scopeKey);
@@ -32,14 +34,6 @@ export function useHostEpoch(
 
   clientRef.current = client;
   onResetRef.current = onReset;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      epochRef.current += 1;
-    };
-  }, []);
 
   useEffect(() => {
     if (prevClientRef.current !== client || prevScopeRef.current !== scopeKey) {

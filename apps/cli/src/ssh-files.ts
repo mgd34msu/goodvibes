@@ -300,7 +300,7 @@ def read_path(full, given):
     return read_folder(full, params)
   fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
   try:
-    st = os.fstat(fd)
+    st = settled(fd)
     if not stat.S_ISREG(st.st_mode):
       raise NotRead(called(params) + " is not a regular file.")
     if params["path"].endswith("/"):

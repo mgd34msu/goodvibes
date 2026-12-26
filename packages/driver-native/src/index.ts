@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { firstChars, noKeyYet, noProviderFor, ReasoningEffortSchema, toolsFailed, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -20,7 +20,7 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, SIGN_IN_PROVIDERS, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -39,7 +39,6 @@ import {
 import {
   CompactionManager,
   CompactionQualityError,
-  CompactionSnapshotStore,
   estimateConversationTokens,
   estimateTextTokens,
   extractCumulativeTrackedFiles,
@@ -50,6 +49,7 @@ import {
   shortenResults,
   shouldAutoCompact,
   type CompactableMessage,
+  type CompactionSnapshot,
   type CompactionStrategy,
   type ContextEditEntry,
   type ContextEditInput,
@@ -77,9 +77,6 @@ import {
   type PromptCacheWarmerUpdate,
 } from './prompt-cache.ts';
 import {
-  CIRCUIT_BREAKER_TRIPPED,
-  CONSECUTIVE_ERROR_BREAK,
-  ConsecutiveErrorBreaker,
   CONTEXT_REFUSAL_STATUSES,
   extractStatedContextLimit,
   isContextSizeExceededError,
@@ -159,6 +156,7 @@ export {
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
   REASONING_BUDGET_TOKENS,
+  SIGN_IN_PROVIDERS,
   SUBSCRIPTION_PROVIDERS,
   type BuiltinProviderSpec,
   type ProviderProtocol,
@@ -214,12 +212,16 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userText?: string | undefined;
   /**
    * What the model's conversation got since the last call: before every request after the first, and
-   * when the turn has ended in any way. With `summaryId` it is the whole conversation, which a
-   * summary has just made shorter; the id is that of its snapshot, or empty.
+   * when the turn has ended in any way. With `shortened` it is the whole conversation, which has just
+   * been made shorter: with this summary, or only cut.
    */
-  readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
+  readonly onConversation?: ((messages: readonly ConversationMessage[], shortened?: Shortened) => void) | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
+}
+
+export interface Shortened {
+  readonly summary?: CompactionSnapshot | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -250,7 +252,6 @@ export interface NativeDriverOptions {
   readonly retryBaseDelayMs?: number | undefined;
   readonly fallbackModels?: readonly string[] | (() => readonly string[]) | undefined;
   readonly customProvidersPath?: string | undefined;
-  readonly compactionSnapshotDir?: string | undefined;
   readonly contextWindowOverridesPath?: string | undefined;
   readonly modelCatalogCacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
@@ -295,9 +296,12 @@ export interface NativeDriverOptions {
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 200;
 
+/** A reply in which so often every tool failed, one round after another, leads nowhere and costs money. */
+const MAX_FAILED_TOOL_ROUNDS = 10;
+
 /**
  * Normalize a configured `maxToolRounds` value:
- * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or circuit breakers)
+ * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or tools that go on failing)
  * - positive finite number => that number, as a whole one of at least 1
  * - unset / negative / non-numeric => `DEFAULT_MAX_TOOL_ROUNDS` (`200`)
  */
@@ -362,7 +366,6 @@ export class NativeAgentDriver implements AgentDriver {
 
   readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
-  readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
   private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
@@ -387,9 +390,6 @@ export class NativeAgentDriver implements AgentDriver {
     this.contextWindows = new ContextWindowRegistry({
       persistPath: options.contextWindowOverridesPath,
       listed: (model) => this.modelCatalog.listedLimits(model),
-    });
-    this.compactionSnapshots = new CompactionSnapshotStore({
-      snapshotDir: options.compactionSnapshotDir,
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -812,6 +812,9 @@ export class NativeAgentDriver implements AgentDriver {
       if (m.role === 'system' && sessionOpts.systemPrompt && (m.id === 'sys_0' || m.content === sessionOpts.systemPrompt)) continue;
       history.push({ ...m, id: m.id ?? nextMessageId() });
     }
+    /** The provider refused the thinking the conversation has. The next answer says it from then on. */
+    let isThinkingRefused = false;
+    const onThinkingRefused = (): void => { isThinkingRefused = true; };
     const systemTokens = (): number =>
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
     /** What the instructions and the conversation can take beside the tools and an answer. */
@@ -830,13 +833,11 @@ export class NativeAgentDriver implements AgentDriver {
     let turnOneCompleted = false;
     let pinnedWireTools: CoreToolDefinition[] | undefined;
     let lastToolNames: string[] = [];
-    const errorBreaker = new ConsecutiveErrorBreaker();
     const sessionCacheHits = new CacheHitTracker();
     let sessionSpendUsd = 0;
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
-      snapshotStore: this.compactionSnapshots,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -915,7 +916,10 @@ export class NativeAgentDriver implements AgentDriver {
             fetchImpl,
             undefined,
             { maxRetries: 0, baseDelayMs: 50 },
-            { config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds },
+            {
+              config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
+              isWithoutThinking: isThinkingRefused, onThinkingRefused,
+            },
             this.getEffectiveSecretValues(),
           ));
           if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
@@ -957,8 +961,8 @@ export class NativeAgentDriver implements AgentDriver {
             ? callbacks.assistantMessageId.trim()
             : nextMessageId();
         let toldUpTo = history.length;
-        /** The summary the conversation was made shorter with since it was last told. */
-        let summaryId: string | undefined;
+        /** When the conversation was made shorter since it was last told. */
+        let shortened: Shortened | undefined;
         history.push({
           id: turnUserMessageId,
           role: 'user',
@@ -981,22 +985,27 @@ export class NativeAgentDriver implements AgentDriver {
           }
         };
         const addAnswer = (answer: Omit<ConversationMessage, 'role' | 'turnMessageId'>): void => {
-          history.push({ ...answer, turnMessageId: turnAssistantMessageId, role: 'assistant' });
+          history.push({
+            ...answer,
+            turnMessageId: turnAssistantMessageId,
+            role: 'assistant',
+            ...(isThinkingRefused ? { isEarlierThinkingRefused: true } : {}),
+          });
+          isThinkingRefused = false;
           assistantCommitted = true;
           pendingRepairUserMessageId = undefined;
           unfinishedText = '';
         };
         const tellConversation = (): void => {
           // A prompt for a repair can still be taken back.
-          if (pendingRepairUserMessageId || (summaryId === undefined && toldUpTo >= history.length)) return;
-          const isWhole = summaryId !== undefined;
-          const news = isWhole ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
-          callbacks.onConversation?.(news, summaryId);
-          summaryId = undefined;
+          if (pendingRepairUserMessageId || (!shortened && toldUpTo >= history.length)) return;
+          const news = shortened ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
+          callbacks.onConversation?.(news, shortened);
+          shortened = undefined;
           toldUpTo = history.length;
         };
-        const afterCompaction = (snapshotId: string | undefined): void => {
-          summaryId = snapshotId ?? '';
+        const afterCompaction = (summary?: CompactionSnapshot): void => {
+          shortened = { summary };
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
             pinnedWireTools = [...postCompactTools];
@@ -1010,9 +1019,6 @@ export class NativeAgentDriver implements AgentDriver {
           tellConversation();
         };
         try {
-        if (errorBreaker.isTripped()) {
-          throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
-        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
@@ -1083,12 +1089,9 @@ export class NativeAgentDriver implements AgentDriver {
         const noKeyError = (ep: NativeProviderEndpoint, model: string): Error => {
           const customProviders = this.loadCustomProviders();
           const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
-          const spec = BUILTIN_PROVIDER_MAP.get(id) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          const kindDefaultEnv = ep.kind === 'anthropic' ? 'ANTHROPIC_API_KEY' : ep.kind === 'google' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY';
-          const missingKey = spec?.apiKeyEnv ?? kindDefaultEnv;
-          return new Error(
-            `${spec?.displayName ?? ep.kind} credentials not configured for "${model}". Set ${missingKey} via Settings → Providers or \`goodvibes secrets set ${missingKey} <value>\` (or switch to a local ollama/* model or an authenticated CLI harness).`,
-          );
+          // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
+          const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
+          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
@@ -1149,7 +1152,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
-          throw new Error(`No provider endpoint configured for model "${activeModel}"`);
+          throw new Error(noProviderFor(activeModel));
         }
         currentResolvedModel = resolvedModel;
         lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
@@ -1190,7 +1193,14 @@ export class NativeAgentDriver implements AgentDriver {
           : this.options.maxToolRounds;
         const maxRounds = normalizeMaxToolRounds(rawMaxRounds);
         const failedModelsThisTurn = new Set<string>();
-        const toolErrorBreaker = new ConsecutiveErrorBreaker();
+        let failedToolRounds = 0;
+        /** Ends the reply when the agent gets nowhere. */
+        const noteFailedTools = (): void => {
+          failedToolRounds += 1;
+          if (failedToolRounds < MAX_FAILED_TOOL_ROUNDS) return;
+          const last = history.findLast((m) => m.role === 'tool')?.content.replace(/^Error: /, '').trim().split('\n', 1)[0] ?? '';
+          throw new Error(toolsFailed(failedToolRounds, redactKnownValues(firstChars(last, 400), this.getEffectiveSecretValues())));
+        };
 
         const appendFullText = (chunk: string): void => {
           if (!chunk) return;
@@ -1375,6 +1385,8 @@ export class NativeAgentDriver implements AgentDriver {
                     customProviderIds,
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
                     maxTokensOverride: longestAnswer,
+                    isWithoutThinking: isThinkingRefused,
+                    onThinkingRefused,
                   },
                   extraSecrets,
                 );
@@ -1614,7 +1626,7 @@ export class NativeAgentDriver implements AgentDriver {
                     // Undoing the summary leaves what came before it.
                     tellConversation();
                     history.splice(0, history.length, ...(outcome.messages as ConversationMessage[]));
-                    afterCompaction(outcome.snapshot?.snapshotId);
+                    afterCompaction(outcome.snapshot);
                     // If post-compaction tokens STILL exceed the proactive threshold, suppress further
                     // proactive compaction this turn so tool rounds don't thrash the handoff repeatedly.
                     const postCompactTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
@@ -1635,7 +1647,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: routed.trigger,
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(outcome.snapshot?.snapshotId ? { snapshotId: outcome.snapshot.snapshotId } : {}),
+                          snapshotId: outcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,
@@ -1666,7 +1678,7 @@ export class NativeAgentDriver implements AgentDriver {
                       history.splice(0, history.length, ...fallbackCompacted);
                       compactionManager.clearContextEdits();
                       compactionManager.invalidateCachedUsage('compaction');
-                      afterCompaction(undefined);
+                      afterCompaction();
                       if (this.options.onPostCompact) {
                         await raceHookWithAbort(
                           Promise.resolve(this.options.onPostCompact({
@@ -1730,7 +1742,6 @@ export class NativeAgentDriver implements AgentDriver {
                 canRetry: () => !deliveredOutput,
               });
               noteOutcome(providerIdFor(resolvedModel, endpoint));
-              errorBreaker.recordSuccess();
             } catch (primaryErr) {
               if (isAbortLikeError(primaryErr, localAbort.signal)) {
                 throw primaryErr;
@@ -1786,7 +1797,6 @@ export class NativeAgentDriver implements AgentDriver {
                         canRetry: () => !deliveredOutput,
                       });
                       noteOutcome(primaryProv);
-                      errorBreaker.recordSuccess();
                     } catch (retryErr) {
                       effectivePrimaryErr = retryErr;
                     }
@@ -1813,7 +1823,6 @@ export class NativeAgentDriver implements AgentDriver {
                       canRetry: () => !deliveredOutput,
                     });
                     noteOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
                   }
                 } catch (retryErr) {
                   effectivePrimaryErr = retryErr;
@@ -1920,9 +1929,8 @@ export class NativeAgentDriver implements AgentDriver {
                     history.splice(0, history.length, ...compactedMessages);
                     activeWireMessageCount = compactedMessages.length;
                     preCallMutationSeq = compactionManager.getMutationSeq();
-                    afterCompaction(reactiveOutcome.snapshot?.snapshotId);
+                    afterCompaction(reactiveOutcome.snapshot);
                     noteOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
                     if (retryResponse?.usage) {
                       accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
                       recoveredUsageAccounted = true;
@@ -1935,7 +1943,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: 'prompt_too_long',
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(reactiveOutcome.snapshot?.snapshotId ? { snapshotId: reactiveOutcome.snapshot.snapshotId } : {}),
+                          snapshotId: reactiveOutcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,
@@ -2043,7 +2051,6 @@ export class NativeAgentDriver implements AgentDriver {
                   currentResolvedModel = fbModel;
                   lastWarmEndpoint = { ep: fbEp, model: fbModel };
                   noteOutcome(fbProv);
-                  errorBreaker.recordSuccess();
                   break;
                 }
                 if (!recovered) {
@@ -2058,24 +2065,15 @@ export class NativeAgentDriver implements AgentDriver {
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
                   }
-                  const breakerState = errorBreaker.recordAllFailed();
-                  if (breakerState === 'break') {
-                    throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
-                  }
-                  if (breakerState === 'warn') {
-                    const remaining = CONSECUTIVE_ERROR_BREAK - errorBreaker.consecutiveErrors;
-                    callbacks.onThinkingDelta?.(`[Provider warning: ${errorBreaker.consecutiveErrors} consecutive failures; ${remaining} more will trip the circuit breaker]`);
-                  }
                   const extraSecrets = this.getEffectiveSecretValues();
+                  const safePrimaryMsg = redactKnownValues(
+                    effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
+                    extraSecrets,
+                  );
                   if (fallbackErrors.length > 0) {
-                    const baseMsg = redactKnownValues(
-                      effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
-                      extraSecrets,
-                    );
-                    throw new Error(`${baseMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
+                    throw new Error(`${safePrimaryMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
                   }
                   if (effectivePrimaryErr instanceof Error) {
-                    const safePrimaryMsg = redactKnownValues(effectivePrimaryErr.message, extraSecrets);
                     if (safePrimaryMsg !== effectivePrimaryErr.message) {
                       if (effectivePrimaryErr instanceof ProviderHttpError) {
                         throw new ProviderHttpError(safePrimaryMsg, {
@@ -2167,13 +2165,7 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
               if (!localAbort.signal.aborted) {
-                const toolBreakerState = toolErrorBreaker.recordAllFailed();
-                if (toolBreakerState === 'warn') {
-                  const rem = CONSECUTIVE_ERROR_BREAK - toolErrorBreaker.consecutiveErrors;
-                  callbacks.onThinkingDelta?.(`[Tool warning: ${toolErrorBreaker.consecutiveErrors} consecutive all-failed tool rounds; ${rem} more will stop the turn]`);
-                } else if (toolBreakerState === 'break') {
-                  throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: ${toolErrorBreaker.consecutiveErrors} consecutive tool rounds failed`);
-                }
+                noteFailedTools();
                 if (round + 1 >= maxRounds) {
                   hitToolRoundLimit = true;
                 }
@@ -2355,15 +2347,9 @@ export class NativeAgentDriver implements AgentDriver {
             // Guard against infinite all-failed tool loops (matching main:core/turn-loop.ts)
             if (!localAbort.signal.aborted && toolRoundOutcome.preparedCount > 0) {
               if (toolRoundOutcome.anyToolOk) {
-                toolErrorBreaker.recordSuccess();
+                failedToolRounds = 0;
               } else {
-                const toolBreakerState = toolErrorBreaker.recordAllFailed();
-                if (toolBreakerState === 'warn') {
-                  const rem = CONSECUTIVE_ERROR_BREAK - toolErrorBreaker.consecutiveErrors;
-                  callbacks.onThinkingDelta?.(`[Tool warning: ${toolErrorBreaker.consecutiveErrors} consecutive all-failed tool rounds; ${rem} more will stop the turn]`);
-                } else if (toolBreakerState === 'break') {
-                  throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: ${toolErrorBreaker.consecutiveErrors} consecutive tool rounds failed`);
-                }
+                noteFailedTools();
               }
             }
             if (!localAbort.signal.aborted && round + 1 >= maxRounds) {
@@ -2415,7 +2401,6 @@ export class NativeAgentDriver implements AgentDriver {
         if (!turnInFlight) {
           currentResolvedModel = model;
         }
-        errorBreaker.reset();
         lastWarmEndpoint = null;
         cacheWarmer?.pause();
       },

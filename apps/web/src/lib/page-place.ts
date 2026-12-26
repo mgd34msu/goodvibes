@@ -2,11 +2,32 @@
  * What is open on the page, so that it opens at the same place when it is loaded again for a new version of GoodVibes.
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
-import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { NOTICES_ID } from './modal-portal.ts';
-import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
+import {
+  safeGetLocalStorage,
+  safeGetSessionStorage,
+  safeRemoveLocalStorage,
+  safeRemoveSessionStorage,
+  safeSetLocalStorage,
+  safeSetSessionStorage,
+  storedIn,
+} from './safe-browser.ts';
+
+declare global {
+  interface Window {
+    /** Which of the windows this is that the desktop app was started again with. The main one is the first and has no number. */
+    goodvibesWindow?: number;
+  }
+}
 
 export const PLACE_KEY = 'gv_page_place';
+/** What a window of the desktop app leaves to the one that takes its place when the app is started again. */
+const leftFor = (nth: number | string): string => `${PLACE_KEY}:${nth}`;
+
+const mine = leftFor(globalThis.window?.goodvibesWindow ?? 0);
+const left = safeGetLocalStorage(mine);
+if (left !== null && safeSetSessionStorage(PLACE_KEY, left)) safeRemoveLocalStorage(mine);
 
 function read(): Readonly<Record<string, unknown>> | undefined {
   try {
@@ -18,17 +39,19 @@ function read(): Readonly<Record<string, unknown>> | undefined {
 
 /** What the page before this one held, when this one was loaded for a new version. */
 export const pageBefore = read();
-/** What was open there, until somebody does something here. What was typed stays until it is on the page again. */
+/** What was open there, until it is on this page and somebody does something. What was on a hidden tab waits for that tab. */
 export const wasOpen = new Map(Object.entries(pageBefore?.['open'] ?? {}));
-const isTyped = (name: string): boolean => name.startsWith('typed.');
 /** Asks for what is open now. */
 export const isOpen = new Map<string, () => unknown>();
 
-/** Has `now` asked for what is open under `name` when the page is about to be loaded again. Never a key or a password. */
+/**
+ * Has `now` asked for what is open under `name` when the page is about to be loaded again, also on a tab that isn't shown.
+ * Never a key or a password.
+ */
 export function useKeptPlace(name: string, now: () => unknown): void {
   const latest = useRef(now);
   latest.current = now;
-  useEffect(() => {
+  useInsertionEffect(() => {
     const ask = (): unknown => latest.current();
     isOpen.set(name, ask);
     return () => {
@@ -63,22 +86,23 @@ export const keepPage = (): void => keeper.keep();
 export function forgetPlace(): void {
   wasOpen.clear();
   safeRemoveSessionStorage(PLACE_KEY);
+  for (const nth of storedIn(leftFor(''))) safeRemoveLocalStorage(leftFor(nth));
   keeper.forget();
 }
 
 /** The page can't be drawn, perhaps because of what was open on it. The next one begins without that. */
 export function forgetOpen(): void {
   const kept = read();
-  if (kept) safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: kept['filled'] }));
+  if (kept) safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
 }
 
 export const holds = new Map<symbol, () => boolean>();
 
-/** While `isBusy`, the page isn't loaded again by itself. */
+/** While `isBusy`, the page isn't loaded again by itself, also when it stands on a tab that isn't shown. */
 export function useHoldPage(isBusy: () => boolean): void {
   const latest = useRef(isBusy);
   latest.current = isBusy;
-  useEffect(() => {
+  useInsertionEffect(() => {
     const hold = Symbol('hold');
     holds.set(hold, () => latest.current());
     return () => { holds.delete(hold); };
@@ -114,6 +138,12 @@ export const lastActedAt = (): number => actedAt;
 
 /** Notes what is typed and that something is done. To be called once, before anything is drawn. */
 export function watchTyping(): void {
+  // The desktop app ends and starts again. What belongs to one page ends with it, so it is left where the next app finds it.
+  window.addEventListener('goodvibes:app-ends', (event) => {
+    keepPage();
+    const kept = safeGetSessionStorage(PLACE_KEY);
+    if (kept !== null) safeSetLocalStorage(leftFor((event as CustomEvent<number>).detail), kept);
+  });
   document.addEventListener('focusin', ({ target }) => {
     if (isField(target)) noteField(target, stateOf(target));
   }, true);
@@ -123,7 +153,7 @@ export function watchTyping(): void {
   const onDone = ({ isTrusted, target }: Event): void => {
     if (!isTrusted || (target instanceof Element && target.closest(`#${NOTICES_ID}`))) return;
     actedAt = performance.now();
-    for (const name of wasOpen.keys()) if (!isTyped(name) || isOpen.has(name)) wasOpen.delete(name);
+    for (const name of wasOpen.keys()) if (isOpen.has(name)) wasOpen.delete(name);
   };
   for (const name of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(name, onDone, { capture: true, passive: true });
 }

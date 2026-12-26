@@ -2686,14 +2686,14 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       expect(scopedSessionAdmin).toHaveLength(5);
 
       // Substring fallback path (middle of token misses FTS5 prefix match) respects visibleSessionId before LIMIT
-      const fallbackSubstr = store.search('conbeac', 2, { visibleSessionId: 'sess-a' });
+      const fallbackSubstr = await store.hybridSearch('conbeac', { mode: 'lexical', limit: 2, visibleSessionId: 'sess-a' });
       expect(fallbackSubstr).toHaveLength(2);
-      expect(fallbackSubstr.every((r) => r.scope !== 'session' || r.scopeId === 'sess-a')).toBe(true);
+      expect(fallbackSubstr.every(({ record: r }) => r.scope !== 'session' || r.scopeId === 'sess-a')).toBe(true);
 
       // Empty query fallback path with visibleSessionId: null excludes all session rows before LIMIT
-      const fallbackEmpty = store.search('', 2, { visibleSessionId: null });
+      const fallbackEmpty = await store.hybridSearch('', { mode: 'lexical', limit: 2, visibleSessionId: null });
       expect(fallbackEmpty).toHaveLength(2);
-      expect(fallbackEmpty.every((r) => r.scope !== 'session')).toBe(true);
+      expect(fallbackEmpty.every(({ record: r }) => r.scope !== 'session')).toBe(true);
 
       mod.dispose?.();
     } finally {
@@ -2728,7 +2728,8 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const store2 = new MemoryStore(db);
       const changesAfter = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
       expect(changesAfter).toBe(changesBefore);
-      expect(store2.search('autocheckpoint', 5, { scope: 'project', scopeId: 'proj-alpha' }).map((r) => r.id)).toEqual([rec.id]);
+      const again = await store2.hybridSearch('autocheckpoint', { mode: 'lexical', scope: 'project', scopeId: 'proj-alpha' });
+      expect(again.map(({ record }) => record.id)).toEqual([rec.id]);
     } finally {
       db.close();
     }
@@ -2752,7 +2753,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       ).run('mem_legacy_fts', 'global', null, 'Legacy Note', 'Preexisting quartz telemetry note', '["legacy"]', Date.now());
 
       const migrated = new MemoryStore(legacyDb);
-      expect(migrated.search('quartz telemetry').map((r) => r.id)).toEqual(['mem_legacy_fts']);
+      expect((await migrated.hybridSearch('quartz telemetry', { mode: 'lexical' })).map(({ record }) => record.id)).toEqual(['mem_legacy_fts']);
     } finally {
       legacyDb.close();
     }

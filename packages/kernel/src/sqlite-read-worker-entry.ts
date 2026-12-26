@@ -47,6 +47,7 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+import { rowsAsText } from './table-reads.ts';
 import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
@@ -507,6 +508,18 @@ if (isWorkerRuntime) {
         workerPostMessage({ kind: 'checkpoint', id: req.id, ok: true });
         return;
       }
+      if (req.kind === 'quickCheck') {
+        // On a connection of its own: one that has read the index of words before checks that with what it still knows of it
+        // from then, and takes everything written since for damage.
+        const unread = new Database(req.dbPath, { readonly: true });
+        try {
+          unread.exec('PRAGMA busy_timeout = 5000;');
+          workerPostMessage({ kind: 'quickCheck', id: req.id, ok: true, result: quickCheck(unread) });
+        } finally {
+          unread.close();
+        }
+        return;
+      }
       const db = ensureDb(req.dbPath);
       switch (req.kind) {
         case 'search': {
@@ -566,8 +579,8 @@ if (isWorkerRuntime) {
           });
           break;
         }
-        case 'quickCheck': {
-          workerPostMessage({ kind: 'quickCheck', id: req.id, ok: true, result: quickCheck(db) });
+        case 'rows': {
+          workerPostMessage({ kind: 'rows', id: req.id, ok: true, text: rowsAsText(queryAllFinalize(db, req.sql, req.params)) });
           break;
         }
         case 'tornTexts': {

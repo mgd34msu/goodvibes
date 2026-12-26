@@ -19,6 +19,7 @@ import {
 import { conversationTotal } from '@goodvibes/client-runtime/usage-history';
 import { refreshList, type DriverId, type ListPage } from '@goodvibes/contracts';
 import type { ConversationUsage } from '@goodvibes/contracts/usage';
+import { AttemptScreen } from './attempt-screen.ts';
 import { showItems } from './modal-keys/inspector-items.ts';
 import {
   inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
@@ -26,7 +27,7 @@ import {
 import type { ResourceInspectorItem } from './modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
-import { rowOfHit, type PagesOnScreen } from './pages.ts';
+import { isNoticeNew, rowOfHit, scrollOnPage, type PagesOnScreen, type Scrolled } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -52,6 +53,8 @@ export interface ContractChangeScreen {
   isLeaving: boolean;
   isSaving: boolean;
   statusNotice?: string | undefined;
+  scroll?: Scrolled['scroll'];
+  scrolledUnder?: Scrolled['scrolledUnder'];
 }
 
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
@@ -67,7 +70,7 @@ function runRows(screen: ContractChangeScreen): PageRow[] {
   const { contract, candidates, isLaunching } = screen;
   if (!contract || contract.status === 'completed' || contract.status === 'cancelled') return [];
   return [
-    { id: 'candidates', label: 'Number of attempts', right: `${candidates}` },
+    { id: 'candidates', heading: 'New attempts', label: 'Number of attempts', right: `${candidates}` },
     ...contractCandidates(candidates, screen.drivers).map(({ label, driverId }, idx): PageRow => ({ id: `driver:${idx}`, label, right: nameOfProgram(driverId) })),
     {
       id: 'run',
@@ -82,8 +85,9 @@ function rowsOf(screen: ContractChangeScreen): PageRow[] {
   const { contract, before, attempts, draft, isSaving } = screen;
   const moreRows = [
     ...runRows(screen),
-    ...attempts.map((attempt): PageRow => ({
+    ...attempts.map((attempt, idx): PageRow => ({
       id: `attempt:${attempt.id}`,
+      ...(idx === 0 ? { heading: 'Attempts so far' } : {}),
       label: `${attempt.label} (${nameOfProgram(attempt.driverId)})`,
       detail: attempt.summary.replace(/\s+/g, ' ').trim(),
       right: [screen.used.get(attempt.sessionId ?? '')?.text, attemptState(attempt)].filter(Boolean).join(' · '),
@@ -125,6 +129,8 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScr
       keys: [['ctrl+d', 'drop or keep']],
     },
     selectedIndex: screen.selectedIndex,
+    scroll: screen.scroll,
+    isNoticeNew: isNoticeNew(screen),
     editor: editor && {
       label: editor.at < screen.draft.length ? 'Criterion' : 'New criterion',
       help: 'What has to be true when the work is done.',
@@ -179,7 +185,7 @@ function loadUsed(tui: TuiSessionState, actions: Actions, screen: ContractChange
     screen.used.set(sessionId, used);
     void tui.client.call<ConversationUsage>('usage.conversation', { sessionId }).then((usage) => {
       used.text = conversationTotal(usage)?.both;
-      if (isShown()) actions.renderNow();
+      if (isShown() || openedAttempt(tui, screen)) actions.renderNow();
     }).catch(() => {
       // Without an answer there is nothing to show here; the usage screen tells what is wrong.
     });
@@ -213,19 +219,54 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     shown: () => screen.attempts,
     show: (attempts) => {
       if (newestLoad.get(screen) !== ticket) return false;
-      const selected = rowsOf(screen)[screen.selectedIndex]?.id;
-      screen.attempts = attempts;
-      showFreshCriteria(screen);
-      const at = rowsOf(screen).findIndex(({ id }) => id === selected);
-      if (at >= 0) screen.selectedIndex = at;
+      const change = (): void => {
+        const selected = rowsOf(screen)[screen.selectedIndex]?.id;
+        screen.attempts = attempts;
+        showFreshCriteria(screen);
+        const at = rowsOf(screen).findIndex(({ id }) => id === selected);
+        if (at >= 0) screen.selectedIndex = at;
+      };
+      const opened = openedAttempt(tui, screen);
+      if (opened) opened.update(change);
+      else change();
       loadUsed(tui, actions, screen);
       if (isShown()) actions.renderNow();
       return true;
     },
   }).catch((err: unknown) => {
+    const opened = openedAttempt(tui, screen);
+    if (opened) {
+      opened.say(failure(err));
+      return;
+    }
     screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
   });
+}
+
+/** The page of an attempt that is open above the contract. */
+function openedAttempt(tui: TuiSessionState, screen: ContractChangeScreen): AttemptScreen | undefined {
+  const shown = tui.activeWorkspaceModal;
+  return shown instanceof AttemptScreen && shown.from === screen ? shown : undefined;
+}
+
+function openAttempt(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen, attemptId: string): void {
+  const { hostGen } = tui;
+  new AttemptScreen(tui, actions.renderNow, screen, attemptId, {
+    leave: () => {
+      tui.activeWorkspaceModal = screen;
+      actions.renderNow();
+    },
+    reload: () => load(tui, actions, screen),
+    tellAfterLeaving: (text, mark) => {
+      if (whileShown(tui, screen)()) {
+        screen.statusNotice = mark(text);
+        actions.renderNow();
+      } else if (!tui.closed && tui.hostGen === hostGen) {
+        tellAfterLeaving(tui, actions, `${screen.contract?.title ?? screen.contractId}: ${text}`, mark);
+      }
+    },
+  }).show();
 }
 
 /** Shows the contracts page by page. `opened` is what the list was opened with, so that its page isn't read twice. */
@@ -267,9 +308,10 @@ export async function showContracts(
 /** Contracts changed, or may have while there was no connection: what is shown of them is loaded again. */
 export function refreshContracts(tui: TuiSessionState, actions: Actions): void {
   const modal = tui.activeWorkspaceModal;
-  if (modal?.kind === 'contract-change') {
-    load(tui, actions, modal);
-    void showContracts(tui, actions, modal.list);
+  const screen = modal instanceof AttemptScreen ? modal.from : modal;
+  if (screen?.kind === 'contract-change') {
+    load(tui, actions, screen);
+    void showContracts(tui, actions, screen.list);
   } else if (modal?.kind === 'inspector' && modal.resourceKind === 'work') {
     void showContracts(tui, actions, modal);
   }
@@ -281,10 +323,12 @@ function backToList(tui: TuiSessionState, actions: Actions, { list }: ContractCh
   actions.renderNow();
 }
 
-/** Says how something ended in the list of contracts, or below the chat when that is closed too. */
+/** Says how something ended on the page of an attempt or in the list of contracts, or below the chat when they are closed too. */
 function tellAfterLeaving(tui: TuiSessionState, actions: Actions, text: string, mark: (text: string) => string): void {
   const shown = tui.activeWorkspaceModal;
-  if (shown?.kind === 'inspector' && shown.resourceKind === 'work') {
+  if (shown instanceof AttemptScreen) {
+    shown.say(mark(text));
+  } else if (shown?.kind === 'inspector' && shown.resourceKind === 'work') {
     shown.statusNotice = mark(text);
     actions.renderNow();
   } else {
@@ -422,6 +466,10 @@ export function handleContractChangeKey(
     return;
   }
 
+  if (scrollOnPage(screen, contractChangeOnScreen(screen), tui, ev, nav)) {
+    actions.renderNow();
+    return;
+  }
   const rows = rowsOf(screen);
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
@@ -443,8 +491,10 @@ export function handleContractChangeKey(
       const at = Number(chosen.slice('driver:'.length));
       screen.drivers = contractCandidates(Math.max(...CANDIDATE_COUNTS), screen.drivers)
         .map(({ driverId }, idx) => (idx === at ? after(CANDIDATE_DRIVERS, driverId) : driverId));
-    } else if (chosen.startsWith('attempt:')) screen.statusNotice = screen.attempts.find(({ id }) => chosen === `attempt:${id}`)?.summary;
-    else screen.editor = { at: criterion ? selected : screen.draft.length, before: criterion?.text ?? '', text: criterion?.text ?? '' };
+    } else if (chosen.startsWith('attempt:')) {
+      openAttempt(tui, actions, screen, chosen.slice('attempt:'.length));
+      return;
+    } else screen.editor = { at: criterion ? selected : screen.draft.length, before: criterion?.text ?? '', text: criterion?.text ?? '' };
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && criterion) {
     screen.draft = criterion.id
       ? screen.draft.map((one, idx) => (idx === selected ? { ...one, isDropped: !one.isDropped } : one))

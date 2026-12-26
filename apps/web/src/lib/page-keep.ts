@@ -7,6 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { openDialog } from './modal-portal.ts';
 import { messageField } from './notice-place.ts';
 import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
+import { refusedEntries, type RefusedEntry } from './refused-entry.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
 import { isSecret, labelOf } from './typed-field.ts';
 
@@ -43,6 +44,7 @@ interface KeptPlace {
   readonly open?: Readonly<Record<string, unknown>>;
   readonly filled?: readonly FilledField[];
   readonly scrolled?: readonly ScrolledBox[];
+  readonly refused?: readonly RefusedEntry[];
 }
 
 export interface NotBack {
@@ -74,10 +76,14 @@ function choiceOf(field: Field): string | undefined {
   return /^(?:checkbox|radio)$/.test(field.type) ? (stateOf(field) === 'true' ? 'on' : 'off') : undefined;
 }
 
+/** The tab it stands on. The new page has only the tab that is shown at first. */
+const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
 /** With the title of the form it is in, since many are called "Name". */
-const nameOf = (field: Field): string =>
-  [field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''), field.localName, field.type, labelOf(field)].join(' ');
-const boxName = (box: Element): string => [box.localName, box.className].join(' ');
+const nameOf = (field: Field): string => [
+  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''),
+  field.localName, field.type, labelOf(field),
+].join(' ');
+const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
 
 function spotOf<E extends Element>(element: E, all: readonly E[], name: (element: E) => string): Spot {
   const same = all.filter((one) => name(one) === name(element));
@@ -93,10 +99,15 @@ function atSpot<E extends Element>(spot: Spot, all: readonly E[], name: (element
 const fieldsIn = (root: Node): readonly Field[] =>
   (root instanceof Element || root instanceof Document ? [...root.querySelectorAll<Field>('input, textarea, select')] : []);
 const rowOf = (element: Element): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
+/** What stands in a box. A tab has no place of its own, what is on it has, and the new page lacks those that aren't open. */
+const partsOf = (box: Element): readonly Element[] => [...box.children].flatMap((part) => {
+  if (!(part instanceof HTMLElement && part.matches('.gv-tab-content'))) return [part];
+  return part.style.display === 'none' ? [] : partsOf(part);
+});
 /** The rows of a long list stand in parts, which can be other ones on the new page. */
 const rowsOf = (box: Element): readonly Element[] => {
   const rows = box.matches('.gv-long-list') ? box.querySelectorAll('[data-row]') : [];
-  return [...(rows.length > 0 ? rows : box.children)];
+  return rows.length > 0 ? [...rows] : partsOf(box);
 };
 /** The chat keeps its place by itself. */
 const allBoxes = (): readonly Element[] => [...document.querySelectorAll('div, main, section:not(.gv-chat-scroll), aside, nav, ul')];
@@ -115,6 +126,7 @@ function keepPlace(): void {
     // With what wasn't back on the page from the one before
     open: Object.fromEntries([...wasOpen, ...[...isOpen].map(([name, ask]) => [name, ask()] as const)]),
     filled: [...waiting, ...filled],
+    refused: refusedEntries(),
     scrolled: boxes.filter((box) => box.scrollTop > 0).flatMap((box): ScrolledBox[] => {
       const top = box.getBoundingClientRect().top;
       const rows = rowsOf(box);

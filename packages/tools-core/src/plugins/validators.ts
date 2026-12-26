@@ -17,6 +17,7 @@ import {
   type PluginStructuredPanelContent,
 } from '@goodvibes/plugin-sdk';
 import type { JsonSchemaObject } from '../json-schema.ts';
+import type { PluginHostCall } from './host-calls.ts';
 import type { LeftOutAddress } from './style-sheets.ts';
 import type {
   CapturedPluginDirectorySnapshot,
@@ -54,21 +55,15 @@ export const DEFAULT_UI_PROMPT_TIMEOUT_MS = 60_000;
 export const MAX_UI_PROMPT_WAIT_MS = 65_000;
 export const MAX_CHANNEL_WEBHOOK_BODY_BYTES = 1024 * 1024;
 export const MAX_SANDBOX_EVENT_DEPTH = 8;
-export const MAX_SANDBOX_PENDING_EVENTS = 128;
-export const MAX_SANDBOX_EVENTS_PER_WINDOW = 64;
-export const SANDBOX_EVENT_WINDOW_MS = 1_000;
+/** Each one also goes to every connected app, so further ones wait for the next second. */
+export const MAX_PLUGIN_EVENTS_IN_A_SECOND = 64;
+/** So many events a plugin works on at a time. Further ones wait for their turn. */
+export const MAX_PLUGIN_EVENTS_AT_ONCE = 128;
 export const MAX_SANDBOX_CONCURRENT_UI_PROMPTS = 4;
 export const MAX_SANDBOX_UI_PROMPTS_PER_WINDOW = 16;
 export const SANDBOX_UI_PROMPT_WINDOW_MS = 10_000;
-export const MAX_SANDBOX_CONCURRENT_HOST_CALLS = 32;
-export const MAX_SANDBOX_HOST_CALLS_PER_WINDOW = 256;
-export const SANDBOX_HOST_CALL_WINDOW_MS = 1_000;
-export const MAX_PLUGIN_HOST_FS_BYTES = 2 * 1024 * 1024;
-export const MAX_PLUGIN_HOST_FETCH_BYTES = 2 * 1024 * 1024;
-export const MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS = 15_000;
-export const DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS = 10_000;
-export const MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS = 30_000;
-export const DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS = 10_000;
+/** So many files, as many requests and as many programs of a plugin at a time. Further ones wait for their turn. */
+export const MAX_PLUGIN_CALLS_AT_ONCE = 32;
 export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
 export const MAX_PLUGIN_STORAGE_VALUE_BYTES = 64 * 1024;
 export const MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN = 500;
@@ -645,8 +640,8 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
-/** When a plugin wants the command of its hook to be ended. A timer can't wait longer than 24 days. */
-export function hookTimeout(raw: unknown): { readonly timeoutMs?: number } {
+/** When a plugin wants a program or a request of its own to be ended. A timer can't wait longer than 24 days. */
+export function timeLimit(raw: unknown): { readonly timeoutMs?: number } {
   return typeof raw === 'number' && raw > 0 ? { timeoutMs: Math.min(2 ** 31 - 1, Math.ceil(raw)) } : {};
 }
 
@@ -954,12 +949,18 @@ export interface BridgedPluginPanel {
 export interface BridgedPluginHostCallbacks {
   readonly log?: ((level: string, msg: string) => void) | undefined;
   readonly getConfig?: ((key: string) => unknown) | undefined;
-  readonly hostFsRead?: ((pluginId: string, relPath: string) => Promise<string> | string) | undefined;
-  readonly hostFsWrite?: ((pluginId: string, relPath: string, content: string) => Promise<void> | void) | undefined;
+  readonly hostFsRead?: ((pluginId: string, relPath: string, call: PluginHostCall) => Promise<string> | string) | undefined;
+  readonly hostFsWrite?: ((pluginId: string, relPath: string, content: string, call: PluginHostCall) => Promise<void> | void) | undefined;
   readonly hostFsListDir?: ((pluginId: string, relPath?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
   readonly hostFsExists?: ((pluginId: string, relPath: string) => Promise<boolean> | boolean) | undefined;
-  readonly hostFetch?: ((pluginId: string, url: string, init?: PluginHostFetchInit) => Promise<PluginHostFetchResponse>) | undefined;
-  readonly hostExec?: ((pluginId: string, command: string, args?: readonly string[], opts?: PluginHostExecOptions) => Promise<PluginHostExecResult>) | undefined;
+  readonly hostFetch?: ((pluginId: string, url: string, init: PluginHostFetchInit | undefined, call: PluginHostCall) => Promise<PluginHostFetchResponse>) | undefined;
+  readonly hostExec?: ((
+    pluginId: string,
+    command: string,
+    args: readonly string[] | undefined,
+    opts: PluginHostExecOptions | undefined,
+    call: PluginHostCall,
+  ) => Promise<PluginHostExecResult>) | undefined;
   readonly hostStorageGet?: ((pluginId: string, key: string) => Promise<unknown> | unknown) | undefined;
   readonly hostStorageSet?: ((pluginId: string, key: string, value: unknown) => Promise<void> | void) | undefined;
   readonly hostStorageDelete?: ((pluginId: string, key: string) => Promise<boolean> | boolean) | undefined;
@@ -982,11 +983,12 @@ export interface BridgedPluginHostCallbacks {
   readonly onPanelUnregistered?: ((panel: BridgedPluginPanel) => void) | undefined;
   readonly onEventSubscribed?: ((eventName: string) => void) | undefined;
   readonly onEventUnsubscribed?: ((eventName: string) => void) | undefined;
-  readonly reserveEventEmit?: ((eventName: string) => { readonly inheritedDepth: number; readonly release: () => void }) | undefined;
+  /** Throws when the event may not be sent now. Asked while the plugin's script still stands, so that a loop of events can't escape it. */
+  readonly reserveEventEmit?: ((eventName: string) => { readonly inheritedDepth: number }) | undefined;
   readonly onEventEmitted?: ((
     eventName: string,
     payload: unknown,
-    meta?: { readonly inheritedDepth?: number | undefined; readonly preReservedPending?: boolean | undefined },
+    meta?: { readonly inheritedDepth?: number | undefined },
   ) => Promise<void> | void) | undefined;
   readonly onQuarantined?: ((reason: string) => void) | undefined;
   readonly ui?: {
@@ -1016,7 +1018,7 @@ export interface LoadLimitedPluginOptions {
   readonly memoryBytes?: number | undefined;
   /** Called when the plugin's own code begins to run. Reading, checking and compiling it, which takes longer the longer it is, are done then. */
   readonly onStart?: (() => void) | undefined;
-  /** Optional SharedArrayBuffer interrupt channel checked inside the QuickJS interrupt handler. */
+  /** Eight bytes shared with the thread of the service: whether the script has to stop, and how much is on its way (`UnderWay`). */
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
   readonly useWorker?: boolean | undefined;

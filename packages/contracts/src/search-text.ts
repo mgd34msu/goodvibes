@@ -27,31 +27,6 @@ export function holdsEveryTerm(foldedText: string, terms: readonly string[]): bo
   return terms.every((term) => foldedText.includes(term));
 }
 
-/** Where the first of the terms that the text holds stands in it, or 0. */
-function firstTermAt(text: string, terms: readonly string[]): number {
-  const folded = foldSearchText(text);
-  const term = terms.find((one) => folded.includes(one));
-  if (term === undefined) return 0;
-  // Folding can change the length, and a term has no space in it
-  if (folded.length === text.length) return folded.indexOf(term);
-  for (const word of text.matchAll(/\S+/g)) if (foldSearchText(word[0]).includes(term)) return word.index;
-  return 0;
-}
-
-/** The piece of a text around the first word that was searched for, on one line. */
-export function textAroundTerm(text: string, terms: readonly string[], chars = 160): string {
-  // The words between signs too, which a search for words finds one by one
-  const at = firstTermAt(text, [...terms, ...terms.flatMap((term) => term.split(/[^\p{L}\p{N}]+/u)).filter(Boolean)]);
-  const before = text.slice(Math.max(0, at - Math.floor(chars / 4)), at);
-  const isFromStart = before.length === at;
-  // Begins with a whole word where there is one, and never with half a character
-  const begin = isFromStart ? 0 : at - before.replace(/^\S*\s|^[\udc00-\udfff]/u, '').length;
-  const near = text.slice(begin, begin + chars * 2);
-  const piece = [...near.replace(/\s+/g, ' ').trim()];
-  const isToEnd = piece.length <= chars && begin + near.length >= text.length;
-  return `${isFromStart ? '' : '…'}${piece.slice(0, chars).join('')}${isToEnd ? '' : '…'}`;
-}
-
 /** A chat that a search found. */
 export interface FoundChat {
   readonly sessionId: string;

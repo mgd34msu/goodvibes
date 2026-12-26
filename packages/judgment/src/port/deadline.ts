@@ -1,3 +1,8 @@
+import { DEFAULT_ATTEMPT_TIMEOUT_MS } from './config.ts';
+
+/** For a port that doesn't say how long its answer may take. */
+export const CALL_LIMIT_MS = DEFAULT_ATTEMPT_TIMEOUT_MS;
+
 export interface CallLimitOptions {
   /** A shorter limit than this is not used, for work made of several calls. */
   readonly atLeastMs?: number | undefined;

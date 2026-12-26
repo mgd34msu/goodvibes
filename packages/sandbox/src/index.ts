@@ -200,18 +200,20 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
+export { endCommand, endingGroups, hasFinished, letCommandsFinish, markForCommand, signalCommand, startMarked, type CommandMark } from './ending-commands.ts';
+export { forgetOpenFile, makeOpenFile } from './open-file.ts';
 export {
-  endCommand,
-  endingGroups,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
+  stillRunning, withChildren, type SeenProcess,
+} from './processes.ts';
+export {
   keepLauncher,
   launchDetachedCommand,
-  letCommandsFinish,
   readPieces,
   readStreamBounded,
   detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
-  signalCommand,
   spawnContainedProcess,
   stopChildGracefully,
   unrefTimer,

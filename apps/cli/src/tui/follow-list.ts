@@ -2,6 +2,7 @@
 import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import type { ChangingList } from '@goodvibes/contracts';
 import type { ResourceInspectorModalKind } from '../commands.ts';
+import { EntryScreen } from './entry-screen.ts';
 import { HookScreen } from './hook-screen.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -17,12 +18,20 @@ const CHANGES: Partial<Record<ResourceInspectorModalKind, ChangingList>> = {
   templates: 'templates',
 };
 
-/** The list a page was opened from. */
-const listBehind = (open: TuiSessionState['activeWorkspaceModal']): InspectorModal | undefined =>
-  (open instanceof HookScreen || open instanceof WorkflowScreen ? open.list : undefined);
-
 /** The lists that are being read, and whether something changed since that began. */
 const underWay = new WeakMap<InspectorModal, { isDue: boolean }>();
+
+/** The list that is open, also below a page of one of its entries. */
+function openList({ activeWorkspaceModal: open }: TuiSessionState): InspectorModal | undefined {
+  if (open?.kind === 'inspector') return open;
+  return open instanceof HookScreen || open instanceof EntryScreen || open instanceof WorkflowScreen ? open.list : undefined;
+}
+
+function hasChanged(kind: ResourceInspectorModalKind, sessionId: string, now: ClientRuntimeState, before: ClientRuntimeState): boolean {
+  if (kind === 'checkpoints') return now.checkpointsBySession[sessionId] !== before.checkpointsBySession[sessionId];
+  const changes = CHANGES[kind];
+  return changes !== undefined && now.listChanges?.[changes] !== before.listChanges?.[changes];
+}
 
 export function followList(
   tui: TuiSessionState,
@@ -30,11 +39,9 @@ export function followList(
   now: ClientRuntimeState,
   before: ClientRuntimeState,
 ): void {
-  if (now.listChanges === before.listChanges) return;
-  const open = tui.activeWorkspaceModal;
-  const list = open?.kind === 'inspector' ? open : listBehind(open);
-  const changes = list && CHANGES[list.resourceKind];
-  if (!list || !changes || now.listChanges?.[changes] === before.listChanges?.[changes]) return;
+  if (now.listChanges === before.listChanges && now.checkpointsBySession === before.checkpointsBySession) return;
+  const list = openList(tui);
+  if (!list || !hasChanged(list.resourceKind, tui.activeSessionId, now, before)) return;
   const running = underWay.get(list);
   if (running) running.isDue = true;
   else void readAgain(tui, renderNow, list);
@@ -44,10 +51,7 @@ export function followList(
 async function readAgain(tui: TuiSessionState, renderNow: () => void, list: InspectorModal): Promise<void> {
   const reading = { isDue: true };
   underWay.set(list, reading);
-  const isShown = (): boolean => {
-    const { activeWorkspaceModal: open } = tui;
-    return !tui.closed && (open === list || listBehind(open) === list);
-  };
+  const isShown = (): boolean => !tui.closed && openList(tui) === list;
   while (reading.isDue && isShown()) {
     reading.isDue = false;
     if (await reloadList(tui, list, isShown)) renderNow();

@@ -133,14 +133,14 @@ export function buildSplashLines(
     rows.push({ text: metaLine(sanitizeDisplayText(collapseHome(opts.workingDir, env)), columns), style: 'meta' });
   }
   if (opts.lastSessionId) {
-    rows.push({ text: metaLine(`↩ resume last session: /resume ${sanitizeDisplayText(opts.lastSessionId)}`, columns), style: 'meta' });
+    rows.push({ text: metaLine('↩ Your last chat is in the menu, under Chats', columns), style: 'meta' });
   }
   if (contextBits.length > 0 || opts.workingDir || opts.lastSessionId) {
     rows.push({ text: '', style: 'blank' });
   }
   const hintText = opts.hint !== undefined
     ? sanitizeDisplayText(opts.hint)
-    : 'Ctrl+K commands  /  ? help  /  F2 agents';
+    : 'Ctrl+K menu  /  ? help  /  F2 agents';
   rows.push({ text: metaLine(hintText, columns), style: 'hint' });
   return rows;
 }

@@ -25,6 +25,7 @@ import {
   SETTINGS_TOPICS,
   type ChangedFileEntry,
   type ChangesViewScope,
+  type FillableTemplate,
   type McpWorkspaceServerEntry,
   type ResourceInspectorItem,
   type SettingsModalEntry,
@@ -347,7 +348,7 @@ async function readResourceInspector(
       }).catch(otherwise([]));
       return {
         title: 'Memories',
-        emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
+        emptyMessage: 'There are no memories yet.',
         deleteHint: 'delete',
         items: list.map(memoryItem),
       };
@@ -367,7 +368,7 @@ async function readResourceInspector(
       }).catch(otherwise([]));
       return {
         title: 'Knowledge',
-        emptyMessage: 'No entries yet. Use /knowledge save <title> :: <text>.',
+        emptyMessage: 'There are no entries yet.',
         deleteHint: 'delete',
         items: list.map((n) => ({
           id: n.id,
@@ -521,25 +522,26 @@ async function readResourceInspector(
       };
     }
     case 'templates': {
-      const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
-      const list = Array.isArray(res?.templates) ? res.templates : [];
+      const { templates } = await callAutoEnableRpc<{ templates: Array<FillableTemplate & { body: string }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
       return {
         title: 'Templates',
         emptyMessage: 'There are no templates yet.',
+        primaryHint: 'put it into the message',
         deleteHint: 'delete',
-        items: list.map((t) => {
-          const vars = Array.isArray(t.variables) ? t.variables : [];
+        items: templates.map(({ body, ...template }) => {
+          const { id, name, variables, projectId } = template;
           return {
-            id: t.id,
-            label: t.name,
-            desc: t.id,
-            right: vars.length > 0 ? `${vars.length} to fill in` : '',
+            id,
+            label: name,
+            desc: projectId ? projectName(tui, projectId) ?? 'another project' : 'all projects',
+            right: variables.length > 0 ? `${variables.length} to fill in` : '',
             status: 'ok' as const,
+            template,
             detailLines: [
-              vars.length > 0 ? `To fill in: ${vars.join(', ')}` : 'There is nothing to fill in.',
-              `ID: ${t.id}`,
+              variables.length > 0 ? `To fill in: ${variables.join(', ')}` : 'There is nothing to fill in.',
+              `ID: ${id}`,
               '',
-              '/templates render <name> [name=value ...] fills it in. Ctrl+D deletes it.',
+              ...body.split('\n'),
             ],
           };
         }),
@@ -550,7 +552,7 @@ async function readResourceInspector(
       const list = Array.isArray(res?.pages) ? res.pages : [];
       return {
         title: 'Pages in the Browser',
-        emptyMessage: 'No page is open. The agent opens them here, and you do with /browser open <address>.',
+        emptyMessage: 'No page is open. The agent opens them here, and so can you.',
         deleteHint: 'close it',
         items: list.map((p) => ({
           id: p.pageId,
@@ -610,7 +612,7 @@ async function readResourceInspector(
       const page = await readContractItems(tui, '').catch(otherwise({ items: [], nextCursor: undefined }));
       return {
         title: 'Work Contracts',
-        emptyMessage: 'There are no work contracts yet. /work create <title> :: <goal> makes one.',
+        emptyMessage: 'There are no work contracts yet.',
         primaryHint: 'open it',
         ...page,
       };
@@ -619,7 +621,7 @@ async function readResourceInspector(
       const cps = tui.client.getState().checkpointsBySession[tui.activeSessionId] ?? [];
       return {
         title: 'Checkpoints',
-        emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send, and /checkpoint keeps one now.',
+        emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send.',
         primaryHint: 'restore',
         items: cps.map((cp) => ({
           id: cp.id,

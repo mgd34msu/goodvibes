@@ -6,6 +6,7 @@ import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob } from '../lib/safe-browser.ts';
+import type { Asker } from '../lib/step-up-rpc.ts';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 /** So much of a file in base64 says what kind of picture it is. */
@@ -33,7 +34,7 @@ export interface ServicePicture {
   readonly name: string;
   /** What was read of the picture is kept as long as this is. */
   readonly file: object;
-  readonly read: (client: GoodVibesClient, page: number) => Promise<PicturePage>;
+  readonly read: (client: Asker, page: number) => Promise<PicturePage>;
 }
 
 const readPages = new WeakMap<object, Map<number, Promise<PicturePage>>>();
@@ -46,7 +47,7 @@ export interface AttachedPictureProps {
   readonly maxHeight: number | string;
 }
 
-export function readPage(client: GoodVibesClient, { file, read }: ServicePicture, page: number): Promise<PicturePage> {
+export function readPage(client: Asker, { file, read }: ServicePicture, page: number): Promise<PicturePage> {
   const pages = readPages.get(file) ?? new Map<number, Promise<PicturePage>>();
   readPages.set(file, pages);
   const known = pages.get(page);

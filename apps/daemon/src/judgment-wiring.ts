@@ -37,8 +37,8 @@ export interface DaemonJudgmentDeps {
   readonly secretValuesProvider: () => readonly string[];
   readonly getCalibrationRecords?: (() => readonly GateCalibrationRecord[]) | undefined;
   readonly onCalibrationApplied?: ((records: readonly GateCalibrationRecord[], endpoint: string | undefined) => void) | undefined;
-  /** Whether a reply is running, so that the decision model may be needed soon. */
-  readonly isNeeded: () => boolean;
+  /** When the longest running reply began, by `performance.now()`; undefined while none runs. */
+  readonly runningSince: () => number | undefined;
   /** Told when the decision model stops answering and when it answers again. */
   readonly onAnswering: (answers: boolean) => void;
 }
@@ -212,7 +212,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
-        isNeeded: deps.isNeeded,
+        runningSince: deps.runningSince,
         onAnswering: deps.onAnswering,
         watches,
       };
@@ -251,7 +251,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
                 model: lowModel,
                 timeoutMs,
                 retry: {},
-                isNeeded: deps.isNeeded,
+                runningSince: deps.runningSince,
                 watches: lowStakesWatches,
               }),
               decisionLog,

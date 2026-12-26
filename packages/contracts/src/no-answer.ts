@@ -43,6 +43,15 @@ export function whyNoAnswer(code: string, { origin, hostname, protocol }: AskedA
   return `The request to ${origin} failed (${code}).`;
 }
 
+/** Why a request of `fetch` failed, in a sentence. An error without a code of the connection speaks for itself. */
+export function whyFetchFailed(err: unknown, url: string): string {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  // Bun calls it a refusal also when a name has no address.
+  if (typeof code === 'string') return whyNoAnswer(code === 'ConnectionRefused' ? 'ENETUNREACH' : code, new URL(url), false);
+  const said = err instanceof Error ? err.message : String(err);
+  return /[.!?]$/.test(said) ? said : `${said}.`;
+}
+
 const SENTENCE = new RegExp([
   String.raw`\bThe address \S{1,300} was not found\.`,
   String.raw`\bThe name \S{1,300} could not be looked up \(`,

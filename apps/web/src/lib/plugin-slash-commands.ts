@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts/programs';
+import { useReadings, type Reading, type WhyRead } from './readings.ts';
 
 export interface SlashCommandSuggestion {
   readonly command: string;
@@ -115,43 +116,26 @@ export function onPluginChanged(client: GoodVibesClient, changed: () => void): (
   }) ?? (() => {});
 }
 
-export function usePluginSlashSuggestions(
-  client: GoodVibesClient | null,
-  connection: ConnectionState,
-): readonly SlashCommandSuggestion[] {
-  const [pluginCommands, setPluginCommands] = useState<readonly SlashCommandSuggestion[]>([]);
-
+/** The commands of the plugins, read again whenever a plugin changed or the connection is back. */
+export function usePluginSlashSuggestions(client: GoodVibesClient | null, connection: ConnectionState): {
+  readonly suggestions: readonly SlashCommandSuggestion[];
+  readonly reading: Reading | undefined;
+  /** For a press, which may ask for the passkey. */
+  readonly load: () => void;
+} {
+  const [suggestions, setSuggestions] = useState(NO_SUGGESTIONS);
+  const { readings, read } = useReadings(client);
+  const load = (why: WhyRead): void => {
+    void read<{ readonly commands?: readonly RawPluginCommandDescriptor[] | undefined } | undefined>(
+      'commands', 'plugins.list', {}, (answer) => setSuggestions(normalizePluginSlashSuggestions(answer?.commands)), why,
+    );
+  };
+  useEffect(() => () => setSuggestions(NO_SUGGESTIONS), [client]);
   useEffect(() => {
-    if (!client || connection !== 'connected') {
-      setPluginCommands([]);
-      return undefined;
-    }
-    let cancelled = false;
-    let gen = 0;
-
-    const refresh = (): void => {
-      const reqGen = ++gen;
-      void client
-        .call<{ readonly commands?: readonly RawPluginCommandDescriptor[] | undefined }>('plugins.list', {})
-        .then((res) => {
-          if (cancelled || reqGen !== gen) return;
-          setPluginCommands(normalizePluginSlashSuggestions(res?.commands));
-        })
-        .catch(() => {
-          if (!cancelled && reqGen === gen) {
-            setPluginCommands([]);
-          }
-        });
-    };
-
-    refresh();
-    const unsub = onPluginChanged(client, refresh);
-    return () => {
-      cancelled = true;
-      gen += 1;
-      unsub();
-    };
+    if (!client || connection !== 'connected') return undefined;
+    load({});
+    return onPluginChanged(client, () => load({ isChanged: true }));
   }, [client, connection]);
 
-  return pluginCommands;
+  return { suggestions, reading: readings['commands'], load: () => load({ isByPerson: true }) };
 }

@@ -18,7 +18,7 @@ export function inspectSessionFile(folder: string, path: string, label: string):
     const stat = lstatSync(fullPath);
     if (stat.isDirectory()) return refused('directory', 'is a directory, not a file.');
     if (!stat.isFile()) return refused('not-regular-file', 'is not a regular file.');
-    return { ok: true, fullPath, matchedRoot: root, isReadOnly: true, stat };
+    return { ok: true, fullPath, realPath: fullPath, matchedRoot: root, isReadOnly: true, stat };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return refused('missing', 'is not there: no command of this session has made such a file.');

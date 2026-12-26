@@ -3,6 +3,7 @@ import {
   relayBase64UrlEncode,
   type ActiveClientTransport,
   type GoodVibesClient,
+  type ProgramRpcCall,
   type SendRequest,
 } from '@goodvibes/client-runtime';
 import { getAppBasePath } from './desktop-bridge.ts';
@@ -867,6 +868,45 @@ export function unwrapStepUpRawClient<TClient extends StepUpRpcClient>(client: T
   }
   return current as TClient;
 }
+
+/** For calls nobody pressed a button for: they never ask for the passkey, and are refused where it is needed. */
+export function quietly(host: StepUpRpcClient): ProgramRpcCall {
+  const raw = unwrapStepUpRawClient(host);
+  return (method, params, options) => raw.call(method, params, options);
+}
+
+/** What a page needs of the client to read something. */
+export type Asker = Pick<GoodVibesClient, 'call'>;
+
+/**
+ * Reads what one press asked for. When several of its calls need the passkey they ask one after the other, and no more
+ * once the person closed the question.
+ */
+export function askingInTurn(client: GoodVibesClient): Asker {
+  const raw = unwrapStepUpRawClient(client);
+  let closed: unknown;
+  let before: Promise<unknown> = Promise.resolve();
+  return {
+    call: async <T>(...args: Parameters<GoodVibesClient['call']>): Promise<T> => {
+      try {
+        return await raw.call<T>(...args);
+      } catch (err) {
+        if (!isStepUpRequiredError(err)) throw err;
+      }
+      const asked = before.then(() => {
+        if (closed !== undefined) throw closed;
+        return client.call<T>(...args);
+      });
+      before = asked.catch((err: unknown) => {
+        if (isStepUpCancelledError(err)) closed = err;
+      });
+      return asked;
+    },
+  };
+}
+
+/** It needs the passkey, and nobody was asked for it or the person closed the question. */
+export const isPasskeyMissing = (err: unknown): boolean => isStepUpCancelledError(err) || isStepUpRequiredError(err);
 
 function encodeAssertionPayload(payload: StepUpAssertionPayload): string {
   if (typeof payload === 'string') {

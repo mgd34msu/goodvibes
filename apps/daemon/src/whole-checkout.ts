@@ -40,7 +40,12 @@ export interface UpdatePlan {
   /** The opt-in modules that ran in the old version. They have to run in the new one too. */
   readonly modulesBefore: readonly string[];
   /** Why it goes back. */
-  readonly why?: { readonly kind: 'update-error' | 'rollback'; readonly message: string; readonly reason?: string | undefined } | undefined;
+  readonly why?: {
+    readonly kind: 'update-error' | 'rollback';
+    readonly message: string;
+    readonly reason?: string | undefined;
+    readonly needsRoom?: boolean | undefined;
+  } | undefined;
 }
 
 export function readPlan(root: string): UpdatePlan | undefined {

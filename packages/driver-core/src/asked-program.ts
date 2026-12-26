@@ -1,26 +1,17 @@
 /** A program that is only asked something, over JSON-RPC with one message to a line. */
-import { Pace, stopChildGracefully } from '@goodvibes/sandbox';
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText } from './index.ts';
-import { isLongJson, parseLongJson } from './long-json.ts';
+import { Pace, stopChildGracefully, TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
+import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText, tooLargeText } from './index.ts';
+import { readJsonLine } from './long-json.ts';
 
 type Json = Readonly<Record<string, unknown>>;
 
-const MAX_LINE_CHARS = 128 * 1024 * 1024;
 const STOP_GRACE_MS = 1_000;
 const FORCED_EXIT_MS = 5_000;
 const UNKNOWN_METHOD_CODE = -32601;
+const TOO_LARGE_CODE = -32000;
 
 const record = (value: unknown): Json | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : undefined;
-
-/** Undefined for a line that is no message. An answer can be a whole conversation. */
-async function readJson(line: string): Promise<Json | undefined> {
-  try {
-    return record(isLongJson(line) ? await parseLongJson(line) : JSON.parse(line));
-  } catch {
-    return undefined;
-  }
-}
 
 interface ProgramStreams {
   readonly pid?: number | undefined;
@@ -118,14 +109,16 @@ export class AskedProgram {
   private async read(): Promise<void> {
     const reader = this.program.stdout.getReader();
     this.stop.signal.addEventListener('abort', () => { void reader.cancel().catch(() => {}); }, { once: true });
-    const lines = new NdjsonLineBuffer(MAX_LINE_CHARS);
+    const lines = new NdjsonLineBuffer((line) => this.leaveOut(line));
+    const take = (message: unknown): void => this.take(record(message));
     const decoder = new TextDecoder();
     const pace = new Pace();
     try {
       for (;;) {
         const { value, done } = await reader.read();
         for (const line of done ? lines.flush() : lines.push(decoder.decode(value, { stream: true }))) {
-          this.take(await readJson(line));
+          // An answer can be a whole conversation.
+          await readJsonLine(line, take);
           if (pace.isDue()) await pace.rest();
         }
         if (done) break;
@@ -136,6 +129,13 @@ export class AskedProgram {
       this.hasEnded = true;
       this.endWaiting();
     }
+  }
+
+  /** Who waits for what was in it hears why it doesn't come. */
+  private leaveOut(line: TooLargeMessage): void {
+    const { answers, asks } = line;
+    if (answers !== undefined) this.waiting.get(answers)?.reject(new TooLargeError(tooLargeText('The program', line)));
+    if (asks !== undefined) this.send({ id: asks, error: { code: TOO_LARGE_CODE, message: 'The request is too large.' } });
   }
 
   private take(message: Json | undefined): void {

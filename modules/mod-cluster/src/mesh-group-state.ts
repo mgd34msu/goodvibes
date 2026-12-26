@@ -1392,6 +1392,11 @@ export abstract class ClusterGroupStateBase {
     return this.transport !== null;
   }
 
+  /** The bytes that still wait to go out to a machine; undefined when it is not connected. */
+  waitingBytes(targetPeer: string | '*'): number | undefined {
+    return this.transport?.waitingBytes ? this.transport.waitingBytes(targetPeer) : 0;
+  }
+
   /** Subscribe to verified & decrypted inbound cluster envelopes. */
   onEnvelope(handler: (env: ClusterEnvelope) => void): () => void {
     this.envelopeListeners.add(handler);

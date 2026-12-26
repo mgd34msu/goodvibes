@@ -1,11 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import type { PermissionMode } from '@goodvibes/contracts';
+import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
 import { validateMeshNodeId } from './mesh-framing.ts';
 import type { ClusterSecretStore } from './mesh-types.ts';
-import { MAX_ENVELOPE_BYTES, type ClusterEnvelope, type WireClusterEnvelope } from './protocol-envelope.ts';
+import { MAX_DATAGRAM_SKEW_MS, MAX_ENVELOPE_BYTES, type ClusterEnvelope, type WireClusterEnvelope } from './protocol-envelope.ts';
 
 /**
  * Distributed Cluster Job Leasing, Chunked Mesh Execution Frames & Worker Auth Token Helpers.
@@ -14,18 +14,23 @@ import { MAX_ENVELOPE_BYTES, type ClusterEnvelope, type WireClusterEnvelope } fr
  * - Every job lease is persisted in SQLite (`mod_cluster_job_leases`) with a strictly monotonic
  *   `fencingEpoch`. Stale workers from a partition or crash are fenced out on heartbeats,
  *   streaming deltas, results, and control frames.
- * - All 8 mesh execution frame kinds (`job.claim`, `job.heartbeat`, `job.delta`, `job.result`,
- *   `job.received`, `job.control`, `session.delta`, `memory.delta`) automatically chunk into SHA-256
- *   verified `mesh.frame.chunk` envelopes strictly below `WsMeshTransport`'s 32 KiB `MAX_ENVELOPE_BYTES`.
+ * - Every mesh execution frame kind automatically chunks into SHA-256 verified `mesh.frame.chunk`
+ *   envelopes strictly below `WsMeshTransport`'s 32 KiB `MAX_ENVELOPE_BYTES`. On a slow line the
+ *   chunks wait here until the connection has taken those before them.
+ * - A large result goes in parts, each when the last one has arrived, so it may have any length. It
+ *   is kept until the machine that waits for it has it.
  * - Worker bearer auth tokens live solely in the encrypted vault under `cluster.worker.<nodeId>`
  *   with scope `'daemon-needed'` and are blocked from cluster config secret replication.
  */
 
 export const MESH_EXECUTION_FRAME_KINDS = [
   'job.claim',
+  'job.claim.arriving',
   'job.heartbeat',
   'job.delta',
   'job.result',
+  'job.result.part',
+  'job.result.next',
   'job.received',
   'job.control',
   'session.delta',
@@ -45,7 +50,8 @@ export const MESH_EXECUTION_DIRECT_MAX_BYTES = Math.floor(MAX_ENVELOPE_BYTES * 0
 export const MESH_EXECUTION_CHUNK_BYTES = 12 * 1024;
 export const MESH_EXECUTION_MAX_REASSEMBLED_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
 export const MESH_EXECUTION_MAX_CHUNKS = Math.ceil(MESH_EXECUTION_MAX_REASSEMBLED_BYTES / MESH_EXECUTION_CHUNK_BYTES) + 1;
-export const MESH_EXECUTION_CHUNK_TTL_MS = 30_000;
+/** A link that has been silent for less than this is closed already (`SILENT_MS`), and with it what was on its way. */
+export const MESH_EXECUTION_CHUNK_TTL_MS = 60_000;
 export const MESH_EXECUTION_MAX_PENDING_TRANSFERS = 64;
 export const MESH_EXECUTION_MAX_PENDING_PER_SENDER = 8;
 export const MESH_EXECUTION_MAX_RETIRED_TRANSFERS = 512;
@@ -54,8 +60,15 @@ export const DEFAULT_JOB_LEASE_TTL_MS = 30_000;
 export const MIN_JOB_LEASE_TTL_MS = 1_000;
 export const MAX_JOB_LEASE_TTL_MS = 10 * 60_000;
 
-/** For so long the machine that gave a job away can be off and still get its result. */
-const KEPT_RESULT_MS = 7 * 24 * 60 * 60_000;
+/** Of a message in several pieces only so much waits in the connection; what is said meanwhile gets past the rest. */
+const MAX_WAITING_BYTES = 64 * 1024;
+const LOOK_FOR_ROOM_MS = 20;
+
+/** A result with more text goes in parts of at most this length. */
+const SHORT_RESULT_CHARS = 12 * 1024;
+const RESULT_PART_CHARS = 256 * 1024;
+/** When a result that was not confirmed goes again for the first time; each time after that it takes twice as long. */
+const SEND_AGAIN_MS = 3_000;
 
 export type JobControlAction = 'interrupt' | 'kill' | 'pause' | 'resume' | 'steer';
 
@@ -73,6 +86,8 @@ export interface JobClaimFrame {
   readonly params?: unknown;
   readonly permissionCeiling?: PermissionMode | undefined;
   readonly issuedAt: number;
+  /** The machine that gives the job away asks for a large result part by part. */
+  readonly takesParts?: true | undefined;
 }
 
 export interface JobHeartbeatFrame {
@@ -114,6 +129,29 @@ export interface JobResultFrame {
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly finishedAt: number;
+}
+
+/** A part of a large result: its JSON from `at` on, of `length` altogether. */
+export interface JobResultPartFrame extends Omit<JobResultFrame, 'kind' | 'result'> {
+  readonly kind: 'job.result.part';
+  readonly at: number;
+  readonly length: number;
+  readonly text: string;
+}
+
+/** What a job begins with is still arriving at its machine, which does not know yet which job that is. */
+export interface JobClaimArrivingFrame {
+  readonly kind: 'job.claim.arriving';
+  readonly transferId: string;
+}
+
+/** The machine that gave the job away has the result up to `at` and waits for what follows. */
+export interface JobResultNextFrame {
+  readonly kind: 'job.result.next';
+  readonly jobId: string;
+  readonly ownerNodeId: string;
+  readonly fencingEpoch: number;
+  readonly at: number;
 }
 
 /** The machine that gave the job away has its result, so the worker need not send it again. */
@@ -159,9 +197,12 @@ export interface MemoryDeltaFrame {
 
 export type MeshExecutionFrame =
   | JobClaimFrame
+  | JobClaimArrivingFrame
   | JobHeartbeatFrame
   | JobDeltaFrame
   | JobResultFrame
+  | JobResultPartFrame
+  | JobResultNextFrame
   | JobReceivedFrame
   | JobControlFrame
   | SessionDeltaFrame
@@ -181,7 +222,11 @@ export interface MeshEnvelopeSenderPort {
   readonly nodeId: string;
   sendEnvelope<T>(kind: string, payload: T, targetPeer?: string | '*'): WireClusterEnvelope;
   onEnvelope(handler: (env: ClusterEnvelope) => void): () => void;
+  /** The bytes that still wait to go out to a machine; undefined when it is not connected. */
+  waitingBytes?(targetPeer: string | '*'): number | undefined;
 }
+
+type FrameSender = Pick<MeshEnvelopeSenderPort, 'nodeId' | 'sendEnvelope' | 'waitingBytes'>;
 
 const VALID_FRAME_KIND_SET: ReadonlySet<string> = new Set(MESH_EXECUTION_FRAME_KINDS);
 const VALID_CONTROL_ACTION_SET: ReadonlySet<string> = new Set(['interrupt', 'kill', 'pause', 'resume', 'steer']);
@@ -285,25 +330,103 @@ export function encodeMeshExecutionFrameChunks(
   return chunks;
 }
 
+interface MeshPiece {
+  readonly kind: string;
+  readonly payload: unknown;
+  readonly onSent: (() => void) | undefined;
+}
+
+/** What goes to one machine, in its order. Each piece is sealed when it goes, so that it is not too old when it arrives. */
+class PiecesOnTheWay {
+  private pieces: MeshPiece[] = [];
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(
+    private readonly group: FrameSender,
+    private readonly targetPeer: string | '*',
+  ) {}
+
+  get isWaiting(): boolean {
+    return this.pieces.length > 0;
+  }
+
+  send(pieces: readonly MeshPiece[]): void {
+    this.pieces.push(...pieces);
+    if (this.timer === undefined) this.go(this.group.waitingBytes?.(this.targetPeer) ?? 0);
+  }
+
+  private go(waitingBytes: number | undefined): void {
+    this.timer = undefined;
+    // Without the pieces before them, those that are left are of no use there when it is connected again.
+    if (waitingBytes === undefined) this.pieces = [];
+    let waiting = waitingBytes ?? 0;
+    try {
+      while (waiting <= MAX_WAITING_BYTES) {
+        const piece = this.pieces.shift();
+        if (!piece) return;
+        this.group.sendEnvelope(piece.kind, piece.payload, this.targetPeer);
+        piece.onSent?.();
+        waiting = this.group.waitingBytes?.(this.targetPeer) ?? 0;
+      }
+    } catch (err) {
+      this.pieces = [];
+      throw err;
+    }
+    if (this.isWaiting) this.goLater();
+  }
+
+  private goLater(): void {
+    this.timer = setTimeout(() => {
+      try {
+        this.go(this.group.waitingBytes?.(this.targetPeer));
+      } catch {
+        // The link was turned off.
+      }
+    }, LOOK_FOR_ROOM_MS);
+    unrefTimer(this.timer);
+  }
+}
+
+const onTheWay = new WeakMap<FrameSender, Map<string, PiecesOnTheWay>>();
+
+function piecesTo(group: FrameSender, targetPeer: string | '*'): PiecesOnTheWay {
+  let machines = onTheWay.get(group);
+  if (!machines) onTheWay.set(group, machines = new Map());
+  let pieces = machines.get(targetPeer);
+  if (!pieces) machines.set(targetPeer, pieces = new PiecesOnTheWay(group, targetPeer));
+  return pieces;
+}
+
+/** Says something for itself, so it does not wait for a large message before it. */
+const GETS_PAST: ReadonlySet<MeshExecutionFrameKind> = new Set([
+  'job.heartbeat', 'job.received', 'job.result.next', 'job.claim.arriving',
+]);
+
 /**
  * Send a `MeshExecutionFrame` over an encrypted cluster mesh, automatically switching to
  * chunked `mesh.frame.chunk` envelopes when the serialized frame would exceed `MAX_ENVELOPE_BYTES`.
+ * On a slow line some of them go later; `onPiece` is called for each one that has gone.
  */
 export function sendMeshExecutionFrame(
-  group: Pick<MeshEnvelopeSenderPort, 'nodeId' | 'sendEnvelope'>,
+  group: FrameSender,
   frame: MeshExecutionFrame,
   targetPeer: string | '*' = '*',
-  options?: { readonly forceChunk?: boolean | undefined; readonly chunkBytes?: number | undefined },
+  options?: {
+    readonly forceChunk?: boolean | undefined;
+    readonly chunkBytes?: number | undefined;
+    readonly transferId?: string | undefined;
+    readonly onPiece?: (() => void) | undefined;
+  },
 ): { readonly chunked: boolean; readonly envelopesSent: number } {
   const rawBytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
+  const pieces = piecesTo(group, targetPeer);
   if (!options?.forceChunk && rawBytes <= MESH_EXECUTION_DIRECT_MAX_BYTES) {
-    group.sendEnvelope(frame.kind, frame, targetPeer);
+    if (!pieces.isWaiting || GETS_PAST.has(frame.kind)) group.sendEnvelope(frame.kind, frame, targetPeer);
+    else pieces.send([{ kind: frame.kind, payload: frame, onSent: undefined }]);
     return { chunked: false, envelopesSent: 1 };
   }
-  const chunks = encodeMeshExecutionFrameChunks(frame, group.nodeId, { chunkBytes: options?.chunkBytes });
-  for (const chunk of chunks) {
-    group.sendEnvelope(MESH_EXECUTION_CHUNK_KIND, chunk, targetPeer);
-  }
+  const chunks = encodeMeshExecutionFrameChunks(frame, group.nodeId, { chunkBytes: options?.chunkBytes, transferId: options?.transferId });
+  pieces.send(chunks.map((payload) => ({ kind: MESH_EXECUTION_CHUNK_KIND, payload, onSent: options?.onPiece })));
   return { chunked: true, envelopesSent: chunks.length };
 }
 
@@ -313,7 +436,8 @@ interface PendingMeshChunkTransfer {
   readonly senderId: string;
   readonly totalChunks: number;
   readonly sha256: string;
-  readonly createdAt: number;
+  /** When the last piece of it arrived. */
+  heardAt: number;
   readonly chunks: Map<number, Buffer>;
   bytesReceived: number;
 }
@@ -340,7 +464,7 @@ export class MeshFrameChunkAssembler {
 
   private pruneExpired(now: number): void {
     for (const [key, tx] of this.pending.entries()) {
-      if (now - tx.createdAt > MESH_EXECUTION_CHUNK_TTL_MS) {
+      if (now - tx.heardAt > MESH_EXECUTION_CHUNK_TTL_MS) {
         this.pending.delete(key);
         this.retireKey(key, now);
       }
@@ -403,12 +527,13 @@ export class MeshFrameChunkAssembler {
         senderId: authenticatedSenderId,
         totalChunks: rawChunk.totalChunks,
         sha256: rawChunk.sha256,
-        createdAt: now,
+        heardAt: now,
         chunks: new Map<number, Buffer>(),
         bytesReceived: 0,
       };
       this.pending.set(key, transfer);
     } else {
+      transfer.heardAt = now;
       if (
         transfer.frameKind !== rawChunk.frameKind
         || transfer.totalChunks !== rawChunk.totalChunks
@@ -598,6 +723,36 @@ function rowToJobLeaseRecord(row: RawJobLeaseRow): JobLeaseRecord {
   };
 }
 
+/** How a job ended, from what is kept of it on the machine that worked on it. */
+function resultOf(lease: JobLeaseRecord): JobResultFrame {
+  return {
+    kind: 'job.result',
+    jobId: lease.jobId,
+    sessionId: lease.sessionId,
+    workerNodeId: lease.workerNodeId,
+    fencingEpoch: lease.fencingEpoch,
+    ok: lease.status === 'completed',
+    ...(lease.result !== undefined ? { result: lease.result } : {}),
+    ...(lease.error !== undefined ? { error: lease.error } : {}),
+    finishedAt: lease.updatedAt,
+  };
+}
+
+/** How a job ended, and the JSON of its result, which is only read when the result goes as a whole. */
+interface KeptResult {
+  readonly ownerNodeId: string;
+  readonly end: JobResultFrame;
+  readonly json: string | null;
+}
+
+function keptResultOf(row: RawJobLeaseRow): KeptResult {
+  return { ownerNodeId: row.owner_node_id, end: resultOf(rowToJobLeaseRecord({ ...row, result_json: null })), json: row.result_json };
+}
+
+function resultPart({ kind: _kind, ...end }: JobResultFrame, json: string, at: number, chars: number): JobResultPartFrame {
+  return { ...end, kind: 'job.result.part', at, length: json.length, text: json.slice(at, at + chars) };
+}
+
 export interface ClusterJobLeaseManagerOptions {
   readonly nowFn?: (() => number) | undefined;
   readonly defaultLeaseTtlMs?: number | undefined;
@@ -608,6 +763,7 @@ const JOB_LEASE_CHUNK_FRAME_KINDS: ReadonlySet<string> = new Set([
   'job.heartbeat',
   'job.delta',
   'job.result',
+  'job.result.part',
   'job.control',
 ]);
 
@@ -628,6 +784,14 @@ export class ClusterJobLeaseManager {
   private readonly expiredListeners = new Set<(lease: JobLeaseRecord) => void>();
   private readonly stoppedListeners = new Set<(lease: JobLeaseRecord) => void>();
   private readonly chunkAssembler: MeshFrameChunkAssembler;
+  /** The jobs given to machines that have not all of what the job begins with yet, by its transfer. */
+  private readonly claimsOnTheWay = new Map<string, Pick<JobClaimFrame, 'jobId' | 'workerNodeId' | 'leaseTtlMs'>>();
+  /** What has arrived of the results that come in parts, by their job. */
+  private readonly resultParts = new Map<string, { readonly length: number; readonly text: string }>();
+  /** The results that were sent and not confirmed yet, by their job, with the time they go again. */
+  private readonly sending = new Map<string, { readonly ownerNodeId: string; readonly tries: number; readonly againAt: number }>();
+  /** The linked machines that ask for a large result part by part. One with an earlier version takes it only as a whole. */
+  private readonly takeParts = new Set<string>();
   /** Asked when a job that was given up is heard of again: whether it can go on here. */
   takesUpAgain: ((lease: JobLeaseRecord) => boolean) | undefined;
 
@@ -763,39 +927,35 @@ export class ClusterJobLeaseManager {
 
   /** The other machine has the result. */
   forgetResult(jobId: string): void {
+    this.sending.delete(jobId);
     this.db.query('UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE job_id = ?').run(jobId);
   }
 
-  /** The results another machine may not have got yet. */
-  listKeptResults(ownerNodeId: string, workerNodeId: string): JobResultFrame[] {
-    return this.db.query<RawJobLeaseRow, [string, string]>(`
-      SELECT * FROM mod_cluster_job_leases
-      WHERE result_due = 1 AND owner_node_id = ? AND worker_node_id = ? AND status IN ('completed', 'failed')
-      ORDER BY updated_at ASC
-    `).all(ownerNodeId, workerNodeId).map(rowToJobLeaseRecord).map((lease) => ({
-      kind: 'job.result',
-      jobId: lease.jobId,
-      sessionId: lease.sessionId,
-      workerNodeId: lease.workerNodeId,
-      fencingEpoch: lease.fencingEpoch,
-      ok: lease.status === 'completed',
-      ...(lease.result !== undefined ? { result: lease.result } : {}),
-      ...(lease.error !== undefined ? { error: lease.error } : {}),
-      finishedAt: lease.updatedAt,
-    }));
+  /** The results for machines that are not linked with this one any more go to nobody. */
+  forgetResultsFor(isRemoved: (ownerNodeId: string) => boolean): void {
+    const owners = this.db.query<{ owner_node_id: string }, []>('SELECT DISTINCT owner_node_id FROM mod_cluster_job_leases WHERE result_due = 1').all();
+    for (const { owner_node_id } of owners) {
+      if (!isRemoved(owner_node_id)) continue;
+      this.db.query('UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE result_due = 1 AND owner_node_id = ?').run(owner_node_id);
+    }
   }
 
   /** What this machine was working on for others ended with the last run of GoodVibes, except the jobs it still has. */
   endWorkerJobs(workerNodeId: string, error: string, stillHere: readonly string[] = []): void {
-    const now = this.nowFn();
     this.db.query(`
       UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ?
       WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')
         AND job_id NOT IN (SELECT value FROM json_each(?))
-    `).run(error, now, workerNodeId, workerNodeId, JSON.stringify(stillHere));
-    this.db.query(
-      'UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE result_due = 1 AND updated_at < ?',
-    ).run(now - KEPT_RESULT_MS);
+    `).run(error, this.nowFn(), workerNodeId, workerNodeId, JSON.stringify(stillHere));
+  }
+
+  /** A large message of this machine is still arriving, and what it says of its jobs may come after it. */
+  private hearMoreOf(workerNodeId: string): void {
+    const now = this.nowFn();
+    this.db.query(`
+      UPDATE mod_cluster_job_leases SET expires_at = ? + lease_ttl_ms
+      WHERE worker_node_id = ? AND status IN ('active', 'paused') AND expires_at BETWEEN ? AND ? + lease_ttl_ms / 2
+    `).run(now, workerNodeId, now, now);
   }
 
   /** Gives every job, or one, more time to be heard of. */
@@ -1156,25 +1316,159 @@ export class ClusterJobLeaseManager {
       return { accepted: false, reason: `Expired lease rejected for job.result on "${frame.jobId}"` };
     }
 
-    const nextStatus: JobLeaseStatus = frame.ok ? 'completed' : 'failed';
-    const serializedResult = frame.result !== undefined ? JSON.stringify(frame.result) : null;
-
-    const changes = this.db
-      .query(`
-        UPDATE mod_cluster_job_leases
-        SET status = ?, result_json = ?, error = ?, updated_at = ?
-        WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?
-      `)
-      .run(nextStatus, serializedResult, frame.error ?? null, now, frame.jobId, frame.workerNodeId, frame.fencingEpoch, now).changes;
-
-    if (changes === 0) {
-      return { accepted: false, reason: 'Concurrent lease state transition rejected job.result' };
+    const over: JobLeaseRecord = {
+      ...lease,
+      status: frame.ok ? 'completed' : 'failed',
+      result: frame.result,
+      error: frame.error,
+      updatedAt: now,
+    };
+    // The lease ends when the listeners have stored what became of the job. If GoodVibes ends before that, the job is
+    // still open when it runs again, and its machine sends the result once more.
+    try {
+      for (const listener of [...this.resultListeners]) listener(frame, over);
+    } finally {
+      this.db
+        .query(`
+          UPDATE mod_cluster_job_leases
+          SET status = ?, result_json = ?, error = ?, updated_at = ?
+          WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')
+        `)
+        .run(
+          over.status,
+          frame.result !== undefined ? JSON.stringify(frame.result) : null,
+          frame.error ?? null,
+          now,
+          frame.jobId,
+          frame.workerNodeId,
+          frame.fencingEpoch,
+        );
     }
-    const updated = this.getLease(frame.jobId)!;
-    for (const listener of [...this.resultListeners]) {
-      listener(frame, updated);
+    return { accepted: true, lease: over };
+  }
+
+  /** Gives a job to its machine. While pieces of it still go out or arrive there, it need not say more of the job. */
+  sendClaim(group: FrameSender, frame: JobClaimFrame): void {
+    const transferId = `jc_${randomUUID()}`;
+    const { chunked } = sendMeshExecutionFrame(group, { ...frame, takesParts: true }, frame.workerNodeId, {
+      transferId,
+      onPiece: () => this.extendLeases(frame.leaseTtlMs, frame.jobId),
+    });
+    const { jobId, workerNodeId, leaseTtlMs } = frame;
+    if (chunked) this.claimsOnTheWay.set(transferId, { jobId, workerNodeId, leaseTtlMs });
+  }
+
+  /** The claim of this transfer is still arriving there. */
+  private hearOfClaim(workerNodeId: string, transferId: string): void {
+    const claim = this.claimsOnTheWay.get(transferId);
+    if (claim?.workerNodeId === workerNodeId) this.extendLeases(claim.leaseTtlMs, claim.jobId);
+  }
+
+  private claimArrived(jobId: string): void {
+    for (const [transferId, claim] of this.claimsOnTheWay) if (claim.jobId === jobId) this.claimsOnTheWay.delete(transferId);
+  }
+
+  /**
+   * Sends a result to the machine that waits for it, a large one in parts. Whether that machine asks for the parts is
+   * known from the job it gave away.
+   */
+  sendResult(group: FrameSender, ownerNodeId: string, frame: JobResultFrame, takesParts: boolean): void {
+    const { result, ...end } = frame;
+    if (takesParts) this.takeParts.add(ownerNodeId);
+    this.send(group, { ownerNodeId, end, json: result === undefined ? null : JSON.stringify(result) }, !takesParts);
+  }
+
+  /** Sends the results once more that this machine may not have got, each when it is time for it. */
+  repeatResults(group: FrameSender, ownerNodeId: string): void {
+    const now = this.nowFn();
+    const due = this.db.query<{ job_id: string }, [string, string]>(`
+      SELECT job_id FROM mod_cluster_job_leases
+      WHERE result_due = 1 AND owner_node_id = ? AND worker_node_id = ? AND status IN ('completed', 'failed') ORDER BY updated_at
+    `).all(ownerNodeId, group.nodeId);
+    for (const { job_id } of due) {
+      if (now < (this.sending.get(job_id)?.againAt ?? 0)) continue;
+      const row = this.db.query<RawJobLeaseRow, [string]>('SELECT * FROM mod_cluster_job_leases WHERE job_id = ?').get(job_id);
+      try {
+        if (row) this.send(group, keptResultOf(row));
+      } catch {
+        // The link was lost, or the machine has an earlier version, for which this result is too large.
+      }
     }
-    return { accepted: true, lease: updated };
+  }
+
+  /** What was on its way to this machine is lost. */
+  linkLost(nodeId: string): void {
+    this.takeParts.delete(nodeId);
+    for (const [jobId, { ownerNodeId }] of this.sending) if (ownerNodeId === nodeId) this.sending.delete(jobId);
+    for (const [transferId, { workerNodeId }] of this.claimsOnTheWay) if (workerNodeId === nodeId) this.claimsOnTheWay.delete(transferId);
+  }
+
+  private send(group: FrameSender, { ownerNodeId, end, json }: KeptResult, isEarlier = false): void {
+    const now = this.nowFn();
+    const tries = (this.sending.get(end.jobId)?.tries ?? 0) + 1;
+    const isShort = json === null || json.length <= SHORT_RESULT_CHARS;
+    const inParts = this.takeParts.has(ownerNodeId);
+    // A machine that takes it in parts says when it has one. What is on its way for longer than that is not taken any more.
+    const pause = inParts && !isShort ? MAX_DATAGRAM_SKEW_MS : Math.min(SEND_AGAIN_MS * 2 ** (tries - 1), MAX_DATAGRAM_SKEW_MS);
+    this.sending.set(end.jobId, { ownerNodeId, tries, againAt: now + pause });
+    if (isShort || isEarlier || (!inParts && tries % 3 === 0)) {
+      sendMeshExecutionFrame(group, json === null ? end : { ...end, result: JSON.parse(json) }, ownerNodeId);
+    } else {
+      // A part without text asks which one is the next there.
+      sendMeshExecutionFrame(group, resultPart(end, json, 0, inParts && tries === 1 ? RESULT_PART_CHARS : 0), ownerNodeId);
+    }
+  }
+
+  private sendNextPart(group: FrameSender, ask: JobResultNextFrame): void {
+    this.takeParts.add(ask.ownerNodeId);
+    const row = this.db.query<RawJobLeaseRow, [string, string, number]>(
+      'SELECT * FROM mod_cluster_job_leases WHERE result_due = 1 AND job_id = ? AND owner_node_id = ? AND fencing_epoch = ?',
+    ).get(ask.jobId, ask.ownerNodeId, ask.fencingEpoch);
+    if (!row?.result_json || !Number.isSafeInteger(ask.at) || ask.at < 0) return;
+    const { end, json } = keptResultOf(row);
+    this.sending.set(ask.jobId, { ownerNodeId: ask.ownerNodeId, tries: 1, againAt: this.nowFn() + MAX_DATAGRAM_SKEW_MS });
+    try {
+      sendMeshExecutionFrame(group, resultPart(end, json!, ask.at, RESULT_PART_CHARS), ask.ownerNodeId);
+    } catch {
+      // The link was lost. The result goes on when the machine can be reached again.
+    }
+  }
+
+  private takeResultPart(group: MeshEnvelopeSenderPort, frame: JobResultPartFrame): void {
+    const { kind: _kind, at, length, text, ...end } = frame;
+    this.takeUpLate(frame);
+    const lease = this.getLease(frame.jobId);
+    const isAwaited = (lease?.status === 'active' || lease?.status === 'paused')
+      && lease.workerNodeId === frame.workerNodeId && lease.fencingEpoch === frame.fencingEpoch;
+    let result: unknown;
+    if (isAwaited) {
+      this.extendLeases(lease.leaseTtlMs, lease.jobId);
+      const begun = this.resultParts.get(frame.jobId);
+      let json = begun?.length === length ? begun.text : '';
+      if (at === json.length) json += text;
+      // It came twice, and what follows it is asked for already. The first part begins the asking again.
+      else if (at !== 0) return;
+      if (json.length < length) {
+        this.resultParts.set(frame.jobId, { length, text: json });
+        sendMeshExecutionFrame(group, {
+          kind: 'job.result.next', jobId: frame.jobId, ownerNodeId: group.nodeId, fencingEpoch: frame.fencingEpoch, at: json.length,
+        }, frame.workerNodeId);
+        return;
+      }
+      this.resultParts.delete(frame.jobId);
+      result = JSON.parse(json);
+    }
+    this.resultParts.delete(frame.jobId);
+    const whole: JobResultFrame = { ...end, kind: 'job.result', ...(result !== undefined ? { result } : {}) };
+    this.completeJob(whole);
+    this.confirmResult(group, whole);
+  }
+
+  /** Gives a job up whose machine does not come back. */
+  giveUp(jobId: string): void {
+    this.resultParts.delete(jobId);
+    const lease = this.getLease(jobId);
+    if (lease) this.expireLease(lease, this.nowFn());
   }
 
   /**
@@ -1235,6 +1529,7 @@ export class ClusterJobLeaseManager {
     if (input.action === 'pause') nextStatus = 'paused';
     else if (input.action === 'resume') nextStatus = 'active';
     else if (isCancellation) nextStatus = 'cancelled';
+    if (isCancellation) this.resultParts.delete(lease.jobId);
 
     const updateRes = isCancellation
       ? this.db
@@ -1355,6 +1650,7 @@ export class ClusterJobLeaseManager {
   attachToGroup(group: MeshEnvelopeSenderPort): () => void {
     return group.onEnvelope((env) => {
       if (env.kind === MESH_EXECUTION_CHUNK_KIND) {
+        this.hearMoreOf(env.senderId);
         const frameKind = extractMeshChunkFrameKind(env.payload);
         if (!frameKind || !JOB_LEASE_CHUNK_FRAME_KINDS.has(frameKind)) {
           return;
@@ -1375,6 +1671,7 @@ export class ClusterJobLeaseManager {
     switch (frame.kind) {
       case 'job.heartbeat':
         if (frame.workerNodeId === senderId) {
+          this.claimArrived(frame.jobId);
           this.takeUpLate(frame);
           if (!this.renewHeartbeat(frame).ok) break;
           for (const listener of [...this.heartbeatListeners]) listener(frame);
@@ -1387,10 +1684,20 @@ export class ClusterJobLeaseManager {
         break;
       case 'job.result':
         if (frame.workerNodeId === senderId) {
+          this.claimArrived(frame.jobId);
           this.takeUpLate(frame);
           this.completeJob(frame);
           this.confirmResult(group, frame);
         }
+        break;
+      case 'job.result.part':
+        if (frame.workerNodeId === senderId) this.takeResultPart(group, frame);
+        break;
+      case 'job.result.next':
+        if (frame.ownerNodeId === senderId) this.sendNextPart(group, frame);
+        break;
+      case 'job.claim.arriving':
+        this.hearOfClaim(senderId, frame.transferId);
         break;
       case 'job.received': {
         const lease = this.getLease(frame.jobId);
@@ -1412,7 +1719,7 @@ export class ClusterJobLeaseManager {
   }
 
   /** A machine that could not be reached in time says that it still has a job, or how it ended. */
-  private takeUpLate(frame: JobHeartbeatFrame | JobResultFrame): void {
+  private takeUpLate(frame: JobHeartbeatFrame | JobResultFrame | JobResultPartFrame): void {
     const lease = typeof frame.jobId === 'string' ? this.getLease(frame.jobId) : null;
     if (!lease || lease.workerNodeId !== frame.workerNodeId || lease.fencingEpoch !== frame.fencingEpoch || lease.stopPending) return;
     const now = this.nowFn();

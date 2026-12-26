@@ -13,7 +13,7 @@ import type {
   AutonomyLevel,
 } from '@goodvibes/contracts';
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } from '@goodvibes/contracts/search-text';
-import { endWithout, unrefTimer } from '@goodvibes/sandbox';
+import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandbox';
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 
@@ -277,6 +277,8 @@ function resolveReadWorkerSpecifier(): string | URL {
  */
 export class SqliteReadWorkerClient {
   private worker: Worker | null = null;
+  /** Searches for a thread that still loads its files. Who types one gives up one after the other in that time. */
+  private unsent: Map<number, ReadWorkerRequest> | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingJob>();
   private closed = false;
@@ -299,10 +301,14 @@ export class SqliteReadWorkerClient {
     if (this.worker !== null) {
       return this.worker;
     }
-    const worker = new Worker(
-      resolveReadWorkerSpecifier(),
-      { type: 'module' },
-    );
+    const worker = startThread(resolveReadWorkerSpecifier());
+    const unsent = new Map<number, ReadWorkerRequest>();
+    this.unsent = unsent;
+    worker.addEventListener('open', () => {
+      if (this.worker !== worker) return;
+      this.unsent = undefined;
+      for (const req of unsent.values()) worker.postMessage(req);
+    }, { once: true });
     worker.onmessage = (ev: MessageEvent): void => {
       const resp = ev.data as ReadWorkerResponse | undefined;
       if (!resp || typeof resp !== 'object') return;
@@ -347,7 +353,7 @@ export class SqliteReadWorkerClient {
         // ignore postMessage failure on terminating worker
       }
       try {
-        active.terminate();
+        endThread(active);
       } catch {
         // ignore terminate failure
       }
@@ -359,11 +365,13 @@ export class SqliteReadWorkerClient {
     const job = this.pending.get(id);
     if (!job) return;
     const err = reason instanceof Error ? reason : new Error(String(reason));
-    if (this.pending.size === 1) {
+    const isUnsent = this.unsent?.delete(id) === true;
+    if (this.pending.size === 1 && !isUnsent) {
       this.resetWorker(err);
       return;
     }
     this.pending.delete(id);
+    if (this.pending.size === 0 && this.worker !== null) setWorkerRef(this.worker, false);
     job.reject(err);
   }
 
@@ -383,6 +391,10 @@ export class SqliteReadWorkerClient {
     const answer = new Promise<ReadWorkerResponse>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       setWorkerRef(worker, true);
+      if (signal && this.unsent) {
+        this.unsent.set(id, req);
+        return;
+      }
       try {
         worker.postMessage(req);
       } catch (err) {
@@ -510,7 +522,7 @@ export class SqliteReadWorkerClient {
     });
     if (!hasLetGo) endWithout(active);
     try {
-      active.terminate();
+      endThread(active);
     } catch {
       // ignore terminate failure
     }

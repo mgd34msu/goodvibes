@@ -17,6 +17,7 @@ import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hash
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
+import { inOrder, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
 import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
 import { HeardChannels } from './heard.ts';
@@ -108,6 +109,8 @@ interface ChannelInboundPort {
   readonly sharing?: MessageSharing | undefined;
   /** Tells the user in the session of the channel about messages that were left out. False when it has none yet. */
   readonly onMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
+  /** Whether a session here has this message already. */
+  readonly isInSession?: ((messageId: string) => boolean) | undefined;
 }
 
 interface SendOptions {
@@ -116,6 +119,9 @@ interface SendOptions {
   /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
   readonly onceId?: string | undefined;
 }
+
+const messageIdOf = ({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): string =>
+  `chm_${createHash('sha256').update([place, id].join('\0')).digest('hex').slice(0, 32)}`;
 
 type NtfyIntake = Pick<ConstructorParameters<typeof NtfySubscriber>[0], 'since' | 'onOpen' | 'onMessage'>;
 
@@ -906,7 +912,7 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** The channels messages arrive from by themselves, with the place of each. */
-  private listening(): { readonly id: string; readonly place: string }[] {
+  listening(): { readonly id: string; readonly place: string }[] {
     if (this.disposed) return [];
     const rows = this.db.query<{ id: string; kind: string; target: string; listener_enabled: number | null }, []>(
       'SELECT id, kind, target, listener_enabled FROM mod_channel_profiles WHERE enabled = 1 AND listener_enabled IS NOT 0 ORDER BY created_at, id',
@@ -948,8 +954,7 @@ export class ChannelManager implements MessageTaker {
     const code = needsKnownAccount(profile.kind, profile.target) ? accountCodeIn(message.content) : undefined;
     if (code === undefined) {
       // The same id on every machine, and when it comes again after GoodVibes ended in the middle, so that no session gets it twice.
-      const id = `chm_${createHash('sha256').update([message.place, message.id].join('\0')).digest('hex').slice(0, 32)}`;
-      const record = this.store(profile, message, id);
+      const record = this.store(profile, message, messageIdOf(message));
       if (await this.options?.onInboundMessage?.(record, !isLast) === false && !isLast) {
         // The machine that answers it keeps it.
         this.db.query('DELETE FROM mod_channel_messages WHERE id = ?').run(record.id);
@@ -986,8 +991,33 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
+  /**
+   * What was said last in the chat of this channel, the oldest first and with the ids its messages have here. Telegram
+   * and WhatsApp give nothing out twice: undefined.
+   */
+  async lastMessages(channelId: string, sender: string): Promise<readonly SaidInChat[] | undefined> {
+    const profile = this.getRawProfile(channelId);
+    const place = this.listening().find(({ id }) => id === channelId)?.place;
+    if (!profile || place === undefined) return undefined;
+    const { kind, target } = profile;
+    const account = accountId(kind, sender);
+    let said: readonly SaidInChat[];
+    if (kind === 'ntfy') {
+      said = await saidOnNtfy(this.callService, await this.resolvePinnedNtfyAccessTokenAsync(target), target, sender);
+    } else if (kind === 'slack' || kind === 'discord') {
+      const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
+      if (!token) return undefined;
+      said = await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), account);
+    } else {
+      return undefined;
+    }
+    return inOrder(said).map((each) => ({ ...each, id: messageIdOf({ place, id: each.id }) }));
+  }
+
   isTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
-    return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:${id}`));
+    return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:${id}`))
+      // GoodVibes may have ended between giving it to the session and noting that.
+      || this.options?.isInSession?.(messageIdOf({ place, id })) === true;
   }
 
   noteTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): void {
@@ -1039,7 +1069,10 @@ export class ChannelManager implements MessageTaker {
       if (this.places().includes(place)) return false;
     }
     if (channelId === undefined || this.disposed) return false;
-    return this.receiveInbound({ channelId, sender: rest.sender, content: rest.content, sessionId: rest.sessionId, externalMessageId: id });
+    return this.receiveInbound({
+      channelId, sender: rest.sender, content: rest.content, sessionId: rest.sessionId, externalMessageId: id,
+      messageId: id === undefined ? undefined : messageIdOf({ place, id }),
+    });
   }
 
   /**
@@ -1372,6 +1405,8 @@ export class ChannelManager implements MessageTaker {
     readonly content: string;
     readonly sessionId?: string | undefined;
     readonly externalMessageId?: string | undefined;
+    /** The id it has in the sessions of every machine. */
+    readonly messageId?: string | undefined;
     readonly fromReview?: true | undefined;
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
@@ -1402,7 +1437,7 @@ export class ChannelManager implements MessageTaker {
       // In one step, so that it is not known as received while nothing of it is kept.
       const { record, waitingId } = this.db.transaction(() => {
         claim();
-        const stored = this.store(profile, input, `chm_${randomUUID()}`);
+        const stored = this.store(profile, input, input.messageId ?? `chm_${randomUUID()}`);
         return { record: stored, waitingId: this.waiting.add(profile.id, { taken: stored }) };
       })();
       const { sessionId, sender, content } = record;

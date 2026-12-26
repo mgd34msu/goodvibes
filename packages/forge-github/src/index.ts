@@ -25,6 +25,7 @@ import {
   pinnedHttpRequestAnyAddress,
   planGitFilters,
   readBoundedJsonStrict,
+  readStreamBounded,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
@@ -81,46 +82,6 @@ function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string |
     kept.push(cand);
   }
   return kept;
-}
-
-async function readStreamBoundedGit(
-  stream: ReadableStream<Uint8Array> | null | undefined,
-  maxBytes: number,
-): Promise<{ readonly text: string; readonly truncated: boolean }> {
-  if (!stream) return { text: '', truncated: false };
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let truncated = false;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength <= maxBytes) {
-        chunks.push(value);
-        total += value.byteLength;
-      } else {
-        const remaining = maxBytes - total;
-        if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
-          total += remaining;
-        }
-        truncated = true;
-      }
-    }
-  } catch {
-    // Nothing more can be read
-  } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { text: new TextDecoder().decode(combined), truncated };
 }
 
 function canonicalizeGitHubHost(hostname: string): string {
@@ -882,8 +843,8 @@ export class GitHubForgeService {
       filters.begun(handle.pid);
 
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-        readStreamBoundedGit(handle.stdout, maxBytes),
-        readStreamBoundedGit(handle.stderr, maxBytes),
+        readStreamBounded(handle.stdout, maxBytes),
+        readStreamBounded(handle.stderr, maxBytes),
         handle.exited,
       ]);
       return {

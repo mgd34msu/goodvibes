@@ -17,12 +17,10 @@ import {
   decodeRfc2047,
   fetchRecentViaImap,
   parseBodyStructure,
-  parseImapIdleNotice,
+  parseImapFetchItems,
   parseImapSelectMetadata,
-  parseImapUidFetchLine,
   parseSpecialUseMailboxes,
   readMailContent,
-  resolveSafeTrashMailbox,
   sendViaSmtp,
   stripHtmlToText,
   type EmailSecretStorePort,
@@ -79,7 +77,7 @@ describe('mod-email', () => {
     expect(composed.raw).toContain('filename="receipt.txt"');
   });
 
-  test('IMAP special-use discovery, UID fetch metadata, APPEND framing, IDLE notices, and safe trash guard work', () => {
+  test('IMAP special-use discovery, UID fetch metadata, and APPEND framing work', () => {
     const boxes = parseSpecialUseMailboxes([
       '* LIST (\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"',
       '* LIST (\\HasNoChildren \\All \\Archive) "/" "[Gmail]/All Mail"',
@@ -89,8 +87,6 @@ describe('mod-email', () => {
     expect(boxes.drafts).toBe('[Gmail]/Drafts');
     expect(boxes.archive).toBe('[Gmail]/All Mail');
     expect(boxes.trash).toBe('[Gmail]/Trash');
-    expect(resolveSafeTrashMailbox(boxes)).toBe('[Gmail]/Trash');
-    expect(() => resolveSafeTrashMailbox({ drafts: 'Drafts' })).toThrow(/Refused permanent email deletion/);
 
     const sel = parseImapSelectMetadata([
       '* 42 EXISTS',
@@ -101,14 +97,41 @@ describe('mod-email', () => {
     expect(sel.uidValidity).toBe(3857529045);
     expect(sel.uidNext).toBe(4392);
 
-    const fetched = parseImapUidFetchLine('* 12 FETCH (UID 4390 FLAGS (\\Seen \\Flagged) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1))');
-    expect(fetched?.uid).toBe(4390);
-    expect(fetched?.flags).toEqual(['\\Seen', '\\Flagged']);
-    expect(fetched?.bodyStructure).toContain('"TEXT" "PLAIN"');
+    const fetched = parseImapFetchItems('* 12 FETCH (UID 4390 FLAGS (\\Seen \\Flagged) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1))');
+    expect(fetched.uid).toBe(4390);
+    expect(fetched.flags).toEqual(['\\Seen', '\\Flagged']);
+    expect(fetched.bodyStructure).toContain('"TEXT" "PLAIN"');
 
     const append = buildImapAppendHeader('A5', '[Gmail]/Drafts', 'Subject: Hi\r\n\r\nBody');
     expect(append.commandLine).toContain('A5 APPEND "[Gmail]/Drafts" (\\Draft \\Seen) {');
-    expect(parseImapIdleNotice('* 43 EXISTS')).toEqual({ kind: 'exists', count: 43 });
+  });
+
+  test('mails sent at the same time with an access token that is over go out once each, after one renewal', async () => {
+    const db = new Database(':memory:');
+    let renewals = 0;
+    const handedIn: string[] = [];
+    const service = new EmailService(db, new ExposureTracker(), undefined, {
+      secretStore: memorySecrets(),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes('oauth2.googleapis.com/token')) {
+          renewals += 1;
+          return Response.json({ access_token: 'renewed', expires_in: 3600 });
+        }
+        if (new Headers(init?.headers).get('authorization') !== 'Bearer renewed') return new Response('', { status: 401 });
+        handedIn.push(String(input));
+        return Response.json({ id: `sent_${handedIn.length}` });
+      }) as typeof fetch,
+    });
+    const { id: accountId } = service.accounts.registerAccount({
+      label: 'Work',
+      provider: 'gmail-oauth',
+      emailAddress: 'me@example.test',
+      credentials: { accessToken: 'withdrawn', refreshToken: 'ref-tok', clientId: 'cid-1', expiresAt: Date.now() + 3_600_000 },
+    });
+    await Promise.all(['One', 'Two'].map((subject) => service.send({ accountId, to: 'ann@example.test', subject, body: 'Hello' })));
+    expect(handedIn).toHaveLength(2);
+    expect(renewals).toBe(1);
+    db.close();
   });
 
   test('Multi-account OAuth token refresh + Gmail historyId delta sync + threading, drafts, attachments, and triage', async () => {

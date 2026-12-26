@@ -17,6 +17,7 @@ import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
+import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
@@ -1126,10 +1127,13 @@ export function handleTerminalEvent(
       return;
     }
     const files = shownFilesOnTheWay(tui);
+    const command = tui.typedCommands.get(tui.activeSessionId);
     if (files) {
       files.stop();
     } else if (isTurnRunning(tui)) {
       stopActiveSession(tui, actions.setTransientStatus);
+    } else if (command) {
+      command.stop();
     } else if (!tui.composer.isEmpty()) {
       tui.composer.clear();
       actions.renderNow();
@@ -1192,8 +1196,8 @@ export function handleTerminalEvent(
       return;
     }
     const waiting = shownWaiting(tui)?.stops;
-    if (waiting) {
-      for (const callId of waiting.callIds) tui.client.stopCall(callId);
+    if (waiting?.key.key === 'esc') {
+      waiting.run();
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1618,6 +1622,7 @@ export function handleDaemonEvent(
       tui.deps.onAutonomyLevelChanged?.(undefined);
     }
     actions.refreshAutonomyFallback();
+    refreshDecisionModel(tui, actions);
     actions.renderNow();
     return;
   }
@@ -1642,6 +1647,7 @@ export function handleDaemonEvent(
 
   if (env.event.type === 'session.deleted') {
     const deletedId = env.event.sessionId ?? env.sessionId;
+    tui.typedCommands.get(deletedId)?.stop();
     if (deletedId === tui.activeSessionId) {
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();

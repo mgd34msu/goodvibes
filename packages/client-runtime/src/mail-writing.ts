@@ -1,20 +1,33 @@
-/** What a mail that is being written begins with, and which account it goes out from. */
+/** Writing a mail: what it begins with, which account it goes out from, sending it, and keeping it as a draft. */
+import type { GoodVibesClient } from './client.ts';
+import type { MailAccounts } from './mail-accounts.ts';
+
+/** What was written into a mail that is neither sent nor discarded yet. */
+export interface UnsentMail {
+  readonly to: string;
+  readonly subject: string;
+  readonly body: string;
+  /** The sender that was chosen; missing while it is the usual one. */
+  readonly from?: string | undefined;
+  /** The mail it answers. A stored draft knows it by itself, so the id is missing there. */
+  readonly answers?: { readonly id?: string | undefined; readonly subject: string } | undefined;
+  /** The stored draft that is gone on with. */
+  readonly draftId?: string | undefined;
+}
+
+export interface MailDraft {
+  readonly id: string;
+  readonly toAddr?: string | undefined;
+  readonly subject: string;
+  readonly body: string;
+  readonly accountId?: string | undefined;
+  readonly inReplyTo?: string | undefined;
+}
 
 /** An address the user can send from; '' is the mailbox set up in the settings of the service. */
 export interface MailSender {
   readonly id: string;
   readonly name: string;
-}
-
-export interface MailAccounts {
-  readonly accounts: ReadonlyArray<{
-    readonly id: string;
-    readonly label: string;
-    readonly provider: string;
-    readonly emailAddress: string;
-    readonly smtpHost?: string | undefined;
-  }>;
-  readonly configuredSender?: { readonly address?: string | undefined } | undefined;
 }
 
 export interface AnsweredMail {
@@ -45,6 +58,70 @@ export function replyStart(mail: AnsweredMail): { readonly to: string; readonly 
     to: mail.folder === 'sent' ? mail.toAddr ?? '' : mail.replyTo ?? mail.fromAddr,
     subject: /^re:/i.test(mail.subject) ? mail.subject : `Re: ${mail.subject}`,
   };
+}
+
+/** A draft as it is gone on with. */
+export function draftToWrite({ id, toAddr, subject, body, accountId, inReplyTo }: MailDraft): UnsentMail {
+  return {
+    to: toAddr ?? '',
+    subject,
+    body,
+    ...(accountId ? { from: accountId === 'default' ? '' : accountId } : {}),
+    ...(inReplyTo ? { answers: { subject: subject.replace(/^re:\s*/i, '') } } : {}),
+    draftId: id,
+  };
+}
+
+/** What ties a mail to the one it answers. Nothing is said about a draft that is still an answer. */
+function threadOf<None>({ answers, draftId }: UnsentMail, none: None): { readonly repliesTo?: string; readonly inReplyTo?: string; readonly references?: None } {
+  if (answers) return answers.id ? { repliesTo: answers.id } : {};
+  return draftId ? { inReplyTo: '', references: none } : {};
+}
+
+/** A mail that was sent or saved. */
+export interface MailHandedIn {
+  /** What is to be said of the draft it was sent from, once that is known. Nothing when it is gone. */
+  readonly remark?: Promise<string | undefined> | undefined;
+}
+
+export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
+  const { draftId } = mail;
+  const { stillIn } = await client.call<{ stillIn?: string }>('email.send', {
+    to: mail.to.trim(),
+    subject: mail.subject.trim(),
+    body: mail.body,
+    ...(from?.id ? { accountId: from.id } : {}),
+    ...(draftId ? { draftId } : {}),
+    ...threadOf(mail, []),
+  });
+  if (!stillIn || !draftId) return {};
+  // The mail is out. Deleting its draft at the mail service can take longer, and is tried again by itself.
+  return {
+    remark: client.call<{ stillIn?: string }>('email.drafts.gone', { id: draftId }, { isShown: true }).then(
+      (left) => (left.stillIn ? `The mail was sent. Its draft could not be deleted in ${left.stillIn} yet; GoodVibes tries again.` : undefined),
+      () => undefined,
+    ),
+  };
+}
+
+/** Keeps a mail among the drafts, in place of the one it goes on with. */
+export async function saveDraft(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
+  await client.call('email.drafts.save', {
+    ...(mail.draftId ? { id: mail.draftId } : {}),
+    toAddr: mail.to.trim(),
+    subject: mail.subject.trim(),
+    body: mail.body,
+    accountId: from?.id || 'default',
+    syncRemote: false,
+    ...threadOf(mail, ''),
+  });
+  return {};
+}
+
+/** Deletes a draft and says when the mail account it came from still has it. */
+export async function deleteDraft(client: GoodVibesClient, id: string): Promise<string | undefined> {
+  const { stillIn } = await client.call<{ stillIn?: string }>('email.drafts.delete', { id });
+  return stillIn ? `Deleted the draft here. It could not be deleted in ${stillIn} yet; GoodVibes tries again.` : undefined;
 }
 
 /** Says when a reply cannot go out from the account the mail came to. */

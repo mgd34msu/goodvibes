@@ -620,7 +620,7 @@ describe('mod-calendar', () => {
       await refreshEnteredP;
       ac1.abort();
       releaseRefresh();
-      await expect(gRsvpP).rejects.toThrow(/disposed/i);
+      await expect(gRsvpP).rejects.toThrow(/aborted/i);
       expect(googleApiCalls).toBe(0);
 
       // 2. Dispose mid-DNS inside publicRequest during rsvpMicrosoftGraphEvent: zero Graph API fetches made
@@ -661,7 +661,7 @@ describe('mod-calendar', () => {
       await dnsEnteredP;
       ac2.abort();
       releaseDns();
-      await expect(msRsvpP).rejects.toThrow(/disposed/i);
+      await expect(msRsvpP).rejects.toThrow(/aborted/i);
       expect(msGraphCalls).toBe(0);
     } finally {
       db.close();

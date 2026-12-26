@@ -42,7 +42,7 @@ const MOD_CALENDAR_V2_MARK_ALL_DAY = `
 `;
 
 // Feeds that did not change since would answer "not modified" and keep the wrong times they were read with.
-const MOD_CALENDAR_READ_FEEDS_AGAIN ='UPDATE mod_calendar_subscriptions SET etag = NULL';
+const MOD_CALENDAR_READ_FEEDS_AGAIN = 'UPDATE mod_calendar_subscriptions SET etag = NULL';
 
 // 4.3.0 kept the events of a feed or an account that was removed. A feed's events were all in the calendar "sub_<feed>".
 const MOD_CALENDAR_V2_FEED_EVENTS = `

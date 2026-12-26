@@ -1,6 +1,6 @@
 /** An ACP agent that runs for one errand, a sign-in or a sign-out, and not for a conversation. */
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText } from '@goodvibes/driver-core';
-import { stopChildGracefully } from '@goodvibes/sandbox';
+import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, readJsonLine, sanitizeDriverErrorText, tooLargeText } from '@goodvibes/driver-core';
+import { stopChildGracefully, TooLargeError } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from './index.ts';
 import {
   ACP_CHILD_FORCED_EXIT_MS,
@@ -8,7 +8,6 @@ import {
   acpSignInInitializeParams,
   AcpRequestError,
   asRecord,
-  MAX_ACP_NDJSON_LINE_CHARS,
 } from './protocol.ts';
 import { answerFromVersion2, requestToVersion2, speaksVersion2 } from './protocol-v2.ts';
 
@@ -78,10 +77,13 @@ export class AcpShortRun {
     const cancel = (): Promise<void> => reader.cancel().catch(() => {});
     this.closing.signal.addEventListener('abort', cancel, { once: true });
     const decoder = new TextDecoder();
-    const lines = new NdjsonLineBuffer(MAX_ACP_NDJSON_LINE_CHARS);
+    const lines = new NdjsonLineBuffer((line) => {
+      if (line.answers !== undefined) this.waiting.get(line.answers)?.reject(new TooLargeError(tooLargeText(this.name, line)));
+    });
+    const take = (message: unknown): void => this.take(asRecord(message));
     try {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-        for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) this.take(line);
+        for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) await readJsonLine(line, take);
       }
     } catch (err) {
       this.errorOutput.append(err instanceof Error ? err.message : String(err));
@@ -93,13 +95,7 @@ export class AcpShortRun {
     }
   }
 
-  private take(line: string): void {
-    let message: Json | null;
-    try {
-      message = asRecord(JSON.parse(line));
-    } catch {
-      return;
-    }
+  private take(message: ReturnType<typeof asRecord>): void {
     const { id, method, result } = message ?? {};
     if (typeof method === 'string') {
       if (id !== undefined) void this.answer(id, method, asRecord(message?.['params']) ?? {});

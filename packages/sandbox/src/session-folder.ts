@@ -89,6 +89,12 @@ export function temporaryFolderOf(sessionId: string, dataDir: string): string | 
   return name === null ? undefined : join(all, name, 'tmp');
 }
 
+/** The folder of a session if it is there already. */
+export function madeSessionFolder(sessionId: string, dataDir?: string): string | undefined {
+  const folder = join(allSessions(dataDir), nameOf(sessionId));
+  return sessionId && existsSync(folder) ? realpathSync(folder) : undefined;
+}
+
 /** An agent works in the folder of the session that started it, so that each finds what the other says it has put there. */
 export function shareSessionFolder(sessionId: string, agentSessionId: string, dataDir?: string): void {
   const folder = sessionFolder(sessionId, dataDir);

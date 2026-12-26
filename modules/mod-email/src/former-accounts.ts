@@ -4,7 +4,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import type { EmailAccountProvider } from './accounts.ts';
-import { bareSubject, LOCAL_THREAD, localThread } from './answered-mail.ts';
+import { bareSubject, LOCAL_THREAD, localThread, whatMailSays } from './answered-mail.ts';
 import { dropWalks, takeOverWalks } from './mail-walks.ts';
 
 export interface Mailbox {
@@ -89,8 +89,6 @@ export function takeOverMails(db: Database, former: string, now: string): void {
       drop(id);
     }
     // Gmail gives a mail that was sent from here a Message-ID of its own, so its copy there is known by what it says.
-    const said = (to: string, body: string): string =>
-      `${(to.toLowerCase().match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).sort().join(' ')}\n${body.replace(/\s+/g, ' ').trim()}`;
     const matched = new Set<string>();
     for (const sent of db.query<{ id: string; to: string; body: string; twin: string; twinTo: string; twinBody: string }, [string, string]>(
       `SELECT f.id, f.to_addr AS "to", f.body, n.id AS twin, n.to_addr AS twinTo, n.body AS twinBody
@@ -98,7 +96,7 @@ export function takeOverMails(db: Database, former: string, now: string): void {
        WHERE f.account_id = ? AND n.account_id = ? AND f.folder = 'sent' AND n.folder = 'sent' AND f.id LIKE 'sent\\_%' ESCAPE '\\' AND n.id LIKE 'ext\\_%' ESCAPE '\\'
        ORDER BY abs(f.received_at - n.received_at)`,
     ).all(former, now)) {
-      if (matched.has(sent.id) || matched.has(sent.twin) || said(sent.to, sent.body) !== said(sent.twinTo, sent.twinBody)) continue;
+      if (matched.has(sent.id) || matched.has(sent.twin) || whatMailSays(sent.to, sent.body) !== whatMailSays(sent.twinTo, sent.twinBody)) continue;
       db.query('UPDATE mod_emails SET thread_id = (SELECT thread_id FROM mod_emails WHERE id = ?) WHERE id = ?').run(sent.id, sent.twin);
       drop(sent.id);
       matched.add(sent.id).add(sent.twin);

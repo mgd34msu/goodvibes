@@ -40,6 +40,9 @@ const PROJECT_IN_USE_SQL = `
 /** Before the first message anywhere, it is the project that was opened last. */
 const PROJECT_OPENED_LAST_SQL = 'SELECT id FROM projects WHERE created_at <= ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1';
 
+/** When a run that was late should have started. */
+const RUN_DUE_AT_SQL = 'ALTER TABLE mod_schedule_runs ADD COLUMN due_at INTEGER';
+
 export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -77,6 +80,15 @@ export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
           : inUse.get(schedule.created_at)?.project_id ?? opened.get(schedule.created_at)?.id;
         if (projectId) give.run(projectId, schedule.id);
       }
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_schedules_v3_due_at',
+    checksumSource: RUN_DUE_AT_SQL,
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_schedule_runs)').all().map((c) => c.name));
+      if (!cols.has('due_at')) db.exec(RUN_DUE_AT_SQL);
     },
   },
 ];

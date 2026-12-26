@@ -1212,29 +1212,51 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       const tooDeep = (await rpcs.get('workflows.run')!({ workflowId: 'wf_chain_1' })) as { status: string };
       expect(tooDeep.status).toBe('failed');
 
-      // 4. Concurrent run ceiling blocks launches beyond capacity and recovers once runs finish
-      expect(MAX_CONCURRENT_WORKFLOW_RUNS).toBe(32);
-      const boundedEng = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
-      boundedEng.define({
-        id: 'wf_gate',
-        name: 'Gate',
-        steps: [{ id: 'hold', name: 'Hold', prompt: 'wait' }],
-      });
-      const releases: Array<() => void> = [];
-      const gatedRunner = async (): Promise<string> => new Promise<string>((resolve) => {
-        releases.push(() => resolve('ok'));
-      });
-      const r1 = boundedEng.start('wf_gate', gatedRunner);
-      const r2 = boundedEng.start('wf_gate', gatedRunner);
-      expect(() => boundedEng.start('wf_gate', gatedRunner)).toThrow(/maximum concurrent workflow runs/i);
-      await expect(boundedEng.run('wf_gate', gatedRunner)).rejects.toThrow(/maximum concurrent workflow runs/i);
-      releases.shift()?.();
-      await boundedEng.waitForRun(r1.runId);
-      const r3 = boundedEng.start('wf_gate', gatedRunner);
-      while (releases.length > 0) releases.shift()?.();
-      await Promise.all([boundedEng.waitForRun(r2.runId), boundedEng.waitForRun(r3.runId)]);
-
       mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a run that finds all places taken waits for one, also over a restart, unless it is cancelled; one that another run calls never waits', async () => {
+    expect(MAX_CONCURRENT_WORKFLOW_RUNS).toBe(32);
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
+      eng.define({ id: 'wf_hold', name: 'Hold', steps: [{ id: 'hold', name: 'Hold', prompt: 'wait' }] });
+      eng.define({ id: 'wf_child', name: 'Child', steps: [{ id: 'work', name: 'Work', prompt: 'work' }] });
+      eng.define({ id: 'wf_parent', name: 'Parent', steps: [{ id: 'call', name: 'Call', prompt: 'call' }] });
+      const holding = new Map<string, () => void>();
+      const hold = (_step: unknown, _prior: unknown, _signal: unknown, context?: { readonly runId?: string | undefined }): Promise<string> =>
+        new Promise((resolve) => { holding.set(context?.runId ?? '', () => resolve('ok')); });
+      const [first, second, third, fourth, last] = [1, 2, 3, 4, 5].map(() => eng.start('wf_hold', hold).runId) as [string, string, string, string, string];
+      const waiting = (of: WorkflowEngine): string[] => of.listRuns('wf_hold').filter((run) => run.waitsOn?.startsWith('Waits for a free place')).map((run) => run.runId).sort();
+      expect([...holding.keys()]).toEqual([first, second]);
+      expect(waiting(eng)).toEqual([third, fourth, last].sort());
+
+      expect(eng.cancelRun(fourth)).toBe(true);
+      expect((await eng.waitForRun(fourth))?.status).toBe('cancelled');
+      holding.get(first)!();
+      expect((await eng.waitForRun(first))?.status).toBe('completed');
+      expect([...holding.keys()]).toEqual([first, second, third]);
+      expect(waiting(eng)).toEqual([last]);
+
+      eng.dispose();
+      holding.clear();
+      const again = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
+      const resumed = again.resumeInterruptedRuns(hold);
+      await Promise.resolve();
+      expect([...holding.keys()].sort()).toEqual([second, third].sort());
+      expect(waiting(again)).toEqual([last]);
+      for (const runId of [second, third]) holding.get(runId)!();
+      await again.waitForRun(second);
+      await again.waitForRun(third);
+      holding.get(last)!();
+      expect((await resumed).map(({ status }) => status)).toEqual(['completed', 'completed', 'completed']);
+
+      const parents = [1, 2].map(() => again.run('wf_parent', async (_step, _prior, _signal, context) =>
+        (await again.run('wf_child', async () => 'done', { parentRunId: context!.runId })).status));
+      expect((await Promise.all(parents)).map((run) => run.results[0]?.output)).toEqual(['completed', 'completed']);
     } finally {
       db.close();
     }

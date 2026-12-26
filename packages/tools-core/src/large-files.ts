@@ -1,5 +1,6 @@
 /** Files of any size on this computer for the agent's tool for reading, and some lines of a text in one. */
-import { closeSync, fstatSync, readFile, readSync } from 'node:fs';
+import { closeSync, fstatSync, read, readFile, readSync } from 'node:fs';
+import { promisify } from 'node:util';
 import { fileText, firstChars } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { openInPlace, wholeCharacters } from '@goodvibes/sandbox';
@@ -12,6 +13,8 @@ import { MAX_READ_OUTPUT_CHARS, textPieces, type LineRange } from './text-lines.
 const TOLD_BY_BYTES = 64 * 1024;
 const LINE_FEED = 0x0a;
 
+const readBytes = promisify(read);
+
 function headOf(fd: number, length: number): Buffer {
   const bytes = Buffer.alloc(length);
   return bytes.subarray(0, readSync(fd, bytes, 0, length, 0));
@@ -22,6 +25,17 @@ function wholeOf(path: string): Promise<Buffer> {
   return new Promise<Buffer>((done, failed) => {
     readFile(fd, (err, bytes) => (err ? failed(err) : done(bytes)));
   }).finally(() => closeSync(fd));
+}
+
+/** The bytes of the file at this real path from one place up to another, fewer where it ends before that. */
+export async function bytesOfFile(path: string, from: number, to: number): Promise<Buffer> {
+  const fd = openInPlace(path);
+  try {
+    const { buffer, bytesRead } = await readBytes(fd, Buffer.allocUnsafe(to - from), 0, to - from, from);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface TextPart {

@@ -15,7 +15,8 @@ export type {
 } from './headers-and-attachments.ts';
 export { createPinnedMailLookup } from './pinned-transport.ts';
 export { sendViaSmtp } from './smtp.ts';
-export { appendDraftViaImap, type ImapFetchedMessage } from './imap.ts';
+export { appendDraftViaImap } from './imap-session.ts';
+export type { ImapFetchedMessage } from './imap.ts';
 export { fetchRecentViaImap } from './imap-inbox.ts';
 export { EmailService } from './service.ts';
 export { createEmailModule } from './module.ts';

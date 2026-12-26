@@ -2,38 +2,14 @@
 import { useState } from 'react';
 import { Download, Send } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
+import {
+  lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
+} from '@goodvibes/client-runtime/measurements';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-
-export interface SendingStatus {
-  readonly enabled: boolean;
-  readonly endpoint: string;
-  readonly serviceName: string;
-  readonly queuedItems: number;
-  readonly exportedTotal: number;
-  readonly failedTotal: number;
-  readonly droppedTotal: number;
-  readonly lastExportAt?: number | undefined;
-  readonly lastError?: string | undefined;
-  /** The address that the stored key is for. Missing without one. */
-  readonly headerIsFor?: string | undefined;
-}
-
-const SPANS_OF_TIME = [[24, 'the last day'], [168, 'the last 7 days'], [720, 'the last 30 days']] as const;
-
-function countsLine({ queuedItems, exportedTotal, failedTotal, droppedTotal, lastExportAt }: SendingStatus): string {
-  return [
-    `${exportedTotal} sent since the start`,
-    `${queuedItems} waiting`,
-    ...(failedTotal > 0 ? [`${failedTotal} failed`] : []),
-    ...(droppedTotal > 0 ? [`${droppedTotal} left out because too many were waiting`] : []),
-    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
-  ].join(', ');
-}
 
 function saveAsFile(name: string, content: unknown): void {
   const url = URL.createObjectURL(new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' }));
@@ -58,24 +34,15 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const [name, setName] = useState<string>();
   /** What is typed as the key; null removes the stored one. */
   const [key, setKey] = useState<string | null>();
-  const [hours, setHours] = useState<number>(SPANS_OF_TIME[0][0]);
+  const [hours, setHours] = useState<number>(MEASURED_TIMES[0][0]);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
-  const endpoint = (address ?? status.endpoint).trim();
-  const newKey = key === null ? null : key?.trim() || undefined;
-  const isChanged = address !== undefined || name !== undefined || newKey !== undefined;
-  const hasKey = isAtServerOf(endpoint, status.headerIsFor);
-  const keyHelp = status.headerIsFor && endpoint && !hasKey && newKey === undefined
-    ? keyIsForLine(status.headerIsFor)
-    : 'Only if the program asks for one. It is sent as the Authorization header.';
+  const typed = { address, name, key };
+  const { endpoint, newKey, hasKey, keyHelp, isChanged } = sendingAsTyped(status, typed);
 
   const save = (isOn: boolean, said: string): void => {
     void act(async () => {
-      const serviceName = (name ?? status.serviceName).trim();
-      const saved = await call('observe.otlp.configure', {
-        enabled: isOn, endpoint, ...(serviceName ? { serviceName } : {}), ...(newKey === undefined ? {} : { authorization: newKey }),
-      }) as { readonly status: SendingStatus };
-      onStatus(saved.status);
+      onStatus(await saveSending(call, status, typed, isOn));
       setAddress((now) => (now === address ? undefined : now));
       setName((now) => (now === name ? undefined : now));
       setKey((now) => (now === key ? undefined : now));
@@ -86,23 +53,21 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <div className="gv-row-between">
-        <strong>Send the measurements to a program of yours</strong>
+        <strong>{WORDS.switch}</strong>
         <Switch
-          label="Send the measurements to a program of yours"
+          label={WORDS.switch}
           isOn={status.enabled}
           disabled={isOff || (!status.enabled && !endpoint)}
-          onChange={(isOn) => save(isOn, isOn ? 'They are sent from now on.' : 'Nothing is sent any more.')}
+          onChange={(isOn) => save(isOn, isOn ? WORDS.isOn : WORDS.isNotSent)}
         />
       </div>
-      <span className="gv-muted" style={{ fontSize: 12 }}>
-        How long replies and tools took and how many tokens they used, for a program that takes OpenTelemetry (OTLP over HTTP).
-      </span>
+      <span className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}</span>
       <Field label="Address">
         <input
           {...AS_TYPED}
           className="gv-input gv-mono"
           type="url"
-          placeholder="http://127.0.0.1:4318"
+          placeholder={WORDS.example}
           value={address ?? status.endpoint}
           onChange={(event) => setAddress(event.target.value)}
         />
@@ -114,13 +79,13 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
         isRemovable={status.headerIsFor !== undefined && !key}
         placeholder="Bearer …"
         help={keyHelp}
-        onChange={(typed, isRemoved) => setKey(isRemoved ? null : typed || undefined)}
+        onChange={(text, isRemoved) => setKey(isRemoved ? null : text || undefined)}
       />
-      <Field label="Name it is sent under">
+      <Field label={WORDS.name}>
         <input {...AS_TYPED} className="gv-input" value={name ?? status.serviceName} onChange={(event) => setName(event.target.value)} />
       </Field>
-      {status.enabled && <div role="status" style={{ fontSize: 12 }}>{countsLine(status)}.</div>}
-      {status.lastError && <div role="alert" style={WARNING}>The last try failed: {status.lastError}</div>}
+      {status.enabled && <div role="status" style={{ fontSize: 12 }}>{sentLine(status)}</div>}
+      {status.lastError && <div role="alert" style={WARNING}>{lastTryLine(status.lastError)}</div>}
       <div className="gv-row-wrap">
         <button
           type="button"
@@ -135,10 +100,10 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           className="gv-btn"
           disabled={isOff || !status.enabled}
           onClick={() => void act(async () => {
-            const { exported, failed, status: now } = await call('observe.otlp.flush', {}) as { readonly exported: number; readonly failed: number; readonly status: SendingStatus };
+            const { said, problem, status: now } = await sendNow(call);
             onStatus(now);
-            if (failed > 0) throw new Error(`${failed} could not be sent${now.lastError ? `: ${now.lastError}` : '.'}`);
-            return exported > 0 ? `Sent ${exported}.` : 'Nothing was waiting.';
+            if (problem !== undefined) throw new Error(problem);
+            return said;
           })}
         >
           <Send size={12} /> Send now
@@ -146,14 +111,14 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
       </div>
       <div className="gv-row-wrap">
         <select className="gv-select" aria-label="Time the file is about" value={hours} onChange={(event) => setHours(Number(event.target.value))}>
-          {SPANS_OF_TIME.map(([value, label]) => <option key={value} value={value}>The use of {label}</option>)}
+          {MEASURED_TIMES.map(([value, label]) => <option key={value} value={value}>The use of {label}</option>)}
         </select>
         <button
           type="button"
           className="gv-btn"
           disabled={isOff}
           onClick={() => void act(async () => {
-            saveAsFile(`goodvibes-use-${hours}h.json`, await quietly(client!)('observe.exportOtlp', { windowHours: hours }));
+            saveAsFile(measurementsFileName(hours), await quietly(client!)('observe.exportOtlp', { windowHours: hours }));
             return 'Saved as a file.';
           })}
         >

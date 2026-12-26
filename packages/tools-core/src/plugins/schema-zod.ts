@@ -437,6 +437,13 @@ export interface PluginRuntimeStatus {
   readonly events?: readonly string[] | undefined;
 }
 
+export interface PluginUnloadState {
+  /** It is there for nobody any more. It may still save what it wants to keep. */
+  unloaded: boolean;
+  /** It ends because it lost its rights: only its own storage is left to it. */
+  hasNoFiles?: boolean | undefined;
+}
+
 export interface ActivePluginRecord {
   readonly id: string;
   readonly displayName: string;
@@ -445,7 +452,7 @@ export interface ActivePluginRecord {
   readonly fingerprint: string;
   readonly guard: BundleCapabilityGuard;
   readonly instance: SandboxedPluginInstance;
-  readonly unloadState: { unloaded: boolean };
+  readonly unloadState: PluginUnloadState;
   readonly events: EventsForPlugin;
   readonly tools: readonly PluginRuntimeToolRegistration[];
   readonly commands: readonly PluginRuntimeCommandRegistration[];

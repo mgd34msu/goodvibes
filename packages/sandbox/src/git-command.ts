@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
-import { FIND_COMMAND, findSettings, hooksFindGit, type HooksThatFindGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
+import { FIND_COMMAND, findSettings, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
@@ -803,7 +803,7 @@ export function writeGitCommand(
   const find = findSettings(person, open);
   // With a second folder, all hooks have this `git` first already.
   const hooks = isAlone || find === '' ? undefined : hooksFindGit(folder, person, copies);
-  for (const [path, content, mode = 0o600] of hooks?.files ?? []) {
+  for (const [path, content, mode = 0o600] of [...(hooks?.files ?? []), ...lfsThatFindsGit(folder)]) {
     mkdirSync(dirname(join(folder, path)), { recursive: true, mode: 0o700 });
     writeFileSync(join(folder, path), content, { mode });
   }

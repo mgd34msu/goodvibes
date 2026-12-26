@@ -1,7 +1,7 @@
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
 import {
   collectFetchSameCommandWrites,
   matchesBoolLongOpt,
@@ -24,6 +24,7 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
+import { remembered } from './remembered.ts';
 import { withTemporaryFolders } from './temporary-folder.ts';
 import {
   extractCompoundArraySubscripts,
@@ -52,6 +53,9 @@ import {
 } from './walk-types.ts';
 
 const MAX_SYMLINK_HOPS = 40;
+/** Nothing with a longer path or name can be there. */
+const MAX_PATH_CHARS = 4096;
+const MAX_NAME_CHARS = 255;
 
 /**
  * Resolve `rawPath` relative to `baseDir` by following symlinks component-by-component
@@ -60,6 +64,23 @@ const MAX_SYMLINK_HOPS = 40;
  * to `/workspace`. Also follows dangling symlinks via `readlinkSync`.
  */
 export function resolvePathFollowSymlinks(baseDir: string, rawPath: string): string {
+  return remembered(`followed from ${baseDir}`, rawPath, () => followSymlinks(baseDir, rawPath));
+}
+
+/** Where the link leads that stands there. False: something else does. Null: nothing, or it can't be looked at, and then nothing below it can. */
+function linkAt(path: string): string | false | null {
+  if (path.length > MAX_PATH_CHARS || path.length - path.lastIndexOf('/') > MAX_NAME_CHARS + 1) return null;
+  return remembered('link at', path, () => {
+    try {
+      const found = lstatSync(path, { throwIfNoEntry: false });
+      return !found ? null : found.isSymbolicLink() ? readlinkSync(path).replace(/\\/g, '/') : false;
+    } catch {
+      return null;
+    }
+  });
+}
+
+function followSymlinks(baseDir: string, rawPath: string): string {
   const cleaned = rawPath.replace(/\\/g, '/');
   const isAbs = cleaned.startsWith('/');
   let current: string;
@@ -70,36 +91,44 @@ export function resolvePathFollowSymlinks(baseDir: string, rawPath: string): str
   } else {
     current = resolvePathFollowSymlinks('/', resolve(baseDir));
   }
-  const queue = cleaned.split('/').filter((seg) => seg.length > 0 && seg !== '.');
+  // The next one stands at the end.
+  const queue = segmentsFromTheEnd(cleaned);
+  let upsLeft = queue.filter((seg) => seg === '..').length;
   let symlinksFollowed = 0;
+  let isMissing = false;
   while (queue.length > 0) {
-    const seg = queue.shift()!;
-    if (seg === '' || seg === '.') continue;
+    const seg = queue.pop()!;
     if (seg === '..') {
       current = dirname(current);
+      isMissing = false;
+      upsLeft -= 1;
       continue;
     }
     const next = current === '/' ? `/${seg}` : `${current}/${seg}`;
-    try {
-      const lst = lstatSync(next);
-      if (lst.isSymbolicLink() && symlinksFollowed < MAX_SYMLINK_HOPS) {
-        symlinksFollowed += 1;
-        const target = readlinkSync(next).replace(/\\/g, '/');
-        const targetSegs = target.split('/').filter((s) => s.length > 0 && s !== '.');
-        if (target.startsWith('/')) {
-          current = '/';
-        }
-        for (let k = targetSegs.length - 1; k >= 0; k -= 1) {
-          queue.unshift(targetSegs[k]!);
-        }
-        continue;
+    const target = isMissing ? null : linkAt(next);
+    isMissing = target === null;
+    // Below something that isn't there no link can stand.
+    if (isMissing && upsLeft === 0) return [next, ...queue.reverse()].join('/');
+    if (typeof target === 'string' && symlinksFollowed < MAX_SYMLINK_HOPS) {
+      symlinksFollowed += 1;
+      if (target.startsWith('/')) {
+        current = '/';
       }
-      current = next;
-    } catch {
-      current = next;
+      const segments = segmentsFromTheEnd(target);
+      upsLeft += segments.filter((each) => each === '..').length;
+      queue.push(...segments);
+      continue;
     }
+    current = next;
   }
   return current;
+}
+
+const segmentsFromTheEnd = (path: string): string[] => path.split('/').filter((seg) => seg.length > 0 && seg !== '.').reverse();
+
+/** The same path with every link in it followed, as the system does it. */
+export function resolvePathThroughSymlinks(path: string): string {
+  return remembered('real path of', path, () => throughSymlinks(path));
 }
 
 type ShellPathClassification =

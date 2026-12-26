@@ -1050,6 +1050,8 @@ export interface WsConnectionAdapter {
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
   /** Whether the client has read nearly all it was sent. Until then it gets no events: later it gets them from the log. */
   readonly hasRoom?: (() => boolean) | undefined;
+  /** The state as the client may know it, or undefined when it may know nothing any more. */
+  readonly snapshotFor?: ((snapshot: ShellSnapshot) => Promise<ShellSnapshot | undefined>) | undefined;
   /** Waits while so many answers wait for the client that nothing more is read for it. */
   readonly untilAnswersRead?: (() => Promise<void> | undefined) | undefined;
   /** The client can tell how much it has read (`readReports`). */
@@ -1324,8 +1326,12 @@ export class KernelWsHub {
     };
   }
 
-  private async buildSnapshotForClientAsync(client: ClientSubState): Promise<ShellSnapshot> {
-    const snapshot = await this.sink.getShellSnapshotAsync();
+  private async buildSnapshotForClientAsync(client: ClientSubState): Promise<ShellSnapshot | undefined> {
+    const snapshot = this.snapshotOfItsSession(client, await this.sink.getShellSnapshotAsync());
+    return client.adapter.snapshotFor ? await client.adapter.snapshotFor(snapshot) : snapshot;
+  }
+
+  private snapshotOfItsSession(client: ClientSubState, snapshot: ShellSnapshot): ShellSnapshot {
     const boundSessionId = client.adapter.sessionId?.trim() || undefined;
     if (!boundSessionId) return snapshot;
     const allowedSessions = snapshot.sessions.filter((s) => s.id === boundSessionId);
@@ -1386,7 +1392,7 @@ export class KernelWsHub {
           giveState: async (after) => {
             if (after !== undefined && !this.sendFrame(client, { kind: 'gap', expectedSeq: after + 1, currentSeq: this.sink.getCurrentSeq() })) return undefined;
             const snapshot = await this.buildSnapshotForClientAsync(client);
-            return client.feed === feed && this.sendFrame(client, { kind: 'snapshot', snapshot }) ? snapshot.cursor : undefined;
+            return snapshot && client.feed === feed && this.sendFrame(client, { kind: 'snapshot', snapshot }) ? snapshot.cursor : undefined;
           },
         }, frame.sinceSeq);
         client.feed = feed;

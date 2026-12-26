@@ -370,10 +370,22 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
   };
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** As in `"26-Dec-2026 19:14:05 +0000"` (RFC 3501, `date-time`). */
+function imapDateTime(at: Date): string {
+  const [day, time] = at.toISOString().split(/[T.]/) as [string, string];
+  const [year, month, date] = day.split('-') as [string, string, string];
+  return `"${date}-${MONTHS[Number(month) - 1]!}-${year} ${time} +0000"`;
+}
+
 /**
- * Build an RFC 3501 `APPEND` header line for saving an RFC 5322 draft to the server's `\Drafts` folder.
+ * Build an RFC 3501 `APPEND` header line for putting an RFC 5322 mail into a mailbox of the server, by default a draft.
+ * `date` is when it counts as having come there, instead of now.
  */
-export function buildImapAppendHeader(tag: string, mailbox: string, sizeBytes: number, flags: readonly string[] = ['\\Draft', '\\Seen']): string {
+export function buildImapAppendHeader(
+  tag: string, mailbox: string, sizeBytes: number, flags: readonly string[] = ['\\Draft', '\\Seen'], date?: Date,
+): string {
   const safeTag = tag.trim();
   if (!safeTag || !/^[A-Za-z0-9._-]+$/.test(safeTag)) {
     throw new Error('Invalid IMAP APPEND command tag');
@@ -386,5 +398,5 @@ export function buildImapAppendHeader(tag: string, mailbox: string, sizeBytes: n
     return trimmed;
   });
   const flagList = safeFlags.length > 0 ? ` (${safeFlags.join(' ')})` : '';
-  return `${safeTag} APPEND ${quoteImapString(mailbox, 'mailbox')}${flagList} {${sizeBytes}}`;
+  return `${safeTag} APPEND ${quoteImapString(mailbox, 'mailbox')}${flagList}${date ? ` ${imapDateTime(date)}` : ''} {${sizeBytes}}`;
 }

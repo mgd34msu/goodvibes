@@ -464,7 +464,6 @@ export class SessionEngine {
     }
   }
 
-  /** True when the session was explicitly marked as having an interactive owner present. */
   /** The mode a session's tool calls are judged by. */
   permissionModeOf(sessionId: string | undefined): PermissionMode {
     return this.policy.clampPermissionMode(
@@ -473,6 +472,7 @@ export class SessionEngine {
     );
   }
 
+  /** True when the session was explicitly marked as having an interactive owner present. */
   isSessionInteractiveOwner(sessionId: string): boolean {
     return this.interactiveOwnerSessions.has(sessionId);
   }
@@ -986,7 +986,8 @@ export class SessionEngine {
     return { messageId: item.id, steered: true };
   }
 
-  editQueuedMessage(sessionId: string, itemId: string, content: string): boolean {
+  /** Without `attachments` it keeps those it has. */
+  editQueuedMessage(sessionId: string, itemId: string, content: string, attachments?: readonly AttachmentRecord[] | undefined): boolean {
     const session = this.sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
@@ -995,7 +996,8 @@ export class SessionEngine {
     const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
     if (!item) return false;
     if (item.ownTurn) throw new Error('The program goes on with this by itself. It is not a message that can be edited.');
-    this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed }, sessionId }]);
+    const files = attachments ? { attachments: [...attachments] } : {};
+    this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed, ...files }, sessionId }]);
     return true;
   }
 

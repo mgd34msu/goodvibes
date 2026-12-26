@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { firstChars, readCharacters } from '@goodvibes/contracts';
 import { readImapLiteralSize } from './imap-protocol.ts';
+import { addressOnTheWay } from './mail-address.ts';
 import type { MailPart } from './mail-content.ts';
 
 /**
@@ -396,8 +397,12 @@ export function encodeHeaderText(value: string): string {
   return isPlainHeaderText(value) ? value : encodeHeaderWords(value);
 }
 
-/** Encode the names in front of addresses (`Zoë <zoe@example.com>`); an address itself is never encoded. */
+/**
+ * Write addresses into a header: the names in front of them (`Zoë <zoe@example.com>`) as encoded words, and their hosts
+ * in ASCII. One that isn't finished yet, as in a draft, stays as it is.
+ */
 export function encodeAddressHeader(value: string): string {
+  const onTheWay = (address: string): string => addressOnTheWay(address) ?? address;
   // A line of a mail holds less than 1000 characters.
   const isLong = value.length > 900;
   if (isPlainHeaderText(value) && !isLong) return value;
@@ -407,12 +412,14 @@ export function encodeAddressHeader(value: string): string {
     const text = entry.trim();
     if (isPlainHeaderText(text)) return text;
     const open = text.lastIndexOf('<');
-    if (open === -1 || text.indexOf('>', open) !== text.length - 1) return text.includes('@') ? text : encodeHeaderWords(text);
+    if (open === -1 || text.indexOf('>', open) !== text.length - 1) return text.includes('@') ? onTheWay(text) : encodeHeaderWords(text);
     const written = text.slice(0, open).trimEnd();
-    if (!written) return text;
+    const address = `<${onTheWay(text.slice(open + 1, -1))}>`;
+    if (!written) return address;
+    if (isPlainHeaderText(written)) return `${written} ${address}`;
     const quoted = /^"(.*)"$/.exec(written);
     const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : written;
-    return `${encodeHeaderWords(name)}\r\n ${text.slice(open)}`;
+    return `${encodeHeaderWords(name)}\r\n ${address}`;
   }).join(isLong ? ',\r\n ' : ', ');
 }
 

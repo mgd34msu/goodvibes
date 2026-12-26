@@ -1536,6 +1536,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'queue.edited':
         this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
           .run(event.content, event.itemId, event.sessionId);
+        if (event.attachments) {
+          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        }
         break;
       case 'queue.deleted':
       case 'queue.dequeued':

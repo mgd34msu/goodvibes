@@ -1,7 +1,6 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
 import {
   alsoForget,
   EDITED_PREFIX,
@@ -313,16 +312,18 @@ export function noteAnswered(sessionId: string, messageId: string | undefined): 
   if (messageId !== undefined) notShownIn.set(sessionId, [...notShownIn.get(sessionId) ?? [], messageId]);
 }
 
-/** Takes a message out of the box when it is in the conversation although its answer never came, because the page was loaded anew. */
-export function dropArrived(sessionId: string, { messages, queued }: Conversation): void {
+/**
+ * Takes a message out of the box when it is in the conversation although its answer never came, because the page was loaded anew.
+ * @param writtenIn what was written in a message, without what came into it at the service
+ */
+export function dropArrived(sessionId: string, { messages, queued }: Conversation, writtenIn: (message: { readonly content: string }) => string): void {
   const sent = unansweredIn(sessionId);
   if (!sent || sent.after === null || draftOf(sessionId).sending.length > 0) return;
   const from = messages.findIndex(({ id }) => id === sent.after) + 1;
   // Its place isn't there any more, or far up. What is sent now is another message.
   if (from === 0 && sent.after !== undefined) return forgetUnanswered(sessionId);
-  // The files that it names come into it at the service
-  const written = shownMessage(sent);
-  const isIt = (message: Conversation['queued'][number]): boolean => shownMessage(message) === written && !sent.queued.includes(message.id);
+  const written = writtenIn(sent);
+  const isIt = (message: Conversation['queued'][number]): boolean => writtenIn(message) === written && !sent.queued.includes(message.id);
   if (!messages.slice(from).some((message) => message.role === 'user' && isIt(message)) && !queued.some(isIt)) return;
   forgetUnanswered(sessionId);
   void (loads.get(sessionId) ?? Promise.resolve()).then(() => change(sessionId, ({ text, files, ...rest }) => ({

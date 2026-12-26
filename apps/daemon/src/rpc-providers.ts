@@ -1956,7 +1956,7 @@ export function registerProviderRpcs(
       if (p?.refresh) {
         await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, {})));
       }
-      return { drivers: sanitizeDriverStatusesForPrincipal(await driverStatuses.read(), requestPrincipalStorage.getStore()) };
+      return { drivers: await sanitizeDriverStatusesForPrincipal(await driverStatuses.read(), requestPrincipalStorage.getStore()) };
     },
   });
 

@@ -10,6 +10,7 @@ import {
   isScheduleOver,
   newScheduleOf,
   SCHEDULE_NODE_PREFIX,
+  scheduleRunNote,
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
@@ -61,7 +62,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
               <span>{new Date(run.ranAt).toLocaleString()}</span>
               <span className={`gv-pill ${isFailedScheduleRun(run) ? 'gv-pill-warn' : ''}`}>{scheduleRunText(run.status)}</span>
             </div>
-            {run.note && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}>{run.note}</div>}
+            <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}>{scheduleRunNote(run, (at) => new Date(at).toLocaleString())}</div>
           </div>
         ))}
         <ListEnd shown={runs.items.length} hasMore={runs.hasMore} onMore={runs.loadMore} />

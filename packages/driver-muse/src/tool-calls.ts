@@ -1,13 +1,18 @@
 /** The steps Muse takes: what each is about, and what it gave back. */
-import { firstChars, type ToolOutput } from '@goodvibes/contracts';
+import { diffOutput, firstChars, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
+import { displayPath } from '@goodvibes/driver-core';
 import { record, records, words, type Json } from './fields.ts';
 
 const MAX_LINE_CHARS = 200;
 /** Muse serves up to 6 MiB at once. A smaller part always fits into one message. */
 const PART_BYTES = 256 * 1024;
+/** GoodVibes keeps less than this of an output, without its middle. */
+const LONG_BYTES = 4 * MAX_TOOL_OUTPUT_KEPT_CHARS;
+const START_BYTES = 150 * 1024;
+const END_BYTES = 100 * 1024;
 
 const KINDS: ReadonlySet<unknown> = new Set(['toolCall', 'userShell', 'subagent', 'webSearch', 'commandExecution', 'tool']);
-const SHELLS: ReadonlySet<string> = new Set(['shell', 'powershell']);
+const SHELLS: ReadonlySet<string> = new Set(['bash', 'shell', 'powershell', 'monitor']);
 const PLANS: ReadonlySet<string> = new Set(['write_todos', 'update_plan', 'TodoWrite']);
 const FAILED: ReadonlySet<unknown> = new Set(['failed', 'rejected', 'timedOut', 'declined', 'error']);
 const STOPPED: ReadonlySet<unknown> = new Set(['cancelled', 'interrupted']);
@@ -19,15 +24,16 @@ export const isPlan = (toolName: string): boolean => PLANS.has(toolName);
 /** The beginning of a text that can be very long. */
 const oneLine = (text: string): string => firstChars(firstChars(text.trimStart(), 8 * MAX_LINE_CHARS).replace(/\s+/g, ' ').trim(), MAX_LINE_CHARS);
 
-/** The arguments as the model wrote them, which can be no JSON. */
-export function argumentsOf({ args, input }: Json): Json {
-  if (typeof args !== 'string') return record(args ?? input);
+function parsed(text: string): Json {
   try {
-    return record(JSON.parse(args));
+    return record(JSON.parse(text));
   } catch {
     return {};
   }
 }
+
+/** The arguments as the model wrote them, which can be no JSON. */
+export const argumentsOf = ({ args, input }: Json): Json => (typeof args === 'string' ? parsed(args) : record(args ?? input));
 
 export interface MuseStep {
   readonly toolName: string;
@@ -47,8 +53,9 @@ export function stepOf(item: Json, knownKind: unknown = item['kind']): MuseStep 
     ?? (about ? `${toolName} ${about}` : undefined)
     ?? words(item['summary'], item['fallbackText'])
     ?? `Muse ${toolName}`;
-  // What a helper runs isn't reported by itself.
-  const runsCommands = text !== undefined || SHELLS.has(toolName) || knownKind === 'subagent' || knownKind === 'commandExecution';
+  // What a helper runs isn't reported by itself. A monitor can listen to an address instead of running a command.
+  const runsCommands = text !== undefined || (SHELLS.has(toolName) && args['ws'] === undefined)
+    || knownKind === 'subagent' || knownKind === 'commandExecution';
   return {
     toolName,
     label: oneLine(label),
@@ -56,41 +63,98 @@ export function stepOf(item: Json, knownKind: unknown = item['kind']): MuseStep 
   };
 }
 
-/** The place of an output of which the step has only the beginning. */
-export interface KeptOutput {
+/** Where Muse keeps what a step or a message doesn't show: all of it when it is long, and the changes made to files. */
+export interface Kept {
   readonly itemId: string;
-  readonly outputRef: string;
+  readonly text: string | undefined;
+  /** How long an output is. Of a very long one, only its beginning and its end are read. */
+  readonly bytes: number | undefined;
+  readonly changes: string | undefined;
 }
 
-const isCut = (item: Json): boolean => item['truncated'] === true && item['kind'] !== 'subagent';
+function kept(ref: unknown): string | undefined {
+  const { id, availability } = record(ref);
+  return availability === undefined || availability === 'available' ? words(id) : undefined;
+}
 
-export function keptOutputOf(item: Json): KeptOutput | undefined {
-  const { id, availability } = record(item['outputRef']);
+export function keptOf(item: Json): Kept | undefined {
   const itemId = words(item['itemId']);
-  const outputRef = words(id);
-  if (!isCut(item) || !itemId || !outputRef || (availability !== undefined && availability !== 'available')) return undefined;
-  return { itemId, outputRef };
+  const text = kept(item['outputRef']);
+  const changes = kept(item['patchRef']);
+  const { byteLen } = record(item['outputRef']);
+  const bytes = isStep(item['kind']) && typeof byteLen === 'number' ? byteLen : undefined;
+  return itemId && (text || changes) ? { itemId, text, bytes, changes } : undefined;
 }
 
-export interface ReadOutput {
+export interface ReadText {
   readonly text: string;
   readonly isWhole: boolean;
 }
 
-/** Reads such an output from its beginning. `ask` sends one `item/readOutput`. */
-export async function readKeptOutput(ask: (params: Json) => Promise<unknown>, kept: KeptOutput): Promise<ReadOutput> {
+/** What was read there. */
+export interface KeptRead {
+  readonly text?: ReadText | undefined;
+  readonly changes?: ToolOutput | undefined;
+}
+
+/** Sends one `item/readOutput`. */
+type Ask = (params: Json) => Promise<unknown>;
+
+export async function readKept(ask: Ask, { itemId, text, bytes = 0, changes }: Kept, cwd: string): Promise<KeptRead> {
+  const [whole, patch] = await Promise.all([
+    text ? (bytes > LONG_BYTES ? readEnds(ask, { itemId, outputRef: text }, bytes) : readText(ask, { itemId, outputRef: text })) : undefined,
+    changes ? readText(ask, { itemId, outputRef: changes }) : undefined,
+  ]);
+  return { text: whole, changes: patch?.isWhole ? changesIn(patch.text, cwd) : undefined };
+}
+
+async function readText(ask: Ask, place: Json, from = 0, to = Number.POSITIVE_INFINITY): Promise<ReadText> {
   const parts: string[] = [];
-  const read = (isWhole: boolean): ReadOutput => ({ text: parts.join(''), isWhole });
-  let offsetBytes = 0;
-  for (;;) {
-    const part = record(await ask({ ...kept, offsetBytes, lengthBytes: PART_BYTES }).catch(() => undefined));
+  // What a command wrote comes as bytes, and a character can lie in two parts.
+  const decoder = new TextDecoder();
+  const read = (isWhole: boolean): ReadText => ({ text: parts.join('') + decoder.decode(), isWhole });
+  let offsetBytes = from;
+  while (offsetBytes < to) {
+    const part = record(await ask({ ...place, offsetBytes, lengthBytes: Math.min(PART_BYTES, to - offsetBytes) }).catch(() => undefined));
     const { content, encoding, byteLen, eof } = part;
-    if (typeof content !== 'string' || encoding === 'base64') return read(false);
-    parts.push(content);
+    if (typeof content !== 'string') return read(false);
+    parts.push(encoding === 'base64' ? decoder.decode(Buffer.from(content, 'base64'), { stream: true }) : content);
     if (eof === true) return read(true);
     if (typeof byteLen !== 'number' || byteLen <= 0) return read(false);
     offsetBytes += byteLen;
   }
+  return read(true);
+}
+
+async function readEnds(ask: Ask, place: Json, bytes: number): Promise<ReadText> {
+  const start = await readText(ask, place, 0, START_BYTES);
+  let end: ReadText | undefined;
+  // Muse reads a text only from where a character begins, which can be up to three bytes on.
+  for (let from = bytes - END_BYTES; !end?.text && from <= bytes - END_BYTES + 3; from += 1) end = await readText(ask, place, from);
+  if (!start.isWhole || !end?.isWhole) return { text: start.text, isWhole: false };
+  const left = (bytes - START_BYTES - END_BYTES).toLocaleString('en-US');
+  return { text: `${start.text.replace(/\uFFFD+$/, '')}\n… ${left} bytes not kept …\n${end.text.replace(/^\uFFFD+/, '')}`, isWhole: true };
+}
+
+/** Muse keeps the changes as files with their hunks, each with its lines as in a diff. */
+function changesIn(text: string, cwd: string): ToolOutput | undefined {
+  return diffOutput(records(parsed(text)['files']).map(({ path, hunks }) => ({
+    path: displayPath(words(path) ?? '', cwd),
+    hunks: records(hunks).map(({ oldStart, oldLines, newStart, newLines, lines }) => (
+      `@@ -${String(oldStart)},${String(oldLines)} +${String(newStart)},${String(newLines)} @@\n${(Array.isArray(lines) ? lines : []).join('\n')}`
+    )).join('\n'),
+  })));
+}
+
+const isCut = (item: Json): boolean => item['kind'] !== 'subagent' && (item['truncated'] === true || item['outputRef'] !== undefined);
+
+const known = (shown: string, read: ReadText | undefined): string =>
+  read && (read.isWhole || read.text.length > shown.length) ? read.text : shown;
+
+/** The text of a message. `read`: what was read of it, when the item has only its beginning. */
+export function messageIn(item: Json, shown: string, read?: ReadText): string {
+  const text = known(shown, read);
+  return isCut(item) && !read?.isWhole ? `${text}\n\nMuse cut this message off here.` : text;
 }
 
 export interface MuseStepResult {
@@ -102,23 +166,33 @@ export interface MuseStepResult {
 
 const NOT_ALL = '… The rest of this output could not be read from Muse. …';
 
-/** What a step that has ended gave back. `read`: its output, when the step has only the beginning. */
-export function resultOf(item: Json, read?: ReadOutput): MuseStepResult {
+/** A shell gives back a report as JSON, with what the command wrote in it. */
+function shellReport(text: string): Json | undefined {
+  const report = text.startsWith('{"chunk_id"') ? parsed(text) : {};
+  return typeof report['output'] === 'string' ? report : undefined;
+}
+
+/** What a step that has ended gave back. */
+export function resultOf(item: Json, read: KeptRead = {}): MuseStepResult {
   const { status } = item;
   const state = STOPPED.has(status) ? 'cancelled' : FAILED.has(status) || item['isError'] === true ? 'error' : 'done';
   const result = record(item['result']);
-  const shown = [item['visibleOutput'], item['output'], item['detail'], result['text'], result['summary']]
+  const given = [item['visibleOutput'], item['output'], item['detail'], result['text'], result['summary']]
     .find((value): value is string => typeof value === 'string' && value.trim() !== '') ?? '';
-  const known = read && read.text.length > shown.length ? read.text : shown;
-  const said = isCut(item) && !read?.isWhole && known ? `${known.trimEnd()}\n${NOT_ALL}` : known;
-  const reason = words(item['failureReason'], item['error'], record(item['error'])['message']);
+  const report = shellReport(given);
+  const text = known(report ? String(report['output']) : given, read.text);
+  const said = isCut(item) && !read.text?.isWhole && text ? `${text.trimEnd()}\n${NOT_ALL}` : text;
+  const reason = words(
+    item['failureReason'], item['error'], record(item['error'])['message'], state === 'error' ? report?.['terminal_reason'] : undefined,
+  );
   const hits = records(item['results']).flatMap(({ title, url }) => words([title, url].filter(Boolean).join('\n')) ?? []).join('\n\n');
-  const text = [said || hits, ...(reason && !said.includes(reason) ? [reason] : [])].filter(Boolean).join('\n');
-  const line = oneLine(reason ?? (known || hits));
+  const shown = [said || hits, ...(reason && !said.includes(reason) ? [reason] : [])].filter(Boolean).join('\n');
+  const line = oneLine(reason ?? (text || hits));
+  const output: ToolOutput | undefined = read.changes ?? (shown ? { kind: 'text', text: shown } : undefined);
   return {
     status: state,
     ...(line ? { detail: line } : {}),
     ...(state === 'error' ? { error: line || (status === 'timedOut' ? 'The time for this step ran out.' : 'Muse did not say why.') } : {}),
-    ...(text ? { output: { kind: 'text', text } } : {}),
+    ...(output ? { output } : {}),
   };
 }

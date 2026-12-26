@@ -207,6 +207,8 @@ describe('regressions', () => {
         await triggerDone;
       }
       expect(daemon2.sink.listSessions().filter((s) => s.title.startsWith('Trigger:'))).toHaveLength(payloads.length);
+      const runs = daemon2.sink.db.query("SELECT 1 FROM mod_trigger_firings WHERE status = 'pending'");
+      while (runs.get()) await new Promise<void>((resolve) => setImmediate(resolve));
 
       const firingsRes = await callRpc<{ firings: Array<{ status: string; observationSample: string; grantId?: string }> }>(
         daemon2.url,

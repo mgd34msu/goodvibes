@@ -3,6 +3,7 @@ import {
   redactExportInSteps,
   REDACTION_STEP_CHARS,
   redactValue,
+  redactValueInSteps,
   TextCleaner,
   type CleanedPlace,
   type ExportRedactionContext,
@@ -10,11 +11,12 @@ import {
 import { doAtOnce } from '@goodvibes/sandbox';
 
 /**
- * Takes this machine's paths and the owner's details out of what a session holds, before it goes to somebody
- * else. Message by message, call by call and part by part, because `redactValue` leaves out what is nested
- * too deep or goes beyond the size it reads at once.
+ * Takes this machine's paths and the owner's details out of what a session holds, before it goes to somebody else. What may
+ * be long is cleaned in steps.
  */
 export const cleanValue = <T>(value: T, ctx: ExportRedactionContext): T => redactValue(value, 'export', ctx) as T;
+
+export const cleanValueInSteps = <T>(value: T, ctx: ExportRedactionContext): Generator<void, T> => redactValueInSteps(value, ctx) as Generator<void, T>;
 
 /** Texts of one message that were cleaned already. */
 type Cleaned = Map<string, string>;
@@ -183,14 +185,12 @@ export function* cleanMessageInSteps(message: MessageRecord, ctx: ExportRedactio
   };
   const safeTools: NonNullable<MessageRecord['tools']> = [];
   for (const call of tools ?? []) {
-    safeTools.push(cleanValue(call, ctx));
+    safeTools.push(yield* cleanValueInSteps(call, ctx));
     yield;
   }
   const whole = { ...safe, ...(tools ? { tools: safeTools } : {}) };
   return parts ? yield* withPartsInSteps(message, whole, parts, ctx) : whole;
 }
-
-export const cleanAgentRun = (run: AgentRunRecord, ctx: ExportRedactionContext): AgentRunRecord => doAtOnce(cleanAgentRunInSteps(run, ctx));
 
 export function* cleanAgentRunInSteps(run: AgentRunRecord, ctx: ExportRedactionContext): Generator<void, AgentRunRecord> {
   const { message, ...rest } = run;

@@ -642,8 +642,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (parsed.prompt?.trim()) {
     const sessionId = state.activeSessionId;
     const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
-    const content = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`), false);
-    await sendMessage(activeClient, 'turn.send', { sessionId, content }, messageHooksFor(parsed.prompt));
+    const message = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`), false);
+    await sendMessage(activeClient, 'turn.send', { sessionId, ...message }, messageHooksFor(parsed.prompt));
   }
 
   await new Promise<void>((resolveLoop) => {

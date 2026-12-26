@@ -1,4 +1,3 @@
-import { types as nodeTypes } from 'node:util';
 import { firstChars, lastChars } from '@goodvibes/contracts';
 import {
   composeBatteries,
@@ -395,178 +394,25 @@ function hasNonEmptySensitiveValue(val: unknown): boolean {
   return true;
 }
 
-const MAX_SENSITIVE_KEY_SCAN_NODES = 10_000;
-
-function equalsAllowingCanonicalJsonString(
-  orig: unknown,
-  red: unknown,
-  depth = 0,
-  budget: { nodes: number } = { nodes: 0 },
-): boolean {
-  budget.nodes += 1;
-  if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return false;
-  if (orig === red) return true;
-  if (depth > 12) return false;
-  if (typeof orig === 'string' && typeof red === 'string') {
-    const trimmed = orig.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        return JSON.stringify(parseJsonExactly(trimmed)) === red;
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-  if (orig === null || red === null || typeof orig !== 'object' || typeof red !== 'object') {
-    return false;
-  }
-  if (nodeTypes.isProxy(orig) || nodeTypes.isProxy(red)) return false;
-  if (Array.isArray(orig) || Array.isArray(red)) {
-    if (!Array.isArray(orig) || !Array.isArray(red) || orig.length !== red.length) return false;
-    if (orig.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes) return false;
-    for (let i = 0; i < orig.length; i += 1) {
-      const origDesc = Object.getOwnPropertyDescriptor(orig, i);
-      const redDesc = Object.getOwnPropertyDescriptor(red, i);
-      if (origDesc && (!('value' in origDesc) || origDesc.get !== undefined || origDesc.set !== undefined)) return false;
-      if (redDesc && (!('value' in redDesc) || redDesc.get !== undefined || redDesc.set !== undefined)) return false;
-      const origVal = origDesc ? origDesc.value : undefined;
-      const redVal = redDesc ? redDesc.value : undefined;
-      if (!equalsAllowingCanonicalJsonString(origVal, redVal, depth + 1, budget)) return false;
-    }
-    return true;
-  }
-  const origRec = orig as Record<string, unknown>;
-  const redRec = red as Record<string, unknown>;
-  const allOrigKeys = Object.keys(origRec);
-  const allRedKeys = Object.keys(redRec);
-  if (allOrigKeys.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes || allRedKeys.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes) {
-    return false;
-  }
-  const origKeys: string[] = [];
-  for (const k of allOrigKeys) {
-    const desc = Object.getOwnPropertyDescriptor(origRec, k);
-    if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return false;
-    if (desc.value !== undefined) origKeys.push(k);
-  }
-  const redKeys: string[] = [];
-  for (const k of allRedKeys) {
-    const desc = Object.getOwnPropertyDescriptor(redRec, k);
-    if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return false;
-    if (desc.value !== undefined) redKeys.push(k);
-  }
-  if (origKeys.length !== redKeys.length) return false;
-  for (const k of origKeys) {
-    if (!Object.prototype.hasOwnProperty.call(redRec, k)) return false;
-    const origDesc = Object.getOwnPropertyDescriptor(origRec, k);
-    const redDesc = Object.getOwnPropertyDescriptor(redRec, k);
-    if (!origDesc || !redDesc) return false;
-    if (!equalsAllowingCanonicalJsonString(origDesc.value, redDesc.value, depth + 1, budget)) return false;
-  }
-  return true;
-}
-
-function hasExplicitSensitiveKeys(
-  value: unknown,
-  depth: number,
-  seen: WeakSet<object>,
-  budget: { nodes: number } = { nodes: 0 },
-): boolean {
-  budget.nodes += 1;
-  if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return true;
-  if (depth > 12) return true;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        return hasExplicitSensitiveKeys(parsed, depth + 1, seen, budget);
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-  if (value === null || typeof value !== 'object') return false;
-  if (nodeTypes.isProxy(value)) return true;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const remaining = MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes;
-      if (value.length > remaining) return true;
-      for (let i = 0; i < value.length; i += 1) {
-        const desc = Object.getOwnPropertyDescriptor(value, i);
-        if (!desc) {
-          // Sparse hole: skip prototype lookup so inherited getters/values are never read.
-          budget.nodes += 1;
-          if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return true;
-          continue;
-        }
-        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) return true;
-        if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen, budget)) return true;
-      }
-      return false;
-    }
-    const keys = Object.keys(value);
-    const remaining = MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes;
-    if (keys.length > remaining) return true;
-    let hasSensitiveSiblingKey = false;
-    let hasNonEmptySiblingVal = false;
-    for (const k of keys) {
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return true;
-      const v = desc.value;
-      const norm = normalizeKeyToken(k);
-      if (SENSITIVE_STRUCTURED_KEY_TOKENS.has(norm) && hasNonEmptySensitiveValue(v)) {
-        return true;
-      }
-      if (SIBLING_KEY_FIELD_TOKENS.has(norm) && typeof v === 'string' && SENSITIVE_SIBLING_KEY_RE.test(v)) {
-        hasSensitiveSiblingKey = true;
-      }
-      if (SIBLING_VALUE_FIELD_TOKENS.has(norm) && hasNonEmptySensitiveValue(v)) {
-        hasNonEmptySiblingVal = true;
-      }
-    }
-    if (hasSensitiveSiblingKey && hasNonEmptySiblingVal) return true;
-    for (const k of keys) {
-      const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (!desc) continue;
-      if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen, budget)) return true;
-    }
-    return false;
-  } finally {
-    seen.delete(value);
-  }
-}
-
-export function hasSensitiveStructuredRawInput(
-  rawInput: unknown,
-  rawInputJson: string,
-  secretValues: readonly string[],
-): boolean {
-  const redacted = redactValue(rawInput, 'local', { secretValues });
-  const redactedSerialized = safeJsonStringify(redacted);
-  if (!redactedSerialized.ok) return true;
-  if (redactedSerialized.text !== rawInputJson && !equalsAllowingCanonicalJsonString(rawInput, redacted)) {
-    return true;
-  }
-  return hasExplicitSensitiveKeys(rawInput, 0, new WeakSet<object>());
-}
-
 const MASKED_FIELD = '[hidden]';
+
+/** An input nested deeper than this isn't checked. It is less than what `redactValue` goes through. */
+const MAX_INPUT_DEPTH = 500;
 
 /** The input with the values of its key, password and card fields masked, also inside JSON kept as text. */
 function maskSensitiveFields(value: unknown, depth = 0): unknown {
-  if (depth > 12) return MASKED_FIELD;
+  if (depth > MAX_INPUT_DEPTH) throw new RangeError('Nested too deeply');
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value;
+    let parsed: unknown;
     try {
-      return JSON.stringify(maskSensitiveFields(parseJsonExactly(trimmed), depth + 1));
+      parsed = parseJsonExactly(trimmed);
     } catch {
       return value;
     }
+    const masked = JSON.stringify(maskSensitiveFields(parsed, depth + 1));
+    return masked === JSON.stringify(parsed) ? value : masked;
   }
   if (value === null || typeof value !== 'object' || isLongNumber(value)) return value;
   if (Array.isArray(value)) return value.map((entry) => maskSensitiveFields(entry, depth + 1));
@@ -578,6 +424,21 @@ function maskSensitiveFields(value: unknown, depth = 0): unknown {
     const hide = SENSITIVE_STRUCTURED_KEY_TOKENS.has(name) || (namesSecret && SIBLING_VALUE_FIELD_TOKENS.has(name));
     return [key, hide && hasNonEmptySensitiveValue(entry) ? MASKED_FIELD : maskSensitiveFields(entry, depth + 1)];
   }));
+}
+
+/**
+ * An input as the decision model may see it, with every password, key and card number masked. Undefined when it is nested
+ * too deeply to be checked for them.
+ */
+export function inputForModel(inputJson: string, secretValues: readonly string[]): { readonly text: string; readonly holdsSecret: boolean } | undefined {
+  try {
+    const masked = maskSensitiveFields(redactValue(parseJsonExactly(inputJson), 'local', { secretValues }));
+    const text = redactLocalText(JSON.stringify(masked), secretValues);
+    return { text, holdsSecret: text !== inputJson };
+  } catch (err) {
+    if (err instanceof RangeError) return undefined;
+    throw err;
+  }
 }
 
 export const MAX_GATE_RAW_INPUT_CHARS = 12_000;
@@ -651,27 +512,23 @@ export async function readGateAction(
   let safeRawInputJson: string | undefined;
   if (req.rawInput !== undefined) {
     const serialized = safeJsonStringify(req.rawInput);
-    if (decidesAlone) {
-      // Nobody is asked instead of the model at High, so it gets the input with every key and password masked.
-      const masked = serialized.ok
-        ? safeJsonStringify(maskSensitiveFields(redactValue(parseJsonExactly(serialized.text), 'local', { secretValues })))
-        : serialized;
-      safeRawInputJson = masked.ok ? redactLocalText(masked.text, secretValues) : '"[could not be read]"';
-    } else {
-      if (!serialized.ok) {
+    const input = serialized.ok ? inputForModel(serialized.text, secretValues) : undefined;
+    // Nobody is asked instead of the model at High, so there it gets what is masked, or is told why it gets nothing.
+    if (!decidesAlone) {
+      if (!input) {
         return {
           verdict: 'ask',
-          reason: "What this was given can't be read, so the decision model wasn't asked.",
+          reason: serialized.ok
+            ? "What this was given is nested too deeply to be checked for passwords and keys, so the decision model wasn't asked."
+            : "What this was given can't be read, so the decision model wasn't asked.",
           battery: boundaryBattery.name,
           stakes: 'high',
           notAsked: true,
         };
       }
-      safeRawInputJson = redactLocalText(serialized.text, secretValues);
-      const hasSensitiveRawInput =
-        safeRawInputJson !== serialized.text || hasSensitiveStructuredRawInput(req.rawInput, serialized.text, secretValues);
-      if (hasSensitiveRawInput) return withheldForSecrets();
+      if (input.holdsSecret) return withheldForSecrets();
     }
+    safeRawInputJson = input?.text ?? (serialized.ok ? '"[nested too deeply to be shown]"' : '"[could not be read]"');
   }
 
   if (!decidesAlone) {

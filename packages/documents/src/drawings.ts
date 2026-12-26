@@ -1,8 +1,8 @@
 /** What the charts and SmartArt graphics of an Office file say. Each is a part of its own. */
 import { DamagedDocument, type Archive } from './archive.ts';
 import { BlockReader, type DocxBlock } from './blocks.ts';
-import { dateStyle, shownDate } from './dates.ts';
-import { relationsOf, targetsOf, type Relation } from './parts.ts';
+import { numberStyle, shownNumber } from './numbers.ts';
+import { linksOf, relationsOf, targetsOf, type Relation } from './parts.ts';
 import { attribute, isOn, readXml, type XmlHandler } from './xml.ts';
 
 // --- Charts ----------------------------------------------------------------------------------------
@@ -62,7 +62,10 @@ class ChartReader implements XmlHandler {
       case 'data': this.data.set(attribute(tag, 'id') ?? '', { categories: noPoints(), values: noPoints() }); return;
       case 'strDim': case 'numDim': this.points = [...this.data.values()].at(-1)?.[name === 'strDim' ? 'categories' : 'values']; return;
       case 'dataId': if (series) Object.assign(series, this.data.get(attribute(tag, 'val') ?? '')); return;
-      case 'lvl': this.points?.levels.push(new Map()); return;
+      case 'lvl':
+        this.points?.levels.push(new Map());
+        if (this.points) this.points.format += attribute(tag, 'formatCode') ?? '';
+        return;
       case 'pt':
         this.at = Number(attribute(tag, 'idx')) || 0;
         if (this.points && !this.reading) this.reading = { of: 'point', text: '' };
@@ -113,12 +116,13 @@ class ChartReader implements XmlHandler {
 
 /** The texts of the points with these numbers, each with the names of the groups it is in. */
 function textsOf({ levels, format }: Points, numbers: readonly number[], startsIn1904: boolean): readonly string[] {
-  const style = format === '' ? undefined : dateStyle(0, format);
+  const style = numberStyle(0, format);
   const now = levels.map(() => '');
   return numbers.map((number) => {
     for (const [i, level] of levels.entries()) now[i] = level.get(number) ?? (i === 0 ? '' : now[i] ?? '');
     const text = now.toReversed().filter(Boolean).join(', ');
-    return style && text !== '' && Number.isFinite(Number(text)) ? shownDate(Number(text), style, startsIn1904) : text;
+    // Only numbers have a format.
+    return format === '' ? text : shownNumber(text, style, startsIn1904);
   });
 }
 
@@ -162,20 +166,20 @@ function chartBlocks(xml: string, hasData: boolean): readonly DocxBlock[] {
 
 class DiagramReader extends BlockReader {
   /** What stands below what. */
-  readonly links: string[] = [];
+  readonly places: string[] = [];
 
-  constructor() {
-    super({ remarks: ['pt'] });
+  constructor(links: ReadonlyMap<string, string>) {
+    super({ remarks: ['pt'], links });
   }
 
   override open(name: string, tag: string): boolean | void {
-    if (name === 'cxn') this.links.push(tag);
+    if (name === 'cxn') this.places.push(tag);
     return super.open(name, tag);
   }
 }
 
-function diagramBlocks(xml: string): readonly DocxBlock[] {
-  const reader = new DiagramReader();
+function diagramBlocks(xml: string, links: ReadonlyMap<string, string>): readonly DocxBlock[] {
+  const reader = new DiagramReader(links);
   readXml(xml, reader);
   const texts = new Map<string, string>();
   const first: string[] = [];
@@ -185,7 +189,7 @@ function diagramBlocks(xml: string): readonly DocxBlock[] {
     if (text !== '') texts.set(id, text);
   }
   const below = new Map<string, Array<{ readonly id: string; readonly place: number }>>();
-  for (const tag of reader.links) {
+  for (const tag of reader.places) {
     // The others say how it is drawn.
     if ((attribute(tag, 'type') ?? 'parOf') !== 'parOf') continue;
     const above = attribute(tag, 'srcId') ?? '';
@@ -221,7 +225,7 @@ async function blocksOfPart(archive: Archive, { type, target }: Relation, hasDat
       }
       return blocks;
     }
-    case 'diagramData': return diagramBlocks(await archive.text(target));
+    case 'diagramData': return diagramBlocks(await archive.text(target), linksOf(await relationsOf(archive, target)));
     case 'aFChunk': return [{ kind: 'paragraph', text: `[A part of this text is a file of its own in the document, "${target}", which is not read here.]` }];
     default: return [];
   }

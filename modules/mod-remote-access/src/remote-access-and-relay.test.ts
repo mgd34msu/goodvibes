@@ -1147,7 +1147,8 @@ describe('mod-remote-access', () => {
       for (const payloadLen of [260, 310, 360, 420, 455, 515]) {
         const qr = generatePairingQr('g'.repeat(payloadLen));
         expect(qr.svg).toContain('<svg');
-        expect(qr.ascii.split('\n').length).toBeGreaterThanOrEqual(57); // v10 is 57x57 .. v15 is 77x77
+        // Version 10 has 57 modules on each side, 15 has 77. In a terminal two rows of them are in a line, with an edge of 2 around.
+        expect(qr.ascii.split('\n')[0]!.length).toBeGreaterThanOrEqual(61);
       }
       expect(() => generatePairingQr('g'.repeat(530))).toThrow(/too long/i);
 

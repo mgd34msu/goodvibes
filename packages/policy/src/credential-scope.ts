@@ -146,6 +146,9 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice transcribes audio via Deepgram.' },
   { key: 'GOOGLE_CLOUD_SPEECH_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Google Cloud Speech.' },
   { key: 'AZURE_SPEECH_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Azure Speech.' },
+  { key: 'AZURE_SPEECH_REGION', match: 'exact', scope: 'daemon-needed', why: 'Region of the Azure Speech resource whose key mod-voice uses.' },
+  { key: 'GOODVIBES_WHISPER_URL', match: 'exact', scope: 'daemon-needed', why: 'Address of the Whisper server mod-voice sends speech to.' },
+  { key: 'GOODVIBES_PIPER_URL', match: 'exact', scope: 'daemon-needed', why: 'Address of the Piper server mod-voice has read texts aloud.' },
 
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon manages Cloudflare tunnels.' },

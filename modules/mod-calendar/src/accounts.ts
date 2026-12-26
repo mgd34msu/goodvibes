@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { PageTrail } from '@goodvibes/contracts';
+import { PageTrail, type KeyPlaces } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -26,10 +26,10 @@ const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
-export interface CalendarSecretStorePort {
+export interface CalendarSecretStorePort extends KeyPlaces {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
-  set(key: string, value: string): void;
+  set(key: string, value: string, isFor?: string): void;
   delete(key: string): boolean;
 }
 
@@ -296,6 +296,14 @@ export function assertSafeCalendarPathSegment(raw: string, label: string): strin
   return raw.trim();
 }
 
+/**
+ * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
+ * service ends between the two, the new password stands there with the former server, and is not sent to that one.
+ */
+function destinationOf({ provider, caldavUrl, tokenEndpoint, tenantId }: CalendarAccountRecord): string {
+  return JSON.stringify([provider, normalizeUrlOrigin(caldavUrl), tokenEndpoint, tenantId?.trim()]);
+}
+
 function assertExactPathname(url: string, expectedPathname: string, label: string): string {
   const parsed = new URL(url);
   if (parsed.pathname !== expectedPathname) {
@@ -352,6 +360,7 @@ export class CalendarAccountRegistry {
         last_synced_at INTEGER
       );
     `);
+    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`calendar.account.${account.id}`, destinationOf(account)])));
   }
 
   registerAccount(given: {
@@ -415,6 +424,7 @@ export class CalendarAccountRegistry {
 
     const now = Date.now();
     const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
+    const formerPlace = this.secretStore?.savedFor?.(`calendar.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -443,7 +453,7 @@ export class CalendarAccountRegistry {
         now,
       );
       if (input.credentials) {
-        this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+        this.storeCredentials(id, input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -454,7 +464,7 @@ export class CalendarAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       try {
         // The calendar keeps its former server, so the new password must not be sent there.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys);
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys, formerPlace);
         else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
@@ -569,9 +579,20 @@ export class CalendarAccountRegistry {
       : CalendarAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
+  private storeCredentials(id: string, credentials: CalendarAccountCredentials): void {
+    const account = this.getAccount(id);
+    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
+  }
+
+  private isForAccount(id: string): boolean {
+    const savedFor = this.secretStore?.savedFor?.(`calendar.account.${id}`);
+    const account = savedFor === undefined ? undefined : this.getAccount(id);
+    return !account || savedFor === destinationOf(account);
+  }
+
   private readRawCredentials(id: string): CalendarAccountCredentials | null {
     const raw = this.secretStore?.get(`calendar.account.${id}`);
-    if (!raw) return null;
+    if (!raw || !this.isForAccount(id)) return null;
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -585,6 +606,9 @@ export class CalendarAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
+    if (!this.isForAccount(id)) {
+      throw new CalendarSyncError('refused', 'The sign-in of this calendar was saved for another server. Connect the calendar again to enter it.');
+    }
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -982,7 +1006,7 @@ export class CalendarAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    this.secretStore?.set(`calendar.account.${accountId}`, JSON.stringify(updated));
+    this.storeCredentials(accountId, updated);
     return updated.accessToken!;
   }
 

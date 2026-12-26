@@ -8,6 +8,7 @@ type Keys = Pick<EncryptedSecretsStore, 'resolveRef'>;
 export function forgeAddresses(secrets: Keys): ForgeAddresses {
   const entered = (key: string): string | undefined => secrets.resolveRef(key, {})?.trim() || process.env[key]?.trim() || undefined;
   return {
+    github: entered('GITHUB_API_BASE'),
     gitlab: entered('GITLAB_API_BASE'),
     forgejo: entered('FORGEJO_API_BASE'),
     bitbucket: entered('BITBUCKET_API_BASE'),

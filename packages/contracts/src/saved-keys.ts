@@ -6,6 +6,7 @@ import { firstChars } from './text-piece.ts';
  * the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its tool.
  */
 const SERVICES: readonly (readonly [string, string])[] = [
+  ['GITHUB_', 'GitHub'],
   ['GITLAB_', 'GitLab'],
   ['BITBUCKET_', 'Bitbucket'],
   ['AZURE_DEVOPS_', 'Azure DevOps'],
@@ -47,6 +48,10 @@ export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be 
 /** A saved token goes only to a saved address: whatever else runs on the computer could set the other one. */
 export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
   `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
+
+/** The address was changed without entering a token for it. */
+export const savedBeforeAddress = (tokenKey: string): string =>
+  `The ${nameOf(tokenKey)} was saved before the address, so it is not sent there. Enter the one for this address.`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>
   `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;

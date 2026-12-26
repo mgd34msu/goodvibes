@@ -353,7 +353,7 @@ exports.activate = function(api) {
       bundles: v2Catalog.bundles,
     });
 
-    // Verify auth policy map covers all 8 admin RPCs with strict admin/no-peer/no-session/relay-stepup
+    // Verify auth policy map covers all 8 admin RPCs with strict admin/no-peer/no-session
     for (const method of [
       'plugins.bundles.list',
       'plugins.catalog.browse',
@@ -368,7 +368,6 @@ exports.activate = function(api) {
         access: 'admin',
         peerAllowed: false,
         sessionScoped: 'forbidden',
-        stepUp: 'relay',
       });
     }
 

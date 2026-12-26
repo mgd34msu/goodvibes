@@ -637,7 +637,8 @@ export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]>
   if (tui.deps.sshActive || !isOnThisComputer(tui.client)) return [];
   try {
     const cwd = sessionFolder(tui);
-    const res = await runContained(['git', 'log', '-n', '5', '--oneline'], {
+    // Git would check signatures with the program that the settings of the project name.
+    const res = await runContained(['git', 'log', '-n', '5', '--oneline', '--no-show-signature'], {
       cwd,
       workspaceRoot: cwd,
       timeoutMs: 3_000,

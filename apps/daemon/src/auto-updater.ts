@@ -8,7 +8,6 @@ import {
   freeText,
   isDiskFull,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
   readBoundedTextStrict,
   resolveSafePublicDestination,
   sizeText,
@@ -20,7 +19,6 @@ import {
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
-  formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
   updateDone,
@@ -44,6 +42,7 @@ import {
   type DesktopPackage,
   type PackagedProgram,
 } from './desktop-package.ts';
+import { logProblem } from './log-problem.ts';
 import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation, type Place } from './program-places.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
@@ -221,11 +220,12 @@ function extractSha256ForAsset(checksumsText: string, assetName: string): string
 /** The files of a release come and are exchanged one after the other, so for a moment they need not belong together. */
 const BEING_PUBLISHED = 'If the release is being published right now, try again in a few minutes';
 const BEING_REPLACED = 'It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes';
+const NAMES_NO_VERSION = 'the server does not say which version is the newest';
 
 function assertValidSha256Hex(sha256: string, assetName: string): string {
   const normalized = sha256.trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(normalized)) {
-    throw new Error(`Invalid SHA-256 checksum format for "${assetName}"`);
+    throw new Error(`what the release says is the checksum of ${assetName} is none`);
   }
   return normalized;
 }
@@ -370,6 +370,10 @@ export class DaemonAutoUpdater {
     this.onReceipt?.(receipt);
   }
 
+  private logUnwritten(what: string, err: unknown): void {
+    logProblem(`${what} could not be written down`, err, this.dataDir ?? '.');
+  }
+
   start(): void {
     this.scheduleSuspended = false;
     if (!this.isEnabled() || this.stopped || this.paused || this.timer) return;
@@ -434,7 +438,7 @@ export class DaemonAutoUpdater {
   }
 
   /** `patience` ends the request in place of the usual time for an answer. */
-  private async fetchSafe(url: string, label: string, headers: Record<string, string>, patience?: AbortSignal): Promise<Response> {
+  private async fetchSafe(url: string, headers: Record<string, string>, patience?: AbortSignal): Promise<Response> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
     let current = await this.resolvePublicHttpsUrl(url);
     const initialOrigin = current.url.origin;
@@ -444,35 +448,35 @@ export class DaemonAutoUpdater {
       if (this.stopped) {
         throw new Error('Auto-updater stopped');
       }
-      const signal = AbortSignal.any([patience ?? AbortSignal.timeout(ANSWER_WITHIN_MS), this.stopAbortController.signal]);
-      const res = usePinnedRealSocket && current.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
+      const silence = patience ?? AbortSignal.timeout(ANSWER_WITHIN_MS);
+      const signal = AbortSignal.any([silence, this.stopAbortController.signal]);
+      const answer = usePinnedRealSocket && current.addresses.length > 0
+        ? pinnedHttpRequestAnyAddress(current.url, current.addresses, {
             method: 'GET',
             headers: activeHeaders,
             signal,
           })
-        : await this.fetchImpl(current.url.toString(), {
+        : this.fetchImpl(current.url.toString(), {
             headers: activeHeaders,
             redirect: 'manual',
             signal,
           });
+      const { host } = current.url;
+      const res = await answer.catch((err: unknown) => {
+        throw patience || !silence.aborted ? err : new Error(`${host} has not answered for ${ANSWER_WITHIN_MS / 1_000} seconds`, { cause: err });
+      });
       if (!isRedirectStatus(res.status)) {
         return res;
       }
       const location = res.headers.get('location');
       await res.body?.cancel().catch(() => {});
       if (!location) {
-        throw new Error(`${label} returned redirect HTTP ${res.status} without Location header`);
-      }
-      if (hop === MAX_REDIRECT_HOPS) {
-        throw new Error(`${label} exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
+        throw new Error(`${host} answered with HTTP ${res.status}, but not with the address to go on to`);
       }
       const nextRaw = new URL(location, current.url).toString();
       const validatedNext = await this.resolvePublicHttpsUrl(nextRaw);
       const nextStr = validatedNext.url.toString();
-      if (visited.has(nextStr)) {
-        throw new Error(`${label} redirect loop detected`);
-      }
+      if (visited.has(nextStr)) break;
       if (validatedNext.url.origin !== initialOrigin) {
         const cleaned: Record<string, string> = {};
         for (const [k, v] of Object.entries(activeHeaders)) {
@@ -495,21 +499,27 @@ export class DaemonAutoUpdater {
       visited.add(nextStr);
       current = validatedNext;
     }
-    throw new Error(`${label} redirect resolution failed`);
+    throw new Error(`${current.url.host} only ever names another address to go on to`);
   }
 
   private async resolveLatestManifest(feedUrl: string): Promise<ReleaseAssetManifest> {
-    const res = await this.fetchSafe(feedUrl, 'update.releasesUrl', {
+    const res = await this.fetchSafe(feedUrl, {
       Accept: 'application/json',
       'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      throw new Error(`Release feed returned HTTP ${res.status}`);
+      throw new Error(`the server answered with HTTP ${res.status}`);
     }
-    const rawJson = await readBoundedJsonStrict(res, this.maxMetadataBytes, 'Release feed');
+    const text = await readBoundedTextStrict(res, this.maxMetadataBytes, 'The answer about the newest version');
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(text);
+    } catch {
+      // No answer about a version either.
+    }
     if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
-      throw new Error('Release feed must return a JSON object');
+      throw new Error(NAMES_NO_VERSION);
     }
     const data = rawJson as Record<string, unknown>;
     const rawVersion = typeof data['version'] === 'string'
@@ -518,11 +528,11 @@ export class DaemonAutoUpdater {
         ? data['tag_name']
         : '';
     if (!rawVersion) {
-      throw new Error('Release feed missing version/tag_name');
+      throw new Error(NAMES_NO_VERSION);
     }
     const version = normalizeVersion(rawVersion);
     if (!parseSemver(version)) {
-      throw new Error(`Release feed returned invalid semver version "${rawVersion}"`);
+      throw new Error(`the server calls the newest version "${firstChars(rawVersion, 100)}", which is no version number`);
     }
 
     // Direct manifest format: { version, assetUrl, sha256, size?, assetName?, format? }
@@ -570,14 +580,14 @@ export class DaemonAutoUpdater {
       if (!sumsAsset || typeof sumsAsset['browser_download_url'] !== 'string') {
         throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
-      const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], 'update.checksumsUrl', {
+      const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
       });
       if (!sumsRes.ok) {
         await sumsRes.body?.cancel().catch(() => {});
         throw new Error(`the server answered with HTTP ${sumsRes.status} for the checksums of ${version}. ${BEING_PUBLISHED}`);
       }
-      const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
+      const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'The list of checksums');
       const parsedDigest = extractSha256ForAsset(sumsText, matchedAssetName);
       if (!parsedDigest) {
         throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
@@ -661,10 +671,10 @@ export class DaemonAutoUpdater {
         this.emitReceipt({
           at: ts,
           kind: 'update-recovered',
-          message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
+          message: 'Updates work again.',
         });
       } catch (err) {
-        console.warn(`[goodvibes-daemon] That updates work again could not be written down: ${messageOf(err)}`);
+        this.logUnwritten('That updates work again', err);
       }
     } else {
       this.lastError = undefined;
@@ -710,7 +720,7 @@ export class DaemonAutoUpdater {
   /** The room an archive on the server needs to be unpacked. Undefined when the server doesn't give the end of a file by itself. */
   private async unpackedOnServer(assetUrl: string, size: number): Promise<number | undefined> {
     try {
-      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', {
+      const response = await this.fetchSafe(assetUrl, {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
         Range: `bytes=${size - 4}-${size - 1}`,
       });
@@ -737,7 +747,7 @@ export class DaemonAutoUpdater {
     };
     waitForMore();
     try {
-      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
+      const response = await this.fetchSafe(assetUrl, { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
       if (!response.ok) throw new Error(`the server answered with HTTP ${response.status} for the download. ${BEING_PUBLISHED}`);
       const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
       if (size !== undefined && size > 4 && this.unpacked?.sha256 !== sha256 && (format ?? detectReleaseAssetFormat(assetUrl, assetName)) !== 'raw') {
@@ -937,13 +947,13 @@ export class DaemonAutoUpdater {
     };
     // Without a way to start it again, the service that runs stays.
     if (!this.requestRestart) {
-      return incomplete('Binary updated on disk, but no service restart handover is configured; restart the daemon to activate the new version', false);
+      return incomplete('nothing here can do that. Start it again to use the new version', false);
     }
     this.setState('restarting');
     try {
       await this.stopGracefully?.();
       const { ok, reason } = await this.requestRestart();
-      return ok ? undefined : incomplete(reason ?? 'Service restart handover was not acknowledged', true);
+      return ok ? undefined : incomplete(reason ?? 'the new version could not be started', true);
     } catch (err) {
       return incomplete(messageOf(err), true);
     }
@@ -967,7 +977,7 @@ export class DaemonAutoUpdater {
     try {
       await packInstalled(name, file, this.stopAbortController.signal);
     } catch (err) {
-      console.warn(`[goodvibes-daemon] ${this.currentVersion} is not kept, so it can't come back by itself: ${messageOf(err)}`);
+      logProblem(`${this.currentVersion} could not be kept and can't come back by itself`, err, folder);
     }
   }
 
@@ -1018,7 +1028,7 @@ export class DaemonAutoUpdater {
       this.onInstalled?.(currentVersion, version);
       this.emitReceipt(receipt);
     } catch (err) {
-      console.warn(`[goodvibes-daemon] The update to ${version} could not be written down: ${messageOf(err)}`);
+      this.logUnwritten(`The update to ${version}`, err);
     }
     const reason = await this.handOver();
     return reason === undefined
@@ -1068,11 +1078,11 @@ export class DaemonAutoUpdater {
       this.lastAlertedAt = ts;
       try {
         this.emitReceipt(version === undefined
-          ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+          ? { at: ts, kind: 'update-error', message: `The newest version could not be found out: ${message.replace(/\.$/, '')}.` }
           : updateFailed(version, message, this.currentVersion, ts));
       } catch (err) {
         // A full disk, say, which may be why it has failed.
-        console.warn(`[goodvibes-daemon] That the update failed could not be written down: ${messageOf(err)}`);
+        this.logUnwritten('That the update failed', err);
       }
       return { status: 'error', error: message, alerted: true };
     }

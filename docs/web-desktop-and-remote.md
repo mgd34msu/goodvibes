@@ -55,7 +55,7 @@ GitHub Releases ship signed-checksum packaged Tauri v2 desktop install images al
 | Linux (`x64`) | `goodvibes-desktop-v4-linux-x64.AppImage`, `goodvibes-desktop-v4-linux-x64.deb` |
 | macOS (`arm64`) | `goodvibes-desktop-v4-darwin-arm64.dmg` |
 
-Nothing else has to be installed: the app comes with its own GoodVibes service. It also [updates itself](installation.md#updating).
+Nothing else has to be installed: the app comes with its own GoodVibes service. You update both together [in the app](installation.md#updating).
 
 Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manifest and embeds the prebuilt `apps/web/dist` bundle with hardened CSP, native app icons, and scoped Tauri v2 IPC capabilities (`bun run desktop:bundle-check`). To build installers locally from a checkout after `bun run build:web`, run `bun run --cwd apps/desktop build:bundle`.
 

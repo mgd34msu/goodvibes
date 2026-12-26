@@ -1,6 +1,7 @@
 /** The version of the desktop app itself, in which this page is open, and updating it. */
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { invokeTauri } from './desktop-bridge.ts';
+import { untilFilesAreKept } from './kept-drafts.ts';
 
 export interface AppOnDisk {
   /** The version that starts the next time. Empty when it doesn't say it. */
@@ -13,8 +14,11 @@ export interface AppOnDisk {
 
 export const appOnDisk = (): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
 
-/** Ends the app and starts the version that is in its place now, with the same windows. */
-export const restartDesktopApp = async (): Promise<void> => { await invokeTauri('restart_desktop_app'); };
+/** Ends the app and starts the version that is in its place now, with the same windows and all that is written in them. */
+export async function restartDesktopApp(): Promise<void> {
+  await untilFilesAreKept();
+  await invokeTauri('restart_desktop_app');
+}
 
 const LOOK_AGAIN_AFTER_MS = 60 * 60_000;
 let looked: { readonly at: number; readonly overview: UpdateOverview } | undefined;

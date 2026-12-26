@@ -249,7 +249,7 @@ const isFolderName = (name: string): boolean => isBesidePrograms(name) || isApp(
 function expectPlain(path: string, isFolder: boolean): void {
   const found = lstatSync(path, { throwIfNoEntry: false });
   if (!found || (isFolder ? found.isDirectory() : found.isFile())) return;
-  throw new Error(`Refused update swap: "${path}" is a symlink or unexpected file type`);
+  throw new Error(`${path} is ${isFolder ? 'not a folder' : 'not a program'}, so it is not from GoodVibes`);
 }
 
 /** Whether the version that was there is installed once more. What is kept of the one before it stays then. */

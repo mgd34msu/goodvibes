@@ -69,6 +69,8 @@ function takesFiles(folder: string): boolean {
   }
 }
 
+const NOT_ENOUGH = 'there is not enough space on the disk: ';
+
 /**
  * Why something could not be written into a folder, for the user, within a sentence. `needed` are the bytes of it, if they
  * are known. A disk can take no more files while there is a lot of space on it: file systems keep the names of all files in
@@ -81,15 +83,29 @@ export function whyDiskFull(err: unknown, folder: string, needed?: number): stri
   const free = freeSpaceIn(folder);
   if (free === undefined) return `the disk with ${folder} is full`;
   if (needed !== undefined && free <= needed) {
-    return `there is not enough space on the disk: that needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free`;
+    return `${NOT_ENOUGH}it needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free`;
   }
   if (free > SMALL_FILES && !takesFiles(folder)) {
-    return `the disk with ${folder} takes no more files, although ${freeText(free)} are free: its list of files is full. Deleting files makes room`;
+    return `the disk with ${folder} takes no more files, although ${freeText(free)} are free, because its list of files is full. Deleting files makes room`;
   }
   // Whatever was written may be deleted again already, so either of the two can have been too little.
   const files = free > SMALL_FILES ? filesFreeIn(folder) : MANY_FILES;
   const more = files === undefined ? '. It may take only a few files more' : files < MANY_FILES ? `, and no more than ${files} files can be added` : '';
-  return `there is not enough space on the disk: ${freeText(free)} are free in ${folder}${more}`;
+  return `${NOT_ENOUGH}${freeText(free)} are free in ${folder}${more}`;
+}
+
+/** For a sentence that ends with what is waited for: "room", and why there is none. `why` is what `whyDiskFull` or `whyNoRoom` says. */
+export const roomAndWhy = (why: string): string => (why.startsWith(NOT_ENOUGH) ? `room on the disk: ${why.slice(NOT_ENOUGH.length)}` : `room: ${why}`);
+
+/** For the user, about a service that can't start yet. */
+export const waitsForRoom = (why: string): string => `GoodVibes waits for ${roomAndWhy(why)}. As soon as there is room, it starts by itself.`;
+
+/** A sentence about what did not work, with the reason. `what` comes without its end, and `folder` is where something was to be written. */
+export function withReason(what: string, err: unknown, folder: string): string {
+  const { code } = (err ?? {}) as { readonly code?: unknown };
+  // SQLite may only say that it could not read or open a file.
+  const noRoom = isDiskFull(err) ? whyDiskFull(err, folder) : String(code).startsWith('SQLITE_') ? whyNoRoom(folder) : undefined;
+  return noRoom === undefined ? `${what}: ${err instanceof Error ? err.message : String(err)}` : `${what}, as ${noRoom}.`;
 }
 
 /**

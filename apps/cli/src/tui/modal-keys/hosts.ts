@@ -16,7 +16,7 @@ import {
   HOST_ROUTE_TIERS,
   type HostModalEntry,
 } from '../modals/hosts.ts';
-import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
@@ -171,7 +171,7 @@ function refreshHostsIntoModal(
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = failure(err, 'Refresh failed');
+      wm.statusNotice = listNotLoaded(err);
       actions.renderNow();
     });
 }
@@ -234,6 +234,7 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
   actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.followCommits();
   actions.renderNow();
 }
 

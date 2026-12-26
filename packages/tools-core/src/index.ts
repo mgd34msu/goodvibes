@@ -1,7 +1,6 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { closeSync, existsSync, fstatSync, lstatSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { MAX_ATTACHMENT_BYTES, type ModuleToolRegistration, type RiskClass, type ToolOutput } from '@goodvibes/contracts';
@@ -23,7 +22,10 @@ import {
   fetchSafePublicText,
   hasOsContainmentBackend,
   isPathAtOrInside,
-  LongOutput,
+  JoinedOutput,
+  openFolder,
+  openInPlace,
+  openOrMakeFolder,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
@@ -31,11 +33,14 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startIn,
   temporaryPath,
-  wholeCharacters,
+  thoseInPlace,
+  TO_READ,
   wrapContainedCommand,
-  writeFileAtomic,
+  writeWholeIn,
   type DnsLookupFn,
+  type HeldFolder,
   type ResolvedDestination,
   type SafeRegex,
 } from '@goodvibes/sandbox';
@@ -57,6 +62,7 @@ import {
   resolveMultiWorkspaceTarget,
   resolveWorkspaceRoots,
   type MultiWorkspaceContextLike,
+  type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
@@ -65,7 +71,7 @@ import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFi
 import { noteOnPlace, readLargeFile, readTextPart, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
 import { inspectSessionFile } from './session-files.ts';
-import { linesOfText, numberedLines, type LineRange, type SomeLines } from './text-lines.ts';
+import { linesOfText, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type ReadInput } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -86,7 +92,8 @@ export {
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
-export { beginningOf, readTextPart, type TextPart } from './large-files.ts';
+export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
+export { MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type LineRange, type ReadInput, type SomeLines } from './text-lines.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -168,9 +175,14 @@ export {
   type UniversalHttpMcpHandler, type UniversalHttpMcpOptions,
 } from './mcp-server.ts';
 
-const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 /** What a model gets to see of the output of one command, more of it from the beginning than from the end. */
-const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+export const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+/** What `exec` takes in a session on another machine, where a command runs until it ends. */
+export const remoteExecInput = z.object({
+  command: z.string().min(1).describe('Shell command to execute'),
+  cwd: z.string().optional().describe('Optional working directory inside the workspace'),
+  timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
+});
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
@@ -364,9 +376,7 @@ interface BackgroundProcessRecord {
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
-  readonly output: LongOutput;
-  /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
-  readonly begunLines: Buffer[];
+  readonly output: JoinedOutput;
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
@@ -671,23 +681,25 @@ export function createBuiltinCoreTools(options?: {
     | { readonly ok: true; readonly bytes: Buffer; readonly identity: FileIdentity }
     | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
 
+  const throughLink = (label: string, action: string): string => `"${label}" traverses or targets a symbolic link; refusing to ${action} through symlinks.`;
+
+  /** `at` is where the file was found. A command can have put a link there since, or a folder on the way. */
   const readRegularFileNoFollowBounded = (
-    fullPath: string,
+    at: PlaceOfFile,
     maxBytes: number,
     label: string,
     actionLabel = 'read',
   ): BoundedNoFollowReadResult => {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     let fd: number;
     try {
-      fd = openSync(fullPath, flags);
+      fd = openInPlace(at.fullPath, at.realPath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         return { ok: false, reason: 'missing', error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.` };
       }
       if (code === 'ELOOP') {
-        return { ok: false, reason: 'symlink', error: `"${label}" is a symbolic link; refusing to ${actionLabel} through symlinks.` };
+        return { ok: false, reason: 'symlink', error: throughLink(label, actionLabel) };
       }
       if (code === 'EISDIR') {
         return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
@@ -735,31 +747,22 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  const verifyFileIdentityNoFollow = (
-    fullPath: string,
-    expected: FileIdentity,
-    label: string,
-  ): { readonly ok: true } | { readonly ok: false; readonly error: string } => {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  /** What has become of a file in this folder since it was read, unless it is still the same. */
+  const changeSince = (expected: FileIdentity, folder: HeldFolder, name: string, label: string): string | undefined => {
     let fd: number;
     try {
-      fd = openSync(fullPath, flags);
+      fd = folder.open(name, TO_READ);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ELOOP') {
-        return { ok: false, error: `"${label}" was replaced with a symbolic link during edit; aborting write.` };
+        return `"${label}" was replaced with a symbolic link during edit; aborting write.`;
       }
-      return { ok: false, error: `"${label}" became inaccessible during edit: ${err instanceof Error ? err.message : String(err)}` };
+      return `"${label}" became inaccessible during edit: ${err instanceof Error ? err.message : String(err)}`;
     }
     try {
       const st = fstatSync(fd);
-      if (!st.isFile()) {
-        return { ok: false, error: `"${label}" is no longer a regular file; aborting write.` };
-      }
-      if (!sameFileIdentity(fileIdentityFromStat(st), expected)) {
-        return { ok: false, error: `"${label}" changed concurrently on disk during edit; re-read and retry.` };
-      }
-      return { ok: true };
+      if (!st.isFile()) return `"${label}" is no longer a regular file; aborting write.`;
+      return sameFileIdentity(fileIdentityFromStat(st), expected) ? undefined : `"${label}" changed concurrently on disk during edit; re-read and retry.`;
     } finally {
       closeSync(fd);
     }
@@ -821,102 +824,33 @@ export function createBuiltinCoreTools(options?: {
     const wsCtx: MultiWorkspaceContextLike = typeof workspaceOrCtx === 'string'
       ? { workspaceRoot: workspaceOrCtx }
       : workspaceOrCtx;
-    const preCheck = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
+    const target = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
       displayPath: label,
       actionLabel,
       requireWritable: true,
     });
-    if (!preCheck.ok) {
-      return { ok: false, error: preCheck.error };
-    }
-    const matchedRoot = preCheck.matchedRoot;
-    const absRoot = resolve(matchedRoot);
-    let canonicalRoot = absRoot;
-    try {
-      canonicalRoot = realpathSync(absRoot);
-    } catch {
-      // Workspace root may not exist yet
-    }
-    const preResolved = resolve(preCheck.fullPath);
-    if (preResolved === absRoot || preResolved === canonicalRoot) {
-      return { ok: false, error: `"${label}" is the workspace root directory, not a file.` };
-    }
-    mkdirSync(dirname(preCheck.fullPath), { recursive: true });
-    const postMkdirCheck = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
-      displayPath: label,
-      actionLabel,
-      requireWritable: true,
-    });
-    if (!postMkdirCheck.ok) {
-      return { ok: false, error: postMkdirCheck.error };
-    }
-    const postResolved = resolve(postMkdirCheck.fullPath);
-    if (postResolved === absRoot || postResolved === canonicalRoot) {
-      return { ok: false, error: `"${label}" is the workspace root directory, not a file.` };
-    }
-    if (opts?.expectedIdentity) {
-      const idCheck = verifyFileIdentityNoFollow(postMkdirCheck.fullPath, opts.expectedIdentity, label);
-      if (!idCheck.ok) {
-        return { ok: false, error: idCheck.error };
-      }
+    if (!target.ok) {
+      return { ok: false, error: target.error };
     }
     const mode = opts?.existingMode && opts.existingMode > 0
       ? opts.existingMode
-      : (postMkdirCheck.stat ? ((Number(postMkdirCheck.stat.mode) & 0o777) || 0o644) : 0o644);
-    writeFileAtomic(postMkdirCheck.fullPath, encoded.bytes, {
-      mode,
-      ensurePrivateParent: false,
-    });
-    return { ok: true, fullPath: postMkdirCheck.fullPath, bytes: encoded.bytes };
-  };
-
-  interface ReadInput {
-    readonly path: string;
-    readonly startLine?: number | undefined;
-    readonly startColumn?: number | undefined;
-    readonly endLine?: number | undefined;
-    readonly pages?: string | undefined;
-  }
-
-  const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
-
-  /** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
-  const showLines = (input: ReadInput, { lines, total }: SomeLines, notes: readonly string[] = []): ToolRunOutput => {
-    if (input.pages !== undefined) {
-      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
+      : (target.stat ? ((Number(target.stat.mode) & 0o777) || 0o644) : 0o644);
+    let folder: HeldFolder;
+    try {
+      folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ELOOP') return { ok: false, error: throughLink(label, actionLabel) };
+      throw err;
     }
-    const range = rangeOf(input);
-    const { start } = range;
-    if (range.end < start) {
-      return {
-        ok: false,
-        output: '',
-        error: `Invalid line range for "${input.path}": endLine (${range.end}) must be >= startLine (${start}).`,
-      };
+    try {
+      const name = basename(target.realPath);
+      const change = opts?.expectedIdentity && changeSince(opts.expectedIdentity, folder, name, label);
+      if (change !== undefined) return { ok: false, error: change };
+      writeWholeIn(folder, name, encoded.bytes, mode);
+      return { ok: true, fullPath: target.fullPath, bytes: encoded.bytes };
+    } finally {
+      folder.close();
     }
-    if (start > total) {
-      return {
-        ok: true,
-        output: `[Requested startLine ${start} is past end of file "${input.path}" (${total} lines). No lines to show.]`,
-        summary: `${input.path} (0/${total} lines)`,
-      };
-    }
-    const { text, shown, nextColumn } = numberedLines(lines, range, MAX_READ_OUTPUT_CHARS);
-    const end = start + shown.length - 1;
-    const notices: string[] = [];
-    if (nextColumn !== undefined) {
-      notices.push(`[Line ${start} is longer: shown are its characters ${range.column}-${nextColumn - 1}. Pass startLine=${start} startColumn=${nextColumn} to read on.]`);
-    }
-    if (start > 1 || range.column > 1 || end !== total) {
-      notices.push(`[Showing lines ${start}-${end} of ${total}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
-    }
-    notices.push(...notes.map((note) => `[${note}]`));
-    return {
-      ok: true,
-      output: notices.length > 0 ? `${text}\n${notices.join(' ')}` : text,
-      summary: `${input.path} (${shown.length}/${total} lines)`,
-      shown: { kind: 'code', text: shown.join('\n'), path: input.path, firstLine: start },
-    };
   };
 
   /** What `read` gives of a file it has opened. */
@@ -951,7 +885,20 @@ export function createBuiltinCoreTools(options?: {
     return readLargeFile({ path: input.path, pages }, place, signal);
   };
 
-  /** A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder. */
+  /** What is in a folder, sorted, by its real path. The names of folders end with a slash. */
+  const namesInFolder = async (realPath: string): Promise<string[]> => {
+    const folder = openFolder(realPath);
+    try {
+      return (await folder.entries()).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
+    } finally {
+      folder.close();
+    }
+  };
+
+  /**
+   * A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder.
+   * `folder`: the real path of a folder.
+   */
   const inspectReadPath = (ctx: ToolExecutionContext, path: string): WorkspacePathInspection & { readonly folder?: string | undefined } => {
     const folder = sessionState.folderOf(ctx.sessionId);
     if (folder) {
@@ -961,7 +908,8 @@ export function createBuiltinCoreTools(options?: {
       const name = [tmp, temporaryPath(folder), '$TMPDIR', '${TMPDIR}', ...(isTmpItsOwn ? ['/tmp'] : [])].find((one) => path.startsWith(`${one}/`));
       if (name !== undefined) {
         const below = path.slice(name.length + 1);
-        return { ...inspectSessionFile(tmp, below, path), folder: join(tmp, below) };
+        const found = inspectSessionFile(tmp, below, path);
+        return found.ok || found.reason !== 'directory' ? found : { ...found, folder: join(realpathSync(tmp), below) };
       }
     }
     const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, path, { requireExisting: true, actionLabel: 'read' });
@@ -996,18 +944,15 @@ export function createBuiltinCoreTools(options?: {
       const inspected = inspectReadPath(ctx, input.path);
       if (!inspected.ok) {
         if (inspected.reason === 'directory' && inspected.folder !== undefined) {
-          const entries = (await readdir(inspected.folder, { withFileTypes: true })).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
-          if (entries.length === 0) return { ok: true, output: `[The folder "${input.path}" is empty.]`, summary: `${input.path} (empty)` };
-          const list = showLines(input, linesOfText(entries.join('\n'), rangeOf(input)));
-          return list.ok ? { ...list, output: `[The folder "${input.path}" has ${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}:]\n${list.output}` } : list;
+          const entries = await namesInFolder(inspected.folder);
+          return showFolder(input, { ...linesOfText(entries.join('\n'), rangeOf(input)), total: entries.length });
         }
         return { ok: false, output: '', error: inspected.error };
       }
-      const full = inspected.fullPath;
-      const isNamedMedia = MEDIA_ENDINGS.test(full);
-      const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
+      const isNamedMedia = MEDIA_ENDINGS.test(inspected.fullPath);
+      const textRead = readRegularFileNoFollowBounded(inspected, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
       if (textRead.ok) return readBytes(input, textRead.bytes);
-      return textRead.reason === 'too-large' ? readLarge(input, { file: full }, ctx.signal) : { ok: false, output: '', error: textRead.error };
+      return textRead.reason === 'too-large' ? readLarge(input, { file: inspected.realPath }, ctx.signal) : { ok: false, output: '', error: textRead.error };
     },
   };
 
@@ -1031,13 +976,12 @@ export function createBuiltinCoreTools(options?: {
       if (!inspected.ok) {
         return { ok: false, output: '', error: inspected.error };
       }
-      const full = inspected.fullPath;
       let existingPrev: Buffer | null = null;
       let existingText = '';
       let encoding: FileEncoding = 'utf8';
       let existingMode: number | undefined;
       if (inspected.stat) {
-        const prevRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'write');
+        const prevRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'write');
         if (!prevRead.ok) {
           if (prevRead.reason !== 'missing') {
             return { ok: false, output: '', error: prevRead.error };
@@ -1121,14 +1065,13 @@ export function createBuiltinCoreTools(options?: {
       if (!inspected.ok) {
         return { ok: false, output: '', error: inspected.error };
       }
-      const full = inspected.fullPath;
-      const origRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'edit');
+      const origRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'edit');
       if (!origRead.ok) {
         return { ok: false, output: '', error: origRead.error };
       }
       const { text: original, encoding } = decodeFileText(origRead.bytes);
       const originalIdentity = origRead.identity;
-      if (full.toLowerCase().endsWith('.ipynb')) {
+      if (inspected.fullPath.toLowerCase().endsWith('.ipynb')) {
         let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
         try {
           const parsed = parseJsonExactly(original);
@@ -1354,8 +1297,7 @@ export function createBuiltinCoreTools(options?: {
       if (!inspected.ok) {
         return { ok: false, output: '', error: inspected.error };
       }
-      const full = inspected.fullPath;
-      const origRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'edit');
+      const origRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'edit');
       if (!origRead.ok) {
         return { ok: false, output: '', error: origRead.error };
       }
@@ -1503,7 +1445,7 @@ export function createBuiltinCoreTools(options?: {
         if (stack.length === 0) undoStacks.delete(ctx.sessionId);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
-      const current = readRegularFileNoFollowBounded(entry.path, MAX_TEXT_READ_BYTES, rel, 'restore');
+      const current = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, rel, 'restore');
       if (!current.ok && current.reason !== 'missing') {
         return { ok: false, output: '', error: current.error };
       }
@@ -1714,7 +1656,7 @@ export function createBuiltinCoreTools(options?: {
           }));
       const glob = new Bun.Glob(input.pattern);
       const limit = input.maxResults ?? 200;
-      const matches: string[] = [];
+      const matches: Array<{ readonly at: string; readonly shown: string }> = [];
       const unreadable: string[] = [];
       let truncated = false;
       for (const target of scanTargets) {
@@ -1734,22 +1676,25 @@ export function createBuiltinCoreTools(options?: {
               break;
             }
             found.add(rel);
-            matches.push(target.prefixFull ? full : rel);
+            matches.push({ at: full, shown: target.prefixFull ? full : rel });
           }
         };
         try {
           await take(glob.scan({ cwd: target.dir, dot: false }));
         } catch (err) {
-          if (!isNoAccessError(err)) throw err;
+          // It also gives up when a folder goes while it looks.
+          const isGone = ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '') && existsSync(target.dir);
+          if (!isGone && !isNoAccessError(err)) throw err;
           const left: string[] = [];
           await take(scanReadableFiles(target.dir, input.pattern, IGNORE_DIRS, left));
           unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
         }
       }
-      matches.sort();
-      const body = `${matches.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
+      const inPlace = thoseInPlace(matches.map((match) => match.at));
+      const files = matches.filter((match) => inPlace.has(match.at)).map((match) => match.shown).sort();
+      const body = `${files.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
       const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
-      return { ok: true, output, summary: `${matches.length} files${truncated ? '+' : ''}` };
+      return { ok: true, output, summary: `${files.length} files${truncated ? '+' : ''}` };
     },
   };
 
@@ -1827,7 +1772,7 @@ export function createBuiltinCoreTools(options?: {
           if (!line.includes('\uFFFD')) return line;
           let lines = linesOfFiles.get(fullFile);
           if (lines === undefined) {
-            const file = readRegularFileNoFollowBounded(fullFile, MAX_TEXT_READ_BYTES, relPath, 'search');
+            const file = readRegularFileNoFollowBounded({ fullPath: fullFile, realPath: fullFile }, MAX_TEXT_READ_BYTES, relPath, 'search');
             lines = file.ok ? readableFileText(file.bytes).split('\n') : [];
             linesOfFiles.set(fullFile, lines);
           }
@@ -1946,7 +1891,7 @@ export function createBuiltinCoreTools(options?: {
             const rel = relative(baseDir, full).replace(/\\/g, '/');
             if (isSensitiveWorkspaceFilePath(wsRel)) continue;
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
-            const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
+            const fileRead = readRegularFileNoFollowBounded({ fullPath: full, realPath: full }, 512 * 1024, rel, 'search');
             if (!fileRead.ok) {
               if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
               continue;
@@ -2309,7 +2254,7 @@ export function createBuiltinCoreTools(options?: {
           if (st.isDirectory()) walk(baseDir, full, prefixFull);
           else if (st.isFile() && st.size <= 256 * 1024 && /\.(?:ts|tsx|js|jsx|rs|py|go)$/.test(name)) {
             const rel = prefixFull ? full : relative(baseDir, full);
-            const fileRead = readRegularFileNoFollowBounded(full, 256 * 1024, rel, 'map');
+            const fileRead = readRegularFileNoFollowBounded({ fullPath: full, realPath: full }, 256 * 1024, rel, 'map');
             if (!fileRead.ok) continue;
             const syms = fileRead.bytes
               .toString('utf8')
@@ -2395,8 +2340,7 @@ export function createBuiltinCoreTools(options?: {
         }
       }
       if (input.action === 'list') {
-        if (!existsSync(dir)) return { ok: true, output: '(no artifacts)', summary: '0 artifacts' };
-        const files = readdirSync(dir).sort();
+        const files = existsSync(dir) ? (await namesInFolder(dir)) : [];
         return { ok: true, output: files.join('\n') || '(no artifacts)', summary: `${files.length} artifacts` };
       }
       const safeName = input.name?.trim() ?? '';
@@ -2426,7 +2370,7 @@ export function createBuiltinCoreTools(options?: {
           }
           return { ok: false, output: '', error: `Artifact "${safeName}" exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
         }
-        const artRead = readRegularFileNoFollowBounded(inspected.fullPath, MAX_TEXT_READ_BYTES, safeName, 'read');
+        const artRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
         if (!artRead.ok) {
           return { ok: false, output: '', error: artRead.error };
         }
@@ -2486,8 +2430,7 @@ export function createBuiltinCoreTools(options?: {
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
         await rec.output.settled();
-        const output = rec.output.text() + rec.begunLines.map((line) => line.toString('utf8')).join('');
-        return { ok: true, output: output || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2537,6 +2480,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
+          isCheckedCwd: true,
           useBubblewrap: containment.useSandbox,
           ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
           ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),
@@ -2549,14 +2493,14 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        proc = Bun.spawn([...wrapped.cmd], {
+        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        });
+        }));
       } catch (err) {
         release?.();
         if (err instanceof ContainmentUnavailableError) {
@@ -2570,7 +2514,7 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      const output = new LongOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
+      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
         ? undefined
         : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
       const rec: BackgroundProcessRecord = {
@@ -2582,7 +2526,6 @@ export function createBuiltinCoreTools(options?: {
         proc,
         streamAbort,
         output,
-        begunLines: [],
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
@@ -2590,17 +2533,8 @@ export function createBuiltinCoreTools(options?: {
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
       const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        const begun = (): Buffer => rec.begunLines[index] ?? Buffer.alloc(0);
-        await readPieces(stream, (piece) => {
-          const all = Buffer.concat([begun(), piece]);
-          const lines = all.lastIndexOf('\n') + 1;
-          const end = all.length - lines > 8192 ? wholeCharacters(all) : lines;
-          rec.begunLines[index] = all.subarray(end);
-          return output.add(all.subarray(0, end));
-        }, streamAbort.signal);
-        const last = begun();
-        rec.begunLines[index] = Buffer.alloc(0);
-        await output.add(last);
+        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+        await output.endOf(index);
       };
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {

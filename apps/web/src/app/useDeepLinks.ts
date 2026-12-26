@@ -12,11 +12,12 @@ import {
 } from '../lib/desktop-bridge.ts';
 import {
   getPushOwnerScope,
+  PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isMobileViewport } from '../lib/safe-browser.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, isStepUpRequiredError } from '../lib/step-up-rpc.ts';
 import {
   normalizeDeepLinkPath,
   parsePluginPageDeepLink,
@@ -346,7 +347,9 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
             .then(({ syncPushSubscriptionChange }) =>
               syncPushSubscriptionChange(targetClient, sub, { envId: targetEnvId }),
             )
-            .catch(() => {});
+            .catch((err: unknown) => {
+              if (isStepUpRequiredError(err)) notify(PUSH_NEEDS_PASSKEY, 'error');
+            });
         }
       }
     };

@@ -10,19 +10,17 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statfsSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createGunzip } from 'node:zlib';
-import { unrefTimer } from '@goodvibes/contracts';
+import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acpInitializeParams, type AcpSubprocessLike } from '@goodvibes/driver-acp';
-import type { FetchOptions } from '@goodvibes/driver-core';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { SERVICE_ENDS, type FetchOptions } from '@goodvibes/driver-core';
+import { freeSpaceIn, isDiskFull, readBoundedJsonStrict, removeTreeSync, requestUntilSilent, sizeText } from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import { antigravitySetupEnvironment } from './environment.ts';
 import { AntigravityError } from './error.ts';
@@ -33,15 +31,16 @@ const FILES = 'https://storage.googleapis.com/antigravity-public/antigravity-cli
 const PROGRAM = process.platform === 'win32' ? 'agy.exe' : 'agy';
 /** What the program is called inside Google's archive. */
 const ARCHIVED_PROGRAM = 'antigravity';
+/** How the folder of a release begins that isn't ready yet. */
+const BEGUN = 'new-';
 
-const MANIFEST_LIMIT_MS = 10_000;
-const DOWNLOAD_LIMIT_MS = 45 * 60_000;
-const SILENCE_LIMIT_MS = 60_000;
+/** A list of releases names one release. */
+const MANIFEST_MAX_BYTES = 1024 * 1024;
+/** Before the next try, as long as none has brought more than the ones before. */
 const PAUSES_MS = [1_000, 3_000, 7_000];
-/** It unpacks itself when it starts, which takes some machines more than a minute. */
-const START_LIMIT_MS = 90_000;
-const MAX_BYTES = 512 * 1024 * 1024;
+/** What stays free on the disk for everything else, and after how much it is looked at again. */
 const SPACE_LEFT_BYTES = 256 * 1024 * 1024;
+const LOOK_AT_SPACE_BYTES = 16 * 1024 * 1024;
 
 export interface AntigravityRelease {
   readonly version: string;
@@ -49,7 +48,7 @@ export interface AntigravityRelease {
   readonly sha512: string;
 }
 
-/** A download that may work when it is tried once more. */
+/** A download that can go on where it broke off. */
 class Interrupted extends Error {}
 
 function hasMusl(arch: string): boolean {
@@ -71,16 +70,16 @@ function forThisMachine(): { readonly manifest: string; readonly address: RegExp
 }
 
 /** The release Google offers for this machine now. */
-export async function offeredAntigravity(fetchImpl: typeof fetch): Promise<AntigravityRelease> {
+export async function offeredAntigravity(fetchImpl: typeof fetch, stop?: AbortSignal): Promise<AntigravityRelease> {
   const machine = forThisMachine();
   if (!machine) throw new AntigravityError('Google offers no Antigravity for this kind of machine.');
   let manifest: unknown;
   try {
-    const answer = await fetchImpl(machine.manifest, { signal: AbortSignal.timeout(MANIFEST_LIMIT_MS) });
-    if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
-    manifest = await answer.json();
+    const answer = await requestUntilSilent('Google', (signal) => fetchImpl(machine.manifest, { signal }), stop);
+    if (!answer.ok) throw new Error(`Google answered with HTTP ${answer.status}`);
+    manifest = await readBoundedJsonStrict(answer, MANIFEST_MAX_BYTES, 'The list');
   } catch (err) {
-    throw new AntigravityError(`Google's list of Antigravity releases could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    throw new AntigravityError(`Google's list of Antigravity releases could not be read: ${whyFetchFailed(err, machine.manifest)}`);
   }
   const { version, url, sha512 } = (manifest ?? {}) as Partial<Record<keyof AntigravityRelease, unknown>>;
   if (
@@ -104,95 +103,145 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function requireSpace(dir: string, bytes: number): void {
-  const { bavail, bsize } = statfsSync(dir);
-  const missing = bytes + SPACE_LEFT_BYTES - bavail * bsize;
+  const missing = bytes + SPACE_LEFT_BYTES - (freeSpaceIn(dir) ?? Number.POSITIVE_INFINITY);
   if (missing <= 0) return;
-  throw new AntigravityError(`There is not enough room on the disk for Antigravity: ${Math.ceil(missing / 1024 / 1024)} MB more are needed in ${dir}.`);
+  throw new AntigravityError(`There is not enough room on the disk for Antigravity: ${sizeText(missing)} more are needed in ${dir}.`);
 }
 
-/** One attempt at the download. */
-async function downloadOnce(release: AntigravityRelease, file: string, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
-  const silent = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const heard = (): void => {
-    clearTimeout(timer);
-    timer = setTimeout(() => silent.abort(), SILENCE_LIMIT_MS);
-    unrefTimer(timer);
-  };
-  heard();
-  const hash = createHash('sha512');
-  const out = await open(file, 'w', 0o600);
-  try {
-    const answer = await fetchImpl(release.url, { signal: AbortSignal.any([options.signal, silent.signal]) });
-    if (answer.status >= 500 || answer.status === 429) throw new Interrupted(`HTTP ${answer.status}`);
-    if (!answer.ok || !answer.body) throw new AntigravityError(`Google did not give Antigravity ${release.version}: HTTP ${answer.status}.`);
-    const size = Number(answer.headers.get('content-length')) || 0;
-    requireSpace(dir, size);
-    const reader = answer.body.getReader();
-    let bytes = 0;
-    let shown = -1;
-    while (true) {
-      const { value: chunk, done } = await reader.read();
-      if (done) break;
-      heard();
-      bytes += chunk.length;
-      if (bytes > MAX_BYTES) throw new AntigravityError(`Antigravity ${release.version} is larger than GoodVibes takes (${MAX_BYTES / 1024 / 1024} MB).`);
-      hash.update(chunk);
-      await out.write(chunk);
-      const percent = size > 0 ? Math.floor((bytes / size) * 100) : 0;
-      if (percent === shown) continue;
-      shown = percent;
-      options.onProgress(`Downloading Antigravity ${release.version}${size > 0 ? `: ${percent}%` : ''}`);
+/** The archive as far as it has arrived, also in an earlier try. */
+class PartialArchive {
+  bytes = 0;
+  /** It comes from more than one answer. */
+  isPieced = false;
+  /** Google gives the rest alone, instead of the whole file again. */
+  canGoOn = true;
+  private hash = createHash('sha512');
+
+  private constructor(private readonly file: FileHandle) {}
+
+  static async open(path: string): Promise<PartialArchive> {
+    const archive = new PartialArchive(await open(path, existsSync(path) ? 'r+' : 'w+', 0o600));
+    for await (const chunk of createReadStream(path)) {
+      archive.hash.update(chunk as Buffer);
+      archive.bytes += (chunk as Buffer).length;
     }
-    if (size > 0 && bytes < size) throw new Interrupted('the connection was closed early');
+    return archive;
+  }
+
+  async add(chunk: Uint8Array): Promise<void> {
+    this.hash.update(chunk);
+    for (let at = 0; at < chunk.length;) {
+      at += (await this.file.write(chunk, at, chunk.length - at, this.bytes + at)).bytesWritten;
+    }
+    this.bytes += chunk.length;
+  }
+
+  async startAnew(): Promise<void> {
+    await this.file.truncate(0);
+    this.hash = createHash('sha512');
+    this.bytes = 0;
+    this.isPieced = false;
+  }
+
+  /** The sum over all of it. Nothing can be added any more. */
+  sum(): string {
+    return this.hash.digest('hex');
+  }
+
+  close(): Promise<void> {
+    return this.file.close();
+  }
+}
+
+/** Fetches what is missing, over one connection. */
+async function fetchRest(release: AntigravityRelease, archive: PartialArchive, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
+  try {
+    const from = archive.bytes;
+    const headers = { 'accept-encoding': 'identity', ...(from > 0 ? { range: `bytes=${from}-` } : {}) };
+    const answer = await requestUntilSilent('Google', (signal) => fetchImpl(release.url, { headers, signal }), options.signal);
+    archive.isPieced ||= from > 0;
+    // Nothing is missing any more
+    if (from > 0 && answer.status === 416) return;
+    if (answer.status >= 500 || answer.status === 408 || answer.status === 429) throw new Interrupted(`Google answered with HTTP ${answer.status}.`);
+    if (!answer.ok || !answer.body) throw new AntigravityError(`Google did not give Antigravity ${release.version}: HTTP ${answer.status}.`);
+    if (answer.status !== 206) {
+      archive.canGoOn = from === 0;
+      await archive.startAnew();
+    } else if (/^bytes (\d+)-/.exec(answer.headers.get('content-range') ?? '')?.[1] !== String(from)) {
+      await archive.startAnew();
+      throw new Interrupted('Google sent another part of the file.');
+    }
+    const missing = Number(answer.headers.get('content-length')) || 0;
+    const whole = missing > 0 ? archive.bytes + missing : 0;
+    let looksAt = 0;
+    let shown = -1;
+    const pieces = answer.body.getReader();
+    try {
+      for (let piece = await pieces.read(); !piece.done; piece = await pieces.read()) {
+        if (archive.bytes >= looksAt) {
+          requireSpace(dir, Math.max(0, whole - archive.bytes));
+          looksAt = archive.bytes + LOOK_AT_SPACE_BYTES;
+        }
+        await archive.add(piece.value);
+        const percent = whole > 0 ? Math.floor((archive.bytes / whole) * 100) : 0;
+        if (percent === shown) continue;
+        shown = percent;
+        options.onProgress(`Downloading Antigravity ${release.version}${whole > 0 ? `: ${percent}%` : ''}`);
+      }
+    } finally {
+      void pieces.cancel().catch(() => {});
+    }
+    if (archive.bytes < whole) throw new Interrupted('Google closed the connection early.');
   } catch (err) {
     if (options.signal.aborted || err instanceof AntigravityError || err instanceof Interrupted) throw err;
     if (isDiskFull(err)) throw new AntigravityError('The disk filled up while Antigravity was downloaded.');
-    throw new Interrupted(silent.signal.aborted ? 'nothing arrived for a minute' : err instanceof Error ? err.message : String(err));
-  } finally {
-    clearTimeout(timer);
-    await out.close();
-  }
-  if (hash.digest('hex') !== release.sha512) {
-    throw new AntigravityError(`The downloaded Antigravity ${release.version} is not the file Google names. Nothing was changed.`);
+    throw new Interrupted(whyFetchFailed(err, release.url));
   }
 }
 
-function isDiskFull(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
-}
-
-async function download(release: AntigravityRelease, file: string, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
-  const late = AbortSignal.timeout(DOWNLOAD_LIMIT_MS);
-  const limited = { ...options, signal: AbortSignal.any([options.signal, late]) };
-  for (const [attempt, wait] of [...PAUSES_MS, undefined].entries()) {
+/** Goes on after each break, and gives up only when several tries in a row brought nothing more. */
+async function fetchWhole(release: AntigravityRelease, archive: PartialArchive, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
+  let furthest = archive.bytes;
+  for (let inVain = 0; ;) {
     try {
-      return await downloadOnce(release, file, dir, fetchImpl, limited);
+      return await fetchRest(release, archive, dir, fetchImpl, options);
     } catch (err) {
       options.signal.throwIfAborted();
-      if (late.aborted) throw new AntigravityError(`Antigravity could not be downloaded within ${DOWNLOAD_LIMIT_MS / 60_000} minutes.`);
       if (!(err instanceof Interrupted)) throw err;
-      if (wait === undefined) throw new AntigravityError(`Antigravity could not be downloaded: ${err.message}.`);
-      options.onProgress(`The download broke off (${err.message}). Trying again, ${attempt + 2} of ${PAUSES_MS.length + 1}.`);
-      await pause(wait, limited.signal);
+      if (archive.bytes > furthest) inVain = 0;
+      furthest = Math.max(furthest, archive.bytes);
+      const wait = PAUSES_MS[inVain];
+      inVain += 1;
+      if (wait === undefined) {
+        const isKept = archive.bytes > 0 && archive.canGoOn;
+        throw new Interrupted(`Antigravity could not be downloaded: ${err.message}${isKept ? ' What has arrived is kept, and the next try goes on from there.' : ''}`);
+      }
+      options.onProgress(`${err.message} Trying again.`);
+      await pause(wait, options.signal);
     }
   }
 }
 
-/** The size of what is packed, which gzip writes in its last four bytes. */
-async function unpackedSize(archive: string): Promise<number> {
-  const file = await open(archive);
+async function download(release: AntigravityRelease, file: string, dir: string, fetchImpl: typeof fetch, options: FetchOptions): Promise<void> {
+  const archive = await PartialArchive.open(file);
   try {
-    const { size } = await file.stat();
-    const { buffer } = await file.read(Buffer.alloc(4), 0, 4, Math.max(0, size - 4));
-    return buffer.readUInt32LE(0);
+    await fetchWhole(release, archive, dir, fetchImpl, options);
+    if (archive.sum() === release.sha512) return;
+    const wasPieced = archive.isPieced;
+    await archive.startAnew();
+    if (wasPieced) {
+      // The parts do not fit together
+      await fetchWhole(release, archive, dir, fetchImpl, options);
+      if (archive.sum() === release.sha512) return;
+    }
+    throw new AntigravityError(`The downloaded Antigravity ${release.version} is not the file Google names. Nothing was changed.`);
   } finally {
-    await file.close();
+    await archive.close();
   }
 }
 
 /** Takes the program out of Google's archive, a tar file with little else in it. */
-async function unpack(archive: string, program: string): Promise<void> {
+async function unpack(archive: string, program: string, dir: string): Promise<void> {
   const out = await open(program, 'w', 0o700);
   const unzipped = createReadStream(archive).pipe(createGunzip());
   /** Bytes that still belong to the file at hand, its filling to a full block included. */
@@ -224,7 +273,7 @@ async function unpack(archive: string, program: string): Promise<void> {
         data = data.subarray(512);
         inFile = Math.ceil(size / 512) * 512;
         if (!isFile || size === 0 || basename(name) !== ARCHIVED_PROGRAM) continue;
-        if (size > MAX_BYTES) throw new AntigravityError(`The program is larger than GoodVibes takes (${MAX_BYTES / 1024 / 1024} MB).`);
+        requireSpace(dir, size);
         isFound = true;
         wanted = size;
       }
@@ -273,19 +322,16 @@ export type AntigravityStarter = (
   options: { readonly cwd: string; readonly env: Record<string, string> },
 ) => AcpSubprocessLike;
 
-/** Starts a fresh copy once in an empty home, so that one that does not run here never takes the place of one that does. */
+/**
+ * Starts a fresh copy once in an empty home, so that one that does not run here never takes the place of one that does.
+ * It unpacks itself first, which takes some machines more than a minute.
+ */
 async function requireStart(program: string, version: string, start: AntigravityStarter, signal: AbortSignal): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), 'gv-agy-check-'));
   let answer: Record<string, unknown> | undefined;
   let stderr = '';
-  let isLate = false;
   let proc: AcpSubprocessLike | undefined;
   const stop = (): void => { if (proc) void stopProgram(proc); };
-  const timer = setTimeout(() => {
-    isLate = true;
-    stop();
-  }, START_LIMIT_MS);
-  unrefTimer(timer);
   signal.addEventListener('abort', stop, { once: true });
   try {
     proc = start([program, 'acp', '--gemini-dir', join(home, 'gemini'), '--app-data-dir', 'check'], {
@@ -313,7 +359,6 @@ async function requireStart(program: string, version: string, start: Antigravity
   } catch (err) {
     throw new AntigravityError(`Antigravity ${version} could not be started: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    clearTimeout(timer);
     signal.removeEventListener('abort', stop);
     if (proc) await stopProgram(proc);
     removeTreeSync(home);
@@ -321,9 +366,7 @@ async function requireStart(program: string, version: string, start: Antigravity
   signal.throwIfAborted();
   if (!answer) {
     throw new AntigravityError(machineProblem(stderr)
-      ?? (isLate
-        ? `Antigravity ${version} did not answer within ${START_LIMIT_MS / 1_000} seconds of its start.`
-        : `Antigravity ${version} does not run on this machine.${stderr.trim() ? ` It said: ${stderr.trim().split('\n').at(-1)!.slice(0, 200)}` : ''}`));
+      ?? `Antigravity ${version} does not run on this machine.${stderr.trim() ? ` It said: ${stderr.trim().split('\n').at(-1)!.slice(0, 200)}` : ''}`);
   }
   const missing = lacking(answer, version);
   if (missing) throw new AntigravityError(`GoodVibes cannot use the Antigravity ${version} it downloaded: ${missing}.`);
@@ -362,34 +405,39 @@ export class AntigravityOwnCopy {
 
   /** Fetches the release Google offers. The copy in use stays when anything goes wrong. */
   async fetch(options: FetchOptions): Promise<void> {
-    const release = await offeredAntigravity(this.fetchImpl);
+    const release = await offeredAntigravity(this.fetchImpl, options.signal);
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const fresh = join(this.dir, `new-${randomUUID()}`);
+    const fresh = join(this.dir, `${BEGUN}${release.version}`);
+    this.removeBegun(fresh);
     const program = join(fresh, PROGRAM);
     const archive = join(fresh, 'download');
     try {
-      mkdirSync(fresh, { mode: 0o700 });
+      mkdirSync(fresh, { recursive: true, mode: 0o700 });
       await download(release, archive, this.dir, this.fetchImpl, options);
       options.onProgress(`Unpacking Antigravity ${release.version}.`);
-      if (release.url.endsWith('.tar.gz')) {
-        requireSpace(this.dir, await unpackedSize(archive));
-        await unpack(archive, program);
-        rmSync(archive);
-      } else {
-        renameSync(archive, program);
-      }
+      if (release.url.endsWith('.tar.gz')) await unpack(archive, program, this.dir);
+      else renameSync(archive, program);
       chmodSync(program, 0o755);
       options.signal.throwIfAborted();
       options.onProgress(`Checking that Antigravity ${release.version} starts.`);
       await requireStart(program, release.version, this.start, options.signal);
+      rmSync(archive, { force: true });
       const folder = join(this.dir, release.version);
       removeTreeSync(folder);
       renameSync(fresh, folder);
       const before = this.version();
       this.use(release.version);
       this.removeOthers([release.version, before]);
-    } finally {
-      removeTreeSync(fresh);
+    } catch (err) {
+      if (!(err instanceof Interrupted) && options.signal.reason !== SERVICE_ENDS) removeTreeSync(fresh);
+      throw err;
+    }
+  }
+
+  /** What is left of downloads of other releases. */
+  private removeBegun(kept: string): void {
+    for (const name of readdirSync(this.dir)) {
+      if (name.startsWith(BEGUN) && join(this.dir, name) !== kept) removeTreeSync(join(this.dir, name));
     }
   }
 
@@ -402,10 +450,7 @@ export class AntigravityOwnCopy {
   /** The one before stays until the next, for a conversation that may still run on it. */
   private removeOthers(kept: readonly (string | undefined)[]): void {
     for (const name of readdirSync(this.dir)) {
-      const isOld = /^\d+\.\d+\.\d+$/.test(name) && !kept.includes(name);
-      // What a stopped daemon left of a download; a running one is younger.
-      const isLeft = name.startsWith('new-') && Date.now() - statSync(join(this.dir, name)).mtimeMs > DOWNLOAD_LIMIT_MS;
-      if (isOld || isLeft) removeTreeSync(join(this.dir, name));
+      if (/^\d+\.\d+\.\d+$/.test(name) && !kept.includes(name)) removeTreeSync(join(this.dir, name));
     }
   }
 

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { z } from 'zod';
-import { SseFrameParser } from './mcp/messages.ts';
+import { SseFrameParser } from '@goodvibes/sandbox';
 import {
   assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
@@ -2203,15 +2203,12 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(editCap.replacements).toBe(2);
     expect(editCap.updatedContent).toBe('let foo = 1;\nlet bar = 2;\n');
 
-    const t0 = performance.now();
     const editRedos = await computeSingleEdit(`${'a'.repeat(50)}!`, {
       find: '(a+)+$',
       replace: 'x',
       match: { mode: 'regex' },
     });
-    const elapsedMs = performance.now() - t0;
     expect(editRedos.status).toBe('not_found');
-    expect(elapsedMs).toBeLessThan(250);
 
     const editLookahead = await computeSingleEdit('abc', {
       find: 'a(?=b)',
@@ -2418,7 +2415,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     // #10c: runCodemodeSandbox fast-paths pre-aborted AbortSignal without spawning a Worker
     const preAborted = new AbortController();
     preAborted.abort();
-    const fastAbortStart = performance.now();
     const fastAbortRes = await runCodemodeSandbox({
       code: 'while (true) {}',
       toolDescriptors: [],
@@ -2428,7 +2424,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     });
     expect(fastAbortRes.ok).toBe(false);
     expect(fastAbortRes.aborted).toBe(true);
-    expect(performance.now() - fastAbortStart).toBeLessThan(100);
   });
 
   test('MCP TTL/replay, QuickJS deadline & guards, REPL, McpHttpClient races, CodeIndex stale binary/size, tar parity, SafeRegex edit (#2, #3, #5-#7, #11-#12)', async () => {

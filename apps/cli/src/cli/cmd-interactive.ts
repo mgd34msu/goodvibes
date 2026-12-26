@@ -30,6 +30,7 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
+import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -39,17 +40,19 @@ import {
   folderOfSession,
   folderOfSessionHere,
   inStartFolder,
+  isOnThisComputer,
   placeOfSession,
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
-import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
-import { failureText } from '../waiting-note.ts';
+import { answerSoon, failureText } from '../waiting-note.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -194,7 +197,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const getEffectiveTheme = (tid: string = state.themeId, probedMode?: 'light' | 'dark') =>
     resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode);
   const undoStack: string[] = [];
-  const pendingShellContext: string[] = [];
+  const shellOutputs = new ShellOutputs(dataDir);
   const commands = createBuiltinSlashCommands();
   const slashMap = buildSlashCommandMap(commands);
   const persistedHistory = loadCliHistory(dataDir);
@@ -259,6 +262,43 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
   const lineApprovalFirstSeenAt = new Map<string, number>();
 
+  /** How many tokens the model of a chat takes. Only known of GoodVibes' own agent. */
+  const windowOf = async (sessionId: string): Promise<number | undefined> => {
+    const asked = activeClient.call<{ contextWindow?: number }>('session.contextUse', { sessionId }).catch(() => undefined);
+    return (await answerSoon(activeClient, asked))?.contextWindow;
+  };
+
+  /** Whether the agents work on the computer the files of the outputs are on. */
+  const canReadHere = (): boolean => !sshClient && isOnThisComputer(activeClient);
+
+  let lastOverSsh: Promise<unknown> = Promise.resolve();
+  /** The pieces of an output don't say which command they are of, so those that are typed run one after the other. */
+  const startOverSsh = (ssh: SshToolShimClient, command: string): CommandStarter => async (onPiece, signal) => {
+    const run = async (): Promise<{ readonly exitCode: number }> => {
+      let hasPieces = false;
+      let taken = Promise.resolve();
+      const stopListening = ssh.onNotification(({ method, params }) => {
+        if (method !== 'exec/chunk' || typeof params['data'] !== 'string') return;
+        hasPieces = true;
+        taken = onPiece(Buffer.from(params['data']), params['stream'] === 'stderr' ? 1 : 0);
+      });
+      try {
+        const res = await ssh.invokeTool('exec', { command, stream: true }, signal) as { stdout?: string; stderr?: string; exitCode?: number };
+        if (!hasPieces) {
+          if (typeof res?.stdout === 'string') taken = onPiece(Buffer.from(res.stdout), 0);
+          if (typeof res?.stderr === 'string') taken = onPiece(Buffer.from(res.stderr), 1);
+        }
+        await taken;
+        return { exitCode: typeof res?.exitCode === 'number' ? res.exitCode : 0 };
+      } finally {
+        stopListening();
+      }
+    };
+    const ended = lastOverSsh.then(run);
+    lastOverSsh = ended.catch(() => {});
+    return ended;
+  };
+
   const executeSharedInteractiveLine = async (
     line: string,
     hooks: {
@@ -266,7 +306,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly errOut: (s: string) => void;
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly messageHooks: MessageHooks;
+      readonly commandView: CommandView;
       readonly getSessionId: () => string;
+      /** What the chat of this line has of its own as permission mode. */
+      readonly getModeOverride: () => PermissionMode | undefined;
       readonly buildContext: () => SlashCommandContext;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
       readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
@@ -363,76 +406,61 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const isLocalOnly = trimmed.startsWith('!!');
       const rawCmd = (isLocalOnly ? trimmed.slice(2) : trimmed.replace(/^!(?:shell\s+)?/, '')).trim();
       if (!rawCmd) { hooks.out('Usage: !<shell command> (attach to next prompt) or !!<shell command> (local only)\n'); return; }
-      const res = sshClient
-        ? await (async () => {
-            const level = activeClient.getState();
-            const curMode = state.activeModeOverride ?? level.permissionMode;
-            const isHigh = !state.activeModeOverride && curMode === 'jev-decides' && level.autonomyLevel === 'high';
-            // Medium acts like Max while no decision model answers.
-            const withoutModel = curMode === 'jev-decides' && !isHigh
-              && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null))?.decisionModelAvailable === false;
-            const dec = await evaluateSshPolicy({
-              sessionId: curSid,
-              toolName: 'ssh.exec',
-              riskClass: 'exec',
-              summary: `SSH remote exec on ${sshTargetDestination}`,
-              workspaceRoot: cwd,
-              mode: curMode,
-              command: rawCmd,
-              sandboxed: false,
-              typedByUser: true,
-              ...(isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo' ? { turnInputParty: { party: 'owner' as const } } : {}),
-              rawInput: { command: rawCmd },
-            });
-            if (dec.action === 'deny') {
-              throw new Error(`SSH policy denied exec: ${dec.reason}`);
-            }
-            if (dec.action === 'ask') {
-              if (curMode === 'plan') {
-                throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
-              }
-              const approved = await confirmDirectSshExec(`Remote exec "${rawCmd.slice(0, 80)}" on ${sshTargetDestination}`);
-              if (!approved) {
-                throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
-              }
-            }
-            const outRemote = await sshClient.invokeTool('exec', { command: rawCmd }) as { stdout?: string; stderr?: string; exitCode?: number };
-            return {
-              stdout: typeof outRemote?.stdout === 'string' ? outRemote.stdout : '',
-              stderr: typeof outRemote?.stderr === 'string' ? outRemote.stderr : '',
-              exitCode: typeof outRemote?.exitCode === 'number' ? outRemote.exitCode : 0,
-            };
-          })()
-        : await runContained(['sh', '-c', rawCmd], {
-            cwd: folderHereOf(curSid),
-            workspaceRoot: folderHereOf(curSid),
-            timeoutMs: 60_000,
-            maxOutputBytes: 256 * 1024,
-          });
-      const isRemoteSsh = Boolean(sshClient);
-      const sanitizeShellOut = (text: string): string =>
-        isRemoteSsh ? stripAllAnsi(text) : stripDangerousAnsi(text);
-      const safeStdout = res.stdout ? sanitizeShellOut(res.stdout) : '';
-      const safeStderr = res.stderr ? sanitizeShellOut(res.stderr) : '';
-      if (safeStdout) hooks.out(`${safeStdout}${safeStdout.endsWith('\n') ? '' : '\n'}`);
-      if (safeStderr) hooks.errOut(`${safeStderr}${safeStderr.endsWith('\n') ? '' : '\n'}`);
-      if (res.exitCode !== 0) hooks.out(`[exit ${res.exitCode}]\n`);
-      if (!isLocalOnly) {
-        const safeCmdAttr = rawCmd
-          .replace(/[\r\n]+/g, ' ')
-          .replace(/&/g, '&amp;')
-          .replace(/"/g, '&quot;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-        const combined = [safeStdout, safeStderr]
-          .filter(Boolean)
-          .join('\n')
-          .slice(0, 16 * 1024)
-          .replace(/<\/shell_context>/gi, '<\\/shell_context>');
-        pendingShellContext.push(`<shell_context command="${safeCmdAttr}" exitCode="${res.exitCode}">\n${combined}\n</shell_context>`);
-        if (pendingShellContext.length > 5) pendingShellContext.shift();
-        if (!parsed.quiet) hooks.out('[Shell output buffered for next prompt; use !!cmd to run without attaching]\n');
+      if (sshClient) {
+        const level = activeClient.getState();
+        const modeOverride = hooks.getModeOverride();
+        const curMode = modeOverride ?? level.permissionMode;
+        const isHigh = !modeOverride && curMode === 'jev-decides' && level.autonomyLevel === 'high';
+        // Medium acts like Max while no decision model answers.
+        const withoutModel = curMode === 'jev-decides' && !isHigh
+          && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null))?.decisionModelAvailable === false;
+        const dec = await evaluateSshPolicy({
+          sessionId: curSid,
+          toolName: 'ssh.exec',
+          riskClass: 'exec',
+          summary: `SSH remote exec on ${sshTargetDestination}`,
+          workspaceRoot: cwd,
+          mode: curMode,
+          command: rawCmd,
+          sandboxed: false,
+          typedByUser: true,
+          ...(isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo' ? { turnInputParty: { party: 'owner' as const } } : {}),
+          rawInput: { command: rawCmd },
+        });
+        if (dec.action === 'deny') {
+          throw new Error(`SSH policy denied exec: ${dec.reason}`);
+        }
+        if (dec.action === 'ask') {
+          if (curMode === 'plan') {
+            throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
+          }
+          const approved = await confirmDirectSshExec(`Remote exec "${rawCmd.slice(0, 80)}" on ${sshTargetDestination}`);
+          if (!approved) {
+            throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
+          }
+        }
       }
+      await runTypedCommand({
+        command: rawCmd,
+        sessionId: curSid,
+        dataDir,
+        isRemote: sshClient !== undefined,
+        start: sshClient ? startOverSsh(sshClient, rawCmd) : (onPiece, signal) => runContained(['sh', '-c', rawCmd], {
+          cwd: folderHereOf(curSid),
+          workspaceRoot: folderHereOf(curSid),
+          onOutput: (piece) => onPiece(piece, 0),
+          onErrorOutput: (piece) => onPiece(piece, 1),
+          signal,
+        }),
+        view: hooks.commandView,
+        ...(isLocalOnly ? {} : {
+          nextMessage: {
+            outputs: shellOutputs,
+            room: () => windowOf(curSid),
+            note: parsed.quiet ? '' : '[Shell output buffered for next prompt; use !!cmd to run without attaching]',
+          },
+        }),
+      });
       return;
     }
 
@@ -496,9 +524,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const shellContext = isProgramCommand ? [] : pendingShellContext.splice(0);
-    const prefix = shellContext.length > 0 ? `${shellContext.join('\n\n')}\n\n` : '';
-    const content = `${prefix}${contentToSend}`;
+    const canRead = canReadHere();
+    const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
+      (activeClient.getState().messagesBySession[curSid] ?? []).flatMap(({ role, content }) => (role === 'user' ? [content] : [])));
+    const content = [...outputs.map((output) => shellContext(output, canRead)), contentToSend].join('\n\n');
     hooks.onSend?.(content);
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
@@ -508,8 +537,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...hooks.messageHooks,
       onSent: (messageId) => hooks.onSend?.(content, messageId),
       onFailed: (err) => {
-        // It goes with the message when that is sent again.
-        if (hooks.getSessionId() === curSid) pendingShellContext.unshift(...shellContext);
+        // They go with the message when that is sent again.
+        shellOutputs.putBack(curSid, outputs);
         hooks.messageHooks.onFailed(err);
       },
     });
@@ -567,8 +596,16 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       syncRender: false,
       getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
       executeLine: async (line, io, attachments) => {
-        const prevConfirm = state.activeConfirmDirectSshExec;
+        // Lines run beside each other while a command runs, so it stays set after this one.
         state.activeConfirmDirectSshExec = (summary) => io.confirmAction('SSH Policy Ask — Confirm Remote Command', summary);
+        /** For the chat of this line. The screen passes on what it has now, when that is the chat it shows. */
+        const setLevel = async (autonomyLevel: AutonomyLevel, permissionMode: PermissionMode): Promise<void> => {
+          if (io.getModeOverride() !== undefined) {
+            await activeClient.call('session.setOverrides', { sessionId: io.getSessionId(), permissionMode, autonomyLevel });
+            io.setModeOverride(permissionMode);
+          }
+          io.setAutonomyLevel(autonomyLevel, permissionMode);
+        };
         try {
           await executeSharedInteractiveLine(line, {
             attachments,
@@ -576,7 +613,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             errOut: io.errOut,
             onSend: io.onSend,
             messageHooks: io.messageHooks,
+            commandView: io.commandView,
             getSessionId: io.getSessionId,
+            getModeOverride: io.getModeOverride,
             getApprovalShownAt: io.getApprovalShownAt,
             getVisibleApprovalId: io.getVisibleApprovalId,
             buildContext: () => ({
@@ -600,58 +639,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 state.activeAutonomyLevel = undefined;
                 state.pendingLineScopeConfirm = null;
                 io.setModeOverride(undefined);
-                pendingShellContext.length = 0;
                 io.setSessionId(id);
               },
               getTheme: io.getTheme,
               setTheme: (nextTheme) => { state.themeId = nextTheme; io.setThemeId(nextTheme); },
-              onModeChanged: async (nextMode) => {
-                const mappedAutonomy = permissionModeToAutonomyLevel(nextMode);
-                const prevMode = state.activeModeOverride;
-                const prevAutonomy = state.activeAutonomyLevel;
-                const prevIoMode = io.getModeOverride();
-                if (prevIoMode !== undefined) {
-                  try {
-                    await activeClient.call('session.setOverrides', {
-                      sessionId: io.getSessionId(),
-                      permissionMode: nextMode,
-                      autonomyLevel: mappedAutonomy,
-                    });
-                    state.activeModeOverride = nextMode;
-                    io.setModeOverride(nextMode);
-                  } catch (err) {
-                    state.activeModeOverride = prevMode;
-                    state.activeAutonomyLevel = prevAutonomy;
-                    io.setModeOverride(prevIoMode);
-                    throw err;
-                  }
-                }
-                state.activeAutonomyLevel = mappedAutonomy;
-                io.setAutonomyLevel(mappedAutonomy, nextMode);
-              },
-              onAutonomyChanged: async (nextLvl, nextMode) => {
-                const prevMode = state.activeModeOverride;
-                const prevAutonomy = state.activeAutonomyLevel;
-                const prevIoMode = io.getModeOverride();
-                if (prevIoMode !== undefined) {
-                  try {
-                    await activeClient.call('session.setOverrides', {
-                      sessionId: io.getSessionId(),
-                      permissionMode: nextMode,
-                      autonomyLevel: nextLvl,
-                    });
-                    state.activeModeOverride = nextMode;
-                    io.setModeOverride(nextMode);
-                  } catch (err) {
-                    state.activeModeOverride = prevMode;
-                    state.activeAutonomyLevel = prevAutonomy;
-                    io.setModeOverride(prevIoMode);
-                    throw err;
-                  }
-                }
-                state.activeAutonomyLevel = nextLvl;
-                io.setAutonomyLevel(nextLvl, nextMode);
-              },
+              onModeChanged: (nextMode) => setLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
+              onAutonomyChanged: setLevel,
               pushUndoPrompt: (p) => { undoStack.push(p); },
               popUndoPrompt: () => undoStack.pop(),
               openPalette: io.openPalette,
@@ -664,7 +657,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
                 state.activeModeOverride = undefined;
                 state.activeAutonomyLevel = undefined;
-                pendingShellContext.length = 0;
                 io.resetHostState?.();
                 io.setModeOverride(undefined);
                 if (nextSid) {
@@ -678,14 +670,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 noteAfterExit = note;
                 io.exitTui();
               },
+              untilClosed: io.untilClosed,
             }),
           });
         } catch (err) {
           // The app says why a message was not sent, and puts it back where it was written.
           if (io.onSend) throw err;
           io.errOut(`${failureText(err)}\n`);
-        } finally {
-          state.activeConfirmDirectSshExec = prevConfirm;
         }
       },
       ...(parsed.prompt?.trim()
@@ -697,7 +688,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
-        pendingShellContext.length = 0;
       },
       onModeOverrideChanged: (mode) => {
         state.activeModeOverride = mode;
@@ -710,7 +700,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
-        pendingShellContext.length = 0;
         if (nextSid) {
           state.activeSessionId = nextSid;
         }
@@ -740,7 +729,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       getEffectiveTheme,
       executeSharedInteractiveLine,
       undoStack,
-      pendingShellContext,
       commands,
       slashMap,
       persistedHistory,

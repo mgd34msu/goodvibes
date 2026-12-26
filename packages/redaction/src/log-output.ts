@@ -23,9 +23,9 @@ function cleanLine(args: readonly unknown[]): string {
 
 /**
  * Hides passwords, keys, tokens and card numbers in everything this process logs from here on, errors that end it
- * included. For the start of a program only, because it changes `console` for all of it.
+ * included. For the start of a program only, because it changes `console` for all of it. `endProgram` is what ends it.
  */
-export function cleanLogOutput(): void {
+export function cleanLogOutput(endProgram: (code: number) => void): void {
   if (isCleaned) return;
   isCleaned = true;
   for (const method of METHODS) {
@@ -34,7 +34,7 @@ export function cleanLogOutput(): void {
   }
   const endWith = (err: unknown): void => {
     console.error(err);
-    process.exit(1);
+    endProgram(1);
   };
   process.on('uncaughtException', endWith);
   process.on('unhandledRejection', endWith);

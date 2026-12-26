@@ -37,6 +37,7 @@ import {
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './branch-names.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
@@ -61,6 +62,7 @@ export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
+export * from './recordings.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './speech-parts.ts';
@@ -180,20 +182,6 @@ export interface GoodVibesError {
   readonly status?: number | undefined;
   readonly retryable?: boolean | undefined;
   readonly details?: Record<string, unknown> | undefined;
-}
-
-export function gvError(
-  code: string,
-  message: string,
-  options?: { readonly status?: number; readonly retryable?: boolean; readonly details?: Record<string, unknown> },
-): GoodVibesError {
-  return {
-    code,
-    message,
-    ...(options?.status !== undefined ? { status: options.status } : {}),
-    ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
-    ...(options?.details !== undefined ? { details: options.details } : {}),
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +325,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('calendar.updated') }),
   /** Dates to remember, plans or gift ideas changed. A screen that lists them reads its lists again. Not stored. */
   z.object({ type: z.literal('occasions.updated') }),
+  /** A card on the board of a project came, moved or was taken. A screen that shows the board loads it again. Not stored. */
+  z.object({ type: z.literal('board.updated'), projectId: z.string() }),
+  /** A skill was proposed, taken or turned down. A screen that shows the proposals loads them again. Not stored. */
+  z.object({ type: z.literal('skill-proposals.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -459,15 +451,6 @@ export const EVENT_DOMAINS = [
 export const EventDomainSchema = z.enum(EVENT_DOMAINS);
 export type EventDomain = z.infer<typeof EventDomainSchema>;
 
-/** Render-grade session domains: always includes `tools` alongside `turn`/`approval`/`queue`/`session` so tool cards are never silently dropped. */
-export const RENDER_GRADE_SESSION_DOMAINS: readonly EventDomain[] = [
-  'session',
-  'turn',
-  'tools',
-  'approval',
-  'queue',
-];
-
 export function getEventDomain(event: SessionEvent): EventDomain {
   switch (event.type) {
     case 'project.upserted':
@@ -478,6 +461,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'mail.updated':
     case 'calendar.updated':
     case 'occasions.updated':
+    case 'board.updated':
+    case 'skill-proposals.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':
@@ -766,12 +751,6 @@ export const MODULE_STORAGE_IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
 
 /** Strict SQLite table name pattern for owned module tables (`mod_*`). */
 export const MODULE_STORAGE_TABLE_PATTERN = /^mod_[a-z][a-z0-9_]{0,60}$/;
-
-export interface ModuleMigrationSpec {
-  readonly version: number;
-  readonly name: string;
-  readonly upSql: string;
-}
 
 export interface ModuleStorageNamespace {
   readonly moduleId: string;

@@ -21,6 +21,7 @@ import {
   programCommand,
   askQuestions,
   questionRequest,
+  readJsonLine,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
   mergeSessionList,
@@ -34,6 +35,7 @@ import {
   ProgramSignInNeededError,
   PROGRAM_STOP_GRACE_MS,
   resolveSafeProbeCwd,
+  tooLargeText,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverChoice,
@@ -49,7 +51,7 @@ import {
   type ProgramQuestion,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { removeTree, stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { removeTree, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
@@ -79,8 +81,6 @@ import {
   extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
-  MAX_ACP_NDJSON_LINE_CHARS,
-  MAX_ACP_OUTPUT_BYTES,
   messageChunkText,
   permissionOutcomeFor,
   permissionScopesFor,
@@ -125,8 +125,6 @@ export {
   mapAcpKindToRiskClass,
   mapAcpUsage,
   mapPermissionOutcome,
-  MAX_ACP_NDJSON_LINE_CHARS,
-  MAX_ACP_OUTPUT_BYTES,
   messageChunkText,
   PERMISSION_OPTIONS,
   permissionOutcomeFor,
@@ -266,8 +264,6 @@ export interface AcpDriverOptions {
    * The program is replaced before the next turn.
    */
   readonly silenceLimitMs?: number | undefined;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly beforeStart?: ((options: DriverSessionOptions) => Promise<void> | void) | undefined;
   readonly traits?: AcpAgentTraits | undefined;
 }
@@ -413,8 +409,6 @@ function isAcpMethodUnsupportedError(err: unknown): boolean {
 export class AcpAgentDriver implements AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly capabilities = {
     streaming: true,
     tools: true,
@@ -429,8 +423,6 @@ export class AcpAgentDriver implements AgentDriver {
   constructor(private readonly options: AcpDriverOptions = {}) {
     this.id = options.id ?? 'acp';
     this.displayName = options.displayName ?? 'ACP Agent';
-    this.e2eTestingPaused = options.e2eTestingPaused;
-    this.testingNote = options.testingNote;
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
@@ -519,8 +511,6 @@ export class AcpAgentDriver implements AgentDriver {
       installed: Boolean(found),
       authenticated: Boolean(found),
       ...(found ? { binaryPath: found } : {}),
-      ...(this.e2eTestingPaused !== undefined ? { e2eTestingPaused: this.e2eTestingPaused } : {}),
-      ...(this.testingNote !== undefined ? { testingNote: this.testingNote } : {}),
       models: [],
       capabilities: this.capabilities,
     };
@@ -746,7 +736,6 @@ export class AcpAgentDriver implements AgentDriver {
     let lastCallbacks: DriverTurnCallbacks | null = null;
     let activeStopSignal: AbortSignal | null = null;
     let activeOutput = '';
-    let outputTruncated = false;
     // Whether anything of the running reply has come: until then an error for an answer is a refusal of the prompt.
     let replyBegan = false;
     /** A reply has ended, and the text of the next one starts a paragraph of its own. */
@@ -1248,7 +1237,7 @@ export class AcpAgentDriver implements AgentDriver {
       if (!lastCallbacks) return;
       if (update['sessionUpdate'] === 'usage_update') deliverLateText();
       if (update['sessionUpdate'] !== 'agent_message_chunk') return;
-      lateText = `${lateText}${messageChunkText(update)}`.slice(0, MAX_ACP_OUTPUT_BYTES);
+      lateText += messageChunkText(update);
       clearTimeout(lateTimer);
       lateTimer = setTimeout(deliverLateText, LATE_REPLY_QUIET_MS);
       unrefTimer(lateTimer);
@@ -1322,13 +1311,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (said) {
           const text = paragraphDue && activeOutput ? `\n\n${said}` : said;
           paragraphDue = false;
-          if (activeOutput.length + text.length <= MAX_ACP_OUTPUT_BYTES) {
-            activeOutput += text;
-          } else if (!outputTruncated) {
-            const rem = Math.max(0, MAX_ACP_OUTPUT_BYTES - activeOutput.length);
-            if (rem > 0) activeOutput += text.slice(0, rem);
-            outputTruncated = true;
-          }
+          activeOutput += text;
           activeCallbacks.onDelta(text);
         }
       } else if (kind === 'agent_thought_chunk') {
@@ -1465,10 +1448,28 @@ export class AcpAgentDriver implements AgentDriver {
       if (update) showReport(update);
     };
 
+    const takePending = (id: number): PendingReq | undefined => {
+      const asked = pending.get(id);
+      pending.delete(id);
+      if (asked?.timer) clearTimeout(asked.timer);
+      asked?.onSettle?.();
+      return asked;
+    };
+
+    /** Everything after a line that has no room goes on. Who waits for what was in it hears why it doesn't come. */
+    const leaveOut = (line: TooLargeMessage): void => {
+      heardAt = Date.now();
+      const { answers, asks } = line;
+      const reason = tooLargeText(this.displayName, line);
+      if (asks !== undefined) writeMsg({ jsonrpc: '2.0', id: asks, error: { code: -32000, message: 'The request is too large.' } });
+      if (answers === undefined) activeCallbacks?.onNote?.(reason);
+      else takePending(answers)?.reject(new TooLargeError(reason));
+    };
+
     const readLoop = async (): Promise<void> => {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
-      const lineBuf = new NdjsonLineBuffer(MAX_ACP_NDJSON_LINE_CHARS);
+      const lineBuf = new NdjsonLineBuffer(leaveOut);
       let cancelPromise: Promise<void> | null = null;
       const cancelReaderOnce = (): Promise<void> => {
         if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
@@ -1483,14 +1484,7 @@ export class AcpAgentDriver implements AgentDriver {
         return;
       }
       streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
-      const processLine = (line: string): void => {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          lookForSignIn(line, 'stdout');
-          return;
-        }
+      const takeMessage = (parsed: unknown): void => {
         const msg = asRecord(parsed);
         if (!msg) return;
         heardAt = Date.now();
@@ -1512,9 +1506,7 @@ export class AcpAgentDriver implements AgentDriver {
             endPromptInWork();
           } else if (p) {
             if (promptInWork?.id === id) promptInWork = undefined;
-            pending.delete(id);
-            if (p.timer) clearTimeout(p.timer);
-            p.onSettle?.();
+            takePending(id);
             if (err) {
               const code = typeof err['code'] === 'number' ? err['code'] : undefined;
               const details = asRecord(err['data'])?.['details'];
@@ -1528,22 +1520,17 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
       };
+      const takeText = (line: string): void => lookForSignIn(line, 'stdout');
       let readLoopErrored = false;
       try {
         while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
-          if (done) {
-            const tailText = decoder.decode();
-            if (tailText) {
-              for (const line of lineBuf.push(tailText)) processLine(line);
-            }
-            for (const line of lineBuf.flush()) processLine(line);
-            break;
+          const lines = done ? [...lineBuf.push(decoder.decode()), ...lineBuf.flush()] : lineBuf.push(decoder.decode(value, { stream: true }));
+          for (const line of lines) {
+            const reading = readJsonLine(line, takeMessage, takeText);
+            if (reading) await reading;
           }
-          if (!value) continue;
-          for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            processLine(line);
-          }
+          if (done) break;
         }
       } catch (err) {
         if (!streamAbort.signal.aborted && !closed && !stopping) {
@@ -1951,7 +1938,6 @@ export class AcpAgentDriver implements AgentDriver {
         helpersReadAt = 0;
         paragraphDue = false;
         activeOutput = '';
-        outputTruncated = false;
         replyBegan = false;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
         let hardCancelKillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2283,7 +2269,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (promptSteers) {
           await begun;
           // The agent takes no message while a request of its own waits for an answer.
-          if (isAsking() || activeStopSignal?.aborted ||!steerWithPrompt?.(trimmed, attachments)) {
+          if (isAsking() || activeStopSignal?.aborted || !steerWithPrompt?.(trimmed, attachments)) {
             throw new SteerNotPossibleError(`${this.displayName} cannot take a message right now`);
           }
           return;

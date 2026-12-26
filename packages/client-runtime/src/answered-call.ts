@@ -1,9 +1,12 @@
 import { RPC_RESEND_WITHIN_MS, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
+import { LostAnswerError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
 /** How long an answer may take before the service is asked whether it is still at it, which is then asked again and again. */
 const LOOK_AFTER_MS = 10_000;
+/** The first time, when somebody waits to know that it has begun. */
+const LOOK_SOON_MS = 1_000;
 /** How long the service waits for the end of a call before it says that it is still under way. */
 const FOLLOW_MS = 20_000;
 /** How long a connection over which nothing comes or leaves may take to answer. */
@@ -53,14 +56,6 @@ export interface CallLine {
   readonly nextConnection: (failed: object | null, giveUpAt: number, signal: AbortSignal) => Promise<'same' | 'other' | 'none' | 'closed'>;
   readonly onWaiting: (call: WaitingCall, stop: () => void) => void;
   readonly onEnded: (callId: string) => void;
-}
-
-/** The connection broke, and nobody can tell any more what became of the call. */
-export class LostAnswerError extends Error {
-  constructor(cause: unknown) {
-    super('The connection to GoodVibes broke before the answer came. It is not known whether this was done.', { cause });
-    this.name = 'LostAnswerError';
-  }
 }
 
 /** The person ended it with the control beside what takes long. */
@@ -141,6 +136,7 @@ export async function callUntilAnswered(
   const onRunning = (canStop: boolean): void => {
     onMoved();
     unseenMs = stopwatch();
+    options.onRunning?.();
     showWaiting(canStop);
   };
 
@@ -207,9 +203,11 @@ export async function callUntilAnswered(
       },
     }).then((result) => ({ result }));
     answer.catch(() => {});
+    let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
     for (let canTell = true; ;) {
-      const first = await within(answer, LOOK_AFTER_MS);
+      const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
+      lookAfterMs = LOOK_AFTER_MS;
       if (!canTell) continue;
       let fate: CallFate | null | undefined;
       try {

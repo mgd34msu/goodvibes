@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileText, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 
@@ -37,7 +37,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v1_baseline',
   checksumSource: `${MOD_EMAIL_V1_DDL}\n-- additive-v1:${EMAIL_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
   up(db: Database): void {
-    db.exec(MOD_EMAIL_V1_DDL);
+    runStatements(db, MOD_EMAIL_V1_DDL);
     const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
     for (const [col, type] of EMAIL_ADDITIVE_COLS) {
       if (!cols.has(col)) db.exec(`ALTER TABLE mod_emails ADD COLUMN ${col} ${type}`);
@@ -93,7 +93,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v7_ask_until_answered',
   checksumSource: '-- additive-v7:mod_emails.refusals,mod_emails.ask_at',
   up(db: Database): void {
-    db.exec(`
+    runStatements(db, `
       DROP INDEX IF EXISTS idx_emails_reread;
       DROP INDEX IF EXISTS idx_emails_attachment_tries;
       ALTER TABLE mod_emails RENAME COLUMN attachment_tries TO refusals;
@@ -108,12 +108,12 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v8_former_accounts',
   checksumSource: '-- additive-v8:mod_email_former_accounts,idx_emails_account',
   up(db: Database): void {
-    db.exec(EMAIL_ACCOUNTS_DDL);
+    runStatements(db, EMAIL_ACCOUNTS_DDL);
     db.exec(MAIL_WALKS_DDL);
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_account ON mod_emails(account_id, received_at)');
     findFormerAccounts(db);
   },
-}, MAIL_WALKS_MIGRATION];
+}, MAIL_WALKS_MIGRATION, GONE_DRAFTS_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -156,6 +156,7 @@ import {
   type GmailRequest,
 } from './gmail.ts';
 import { syncGmail, walkGmail } from './gmail-sync.ts';
+import { GONE_DRAFTS_MIGRATION, GoneDrafts, type GoneDraft } from './gone-drafts.ts';
 import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
   assertNoHeaderInjection,
@@ -284,6 +285,24 @@ interface InboundSync {
   readonly goesOn?: boolean | undefined;
 }
 
+export interface OutgoingMail {
+  readonly to: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly fromAddr?: string | undefined;
+  readonly accountId?: string | undefined;
+  /** The id of the stored mail this answers; `inReplyTo` and `references` then come from it. */
+  readonly repliesTo?: string | undefined;
+  readonly inReplyTo?: string | undefined;
+  readonly references?: readonly string[] | undefined;
+  readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+  /** The stored draft this goes on with. Its files go along, it says which mail this answers, and it is deleted when this was sent. */
+  readonly draftId?: string | undefined;
+}
+
+/** With `stillIn` the draft it was sent from is still to be deleted there; `leftOfDraft` says what came of it. */
+export type SentMail = EmailMessageRecord & { readonly stillIn?: 'Gmail' };
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
@@ -316,6 +335,8 @@ export class EmailService {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
   }>();
   private readonly pollingAccounts = new Set<string>();
+  private readonly draftsOnTheWay = new Set<string>();
+  private readonly goneDrafts: GoneDrafts;
   private pollIntervalMs = 60_000;
   private disposed = false;
   private isChangeOnItsWay = false;
@@ -388,6 +409,7 @@ export class EmailService {
         warmSecrets: this.transport?.warmSecrets,
       },
     );
+    this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.older = new OlderMails({
       db: this.db,
       mailboxes: this.mailboxesOnServer,
@@ -1286,20 +1308,47 @@ export class EmailService {
     return this.deleteMail(id, 'drafts');
   }
 
-  /** Deletes a draft that was sent or isn't wanted any more, in Gmail as well when it came from there. `stillIn` says that this failed there. */
+  /** Takes a draft away that was sent or isn't wanted any more. One that came from Gmail is `inGmail` until it is deleted there too, which nothing waits for. */
+  private dropDraft(draft: EmailMessageRecord): { readonly deleted: boolean; readonly inGmail: boolean } {
+    const { id, accountId = 'default', messageId } = draft;
+    const inGmail = id.startsWith('ext_');
+    const deleted = this.db.transaction(() => {
+      if (inGmail) this.goneDrafts.add({ id, accountId, messageId });
+      return this.deleteDraft(id);
+    })();
+    if (inGmail) this.goneDrafts.deleteThem();
+    return { deleted, inGmail };
+  }
+
+  /** Deletes a draft, in Gmail as well when it came from there. `stillIn` says that this failed there. */
   async discardDraft(id: string): Promise<{ readonly deleted: boolean; readonly stillIn?: 'Gmail' }> {
-    const accountId = this.readRawRow(id)?.accountId ?? 'default';
-    const deleted = this.deleteDraft(id);
-    if (!deleted || !id.startsWith('ext_')) return { deleted };
+    const draft = this.readRawRow(id);
+    const deleted = draft?.folder === 'drafts' && this.dropDraft(draft).deleted;
+    return { deleted, ...(await this.leftOfDraft(id)) };
+  }
+
+  /** Says with `stillIn` that Gmail still has a draft that was sent or deleted here. While Gmail is being asked to delete it, this waits for the answer. */
+  async leftOfDraft(id: string): Promise<{ readonly stillIn?: 'Gmail' }> {
+    return await this.goneDrafts.isStillInGmail(id) ? { stillIn: 'Gmail' } : {};
+  }
+
+  private async deleteDraftInGmail({ id, accountId, messageId }: GoneDraft): Promise<void> {
     const { signal } = this.disposeController;
-    try {
-      const request = await this.apiRequestOf(accountId, 'gmail-oauth', signal);
-      const names = this.namesOf(accountId);
-      if (request) await deleteGmailDraft(request, (gmailId) => names.some((name) => id === externalMailId(gmailExternalId(name, gmailId))), signal);
-      return { deleted };
-    } catch {
-      return { deleted, stillIn: 'Gmail' };
+    const others = this.accounts.listAccounts().filter((account) => account.provider === 'gmail-oauth' && account.id !== accountId);
+    let fault: unknown;
+    // It is in another account when it went over to this one before it was sent
+    for (const asked of new Set([accountId, ...others.map((account) => account.id), 'default'])) {
+      try {
+        if (asked !== 'default' && !this.accounts.getAccount(asked)) throw new Error('This mailbox is not connected any more');
+        const request = await this.apiRequestOf(asked, 'gmail-oauth', signal);
+        const names = this.namesOf(asked);
+        const isItsMail = (gmailId: string): boolean => names.some((name) => id === externalMailId(gmailExternalId(name, gmailId)));
+        if (request && await deleteGmailDraft(request, { messageId, isItsMail }, signal)) return;
+      } catch (err) {
+        fault ??= err;
+      }
     }
+    if (fault !== undefined) throw fault;
   }
 
   /** The files of a draft, to go out with it. */
@@ -1517,10 +1566,9 @@ export class EmailService {
     const cursor = this.supervisor.getCursor(key, 'INBOX');
     const ask = await this.askerOf(mailbox, signal);
     const request: GmailRequest = (url) => ask(url, signal);
-    const delta = await syncGmail(request, cursor?.historyId, limit, {
-      isStored: (gmailId) => this.isStored(externalMailId(externalId(gmailId))), signal,
-    });
+    const delta = await syncGmail(request, cursor?.historyId, limit, { isStored: this.isKnownIn(mailbox), signal });
     if (isStale()) return { synced: 0, goesOn: false };
+    this.goneDrafts.deleteThem();
     const isFollowed = cursor?.historyId !== undefined && !delta.historyReset;
     if (this.noteGap(mailbox, isFollowed, delta.messages) && !isFollowed) this.gmailChangesMissed.add(key);
     const synced = this.keepFetched(mailbox, delta.messages);
@@ -1598,11 +1646,13 @@ export class EmailService {
     return { synced, goesOn };
   }
 
-  /** Whether a mail in Gmail or Outlook is stored here, also as one that was sent from here. */
+  /** Whether a mail in Gmail or Outlook is stored here, also as one that was sent from here, or is a draft that is gone here. */
   private isKnownIn(mailbox: ConnectedMailbox): (remoteId: string) => boolean {
+    const names = mailbox.kind === 'gmail' ? this.namesOf(mailbox.accountId) : [];
     return (remoteId) => {
       const externalId = this.remoteName(mailbox, remoteId);
-      return this.isStored(externalMailId(externalId)) || this.isStored(sentMailId(externalId));
+      return this.isStored(externalMailId(externalId)) || this.isStored(sentMailId(externalId))
+        || names.some((name) => this.goneDrafts.has(externalMailId(gmailExternalId(name, remoteId))));
     };
   }
 
@@ -2216,20 +2266,19 @@ export class EmailService {
     return (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string; threadId?: string };
   }
 
-  async send(input: {
-    readonly to: string;
-    readonly subject: string;
-    readonly body: string;
-    readonly fromAddr?: string | undefined;
-    readonly accountId?: string | undefined;
-    /** The id of the stored mail this answers; `inReplyTo` and `references` then come from it. */
-    readonly repliesTo?: string | undefined;
-    readonly inReplyTo?: string | undefined;
-    readonly references?: readonly string[] | undefined;
-    readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-    /** The stored draft this goes on with. Its files go along, it says which mail this answers, and it is deleted when this was sent. */
-    readonly draftId?: string | undefined;
-  }): Promise<EmailMessageRecord> {
+  async send(mail: OutgoingMail): Promise<SentMail> {
+    const { draftId } = mail;
+    if (draftId === undefined) return this.handIn(mail);
+    if (this.draftsOnTheWay.has(draftId)) throw new Error('This draft is being sent already.');
+    this.draftsOnTheWay.add(draftId);
+    try {
+      return await this.handIn(mail);
+    } finally {
+      this.draftsOnTheWay.delete(draftId);
+    }
+  }
+
+  private async handIn(input: OutgoingMail): Promise<SentMail> {
     const { mailboxes, header: safeTo } = parseRecipients(assertNoHeaderInjection(input.to, 'to'));
     const draft = input.draftId === undefined ? undefined : this.readRawRow(input.draftId);
     if (draft === null || (draft && draft.folder !== 'drafts')) {
@@ -2380,8 +2429,10 @@ export class EmailService {
       for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
     this.mailsChanged();
-    if (draft) await this.discardDraft(draft.id);
+    // The mail is out, so the answer doesn't wait for Gmail to delete the draft
+    const isDraftInGmail = draft !== undefined && this.dropDraft(draft).inGmail;
     return {
+      ...(isDraftInGmail ? { stillIn: 'Gmail' as const } : {}),
       id: rowId,
       folder: 'sent',
       fromAddr: safeFrom,

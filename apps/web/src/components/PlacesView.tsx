@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import {
   deletedKeyNote,
@@ -21,6 +21,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
 import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
@@ -50,7 +51,7 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -1612,8 +1613,8 @@ export function PlacesView(props: {
                 </div>
               </UnknownSenderMessages>
               <UndeliveredMessages {...waitingMessages} />
-              <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
-                <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
+              <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+                <EcosystemOpsPanel client={client} state={state} initialSection="channels" onNotify={onNotify} />
               </Suspense>
               </div>
             );

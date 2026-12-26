@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import {
   defineModule,
   PermissionModeSchema,
+  RECORDINGS_CHANGED,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
@@ -677,6 +678,8 @@ export function populateOptInCatalog(deps: {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,
@@ -740,6 +743,11 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
     onHookRun: daemonCtx.runningHooks.watch,
+    onRecordings: (recordings) => {
+      // Also for a device that may only chat: it dictates, and reads this list
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
+    },
+    onRecordingsReady: (recordings) => { live.recordings = recordings; },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

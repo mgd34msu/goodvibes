@@ -127,11 +127,12 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
   }, [readFromStart]);
 
   const search = useCallback((next: string): Promise<boolean> => {
+    dropPending();
     rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = next;
     setQueryText(next);
-    return readFromStart();
-  }, [readFromStart]);
+    return reload();
+  }, [dropPending, reload]);
 
   const setQuery = useCallback((next: string): void => {
     dropPending();

@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 
@@ -15,6 +16,24 @@ export function failure(err: unknown, what?: string): string {
   const reason = err instanceof Error ? err.message : String(err);
   return failedNotice(what === undefined ? reason : `${what}: ${reason}`);
 }
+
+/** What a screen asks for when it opens, or the notice that says why it isn't there. */
+export const answered = <T>(
+  what: string, asked: Promise<T>,
+): Promise<{ readonly answer?: T | undefined; readonly problem?: string | undefined }> => asked.then(
+  (answer) => ({ answer }),
+  (err: unknown) => ({ problem: failure(whyNotLoaded(err), `${what} could not be loaded`) }),
+);
+
+const LIST_NOT_LOADED = failedNotice('This list could not be loaded');
+
+/** The notice of a list that could not be loaded again. It goes on showing what it had. */
+export const listNotLoaded = (err: unknown): string => `${LIST_NOT_LOADED}: ${whyNotLoaded(err)}`;
+
+export const isListNotLoaded = (notice: string | undefined): boolean => notice?.startsWith(LIST_NOT_LOADED) ?? false;
+
+/** Stands in a list that could not be loaded; the notice line says why. */
+export const NOT_LOADED = 'Not loaded.';
 
 export const isFailure = (notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
 

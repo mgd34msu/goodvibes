@@ -25,10 +25,8 @@ import {
   exchangeOpenAiCodexAuthCode,
   parseOpenAiCodexCallbackInput,
   pollCopilotDeviceAuth,
-  pollDeviceCodeOAuth,
   ProviderHttpError,
   startCopilotDeviceAuth,
-  startDeviceCodeOAuth,
   SUBSCRIPTION_PROVIDERS,
   type ModelCatalogRecord,
 } from '@goodvibes/driver-native';
@@ -119,7 +117,6 @@ export interface SubscriptionOAuthHooks {
   readonly exchangeOpenAiCodexAuthCode?: typeof exchangeOpenAiCodexAuthCode | undefined;
   readonly startCopilotDeviceAuth?: typeof startCopilotDeviceAuth | undefined;
   readonly pollCopilotDeviceAuth?: typeof pollCopilotDeviceAuth | undefined;
-  readonly pollDeviceCodeOAuth?: typeof pollDeviceCodeOAuth | undefined;
 }
 
 export function registerProviderRpcs(
@@ -130,7 +127,6 @@ export function registerProviderRpcs(
   const exchangeOpenAiCodexAuthCodeFn = oauthHooks?.exchangeOpenAiCodexAuthCode ?? exchangeOpenAiCodexAuthCode;
   const startCopilotDeviceAuthFn = oauthHooks?.startCopilotDeviceAuth ?? startCopilotDeviceAuth;
   const pollCopilotDeviceAuthFn = oauthHooks?.pollCopilotDeviceAuth ?? pollCopilotDeviceAuth;
-  const pollDeviceCodeOAuthFn = oauthHooks?.pollDeviceCodeOAuth ?? pollDeviceCodeOAuth;
   const {
     allowThirdPartyPlugins,
     daemonShutdownAbort,
@@ -230,8 +226,8 @@ export function registerProviderRpcs(
         assertDriverAllowedByManagedPolicy(p.driverId);
       }
       const targets = p?.driverId
-        ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
-        : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
+        ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => d !== undefined)
+        : drivers.list().filter((d) => typeof d.probeUsage === 'function' && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
         targets.map((d) => harnessProviderService.getUsage(d.id, { forceRefresh: p?.forceRefresh })),
       );
@@ -1436,30 +1432,6 @@ export function registerProviderRpcs(
     },
   });
 
-  ctx.registerRpc({
-    method: 'auth.deviceFlow.start',
-    riskClass: 'admin',
-    description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / GitHub Enterprise / OpenAI)',
-    inputSchema: z.union([
-      z.object({
-        provider: z.enum(['github-copilot']),
-        domain: z.string().min(1).optional(),
-        scope: z.string().optional(),
-      }),
-      z.object({
-        deviceAuthUrl: z.string().url(),
-        clientId: z.string().min(1),
-        scope: z.string().optional(),
-      }),
-    ]),
-    handler: async (p) => {
-      if ('provider' in p && p.provider === 'github-copilot') {
-        return startCopilotDeviceAuthFn({ domain: p.domain });
-      }
-      return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
-    },
-  });
-
   const providerFlowEpochs = new Map<string, number>();
   const flowEpochs = new WeakMap<ActiveSubscriptionFlow, number>();
   const bumpProviderFlowEpoch = (provider: string): number => {
@@ -1497,92 +1469,6 @@ export function registerProviderRpcs(
       }
     }
   };
-
-  ctx.registerRpc({
-    method: 'auth.deviceFlow.poll',
-    riskClass: 'admin',
-    description: 'Poll an RFC 8628 OAuth 2.0 Device Authorization Grant and store the resulting provider token encrypted at rest',
-    inputSchema: z.union([
-      z.object({
-        provider: z.enum(['github-copilot']),
-        domain: z.string().min(1).optional(),
-        deviceCode: z.string().min(1),
-      }),
-      z.object({
-        tokenUrl: z.string().url(),
-        clientId: z.string().min(1),
-        deviceCode: z.string().min(1),
-        secretKey: z.string().min(1).optional(),
-      }),
-    ]),
-    handler: async (p) => {
-      if ('provider' in p) {
-        const startEpoch = providerFlowEpochs.get('github-copilot') ?? 0;
-        const res = await pollCopilotDeviceAuthFn({ domain: p.domain, deviceCode: p.deviceCode });
-        if (res.status === 'authorized') {
-          if (
-            (providerFlowEpochs.get('github-copilot') ?? 0) !== startEpoch
-            || live.daemonStopped
-            || daemonShutdownAbort.signal.aborted
-            || sink.isClosed()
-          ) {
-            return { status: 'error' as const, error: 'Sign-in flow was cancelled or superseded by sign-out.' };
-          }
-          const targetKey = 'GITHUB_COPILOT_TOKEN';
-          const valueToStore = res.domain !== 'github.com'
-            ? JSON.stringify({ token: res.accessToken, domain: res.domain })
-            : res.accessToken;
-          secrets.set(targetKey, valueToStore, 'daemon-needed');
-          nativeDriver?.providerHealth.clearProvider('github-copilot');
-          return { status: 'authorized' as const, storedKey: targetKey, domain: res.domain };
-        }
-        return res;
-      }
-      const allowedDeviceFlowSecretKeys = new Set<string>([
-        'GITHUB_COPILOT_TOKEN',
-        'COPILOT_GITHUB_TOKEN',
-        'OPENAI_CODEX_ACCESS_TOKEN',
-      ]);
-      for (const bp of BUILTIN_PROVIDERS) {
-        if (bp.apiKeyEnv) allowedDeviceFlowSecretKeys.add(bp.apiKeyEnv);
-        if (bp.altApiKeyEnv) allowedDeviceFlowSecretKeys.add(bp.altApiKeyEnv);
-      }
-      if (nativeDriver) {
-        for (const prov of await nativeDriver.listProvidersAsync()) {
-          if (prov.apiKeyEnv) allowedDeviceFlowSecretKeys.add(prov.apiKeyEnv);
-          if (prov.altApiKeyEnv) allowedDeviceFlowSecretKeys.add(prov.altApiKeyEnv);
-        }
-      }
-      const targetKey = (p.secretKey ?? 'GITHUB_COPILOT_TOKEN').trim();
-      if (!allowedDeviceFlowSecretKeys.has(targetKey)) {
-        throw new Error(
-          `Refused auth.deviceFlow.poll secretKey "${targetKey}": only configured provider credential keys are allowed`,
-        );
-      }
-      const epochProvider =
-        targetKey === 'GITHUB_COPILOT_TOKEN' || targetKey === 'COPILOT_GITHUB_TOKEN'
-          ? 'github-copilot'
-          : targetKey === 'OPENAI_CODEX_ACCESS_TOKEN'
-            ? 'openai-codex'
-            : undefined;
-      const startEpoch = epochProvider ? (providerFlowEpochs.get(epochProvider) ?? 0) : undefined;
-      const res = await pollDeviceCodeOAuthFn(p);
-      if (res.status === 'authorized') {
-        if (
-          (epochProvider !== undefined && (providerFlowEpochs.get(epochProvider) ?? 0) !== startEpoch)
-          || live.daemonStopped
-          || daemonShutdownAbort.signal.aborted
-          || sink.isClosed()
-        ) {
-          return { status: 'error' as const, error: 'Sign-in flow was cancelled or superseded by sign-out.' };
-        }
-        secrets.set(targetKey, res.accessToken, 'daemon-needed');
-        nativeDriver?.providerHealth.clearAll();
-        return { status: 'authorized' as const, storedKey: targetKey };
-      }
-      return res;
-    },
-  });
 
   const pruneSubscriptionFlows = (nowMs = Date.now(), reserveSlot = false): void => {
     for (const [id, flow] of activeSubscriptionFlows.entries()) {

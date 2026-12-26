@@ -1,6 +1,7 @@
 import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { endProgram } from '@goodvibes/sandbox';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
@@ -225,7 +226,7 @@ export async function runDaemonCli(): Promise<void> {
             // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
             // Set process.exitCode immediately AND keep the timer ref'd so the process never exits 0 after stopDaemon() closes handles.
             process.exitCode = 75;
-            setTimeout(() => process.exit(75), 50);
+            setTimeout(() => endProgram(75), 50);
             return { ok: true };
           }
           // Unsupervised daemon: release bound port & SQLite homeLock first, then spawn the swapped binary detached and exit 0.
@@ -237,14 +238,14 @@ export async function runDaemonCli(): Promise<void> {
             return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
           }
           process.exitCode = 0;
-          setTimeout(() => process.exit(0), 50);
+          setTimeout(() => endProgram(0), 50);
           return { ok: true };
         },
         onIncompleteHandover: (reason, stopStarted) => {
           console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
           if (stopStarted) {
             process.exitCode = 75;
-            setTimeout(() => process.exit(75), 50);
+            setTimeout(() => endProgram(75), 50);
           }
         },
       },
@@ -255,13 +256,13 @@ export async function runDaemonCli(): Promise<void> {
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`SuccessfulExit: false`)
       // to immediately relaunch the restored `.previous` binary.
       relaunchWhenUnwatched();
-      process.exit(75);
+      endProgram(75);
     }
     throw err;
   }
   if (isStartCheck()) {
     await daemon.stop();
-    process.exit(0);
+    endProgram(0);
   }
 
   for (const line of formatDaemonStartupLines({ url: daemon.url, wsUrl: daemon.wsUrl, webDistDir })) {
@@ -274,7 +275,7 @@ export async function runDaemonCli(): Promise<void> {
     shutdownPromise = (async () => {
       await daemon?.stop();
       if (process.exitCode === undefined || process.exitCode === 0) {
-        process.exit(0);
+        endProgram(0);
       }
     })();
     return shutdownPromise;

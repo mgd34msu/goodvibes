@@ -8,6 +8,7 @@ import {
   readBoundedJsonStrict,
   requestUntilSilent,
   resolveSafePublicDestination,
+  runStatements,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
@@ -332,7 +333,7 @@ export class CalendarAccountRegistry {
       readonly connected: (id: string) => void;
     } = { changed: () => {}, connected: () => {} },
   ) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
         id TEXT PRIMARY KEY,
         label TEXT NOT NULL,

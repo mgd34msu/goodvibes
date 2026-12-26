@@ -1,4 +1,4 @@
-import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -90,6 +90,7 @@ import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
@@ -102,6 +103,7 @@ import {
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -127,6 +129,7 @@ import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -150,6 +153,9 @@ const ProgramSignInDialog = lazy(() =>
 );
 const SecretPromptCard = lazy(() =>
   import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
+);
+const KeptDictations = lazy(() =>
+  import('./KeptDictations.tsx').then((m) => ({ default: m.KeptDictations })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -209,8 +215,7 @@ export async function retryFailedTurn(params: {
   return true;
 }
 
-function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
-  if (e2eTestingPaused) return 'paused';
+function driverBadge({ installed, authenticated, signInUnknown }: DriverStatusRecord): string {
   if (!installed) return 'missing';
   if (authenticated) return 'ready';
   return signInUnknown ? 'installed' : 'unauth';
@@ -403,6 +408,10 @@ export function ChatView(props: {
     wakePhrase,
     wakeState,
     wakeDetail,
+    language: spokenLanguage,
+    keptDictations,
+    readDesktopDictations,
+    addSpoken,
     toggleVoiceInput,
     bargeInSpeech,
     speakMessage,
@@ -925,7 +934,7 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
-  const pluginSlashSuggestions = usePluginSlashSuggestions(client, connection);
+  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(client, connection);
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
     () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
@@ -938,6 +947,7 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower)).slice(0, 8);
   }, [allSlashSuggestions, composer]);
+  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -1000,7 +1010,7 @@ export function ChatView(props: {
       };
       if (!standsInMessage(file.size, [...attachments, ...next])) {
         // So that it is here when the message goes out.
-        void import('../lib/large-files.ts').catch(() => {});
+        void loadPart(() => import('../lib/large-files.ts')).catch(() => {});
         next.push({ ...about, content: file });
         continue;
       }
@@ -1016,7 +1026,7 @@ export function ChatView(props: {
     setAttachments((prev) => prev.filter((a) => a.id !== file.id));
     if (file.content === undefined || !client || !activeSessionId) return;
     // What was sent of it before a stop goes too.
-    void import('../lib/large-files.ts').then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
+    void loadPart(() => import('../lib/large-files.ts')).then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -1059,7 +1069,7 @@ export function ChatView(props: {
       if (!sid || !isCurrent()) return;
       const isSteer = steer && isTurnActive;
       const files = sending.files.some((file) => file.content)
-        ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
+        ? await (await loadPart(() => import('../lib/large-files.ts'))).sendFilesOf(reqClient, sid, sending)
         : sending.files;
       if (!files) return;
       const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
@@ -1312,23 +1322,11 @@ export function ChatView(props: {
         redactForExport: true,
       });
       const blob = new Blob([res.content], { type: format === 'json' ? 'application/json' : 'text/markdown' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported ${format.toUpperCase()} transcript`, 'success');
+      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, `Exported ${format.toUpperCase()} transcript`);
     } catch (err) {
       notifyRpcErr(err);
     }
   };
-
-  // Filter out paused drivers from quick-switch unless already active on the current session
-  const quickSwitchDrivers = DRIVER_IDS.filter((id) => {
-    const st = drivers.find((d) => d.id === id);
-    return !st?.e2eTestingPaused || activeSession?.driverId === id;
-  });
 
   const activeDriverId: DriverId = activeSession?.driverId ?? defaultDriver;
   const selectedAcpAgentId = useMemo(() => {
@@ -2021,6 +2019,18 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {keptDictations.length > 0 && (
+          <Suspense fallback={null}>
+            <KeptDictations
+              dictations={keptDictations}
+              client={client}
+              language={spokenLanguage}
+              onText={addSpoken}
+              onNotify={onNotify}
+              onDesktopChange={readDesktopDictations}
+            />
+          </Suspense>
+        )}
         {elsewhere !== undefined && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>
@@ -2033,7 +2043,7 @@ export function ChatView(props: {
           </div>
         )}
         <div className="gv-composer">
-          {slashMatches.length > 0 && (
+          {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
               {slashMatches.map((item, i) => (
                 <button
@@ -2059,6 +2069,7 @@ export function ChatView(props: {
                   <span className="gv-muted">{item.description}</span>
                 </button>
               ))}
+              {arePluginCommandsMissing && <ReadingLine reading={pluginCommands} what="The commands of your plugins" onLoad={loadPluginCommands} />}
             </div>
           )}
 
@@ -2326,7 +2337,7 @@ export function ChatView(props: {
                   })();
                 }}
               >
-                {quickSwitchDrivers.map((id) => {
+                {DRIVER_IDS.map((id) => {
                   const st = drivers.find((d) => d.id === id);
                   return (
                     <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>

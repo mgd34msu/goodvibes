@@ -1,8 +1,12 @@
 import {
+  fromService,
+  isNotReached,
+  NotReachedError,
   postRpc,
   relayBase64UrlEncode,
   type ActiveClientTransport,
   type GoodVibesClient,
+  type ProgramRpcCall,
   type SendRequest,
 } from '@goodvibes/client-runtime';
 import { getAppBasePath } from './desktop-bridge.ts';
@@ -65,6 +69,7 @@ export interface StepUpClientCallOptions {
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: string | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly isShown?: boolean | undefined;
 }
 
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
@@ -86,6 +91,8 @@ export interface CallRpcWithStepUpOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly isShown?: boolean | undefined;
+  readonly onRunning?: (() => void) | undefined;
 }
 
 export type StepUpAssertionPayload = string | WebAuthnStepUpAssertionPayload;
@@ -103,8 +110,15 @@ export interface StepUpChallengeContext {
    * `onVerified` callback can await the retried RPC before closing the modal (so retry
    * errors surface in-modal); `createStepUpAwareClientProxy` then resolves the original
    * `client.call(...)` with the exact retried result without issuing a duplicate RPC.
+   * `onRunning` says that the service works on it: from then on the modal isn't needed, and the original call
+   * ends as the retried one does.
    */
-  readonly retryWithAssertion: (assertion: StepUpAssertionPayload) => Promise<unknown>;
+  readonly retryWithAssertion: (assertion: StepUpAssertionPayload, onRunning?: () => void) => Promise<unknown>;
+}
+
+/** Ends with a call, or as soon as the service works on it: what takes long goes on without the question for the passkey. */
+export function untilRunning(call: (onRunning: () => void) => Promise<unknown>): Promise<void> {
+  return new Promise((resolve, reject) => { call(resolve).then(() => resolve(), reject); });
 }
 
 export type StepUpChallengeHandler = (
@@ -467,7 +481,7 @@ export async function submitConnectionStepUpAssertion(
     if (transport === 'relay') {
       const tunnel = typeof rawClient.getRelayTunnel === 'function' ? rawClient.getRelayTunnel() : null;
       if (!tunnel || !tunnel.isConnected) {
-        throw new Error('GoodVibes relay tunnel is not connected; cannot submit step-up assertion.');
+        throw new NotReachedError();
       }
       res = await tunnel.fetch(boundPath, {
         method: 'POST',
@@ -478,13 +492,13 @@ export async function submitConnectionStepUpAssertion(
     } else {
       const fetchFn = options?.fetchImpl ?? globalThis.fetch;
       const base = resolveHttpBaseUrl(rawClient);
-      res = await fetchFn(`${base}${boundPath}`, {
+      res = await fromService(fetchFn(`${base}${boundPath}`, {
         method: 'POST',
         headers,
         body: '{}',
         ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
         ...(signal ? { signal } : {}),
-      });
+      }), signal);
     }
     const rawText = await res.text();
     let parsed: Record<string, unknown> | null = null;
@@ -673,7 +687,7 @@ async function postRpcOverHttpOrRelay<TResult = unknown>(
   const base = useRelayTunnel ? '' : resolveHttpBaseUrl(rawClient);
   const sendOverRelay: SendRequest = async (path, init) => {
     if (!tunnel || !tunnel.isConnected) {
-      throw new Error('GoodVibes relay tunnel is not connected');
+      throw new NotReachedError();
     }
     return tunnel.fetch(path, init);
   };
@@ -786,7 +800,7 @@ export async function mintStepUpChallenge(
     } catch (err) {
       const canFallbackToHttp =
         transport === 'ws'
-        && /not connected/i.test(errMsg(err))
+        && isNotReached(err)
         && (typeof rawClient.getActiveRoute === 'function'
           || typeof rawClient.getState === 'function'
           || options?.fetchImpl !== undefined);
@@ -824,6 +838,8 @@ export async function callRpcWithStepUp<TResult = unknown>(
     ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.isShown ? { isShown: true } : {}),
+    ...(options?.onRunning ? { onRunning: options.onRunning } : {}),
   };
   if (!stepUpAssertion) {
     return Object.keys(callOptions).length > 0
@@ -868,6 +884,45 @@ export function unwrapStepUpRawClient<TClient extends StepUpRpcClient>(client: T
   return current as TClient;
 }
 
+/** For calls nobody pressed a button for: they never ask for the passkey, and are refused where it is needed. */
+export function quietly(host: StepUpRpcClient): ProgramRpcCall {
+  const raw = unwrapStepUpRawClient(host);
+  return (method, params, options) => raw.call(method, params, options);
+}
+
+/** What a page needs of the client to read something. */
+export type Asker = Pick<GoodVibesClient, 'call'>;
+
+/**
+ * Reads what one press asked for. When several of its calls need the passkey they ask one after the other, and no more
+ * once the person closed the question.
+ */
+export function askingInTurn(client: GoodVibesClient): Asker {
+  const raw = unwrapStepUpRawClient(client);
+  let closed: unknown;
+  let before: Promise<unknown> = Promise.resolve();
+  return {
+    call: async <T>(...args: Parameters<GoodVibesClient['call']>): Promise<T> => {
+      try {
+        return await raw.call<T>(...args);
+      } catch (err) {
+        if (!isStepUpRequiredError(err)) throw err;
+      }
+      const asked = before.then(() => {
+        if (closed !== undefined) throw closed;
+        return client.call<T>(...args);
+      });
+      before = asked.catch((err: unknown) => {
+        if (isStepUpCancelledError(err)) closed = err;
+      });
+      return asked;
+    },
+  };
+}
+
+/** It needs the passkey, and nobody was asked for it or the person closed the question. */
+export const isPasskeyMissing = (err: unknown): boolean => isStepUpCancelledError(err) || isStepUpRequiredError(err);
+
 function encodeAssertionPayload(payload: StepUpAssertionPayload): string {
   if (typeof payload === 'string') {
     return payload.trim();
@@ -908,6 +963,7 @@ export function createStepUpAwareClientProxy(
       ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
       ...(optsObj?.signal ? { signal: optsObj.signal } : {}),
+      ...(optsObj?.isShown ? { isShown: true } : {}),
     };
     const existingAssertion = typeof optsObj?.stepUpAssertion === 'string' && optsObj.stepUpAssertion.trim().length > 0
       ? optsObj.stepUpAssertion.trim()
@@ -943,13 +999,23 @@ export function createStepUpAwareClientProxy(
       }
       let retryCompleted = false;
       let retriedResult: TResult | undefined;
+      let running: Promise<TResult> | undefined;
 
-      const retryWithAssertion = async (assertionPayload: StepUpAssertionPayload): Promise<TResult> => {
+      const retryWithAssertion = async (assertionPayload: StepUpAssertionPayload, onRunning?: () => void): Promise<TResult> => {
         const encodedAssertion = encodeAssertionPayload(assertionPayload);
         if (!encodedAssertion) {
           throw new StepUpCancelledError();
         }
-        const result = await callRpcWithStepUp<TResult>(underlying, method, paramRecord, encodedAssertion, optionsWithAssertion);
+        const retry: Promise<TResult> = callRpcWithStepUp<TResult>(underlying, method, paramRecord, encodedAssertion, {
+          ...optionsWithAssertion,
+          ...(onRunning ? {
+            onRunning: () => {
+              running = retry;
+              onRunning();
+            },
+          } : {}),
+        });
+        const result = await retry;
         retryCompleted = true;
         retriedResult = result;
         return result;
@@ -967,6 +1033,7 @@ export function createStepUpAwareClientProxy(
       if (retryCompleted) {
         return retriedResult as TResult;
       }
+      if (running) return running;
       if (assertionPayload === null || assertionPayload === undefined) {
         throw new StepUpCancelledError();
       }

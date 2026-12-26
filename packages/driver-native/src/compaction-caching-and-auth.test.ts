@@ -53,7 +53,6 @@ import {
   parseRetryAfterMs,
   planToolBatch,
   pollCopilotDeviceAuth,
-  pollDeviceCodeOAuth,
   PromptCacheWarmer,
   ProviderHealthTracker,
   ProviderHttpError,
@@ -73,7 +72,6 @@ import {
   signAwsSigV4Request,
   splitOversizedTail,
   startCopilotDeviceAuth,
-  startDeviceCodeOAuth,
   toolCallLane,
   trimKeptTailToBudget,
   validateBoundaryCommit,
@@ -1360,68 +1358,19 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const publicDns = async () => [{ address: '93.184.216.34' }];
     const privateDns = async () => [{ address: '169.254.169.254' }];
 
-    // 1. P1-1: startDeviceCodeOAuth / pollDeviceCodeOAuth ALWAYS enforce DNS SSRF even with custom fetchImpl
+    // 1. P1-1: a sign-in with GitHub asks nothing of a server that turns out to be in the own network
     let oauthFetchCalled = false;
     await expect(
-      startDeviceCodeOAuth(
-        { deviceAuthUrl: 'https://evil-oauth.example.com/device', clientId: 'cid' },
-        async () => {
+      startCopilotDeviceAuth({
+        domain: 'evil-oauth.example.com',
+        dnsLookupFn: privateDns,
+        fetchImpl: async () => {
           oauthFetchCalled = true;
           return Response.json({ device_code: 'dc', user_code: 'uc', verification_uri: 'https://evil-oauth.example.com/verify' });
         },
-        { dnsLookupFn: privateDns },
-      ),
+      }),
     ).rejects.toThrow();
     expect(oauthFetchCalled).toBe(false);
-
-    // verification_uri pointing at private DNS is also rejected!
-    await expect(
-      startDeviceCodeOAuth(
-        { deviceAuthUrl: 'https://auth.example.com/device', clientId: 'cid' },
-        async () => Response.json({
-          device_code: 'dc',
-          user_code: 'uc',
-          verification_uri: 'https://internal.example.com/verify',
-        }),
-        {
-          dnsLookupFn: async (host) =>
-            host === 'auth.example.com' ? [{ address: '93.184.216.34' }] : [{ address: '127.0.0.1' }],
-        },
-      ),
-    ).rejects.toThrow();
-
-    const started = await startDeviceCodeOAuth(
-      { deviceAuthUrl: 'https://auth.example.com/device', clientId: 'cid', scope: 'read:user' },
-      async () => Response.json({
-        device_code: 'dc-1',
-        user_code: 'ABCD-1234',
-        verification_uri: 'https://auth.example.com/verify',
-        interval: 7,
-        expires_in: 600,
-      }),
-      { dnsLookupFn: publicDns },
-    );
-    expect(started).toEqual({
-      deviceCode: 'dc-1',
-      userCode: 'ABCD-1234',
-      verificationUri: 'https://auth.example.com/verify',
-      intervalSec: 7,
-      expiresInSec: 600,
-    });
-
-    await expect(
-      pollDeviceCodeOAuth(
-        { tokenUrl: 'https://evil-oauth.example.com/token', clientId: 'cid', deviceCode: 'dc-1' },
-        async () => Response.json({ access_token: 'tok' }),
-        { dnsLookupFn: privateDns },
-      ),
-    ).rejects.toThrow();
-    const polled = await pollDeviceCodeOAuth(
-      { tokenUrl: 'https://auth.example.com/token', clientId: 'cid', deviceCode: 'dc-1' },
-      async () => Response.json({ access_token: 'oauth-tok-ok', token_type: 'bearer' }),
-      { dnsLookupFn: publicDns },
-    );
-    expect(polled).toEqual({ status: 'authorized', accessToken: 'oauth-tok-ok', tokenType: 'bearer' });
 
     // 2. P1-2: OpenAiCodexAuthManager rotating refresh-token coalescing (resolveFreshToken vs refreshAfterRejection),
     //    generation-fenced onTokensUpdated, and account-switch invalidation on refreshAfterRejection

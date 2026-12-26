@@ -21,6 +21,7 @@ import {
   hardenSandboxedSrcDocHtml,
   inspectSandboxedHtmlDocument,
 } from '../lib/sandbox-html-csp.ts';
+import { createStepUpAwareClientProxy } from '../lib/step-up-rpc.ts';
 import { ChatView } from './ChatView.tsx';
 import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
@@ -32,6 +33,8 @@ import { PluginsManagerTab } from './PluginsManagerTab.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
+
+const CONNECTED: ClientRuntimeState = { ...createInitialClientState(), connection: 'connected' };
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -749,121 +752,88 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('EcosystemOpsPanel marks skill proposals with where they come from, promotes them, and forwards/clears Kanban leaseToken on move', async () => {
+  test('the proposed skills load by themselves, say when their conversation had read text from outside, and are taken', async () => {
     const { rootEl } = installMiniDom();
-    const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
+    let proposals = [
+      { id: 'prop_exposed', name: 'deploy-helper', description: 'Deploys', body: '# Deploy', sourceSessionId: 'sess_1', sourceExposed: true, sourceTainted: true },
+      { id: 'prop_plain', name: 'plain-skill', description: 'Plain', body: '# Plain', sourceSessionId: 'sess_2', sourceExposed: false, sourceTainted: false },
+    ];
     const client = new StepUpTestClient({
-      'skills.proposals.list': () => ({
-        proposals: [
-          {
-            id: 'prop_exposed_tainted',
-            name: 'deploy-helper',
-            description: 'Curated from exposed session',
-            status: 'proposed',
-            sourceSessionId: 'sess_ext_1',
-            sourceExposed: true,
-            sourceTainted: true,
-            requiresOwnerReview: true,
-          },
-          {
-            id: 'prop_tainted_only',
-            name: 'tainted-only-skill',
-            status: 'proposed',
-            sourceExposed: false,
-            sourceTainted: true,
-          },
-        ],
-      }),
-      'skills.promoteProposal': () => ({ ok: true }),
-      'kanban.cards.list': () => ({
-        cards: [{ id: 'c1', projectId: 'default', title: 'Lease Card', status: 'ready', version: 1, hasActiveLease: false }],
-      }),
-      'kanban.cards.claim': () => ({
-        ok: true,
-        leaseToken: 'lt_active_42',
-        card: { id: 'c1', projectId: 'default', title: 'Lease Card', status: 'in_progress', version: 2, leaseOwner: 'worker-ui', hasActiveLease: true },
-      }),
-      'kanban.cards.move': (params) => ({
-        ok: true,
-        card: {
-          id: 'c1',
-          projectId: 'default',
-          title: 'Lease Card',
-          status: String(params?.['status'] ?? 'review'),
-          version: Number(params?.['expectedVersion'] ?? 2) + 1,
-          leaseOwner: null,
-          hasActiveLease: false,
-        },
-      }),
+      'skills.proposals.list': () => ({ proposals, total: proposals.length }),
+      'skills.promoteProposal': (params) => {
+        proposals = proposals.filter(({ id }) => id !== params?.['proposalId']);
+        return { ok: true };
+      },
     });
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(
-        <EcosystemOpsPanel client={client} initialSection="proposals" onNotify={(msg, tone) => notices.push({ msg, tone })} />,
-      );
+      root.render(<EcosystemOpsPanel client={client} state={CONNECTED} initialSection="proposals" onNotify={() => {}} />);
       await flushMicrotasks();
     });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Load Proposals');
-      await flushMicrotasks();
-    });
-
-    expect(rootEl.textContent).toContain('exposed session');
-    expect(rootEl.textContent).toContain('tainted source');
-    expect(rootEl.textContent).toContain('owner review required');
-
-    const promoteBtns = rootEl.querySelectorAll('button').filter((b) => b.textContent.includes('Promote'));
-    expect(promoteBtns).toHaveLength(2);
-    expect(rootEl.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(rootEl.textContent.split('text from outside')).toHaveLength(2);
 
     await act(async () => {
-      clickElement(promoteBtns[0]!);
+      clickBtnByText(rootEl, 'Take it');
       await flushMicrotasks();
     });
-    const promoteCall = client.calls.find((c) => c.method === 'skills.promoteProposal');
-    expect(promoteCall?.params).toEqual({
-      proposalId: 'prop_exposed_tainted',
+    expect(client.calls.find((c) => c.method === 'skills.promoteProposal')?.params).toEqual({
+      proposalId: 'prop_exposed',
       approveAndEnable: true,
     });
+    expect(rootEl.textContent).not.toContain('deploy-helper');
+    expect(rootEl.textContent).toContain('plain-skill');
 
-    // Switch to Kanban section, claim lease, move in_progress -> review (forwards leaseToken & cleans up), then move review -> done (no stale leaseToken)
-    await act(async () => {
-      clickBtnByText(rootEl, 'Kanban & Triage');
+    await act(async () => { root.unmount(); });
+  });
+
+  test('where the proposed skills need the passkey, only a press asks for it, never opening them, a change or a reconnect', async () => {
+    const { rootEl } = installMiniDom();
+    const names = ['first-skill'];
+    const raw = new StepUpTestClient({
+      'skills.proposals.list': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('skills.proposals.list');
+        return { proposals: names.map((name) => ({ id: name, name, description: '', body: '' })), total: names.length };
+      },
+    });
+    const questions: Array<(assertion: string | undefined) => void> = [];
+    const client = createStepUpAwareClientProxy(raw, () => new Promise((answer) => { questions.push(answer); }));
+    const root = createRoot(toDomContainer(rootEl));
+    const show = (connection: 'connected' | 'reconnecting', skillProposalChanges: number): Promise<void> => act(async () => {
+      root.render(<EcosystemOpsPanel client={client} state={{ ...CONNECTED, connection, skillProposalChanges }} initialSection="proposals" onNotify={() => {}} />);
       await flushMicrotasks();
     });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Load Board');
+    const answer = (assertion: string | undefined): Promise<void> => act(async () => {
+      questions.at(-1)?.(assertion);
       await flushMicrotasks();
     });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Claim');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Move → review');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Move → done');
+    const press = (): Promise<void> => act(async () => {
+      clickBtnByText(rootEl, 'Load them');
       await flushMicrotasks();
     });
 
-    const moveCalls = client.calls.filter((c) => c.method === 'kanban.cards.move');
-    expect(moveCalls).toHaveLength(2);
-    expect(moveCalls[0]?.params).toEqual({
-      cardId: 'c1',
-      expectedVersion: 2,
-      status: 'review',
-      leaseToken: 'lt_active_42',
-    });
-    expect(moveCalls[1]?.params).toEqual({
-      cardId: 'c1',
-      expectedVersion: 3,
-      status: 'done',
-    });
-    expect('leaseToken' in (moveCalls[1]?.params ?? {})).toBe(false);
+    await show('connected', 0);
+    expect(questions).toHaveLength(0);
+    expect(rootEl.textContent).toContain('are only shown with your passkey');
+    await press();
+    expect(questions).toHaveLength(1);
+    await answer(undefined);
+    expect(rootEl.textContent).toContain('You closed the question for your passkey');
+    await show('connected', 1);
+    await show('reconnecting', 1);
+    await show('connected', 1);
+    expect(questions).toHaveLength(1);
 
+    await press();
+    expect(questions).toHaveLength(2);
+    await answer('assertion');
+    expect(rootEl.textContent).toContain('first-skill');
+
+    names.push('second-skill');
+    await show('connected', 2);
+    expect(questions).toHaveLength(2);
+    expect(rootEl.textContent).toContain('first-skill');
+    expect(rootEl.textContent).toContain('The proposals have changed.');
     await act(async () => { root.unmount(); });
   });
 
@@ -1007,19 +977,22 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     expect(acpClient.calls.filter((c) => c.method === 'acp.agents.install')).toHaveLength(2);
 
-    // 5. EcosystemOpsPanel: skills.proposals.list triggers StepUpVerificationModal on 428
+    // 5. EcosystemOpsPanel: skills.promoteProposal triggers StepUpVerificationModal on 428
+    let isTaken = false;
     const ecoClient = new StepUpTestClient({
-      'skills.proposals.list': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('skills.proposals.list');
-        return { proposals: [{ id: 'p_step', name: 'verified-skill', status: 'proposed' }] };
+      'skills.proposals.list': () => (isTaken ? { proposals: [], total: 0 } : { proposals: [{ id: 'p_step', name: 'verified-skill' }], total: 1 }),
+      'skills.promoteProposal': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('skills.promoteProposal');
+        isTaken = true;
+        return { ok: true };
       },
     });
     await act(async () => {
-      root.render(<EcosystemOpsPanel client={ecoClient} initialSection="proposals" onNotify={() => {}} />);
+      root.render(<EcosystemOpsPanel client={ecoClient} state={CONNECTED} initialSection="proposals" onNotify={() => {}} />);
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(rootEl, 'Load Proposals');
+      clickBtnByText(rootEl, 'Take it');
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
@@ -1027,7 +1000,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(win.document.body, 'Verify with Passkey');
       await flushMicrotasks();
     });
-    expect(rootEl.textContent).toContain('verified-skill');
+    expect(rootEl.textContent).toContain('No proposals at the moment.');
 
     // 6. SessionOpsPanel: session.contextEdit (list) triggers StepUpVerificationModal on 428
     const sessClient = new StepUpTestClient({
@@ -1674,6 +1647,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         return { ok: true };
       },
       'usage.conversation': () => ({ figures: {}, uncounted: [] }),
+      'voice.recordings.list': () => ({ recordings: [] }),
     });
 
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];

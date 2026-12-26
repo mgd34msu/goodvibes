@@ -1,15 +1,6 @@
+/** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
+import type { UnsentMail } from '@goodvibes/client-runtime';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
-
-/** What was typed into a mail that is neither sent nor discarded yet. */
-export interface UnsentMail {
-  readonly to: string;
-  readonly subject: string;
-  readonly body: string;
-  /** The sender that was chosen; missing while it is the usual one. */
-  readonly from?: string | undefined;
-  /** The mail it answers. */
-  readonly answers?: { readonly id: string; readonly subject: string } | undefined;
-}
 
 const PREFIX = 'gv_unsent_mail:';
 
@@ -21,9 +12,9 @@ const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:$
 function parse(stored: string | null): UnsentMail | undefined {
   if (!stored) return undefined;
   try {
-    const { to, subject, body, from, answers } = JSON.parse(stored) as Partial<UnsentMail>;
+    const { to, subject, body, from, answers, draftId } = JSON.parse(stored) as Partial<UnsentMail>;
     if (typeof to !== 'string' || typeof subject !== 'string' || typeof body !== 'string') return undefined;
-    return { to, subject, body, ...(from === undefined ? {} : { from }), ...(answers ? { answers } : {}) };
+    return { to, subject, body, ...(from === undefined ? {} : { from }), ...(answers ? { answers } : {}), ...(draftId ? { draftId } : {}) };
   } catch {
     return undefined;
   }

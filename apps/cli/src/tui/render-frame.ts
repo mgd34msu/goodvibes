@@ -1,4 +1,4 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, stopWaitingLabel } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -189,7 +189,7 @@ export function getContextInspectorData(s: TuiSessionState): {
 const listNumbers = new WeakMap<object, number>();
 let lastListNumber = 0;
 
-/** A number for a list as it was loaded: another one means other contents. */
+/** A number for a list or an answer as it was loaded: another one means other contents. */
 function keyOf(list: object): number {
   const known = listNumbers.get(list);
   if (known !== undefined) return known;
@@ -229,7 +229,7 @@ function computeWorkspaceModalCacheKey(
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
-      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
+      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
@@ -248,7 +248,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
       const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
-      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
       return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
@@ -258,12 +258,12 @@ function computeWorkspaceModalCacheKey(
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
       const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
     }
     case 'autonomy': {
       const lvl = getCurrentAutonomyLevel(s);
       const tick = wm.selectedIndex === 5 ? s.compositor.getSpinnerTick() : 0;
-      return `${base}|${lvl}|${wm.selectedIndex}|${wm.confirmingYolo ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${wm.fallbackActive ? 1 : 0}|${wm.fallbackReason ?? ''}|${tick}`;
+      return `${base}|${lvl}|${wm.selectedIndex}|${wm.confirmingYolo ? 1 : 0}|${keyOf(s.decisionModel)}|${tick}`;
     }
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
@@ -355,6 +355,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       entries: wm.entries,
+      problem: wm.problem,
       selectedIndex: wm.selectedIndex,
       isLight,
       tokens,
@@ -403,7 +404,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       confirmRemoveId: wm.confirmRemoveId,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
@@ -448,7 +449,8 @@ function buildWorkspaceModalLayerUncached(
       programSignIn: wm.programSignIn,
       showsEmail: wm.showsEmail,
       refreshing: wm.refreshing,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });
@@ -460,7 +462,8 @@ function buildWorkspaceModalLayerUncached(
       rows,
       drivers: wm.drivers,
       selectedIndex: wm.selectedIndex,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });
@@ -520,6 +523,7 @@ function buildWorkspaceModalLayerUncached(
       rules: wm.rules,
       neverRun: wm.neverRun,
       exposures: wm.exposures,
+      problems: wm.problems,
       selectedIndex: wm.selectedIndex,
       addingNeverRun: wm.addingNeverRun,
       neverRunDraft: wm.neverRunDraft,
@@ -558,8 +562,7 @@ function buildWorkspaceModalLayerUncached(
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
       autonomyLevel: getCurrentAutonomyLevel(s),
-      fallbackActive: s.autonomyFallbackActive,
-      decisionModelAvailable: wm.decisionModelAvailable,
+      decisionModel: s.decisionModel,
       spinnerTick: s.compositor.getSpinnerTick(),
       providers: wm.providers,
       activeTheme: theme,
@@ -596,9 +599,7 @@ function buildWorkspaceModalLayerUncached(
       currentLevel: getCurrentAutonomyLevel(s),
       selectedIndex: wm.selectedIndex,
       confirmingYolo: wm.confirmingYolo,
-      decisionModelAvailable: wm.decisionModelAvailable,
-      fallbackActive: wm.fallbackActive,
-      fallbackReason: wm.fallbackReason,
+      decisionModel: s.decisionModel,
       spinnerTick: s.compositor.getSpinnerTick(),
       isLight,
       tokens,
@@ -644,7 +645,8 @@ function buildWorkspaceModalLayerUncached(
       modules: wm.modules,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      statusNotice: wm.statusNotice ?? wm.problem,
+      isNotLoaded: wm.problem !== undefined,
       isLight,
       tokens,
     });
@@ -825,7 +827,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       where: formatActiveHostChrome(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
-      fallbackActive: s.autonomyFallbackActive,
+      fallbackActive: s.decisionModel.fallbackActive,
       ...(files
         ? {
             throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,
@@ -865,12 +867,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
-    ...(waiting ? {
-      waiting: {
-        text: waiting.text,
-        ...(waiting.stops ? { key: { key: 'esc', does: stopWaitingLabel(waiting.stops).toLowerCase() } } : {}),
-      },
-    } : {}),
+    ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

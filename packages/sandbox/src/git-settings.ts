@@ -17,8 +17,9 @@ import {
 import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
-import { removeTreeSync } from './fs-safety.ts';
+import { readStart } from './fs-safety.ts';
 import type { Mount } from './mounts.ts';
+import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
 /**
  * Git's settings of a repository, for a command that may use it but not set it up: the one of its worktree, for example.
@@ -30,7 +31,7 @@ import type { Mount } from './mounts.ts';
 const SHOWN_AT = '/run/goodvibes-git-settings';
 const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
-const MEMORY_SHARE = 16;
+export const MEMORY_SHARE = 16;
 const NAMED_SETTINGS = 20;
 
 /** The values of each setting. Null is a setting without a value. */
@@ -44,9 +45,15 @@ export function askGit(...args: readonly string[]): string | null {
   return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
 }
 
+/** Throws what the system says when a file can't be read. Git itself only says that it can't. */
+const checkCanRead = (file: string): void => closeSync(openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+
 function settingsIn(file: string): Settings {
   const listed = askGit('config', '--file', file, '--no-includes', '-z', '--list');
-  if (listed === null) throw new Error('Git can not read them');
+  if (listed === null) {
+    checkCanRead(file);
+    throw new Error('Git can not read them');
+  }
   const settings = new Map<string, (string | null)[]>();
   for (const entry of listed.split('\0')) {
     if (!entry) continue;
@@ -223,35 +230,10 @@ export function readFileAt(path: string): FileNow {
     const st = fstatSync(fd);
     if (stamp === null || !st.isFile()) throw new Error('that is no settings file');
     if (st.size > freemem() / MEMORY_SHARE) throw new Error(`there is not enough memory free for ${Math.ceil(st.size / 1024 ** 2).toLocaleString('en-US')} MB of settings`);
-    return { text: readFileSync(fd), stamp };
+    return { text: readStart(fd, st.size), stamp };
   } finally {
     closeSync(fd);
   }
-}
-
-/**
- * Git's own lock for a settings file: whoever makes `<file>.lock` may write. Throws while another program has it. If `use`
- * returns text, it becomes the file, and the stamp of that is returned.
- */
-function whileLocked(file: string, use: () => Buffer | undefined): string | null {
-  const lock = `${file}.lock`;
-  const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    const text = use();
-    if (text) {
-      writeFileSync(fd, text);
-      const stamp = stampOf(lock);
-      renameSync(lock, file);
-      return stamp;
-    }
-  } catch (err) {
-    rmSync(lock, { force: true });
-    throw err;
-  } finally {
-    closeSync(fd);
-  }
-  rmSync(lock, { force: true });
-  return null;
 }
 
 /** Writes over the text of a file. A new file in its place would take the protection off it in every running sandbox. */
@@ -278,6 +260,12 @@ export class GitSettingsCopy {
   private realStamp: string | null = null;
   private refused: readonly string[] = [];
   private isShown = false;
+  /** The permissions of the real file before the command. */
+  private mode: number | undefined;
+  /** The same of the folders on the way to it. */
+  private rights = new FolderRights();
+  /** The locks of this process that are there. */
+  private readonly locks = new Set<string>();
   /** The folder that the command sees. What it doesn't see lies beside it, under the same name with an ending. */
   readonly folder: string;
   private readonly copy: string;
@@ -287,27 +275,19 @@ export class GitSettingsCopy {
     this.copy = join(this.folder, FILE_NAME);
   }
 
-  /** The copies that a GoodVibes that is no longer running has left behind. */
+  /** The copies that a GoodVibes that is no longer running has left behind. `finish` saves what its commands have set. */
   static leftIn(dir: string): readonly GitSettingsCopy[] {
     return readdirSync(dir).flatMap((name) => {
       const [, index] = /^git-(\d+)$/.exec(name) ?? [];
       try {
-        return index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
-      } catch {
+        const left = index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
+        for (const copy of left) copy.isShown = true;
+        return left;
+      } catch (err) {
         // The command never started.
-        removeTreeSync(join(dir, name));
+        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') removeIfPossible(join(dir, name));
         return [];
       }
-    });
-  }
-
-  /** Saves what the commands of that GoodVibes have set. */
-  static finishAbandoned(dir: string): readonly string[] {
-    return GitSettingsCopy.leftIn(dir).flatMap((left) => {
-      left.isShown = true;
-      const notes = left.finish();
-      left.remove();
-      return notes;
     });
   }
 
@@ -315,6 +295,9 @@ export class GitSettingsCopy {
   prepare(): boolean {
     this.isShown = false;
     try {
+      this.mode = lstatSync(this.file).mode & 0o7777;
+      this.rights = new FolderRights();
+      this.rights.note(dirname(this.file));
       if (!this.isRight()) this.write();
     } catch {
       this.remove();
@@ -357,6 +340,7 @@ export class GitSettingsCopy {
   look(): void {
     if (!this.isShown) return;
     try {
+      for (const lock of this.locks) this.unlock(lock);
       this.save();
       this.refresh();
     } catch {
@@ -369,6 +353,11 @@ export class GitSettingsCopy {
     if (!this.isShown) return [];
     const notes: string[] = [];
     try {
+      // The command can have closed them to itself.
+      this.giveBackRights();
+      openForOwner(this.folder, OWNER);
+      openForOwner(this.copy, 0o600);
+      for (const lock of this.locks) this.unlock(lock);
       this.save();
     } catch (err) {
       const isLocked = err instanceof Error && 'code' in err && err.code === 'EEXIST';
@@ -383,8 +372,48 @@ export class GitSettingsCopy {
     return notes;
   }
 
+  /** With Landlock alone, a command can close the real file as well. After a crash, it isn't known what permissions it had. */
+  giveBackRights(): void {
+    if (this.mode === undefined) openForOwner(this.file, 0o400);
+    else giveBackMode(this.file, this.mode);
+  }
+
+  /** Throws while the command has closed them, or a folder on the way: then Git doesn't find anything there. */
+  checkIsOpen(): void {
+    checkCanRead(this.file);
+  }
+
   remove(): void {
-    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) removeTreeSync(`${this.folder}${ending}`);
+    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) removeIfPossible(`${this.folder}${ending}`);
+  }
+
+  /**
+   * Git's own lock for a settings file: whoever makes `<file>.lock` may write. Throws while another program has it. If
+   * `use` returns text, it becomes the file, and the stamp of that is returned.
+   */
+  private whileLocked(file: string, use: () => Buffer | undefined): string | null {
+    const lock = `${file}.lock`;
+    if (this.locks.has(lock)) this.unlock(lock);
+    const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    this.locks.add(lock);
+    try {
+      const text = use();
+      if (!text) return null;
+      writeFileSync(fd, text);
+      const stamp = stampOf(lock);
+      renameSync(lock, file);
+      this.locks.delete(lock);
+      return stamp;
+    } finally {
+      closeSync(fd);
+      if (this.locks.has(lock)) this.unlock(lock);
+    }
+  }
+
+  /** The command can have closed the folder meanwhile. A lock that stays would keep everybody from changing the settings. */
+  private unlock(lock: string): void {
+    this.rights.use(dirname(lock), () => rmSync(lock, { force: true }));
+    this.locks.delete(lock);
   }
 
   private save(): void {
@@ -420,7 +449,7 @@ export class GitSettingsCopy {
     if (text.equals(before)) return true;
     if (!differInRemoteBranchesOnly(before, text)) return false;
     let isStored = false;
-    whileLocked(this.file, () => {
+    this.whileLocked(this.file, () => {
       if (!readFileAt(this.file).text.equals(before)) return undefined;
       writeOver(this.file, text, before);
       isStored = true;
@@ -450,7 +479,7 @@ export class GitSettingsCopy {
   private store(saved: Settings): string {
     const next = `${this.folder}.next`;
     let before = '';
-    whileLocked(this.file, () => {
+    this.whileLocked(this.file, () => {
       const real = readFileAt(this.file);
       before = real.stamp;
       writeFileSync(next, real.text, { mode: 0o600 });
@@ -475,7 +504,7 @@ export class GitSettingsCopy {
     const stamp = stampOf(this.file);
     if (stamp === null || stamp === this.realStamp) return;
     const real = readFileAt(this.file);
-    const fresh = whileLocked(this.copy, () => (stampOf(this.copy) === this.copyStamp ? real.text : undefined));
+    const fresh = this.whileLocked(this.copy, () => (stampOf(this.copy) === this.copyStamp ? real.text : undefined));
     if (fresh === null) return;
     writeFileSync(`${this.folder}.before`, real.text);
     this.known = undefined;

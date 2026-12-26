@@ -448,8 +448,8 @@ export class OwnerProfileStore {
     private readonly db: Database,
     private readonly options?: OwnerProfileStoreOptions,
   ) {
+    this.db.exec(MOD_OWNER_PROFILE_DDL);
     this.db.exec(`
-      ${MOD_OWNER_PROFILE_DDL}
       CREATE TABLE IF NOT EXISTS mod_owner_profile_notes (
         id TEXT PRIMARY KEY,
         section TEXT NOT NULL,
@@ -459,8 +459,8 @@ export class OwnerProfileStore {
         deleted_at INTEGER,
         created_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC);
     `);
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC)');
   }
 
   private hasSessionsTable(): boolean {

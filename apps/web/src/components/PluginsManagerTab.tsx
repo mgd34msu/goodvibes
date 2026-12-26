@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
+import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptied } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 export type PluginTrustTierValue = 'untrusted' | 'limited' | 'trusted';
 export type BundleSourceKind = 'file' | 'url' | 'git';
@@ -292,13 +295,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const { client, connected, callWithStepUp: externalCallWithStepUp, onNotify } = props;
   const internalStepUp = useStepUpRpc(client);
   const invokeAdminRpc = externalCallWithStepUp ?? internalStepUp.callWithStepUp;
-  const invokeAdminRpcRef = useRef(invokeAdminRpc);
-  invokeAdminRpcRef.current = invokeAdminRpc;
 
+  const { readings, read } = useReadings(client);
   const [statusData, setStatusData] = useState<PluginStatusResponse | null>(null);
   const [bundles, setBundles] = useState<readonly InstalledBundleEntry[]>([]);
   const [trustRecords, setTrustRecords] = useState<readonly PluginTrustRecordEntry[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -377,65 +379,27 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     }
   }, [onNotify]);
 
-  const refreshAll = useCallback(async (): Promise<void> => {
-    const reqClient = activeClientRef.current;
-    const reqHostGen = hostGenRef.current;
-    if (!reqClient || !connected) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const [statusRes, bundlesRes, trustRes] = await Promise.allSettled([
-        invokeAdminRpcRef.current<PluginStatusResponse>('plugins.status', {}),
-        invokeAdminRpcRef.current<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>('plugins.bundles.list', {}),
-        invokeAdminRpcRef.current<{
-          readonly records?: readonly PluginTrustRecordEntry[] | undefined;
-        }>('plugins.trust.list', {}),
-      ]);
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-
-      if (statusRes.status === 'fulfilled' && statusRes.value && typeof statusRes.value === 'object') {
-        setStatusData(statusRes.value);
-      } else if (statusRes.status === 'rejected' && !isStepUpCancelledError(statusRes.reason)) {
-        setError(errMsg(statusRes.reason));
-      }
-
-      if (bundlesRes.status === 'fulfilled' && Array.isArray(bundlesRes.value?.bundles)) {
-        setBundles(bundlesRes.value.bundles);
-      } else if (bundlesRes.status === 'fulfilled') {
-        setBundles([]);
-      }
-
-      if (trustRes.status === 'fulfilled' && trustRes.value && typeof trustRes.value === 'object') {
-        const list = trustRes.value.records ?? [];
-        const normalized = Array.isArray(list)
-          ? list
-              .map((entry) => normalizePluginTrustRecord(entry))
-              .filter((entry): entry is PluginTrustRecordEntry => entry !== null)
-          : [];
-        setTrustRecords(normalized);
-      }
-    } finally {
-      if (isCurrentHost(reqClient, reqHostGen)) {
-        setLoading(false);
-      }
-    }
-  }, [connected]);
+  // Each of the three is read by itself; away from home each has its own press for the passkey.
+  type Why = { readonly isByPerson?: boolean; readonly isChanged?: boolean };
+  const readStatus = (why?: Why): Promise<void> => read<PluginStatusResponse>('status', 'plugins.status', {}, setStatusData, why);
+  const readBundles = (why?: Why): Promise<void> => read<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>(
+    'bundles', 'plugins.bundles.list', {}, (answer) => setBundles(answer.bundles ?? []), why,
+  );
+  const readTrust = (why?: Why): Promise<void> => read<{ readonly records?: readonly PluginTrustRecordEntry[] | undefined }>(
+    'trust', 'plugins.trust.list', {},
+    ({ records = [] }) => setTrustRecords(records.map(normalizePluginTrustRecord).filter((record) => record !== null)),
+    why,
+  );
+  const refreshAll = async (why?: Why): Promise<void> => {
+    if (!connected) return;
+    await Promise.all([readStatus(why), readBundles(why), readTrust(why)]);
+  };
 
   useEffect(() => {
     if (!client || !connected) return undefined;
     void refreshAll();
-    const unsub = typeof client.subscribeEvents === 'function'
-      ? client.subscribeEvents((env) => {
-          const rawEv = (env as { event?: Record<string, unknown> })?.event;
-          if (rawEv && rawEv['type'] === 'plugin.changed') {
-            void refreshAll();
-          }
-        })
-      : undefined;
-    return () => {
-      unsub?.();
-    };
-  }, [client, connected, refreshAll]);
+    return onPluginChanged(client, () => void refreshAll({ isChanged: true }));
+  }, [client, connected]);
 
   const runMutating = async (
     key: string,
@@ -449,7 +413,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     try {
       await fn(reqClient, reqHostGen);
       if (isCurrentHost(reqClient, reqHostGen)) {
-        await refreshAll();
+        await refreshAll({ isChanged: true });
       }
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -727,17 +691,24 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           <div>
             <strong>Plugin Runtime Status</strong>
             <div className="gv-muted" style={{ fontSize: 12 }}>
-              Active QuickJS VMs: <strong>{statusData?.activeVmCount ?? 0}</strong>
-              {' · '}
-              Third-party plugins: <strong>{statusData?.allowThirdPartyPlugins === false ? 'disabled' : 'enabled'}</strong>
+              {statusData && (
+                <>
+                  Active QuickJS VMs: <strong>{statusData.activeVmCount ?? 0}</strong>
+                  {' · '}
+                  Third-party plugins: <strong>{statusData.allowThirdPartyPlugins === false ? 'disabled' : 'enabled'}</strong>
+                </>
+              )}
             </div>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
             <button
               type="button"
               className="gv-btn"
-              disabled={!connected || loading}
-              onClick={() => void refreshAll()}
+              disabled={!connected || isRefreshing}
+              onClick={() => {
+                setIsRefreshing(true);
+                void refreshAll({ isByPerson: true }).finally(() => setIsRefreshing(false));
+              }}
             >
               <RefreshCw size={13} /> Refresh
             </button>
@@ -769,9 +740,10 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Loaded Plugins ({plugins.length})</strong>
+        <strong>Loaded Plugins{isRead(readings['status']) ? ` (${plugins.length})` : ''}</strong>
+        <ReadingLine reading={readings['status']} what="The plugins" onLoad={() => void readStatus({ isByPerson: true })} />
         {plugins.length === 0 ? (
-          <div className="gv-muted" style={{ fontSize: 12 }}>No plugins loaded on this daemon.</div>
+          isRead(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugins loaded on this daemon.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
@@ -861,10 +833,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Installed Bundles ({bundles.length})</strong>
+        <strong>Installed Bundles{isRead(readings['bundles']) ? ` (${bundles.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Bundles always install at quarantined <code>untrusted</code> tier until explicitly approved.
         </div>
+        <ReadingLine reading={readings['bundles']} what="The bundles" onLoad={() => void readBundles({ isByPerson: true })} />
         {bundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {bundles.map((b) => (
@@ -985,7 +958,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Trust Store ({trustRecords.length})</strong>
+        <strong>Trust Store{isRead(readings['trust']) ? ` (${trustRecords.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Content-bound trust tiers. Optional Ed25519 public key PEM is passed to verify/trusted-grant requests.
         </div>
@@ -1002,8 +975,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             setVerifyResults({});
           }}
         />
+        <ReadingLine reading={readings['trust']} what="The tiers you gave" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
-          <div className="gv-muted" style={{ fontSize: 12 }}>No explicit trust grants recorded.</div>
+          isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>No explicit trust grants recorded.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {trustRecords.map((rec) => {

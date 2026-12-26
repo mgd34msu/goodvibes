@@ -8,6 +8,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./board": {
+      "types": "./src/board.ts",
+      "default": "./src/board.ts"
+    },
     "./connections": {
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"
@@ -47,6 +51,10 @@
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
+    },
+    "./recordings": {
+      "types": "./src/recordings.ts",
+      "default": "./src/recordings.ts"
     },
     "./rpc-parts": {
       "types": "./src/rpc-parts.ts",

@@ -325,6 +325,15 @@ export interface ResolvedDestination {
 }
 
 /**
+ * For an address that is only saved. Its server may be off, or this computer offline, where a lookup can take half a
+ * minute to fail. Whoever connects to the address looks the name up again and checks where it leads.
+ */
+export const ONLY_TO_SAVE = {
+  dnsLookupFn: (host: string) => withinLimit(dnsLookup(host, { all: true }), AbortSignal.timeout(2_000)),
+  allowUnresolvedDns: true,
+} as const;
+
+/**
  * Validate an operator-configured service base URL AND resolve DNS (fail-closed)
  * so hostnames resolving to cloud metadata IPs (`169.254.169.254`, `fd00:ec2::254`,
  * `100.100.100.200`) are blocked while legitimate LAN/loopback service endpoints remain allowed.
@@ -434,7 +443,7 @@ export async function readBoundedTextStream(resp: Response, maxBytes: number): P
 export class TooLargeError extends Error {}
 
 /** The pieces of a body. When much of it is there already, the thread is free in between. */
-async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
+export async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
   if (!resp.body) return;
   const reader = resp.body.getReader();
   const pace = new Pace();
@@ -488,19 +497,26 @@ export async function readBoundedJsonStrict(resp: Response, maxBytes: number, la
 /**
  * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (fail-closed)
  * returning both the parsed URL and its verified IP addresses for pinned connection establishment.
+ * `allowUnresolvedDns` is for saving an address only, never for connecting to it.
  */
 export async function resolveSafePublicDestination(
   raw: string,
   lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
-  options?: { readonly requireHttps?: boolean | undefined },
+  options?: { readonly requireHttps?: boolean | undefined; readonly allowUnresolvedDns?: boolean | undefined },
 ): Promise<ResolvedDestination> {
   const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(raw) : assertSafePublicHttpUrl(raw);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (IP_LITERAL_RE.test(host)) {
     return { url: parsed, addresses: [host] };
   }
-  const records = await lookupFn(host).catch((err: unknown) => { throw inWords(err, parsed, true); });
-  if (records.length === 0) throw new NoAnswerError(parsed, 'ENODATA', undefined, true);
+  const records = await lookupFn(host).catch((err: unknown) => {
+    if (options?.allowUnresolvedDns) return [];
+    throw inWords(err, parsed, true);
+  });
+  if (records.length === 0) {
+    if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
+    throw new NoAnswerError(parsed, 'ENODATA', undefined, true);
+  }
   const addresses: string[] = [];
   for (const rec of records) {
     if (isRestrictedHost(rec.address)) {
@@ -526,8 +542,9 @@ export async function assertSafePublicHttpUrlResolved(
 export async function assertSafePublicHttpsUrlResolved(
   raw: string,
   lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
+  options?: { readonly allowUnresolvedDns?: boolean | undefined },
 ): Promise<URL> {
-  const dest = await resolveSafePublicDestination(raw, lookupFn, { requireHttps: true });
+  const dest = await resolveSafePublicDestination(raw, lookupFn, { requireHttps: true, ...options });
   return dest.url;
 }
 

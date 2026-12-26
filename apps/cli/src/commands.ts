@@ -3,7 +3,6 @@ import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
   approvedText,
-  commitAndWatch,
   commitDoneLine,
   commitRunLine,
   foundText,
@@ -37,6 +36,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toBranchName,
   toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -53,6 +53,7 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
+import { commitAndKeep } from './begun-commits.ts';
 import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
@@ -81,7 +82,7 @@ import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-import { listChangedFiles } from './tui/git-changes.ts';
+import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
@@ -176,6 +177,7 @@ export type WorkspaceModalKind =
   | 'panels'
   | 'hosts'
   | 'mail'
+  | 'calendar'
   | 'purchases'
   | 'usage'
   | 'help'
@@ -222,6 +224,8 @@ export interface SlashCommandContext {
   readonly refreshStatus?: () => void;
   /** With a screen of its own the app shows `note` once that is closed. */
   readonly exit: (note?: string) => void;
+  /** Ends when the app is closed while the command still runs. */
+  readonly untilClosed?: Promise<void> | undefined;
 }
 
 export interface SlashCommandDef {
@@ -1027,10 +1031,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('drivers');
           return;
         }
-        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}\n`);
         }
         const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
         const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
@@ -1374,9 +1378,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd, newFiles: true });
-        const safeDiff = stripAllAnsi(res.diff);
-        ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
+        ctx.write(await readChangesAsText((method, params) => ctx.client.call(method, params), ctx.cwd));
       },
     }),
     defineCommand({
@@ -1449,7 +1451,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'create' && args[1]) {
-          const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
+          const safe = toBranchName(args[1]);
           await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
@@ -2481,20 +2483,21 @@ export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange
   return scopeLabel ? `Update ${scopeLabel}` : `Update ${changes.length} files`;
 }
 
-type WriteQuitContext = Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive' | 'openWorkspaceModal' | 'lines'>;
+type WriteQuitContext = Pick<SlashCommandContext, 'client' | 'cwd' | 'dataDir' | 'write' | 'exit' | 'sshActive' | 'openWorkspaceModal' | 'lines' | 'untilClosed'>;
 
-/** Commits, says which hook of the repository runs meanwhile, and lets the user stop it. */
-async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise<CommitResult> {
+/** Commits, says which hook of the repository runs meanwhile, and lets the user stop it. Null when the app is closed before its end. */
+async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise<CommitResult | null> {
   const { client, cwd, lines } = ctx;
   let hook: string | undefined;
   let isOver = false;
-  const made = commitAndWatch(client, cwd, message, (run) => {
+  const commit = commitAndKeep(ctx.dataDir, client, cwd, message, (run) => {
     if (!run?.hook || run.hook === hook) return;
     // The window shows how it goes on and can stop it.
     if (!hook && !lines) void ctx.openWorkspaceModal?.('changes');
     hook = run.hook;
     ctx.write(`[wq] ${commitRunLine(run)}${lines ? ' Ctrl+C stops it.' : ''}\n`);
-  }).finally(() => { isOver = true; });
+  });
+  const made = (ctx.untilClosed ? Promise.race([commit, ctx.untilClosed.then(() => null)]) : commit).finally(() => { isOver = true; });
   let force = false;
   while (lines && !isOver) {
     await lines.untilStopped(async (stopped) => {
@@ -2530,24 +2533,22 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    const pathsToStage = Array.from(
-      new Set(
-        files
-          .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
-          // After `git mv` Git no longer knows the old name and would refuse it.
-          .flatMap((f) => (f.oldPath && f.worktreeStatus === 'R' ? [f.oldPath, f.path] : [f.path])),
-      ),
-    );
-    if (pathsToStage.length > 0) {
+    if (files.some((f) => f.worktreeStatus !== ' ')) {
       ctx.write(`[wq] Staging changes in ${sanitizeDisplayText(ctx.cwd)}...\n`);
-      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: pathsToStage });
+      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
     }
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`[wq] Committing ${changes.length} change${changes.length === 1 ? '' : 's'}: ${sanitizeDisplayText(message)}\n`);
     const result = await commitBeforeQuit(ctx, message);
+    if (!result) {
+      const note = '[wq] The commit goes on. GoodVibes says how it ended when you open it again.\n';
+      ctx.write(note);
+      ctx.exit(note);
+      return;
+    }
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    const done = `[wq] Commit complete: ${commitDoneLine(`${shortHash} ${sanitizeDisplayText(message)}`, result)}\n`;
+    const done = `[wq] Commit complete: ${commitDoneLine(result, `${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
     if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
     ctx.write(done);
     ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);

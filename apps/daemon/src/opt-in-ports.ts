@@ -34,18 +34,6 @@ export function isMutatingMethod(httpMethod: string): boolean {
   return !NON_MUTATING_HTTP_METHODS.has(httpMethod.trim().toUpperCase());
 }
 
-export function callNeedsStepUp(
-  method: ModRemoteAccess.StepUpMethodFacts | null | undefined,
-  httpMethod: string,
-): boolean {
-  if (method?.effect !== undefined) return method.effect !== 'read';
-  if (method?.riskClass !== undefined) return method.riskClass !== 'read';
-  if (method?.scopes && method.scopes.length > 0) {
-    return method.scopes.some((s) => !s.startsWith('read:') && s !== 'session:read');
-  }
-  return isMutatingMethod(httpMethod);
-}
-
 const NEXT_ACTION_GUIDANCE: Readonly<Record<ModRemoteAccess.StepUpNextAction, string>> = {
   sign: 'Mint a challenge for this call (stepup.challenge.mint with its method and path), sign it with a registered passkey, and retry with the x-goodvibes-stepup-assertion header.',
   'mint-again': 'Mint a fresh challenge for this exact method, path, and principal (stepup.challenge.mint), sign it, and retry.',

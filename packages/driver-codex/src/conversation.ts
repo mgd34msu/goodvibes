@@ -147,6 +147,7 @@ export class CodexConversation implements DriverSession {
     this.server = new CodexAppServer(input.program, {
       onNotice: (method, params) => { this.onNotice(method, params); },
       onRequest: (id, method, params) => { void this.onRequest(id, method, params); },
+      onLeftOut: (reason) => { this.turn?.tell((callbacks) => { callbacks.onNote?.(reason); }); },
       onEnd: () => { this.onServerEnd(); },
     });
     this.goal = new CodexGoal(this.server);

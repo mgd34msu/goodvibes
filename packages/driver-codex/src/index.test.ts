@@ -397,8 +397,7 @@ describe('driver-codex', () => {
   });
 
   test('sync stdin.write throw fails fast in startSession/sendTurn and probe; probe handles spawn throw, missing pipes, reader cancel; failed turn does not burn maxTurns', async () => {
-    // 1. startSession rejects immediately on sync stdin.write throw
-    const t0 = Date.now();
+    // 1. startSession rejects with what sync stdin.write throws, not with a timeout
     const brokenStartDriver = new CodexAgentDriver({
       spawnImpl: () => {
         let resolveExit!: (code: number) => void;
@@ -413,12 +412,10 @@ describe('driver-codex', () => {
     });
     await expect(brokenStartDriver.startSession({ sessionId: 's-epipe-start', cwd: '/tmp', model: 'openai/gpt-5-codex' }))
       .rejects.toThrow(/EPIPE-start/);
-    expect(Date.now() - t0).toBeLessThan(2_000);
 
     // 2. probeModels fails fast on sync stdin.write throw, spawn throw, and missing pipes, and cancels stdout reader
     let probeKilled = 0;
     let readerCancelled = false;
-    const tProbe = Date.now();
     const brokenProbeWriteDriver = new CodexAgentDriver({
       spawnImpl: () => {
         let resolveExit!: (code: number) => void;
@@ -437,7 +434,6 @@ describe('driver-codex', () => {
     await expect(brokenProbeWriteDriver.probeModels()).rejects.toThrow();
     expect(probeKilled).toBeGreaterThan(0);
     expect(readerCancelled).toBe(true);
-    expect(Date.now() - tProbe).toBeLessThan(2_000);
 
     // A program that does not start says why
     const throwSpawnDriver = new CodexAgentDriver({

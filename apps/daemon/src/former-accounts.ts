@@ -25,7 +25,7 @@ interface FormerAccount {
 
 function read(account: string | undefined): StoredAccount {
   try {
-    return account === undefined ? {} : JSON.parse(account) as StoredAccount;
+    return account === undefined ? {} : (JSON.parse(account) as StoredAccount | null) ?? {};
   } catch {
     // What it had is not known any more.
     return {};
@@ -100,13 +100,18 @@ export function takeOverSecretsOfNamedAccounts({ secrets, sink }: Pick<DaemonCon
   }
 }
 
+/** What is set for the program now. */
+function setNow({ driverId, acpAgentId }: Pick<FormerAccount, 'driverId' | 'acpAgentId'>, sink: DaemonContext['sink']): StoredAccount {
+  const row = sink.db
+    .query<{ account_json: string }, [string, string]>('SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?')
+    .get(driverId, acpAgentId);
+  return read(row?.account_json);
+}
+
 /** Under which name each secret was stored, and under which it is now. Without those that were taken away since. */
 function secretsOfNamed({ id, isStillUsed, program, stored }: ReturnType<typeof formerAccounts>[number], sink: DaemonContext['sink']) {
   if (!program || !isStillUsed) return [];
-  const row = sink.db
-    .query<{ account_json: string }, [string, string]>('SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?')
-    .get(program.driverId, program.acpAgentId);
-  const listed = new Set(accountSecretNames(program, read(row?.account_json)));
+  const listed = new Set(accountSecretNames(program, setNow(program, sink)));
   const former = accountSecretNames(program, stored, id);
   return accountSecretNames(program, stored)
     .flatMap((name, at) => (listed.has(name) ? [{ former: `drivers.account.${former[at]!}`, now: `drivers.account.${name}` }] : []));
@@ -121,7 +126,9 @@ export async function letGoOfFormerAccounts(
     // The store may have been locked at the start.
     if (secretsOfNamed(account, sink).some(({ now }) => !secrets.has(now))) continue;
     if (program) {
-      for (const name of accountSecretNames(program, stored, id)) secrets.delete(`drivers.account.${name}`);
+      // What was set since is under the former name too.
+      const all = isStillUsed ? [stored, setNow(program, sink)] : [stored];
+      for (const name of new Set(all.flatMap((account) => accountSecretNames(program, account, id)))) secrets.delete(`drivers.account.${name}`);
       if (program.driverId === 'acp') drivers.get('acp')?.forgetAccount?.({ acpAgentId: `${program.acpAgentId}.${id}` });
       const records = isStillUsed ? undefined : recordsOf({ ...program, id, stored }, dataDir);
       if (records) await usageHistory.readLast(records);

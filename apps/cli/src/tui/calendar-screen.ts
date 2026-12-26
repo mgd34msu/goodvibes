@@ -1,0 +1,662 @@
+/** The calendar as pages of the terminal app: a month by days, each event with what can be done about it, and where other events come from. */
+import {
+  addEvent,
+  answeringAddress,
+  answerInvitation,
+  answerOf,
+  CALENDAR_PROVIDERS,
+  calendarAccountAgain,
+  calendarAccountProblem,
+  calendarSyncText,
+  changeEvent,
+  connectCalendar,
+  deleteEvent,
+  deviceTimeZone,
+  draftProblem,
+  EMPTY_CALENDAR_ACCOUNT,
+  EVENT_ANSWERS,
+  eventDaysInMonth,
+  eventDraft,
+  eventRepeats,
+  eventWhen,
+  exportIcs,
+  importIcs,
+  invitedLines,
+  loadCalendarEvents,
+  loadCalendars,
+  localDateTimeInput,
+  syncCalendar,
+  syncedText,
+  syncFeed,
+  whyNotLoaded,
+  withStart,
+  type CalendarAccount,
+  type CalendarAccountDraft,
+  type CalendarEvent,
+  type CalendarFeed,
+  type Calendars,
+  type CalendarSyncState,
+  type CalendarWithoutAccount,
+  type EventDraft,
+} from '@goodvibes/client-runtime';
+import { momentOfText } from '@goodvibes/contracts';
+import { withModule } from './modal-keys/loaders.ts';
+import { failedNotice, failure } from './modals/notice.ts';
+import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { saveToDownloads } from './received-files.ts';
+import { collapseHome } from './splash.ts';
+import { tokenRows } from './token-rows.ts';
+import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { readTypedFile } from './typed-file.ts';
+
+type Page =
+  | { readonly at: 'month' | 'calendars' | 'kind' | 'new-feed' }
+  | { readonly at: 'event' | 'delete'; readonly event: CalendarEvent }
+  /** Without an event a new one. */
+  | { readonly at: 'form'; readonly event?: CalendarEvent | undefined }
+  | { readonly at: 'account'; readonly account: CalendarAccount }
+  /** With an account it is signed in to again. */
+  | { readonly at: 'account-form'; readonly again?: CalendarAccount | undefined }
+  | { readonly at: 'settings'; readonly calendar: CalendarWithoutAccount }
+  | { readonly at: 'feed' | 'unfollow'; readonly feed: CalendarFeed };
+type Row = PagesRow<unknown>;
+type View = PagesView<unknown>;
+type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
+
+interface Month {
+  readonly first: Date;
+  /** Missing until they were read. */
+  readonly events?: readonly CalendarEvent[] | undefined;
+  readonly days: readonly Row[];
+  readonly hasEventToday?: boolean | undefined;
+  readonly problem?: string | undefined;
+}
+
+const MODULE = 'mod-calendar';
+const NEW_FEED = { label: '', url: '' };
+const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
+
+const MONTH = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+const DAY = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+const TIME = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
+const LAST_DATE = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+
+const monthAt = (from: Date, months: number): Date => new Date(from.getFullYear(), from.getMonth() + months, 1);
+const thisMonth = (): Date => monthAt(new Date(), 0);
+const isSameDay = (a: Date, b: Date): boolean => a.toDateString() === b.toDateString();
+
+/** The day of a month an event stands under, which is the first one for an event that began before. */
+function dayOf(event: CalendarEvent, first: Date): Date {
+  const day = eventDaysInMonth(event, first.getFullYear(), first.getMonth())[0];
+  if (day !== undefined) return new Date(first.getFullYear(), first.getMonth(), day);
+  const start = new Date(event.startIso);
+  return start < first ? first : new Date(start.getFullYear(), start.getMonth(), start.getDate());
+}
+
+/** When an event of a day is on it. */
+function timeText({ startIso, endIso, allDay }: CalendarEvent): string {
+  if (!allDay) return TIME.format(new Date(startIso));
+  return startIso.slice(0, 10) === endIso.slice(0, 10) ? 'all day' : `until ${LAST_DATE.format(new Date(endIso))}`;
+}
+
+const standing = (calendar: CalendarSyncState): { readonly detail: string; readonly isDanger: boolean } =>
+  ({ detail: calendarSyncText(calendar), isDanger: calendar.problem !== undefined });
+
+const standingLine = (calendar: CalendarSyncState): View['lines'][number] =>
+  ({ text: calendarSyncText(calendar), isWarning: calendar.problem !== undefined });
+
+const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
+
+const accountStart = (again: CalendarAccount | undefined): CalendarAccountDraft => (again ? calendarAccountAgain(again) : EMPTY_CALENDAR_ACCOUNT);
+
+class CalendarScreen extends PagesScreen<Page> {
+  readonly name = 'Calendar';
+  private month: Month = { first: thisMonth(), days: [] };
+  private calendars: Calendars | undefined;
+  private ownerEmail = '';
+  /** What is filled in for an event, and the event it belongs to. */
+  private draft: EventDraft = eventDraft();
+  private draftOf: CalendarEvent | undefined;
+  private isForSeries = false;
+  private typedAddress = '';
+  private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
+  private feed = NEW_FEED;
+
+  constructor(tui: TuiSessionState, private readonly actions: Actions) {
+    super(tui, actions.renderNow, { at: 'month' });
+  }
+
+  begin(): void {
+    this.show();
+    this.loadAll();
+  }
+
+  private loadAll(): void {
+    void this.load();
+    void this.loadCalendars();
+  }
+
+  override onChanges(kind?: 'mail' | 'calendar' | 'dates'): void {
+    if (kind === undefined || kind === 'calendar') this.loadAll();
+  }
+
+  protected leave(): void {
+    this.actions.closeModal(null);
+  }
+
+  /** Reads the month that is shown. */
+  private async load(): Promise<void> {
+    const { first } = this.month;
+    const isShown = (): boolean => !this.isOver() && this.month.first === first;
+    try {
+      const events = await withModule(this.tui, MODULE, () => (
+        loadCalendarEvents(this.client, first.toISOString(), new Date(monthAt(first, 1).getTime() - 1).toISOString())
+      ));
+      if (!isShown()) return;
+      const isFirstLook = this.month.events === undefined;
+      this.keepingRows(() => { this.month = this.monthOf(first, events); });
+      if (isFirstLook) this.toNextEvent();
+    } catch (err) {
+      const problem = whyNotLoaded(err);
+      if (isShown()) this.keepingRows(() => { this.month = { ...this.month, problem }; });
+    }
+  }
+
+  private monthOf(first: Date, events: readonly CalendarEvent[]): Month {
+    const today = new Date();
+    let shownDay: Date | undefined;
+    const days = events
+      .map((event) => ({ event, day: dayOf(event, first) }))
+      .sort((a, b) => a.day.getTime() - b.day.getTime())
+      .map(({ event, day }): Row => {
+        const isNewDay = shownDay?.getTime() !== day.getTime();
+        shownDay = day;
+        return {
+          id: event.id,
+          ...(isNewDay ? { heading: `${DAY.format(day)}${isSameDay(day, today) ? ', today' : ''}` } : {}),
+          label: event.title,
+          detail: event.location,
+          right: event.cancelled ? 'cancelled' : timeText(event),
+          isMuted: event.cancelled,
+          run: () => this.open({ at: 'event', event }),
+        };
+      });
+    return { first, events, days, hasEventToday: events.some((event) => isSameDay(dayOf(event, first), today)) };
+  }
+
+  /** In the month that is now, the first look goes to what is next, unless the person has moved already. */
+  private toNextEvent(): void {
+    const { first, events = [] } = this.month;
+    if (this.screen.path.length > 1 || this.screen.selectedIndex > 0 || first.getTime() !== thisMonth().getTime()) return;
+    const now = Date.now();
+    const next = events.filter(({ endIso }) => Date.parse(endIso) >= now).sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso))[0];
+    const at = this.monthView().rows.findIndex(({ id }) => id === next?.id);
+    if (at < 0) return;
+    this.screen.selectedIndex = at;
+    this.renderNow();
+  }
+
+  private async loadCalendars(): Promise<void> {
+    // The own address counts for answering invitations. The profile may be turned off.
+    void this.client.call<{ profile?: { email?: string } }>('owner.get', {}).then(({ profile }) => { this.ownerEmail = profile?.email ?? ''; }, () => {});
+    try {
+      const calendars = await withModule(this.tui, MODULE, () => loadCalendars(this.client));
+      this.keepingRows(() => { this.calendars = calendars; });
+    } catch (err) {
+      if (this.page.at === 'calendars') this.say(failure(err));
+    }
+  }
+
+  private goTo(first: Date): void {
+    this.month = { first, days: [] };
+    this.renderNow();
+    void this.load();
+  }
+
+  /** Does what brings other events or calendars. */
+  private change(doing: string, work: () => Promise<string>): void {
+    this.work(doing, async () => {
+      const said = await work();
+      await Promise.all([this.load(), this.loadCalendars()]);
+      return said;
+    });
+  }
+
+  private openForm(event?: CalendarEvent): void {
+    // What was typed for a new event is kept until it is added
+    if (event || this.draftOf) this.draft = eventDraft(event);
+    this.draftOf = event;
+    this.isForSeries = false;
+    this.open({ at: 'form', event });
+  }
+
+  private fill(part: Partial<EventDraft>): void {
+    this.draft = { ...this.draft, ...part };
+    this.screen.editor = undefined;
+    this.renderNow();
+  }
+
+  private save(event: CalendarEvent | undefined): void {
+    const { draft, isForSeries } = this;
+    const problem = draftProblem(draft);
+    if (problem !== undefined) {
+      this.say(failedNotice(problem));
+      return;
+    }
+    this.work('Saving', async () => {
+      if (event) await changeEvent(this.client, event, draft, eventRepeats(event) ? (isForSeries ? 'series' : 'date') : undefined);
+      else await addEvent(this.client, draft);
+      if (this.draftOf === event) {
+        this.draft = eventDraft();
+        this.draftOf = undefined;
+      }
+      if (this.page.at === 'form') this.back(event ? 2 : 1);
+      await this.load();
+      return `${event ? 'Changed' : 'Added'} "${draft.title.trim()}"`;
+    });
+  }
+
+  private remove(event: CalendarEvent, scope?: 'date' | 'series'): void {
+    this.work('Deleting', async () => {
+      const wasThere = await deleteEvent(this.client, event, scope);
+      if (this.page.at === 'delete') this.back(2);
+      await this.load();
+      return wasThere ? `Deleted "${event.title}"` : `"${event.title}" was already gone`;
+    });
+  }
+
+  private answer(event: CalendarEvent, status: (typeof EVENT_ANSWERS)[number][0], label: string): void {
+    this.work('Answering', async () => {
+      await answerInvitation(this.client, event, this.addressFor(event), status);
+      await this.load();
+      return `Answered "${label}" to "${event.title}"`;
+    });
+  }
+
+  private addressFor(event: CalendarEvent): string {
+    return this.typedAddress || answeringAddress(event, this.calendars?.accounts ?? [], this.ownerEmail);
+  }
+
+  private importFile(path: string): void {
+    this.screen.editor = undefined;
+    this.change('Importing', async () => syncedText('the file', await importIcs(this.client, (await readTypedFile(path)).trim(), undefined)));
+  }
+
+  private saveAll(): void {
+    this.work('Saving', async () => `Saved as ${collapseHome(await saveToDownloads('goodvibes-calendar.ics', Buffer.from(await exportIcs(this.client))))}`);
+  }
+
+  protected override isFilledIn(page: Page): boolean {
+    if (page.at === 'account-form') return !Bun.deepEquals({ ...this.account, provider: '' }, { ...accountStart(page.again), provider: '' });
+    if (page.at === 'new-feed') return `${this.feed.label}${this.feed.url}` !== '';
+    return page.at === 'form' && page.event !== undefined && !Bun.deepEquals(eventDraft(page.event), this.draft);
+  }
+
+  protected view(page: Page): View {
+    switch (page.at) {
+      case 'month': return this.monthView();
+      case 'event': return this.eventView(this.asItIsNow(page.event));
+      case 'form': return this.formView(page.event);
+      case 'delete': return this.deleteView(page.event);
+      case 'calendars': return this.calendarsView();
+      case 'account-form': return this.accountFormView(page.again);
+      case 'kind': return this.kindView();
+      case 'new-feed': return this.newFeedView();
+      case 'account': return this.accountView(this.calendars?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
+      case 'settings': return this.settingsView(this.calendars?.withoutAccount.find(({ provider }) => provider === page.calendar.provider) ?? page.calendar);
+      case 'feed': return this.feedView(this.calendars?.feeds.find(({ id }) => id === page.feed.id) ?? page.feed);
+      case 'unfollow': return this.unfollowView(page.feed);
+    }
+  }
+
+  /** The event as it was read last, such as after an answer. */
+  private asItIsNow(event: CalendarEvent): CalendarEvent {
+    return this.month.events?.find(({ id }) => id === event.id) ?? event;
+  }
+
+  private monthView(): View {
+    const { first, events, days, hasEventToday, problem } = this.month;
+    const isThisMonth = first.getTime() === thisMonth().getTime();
+    const count = events ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : problem === undefined ? ' · Loading…' : '';
+    return {
+      title: '',
+      lines: [
+        { text: `${MONTH.format(first)}${count}` },
+        ...(events && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
+        ...(problem === undefined ? [] : [{ text: `The events could not be loaded: ${problem}`, isWarning: true }]),
+      ],
+      rows: [
+        { id: 'new', label: 'New event', run: () => this.openForm() },
+        { id: 'before', label: `← ${MONTH.format(monthAt(first, -1))}`, run: () => this.goTo(monthAt(first, -1)) },
+        { id: 'after', label: `→ ${MONTH.format(monthAt(first, 1))}`, run: () => this.goTo(monthAt(first, 1)) },
+        ...(isThisMonth ? [] : [{ id: 'today', label: 'Back to this month', run: () => this.goTo(thisMonth()) }]),
+        ...days,
+        { id: 'calendars', heading: 'More', label: 'Other calendars and feeds', ...this.calendarsStanding(), run: () => this.open({ at: 'calendars' }) },
+        {
+          id: 'import',
+          label: 'Import a calendar file',
+          run: () => this.edit({ label: 'Path of the .ics file', enter: 'import', before: '', save: (_, path) => this.importFile(path) }),
+        },
+        { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
+      ],
+    };
+  }
+
+  private calendarsStanding(): { readonly detail: string; readonly isDanger: boolean } | undefined {
+    const { accounts = [], withoutAccount = [], feeds = [] } = this.calendars ?? {};
+    const problems = [...accounts, ...withoutAccount, ...feeds].filter(({ problem }) => problem !== undefined).length;
+    return problems > 0 ? { detail: `${problems} with a problem`, isDanger: true } : undefined;
+  }
+
+  private eventView(event: CalendarEvent): View {
+    const isInvitation = Boolean(event.attendees?.length);
+    const address = isInvitation ? this.addressFor(event) : '';
+    const answered = answerOf(event, address);
+    const text = [event.notes?.trim(), isInvitation ? `Invited:\n${invitedLines(event).join('\n')}` : ''].filter(Boolean).join('\n\n');
+    return {
+      title: event.title,
+      lines: [
+        { text: `${eventWhen(event)}${eventRepeats(event) ? ', repeats' : ''}` },
+        ...(event.cancelled ? [{ text: 'This event was cancelled.', isWarning: true }] : []),
+        ...(event.location ? [{ text: event.location }] : []),
+        ...(event.keptIn ? [{ text: `Kept in ${event.keptIn}, where it can be changed.` }] : []),
+      ],
+      rows: [
+        ...(isInvitation
+          ? [
+              ...EVENT_ANSWERS.map(([status, label]) => ({
+                id: status,
+                label,
+                ...(answered === status ? { right: '✓' } : {}),
+                run: () => this.answer(event, status, label),
+              })),
+              this.field(
+                {
+                  id: 'address', label: 'Answer as', value: this.typedAddress, whenEmpty: address,
+                  help: 'Your address in the invitation. Empty: the address of yours that is invited.',
+                },
+                (typed) => { this.typedAddress = typed; },
+              ),
+            ]
+          : []),
+        ...(event.keptIn ? [] : [{ id: 'change', label: 'Change it', run: () => this.openForm(event) }]),
+        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', event }) },
+      ],
+      ...(text ? { written: { text } } : {}),
+    };
+  }
+
+  private deleteView(event: CalendarEvent): View {
+    const title = `Delete ${event.title}?`;
+    const keep = { id: 'keep', label: 'Keep it', run: () => this.back() };
+    if (!eventRepeats(event)) return { title, lines: [], rows: [keep, { id: 'delete', label: 'Delete', isDanger: true, run: () => this.remove(event) }] };
+    return {
+      title,
+      lines: [{ text: 'This event repeats.' }],
+      rows: [
+        keep,
+        { id: 'date', label: `Delete only ${eventWhen(event)}`, isDanger: true, run: () => this.remove(event, 'date') },
+        { id: 'series', label: 'Delete the whole series with all its dates', isDanger: true, run: () => this.remove(event, 'series') },
+      ],
+    };
+  }
+
+  private formView(event: CalendarEvent | undefined): View {
+    const { draft, isForSeries } = this;
+    const shown = (time: string): string => (draft.allDay ? time.slice(0, 10) : time.replace('T', ' '));
+    /** A date gets the time the draft had, for when it is made an event with a time again. */
+    const typedTime = (text: string, was: string): string | undefined => {
+      const isDate = /^\d{4}-\d\d-\d\d$/.test(text.trim());
+      if (draft.allDay !== isDate) return undefined;
+      const moment = momentOfText(isDate ? `${text.trim()} ${was.slice(11)}` : text, deviceTimeZone());
+      return Number.isNaN(moment) ? undefined : localDateTimeInput(moment);
+    };
+    const time = (part: 'start' | 'end', label: string): Row => ({
+      id: part,
+      label,
+      detail: shown(draft[part]),
+      run: () => this.edit({
+        label,
+        help: draft.allDay ? 'Such as 2027-03-08.' : 'Such as 2027-03-08 14:30.',
+        before: shown(draft[part]),
+        problemOf: (text) => {
+          const typed = typedTime(text, draft[part]);
+          if (typed === undefined) return draft.allDay ? 'Not a date' : 'Not a date and time';
+          return part === 'end' && draftProblem({ ...draft, title: '-', end: typed }) ? 'That is before it starts' : undefined;
+        },
+        save: (_, text) => {
+          const typed = typedTime(text, draft[part]);
+          if (typed !== undefined) this.fill(part === 'start' ? withStart(draft, typed) : { end: typed });
+        },
+      }),
+    });
+    return {
+      title: event ? `Change ${event.title}` : 'New event',
+      lines: [],
+      rows: [
+        this.field({ id: 'title', label: 'Title', value: draft.title }, (title) => this.fill({ title })),
+        { id: 'all-day', label: 'All day', right: draft.allDay ? 'on' : 'off', run: () => this.fill({ allDay: !draft.allDay }) },
+        time('start', draft.allDay ? 'First day' : 'Starts'),
+        time('end', draft.allDay ? 'Last day' : 'Ends'),
+        this.field({ id: 'location', label: 'Place', value: draft.location, whenEmpty: '' }, (location) => this.fill({ location })),
+        {
+          id: 'notes',
+          label: 'Notes',
+          detail: draft.notes ? 'below' : '',
+          run: () => this.write({ label: 'Notes', before: draft.notes, save: (_, notes) => this.fill({ notes }) }),
+        },
+        ...(event && eventRepeats(event)
+          ? [{
+              id: 'scope',
+              label: 'What changes',
+              right: isForSeries ? 'the whole series' : 'only this date',
+              run: () => {
+                this.isForSeries = !isForSeries;
+                this.renderNow();
+              },
+            }]
+          : []),
+        { id: 'save', label: event ? 'Save' : 'Add it', run: () => this.save(event) },
+      ],
+      ...(draft.notes.trim() ? { written: { text: draft.notes } } : {}),
+    };
+  }
+
+  private calendarsView(): View {
+    const { calendars } = this;
+    const connected: Row[] = [
+      ...(calendars?.accounts ?? []).map((account): Row => ({
+        id: account.id, label: account.label, ...standing(account), right: CALENDAR_PROVIDERS[account.provider], run: () => this.open({ at: 'account', account }),
+      })),
+      ...(calendars?.withoutAccount ?? []).map((calendar): Row => ({
+        id: calendar.provider, label: CALENDAR_PROVIDERS[calendar.provider], ...standing(calendar), run: () => this.open({ at: 'settings', calendar }),
+      })),
+    ];
+    const feeds = (calendars?.feeds ?? []).map((feed): Row => ({ id: feed.id, label: feed.label, ...standing(feed), run: () => this.open({ at: 'feed', feed }) }));
+    return {
+      title: 'Other calendars and feeds',
+      lines: calendars ? [] : [{ text: 'Loading…' }],
+      rows: [
+        {
+          id: 'new-account',
+          label: 'Connect a calendar',
+          run: () => {
+            this.account = EMPTY_CALENDAR_ACCOUNT;
+            this.open({ at: 'account-form' });
+          },
+        },
+        { id: 'new-feed', label: 'Follow a feed', run: () => this.open({ at: 'new-feed' }) },
+        ...headed('Connected calendars', connected),
+        ...headed('Feeds', feeds),
+      ],
+    };
+  }
+
+  private sync(calendar: CalendarAccount | CalendarWithoutAccount): void {
+    const label = 'label' in calendar ? calendar.label : CALENDAR_PROVIDERS[calendar.provider];
+    this.change('Getting its events', async () => syncedText(label, await syncCalendar(this.client, calendar)));
+  }
+
+  private accountView(account: CalendarAccount): View {
+    return {
+      title: account.label,
+      lines: [{ text: `${CALENDAR_PROVIDERS[account.provider]}, ${account.emailOrUser}` }, standingLine(account)],
+      rows: [
+        { id: 'sync', label: 'Sync now', run: () => this.sync(account) },
+        {
+          id: 'again',
+          label: 'Sign in again',
+          run: () => {
+            this.account = calendarAccountAgain(account);
+            this.open({ at: 'account-form', again: account });
+          },
+        },
+        {
+          id: 'disconnect',
+          label: 'Disconnect',
+          detail: 'its events go from your calendar here',
+          isDanger: true,
+          run: () => this.change('Disconnecting', async () => {
+            await this.call('calendar.accounts.remove', { id: account.id });
+            if (this.page.at === 'account') this.back();
+            return `Disconnected ${account.label}`;
+          }),
+        },
+      ],
+    };
+  }
+
+  private settingsView(calendar: CalendarWithoutAccount): View {
+    return {
+      title: CALENDAR_PROVIDERS[calendar.provider],
+      lines: [{ text: 'It is set up in the settings of the service.' }, standingLine(calendar)],
+      rows: [{ id: 'sync', label: 'Sync now', run: () => this.sync(calendar) }],
+    };
+  }
+
+  private feedView(feed: CalendarFeed): View {
+    return {
+      title: feed.label,
+      lines: [{ text: feed.maskedUrl }, standingLine(feed)],
+      rows: [
+        { id: 'sync', label: 'Sync now', run: () => this.change('Getting its events', async () => syncedText(feed.label, await syncFeed(this.client, feed))) },
+        { id: 'unfollow', label: 'Stop following it…', isDanger: true, run: () => this.open({ at: 'unfollow', feed }) },
+      ],
+    };
+  }
+
+  private unfollowView(feed: CalendarFeed): View {
+    return {
+      title: `Stop following ${feed.label}?`,
+      lines: [{ text: 'Its events go from your calendar here, and the address of the feed is deleted.' }],
+      rows: [
+        { id: 'keep', label: 'Keep following it', run: () => this.back() },
+        {
+          id: 'unfollow',
+          label: 'Stop following it',
+          isDanger: true,
+          run: () => this.change('Removing its events', async () => {
+            await this.call('calendar.subscriptions.remove', { id: feed.id });
+            if (this.page.at === 'unfollow') this.back(2);
+            return `Stopped following ${feed.label}`;
+          }),
+        },
+      ],
+    };
+  }
+
+  private fillAccount(part: Partial<CalendarAccountDraft>): void {
+    this.account = { ...this.account, ...part };
+  }
+
+  private connect(again: CalendarAccount | undefined): void {
+    const { account } = this;
+    const problem = calendarAccountProblem(account);
+    if (problem !== undefined) {
+      this.say(failedNotice(problem));
+      return;
+    }
+    this.change('Connecting', async () => {
+      await connectCalendar(this.client, account);
+      if (this.page.at === 'account-form') this.back(again ? 2 : 1);
+      this.account = EMPTY_CALENDAR_ACCOUNT;
+      return `${again ? 'Signed in again to' : 'Connected'} ${account.label}. Its events are being fetched.`;
+    });
+  }
+
+  private accountFormView(again: CalendarAccount | undefined): View {
+    const { account } = this;
+    const isCalDav = account.provider === 'caldav';
+    return {
+      title: again ? `Sign in again to ${again.label}` : 'Connect a calendar',
+      lines: again ? [{ text: `${CALENDAR_PROVIDERS[account.provider]}, ${account.user}` }] : [],
+      rows: [
+        ...(again
+          ? []
+          : [
+              { id: 'kind', label: 'Kind', detail: CALENDAR_PROVIDERS[account.provider], run: () => this.open({ at: 'kind' }, PROVIDERS.indexOf(account.provider)) },
+              this.field({ id: 'label', label: 'Name', value: account.label, help: 'Such as Work.' }, (label) => this.fillAccount({ label })),
+              this.field({ id: 'user', label: 'Email address or user name there', value: account.user }, (user) => this.fillAccount({ user })),
+              ...(isCalDav
+                ? [this.field({ id: 'url', label: 'Address of the CalDAV server', value: account.url, help: 'It begins with https://.' }, (url) => this.fillAccount({ url }))]
+                : []),
+            ]),
+        ...(isCalDav
+          ? [this.field({ id: 'password', label: 'Password', value: account.password, isSecret: true }, (password) => this.fillAccount({ password }))]
+          : tokenRows(this, account.provider, account.tokens, (tokens) => this.fillAccount({ tokens }))),
+        { id: 'connect', label: again ? 'Sign in' : 'Connect', run: () => this.connect(again) },
+      ],
+    };
+  }
+
+  private kindView(): View {
+    return {
+      title: 'Kind of calendar',
+      lines: [],
+      rows: PROVIDERS.map((provider) => ({
+        id: provider,
+        label: CALENDAR_PROVIDERS[provider],
+        ...(provider === this.account.provider ? { right: '✓' } : {}),
+        run: () => {
+          this.fillAccount({ provider });
+          this.back();
+        },
+      })),
+    };
+  }
+
+  private newFeedView(): View {
+    const { feed } = this;
+    return {
+      title: 'Follow a feed',
+      lines: [{ text: 'A calendar that is published on the web. Its events are taken over and kept up to date.' }],
+      rows: [
+        this.field({ id: 'label', label: 'Name', value: feed.label, help: 'Such as Team Holidays.' }, (label) => { this.feed = { ...feed, label }; }),
+        this.field(
+          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// and is stored encrypted.' },
+          (url) => { this.feed = { ...feed, url }; },
+        ),
+        {
+          id: 'follow',
+          label: 'Follow it',
+          run: () => {
+            if (!feed.label || !feed.url) {
+              this.say(failedNotice(feed.label ? 'Fill in the address' : 'Fill in a name'));
+              return;
+            }
+            this.change('Getting its events', async () => {
+              await this.call('calendar.subscriptions.add', feed);
+              if (this.page.at === 'new-feed') this.back();
+              this.feed = NEW_FEED;
+              return `Following ${feed.label}`;
+            });
+          },
+        },
+      ],
+    };
+  }
+}
+
+export function openCalendarScreen(tui: TuiSessionState, actions: Actions): void {
+  new CalendarScreen(tui, actions).begin();
+}

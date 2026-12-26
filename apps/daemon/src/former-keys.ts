@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus } from '@goodvibes/driver-native';
+import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus, nameStoredKey } from '@goodvibes/driver-native';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -25,6 +25,8 @@ interface Choice {
   readonly slotId: string | null;
   /** The name its key is stored under. That of a connection says which address it is for, which may change later. */
   readonly target?: string | undefined;
+  /** The one it went on with until its key was set or removed: the version before uses that one. */
+  readonly formerSlotId?: string | undefined;
 }
 
 interface FormerKeysFile {
@@ -101,8 +103,9 @@ export class FormerKeys {
           || (a.createdAt ?? 0) - (b.createdAt ?? 0))[0];
       this.chosen.set(id, { providerId: id, slotId: best && !(hasOwn && best.isRefused) ? best.slotId : null, target });
     }
-    for (const { providerId, slotId, target } of this.chosen.values()) {
+    for (const { providerId, slotId, target, formerSlotId } of this.chosen.values()) {
       if (slotId !== null) secrets.answerWith(target, nameOf(providerId, slotId), () => this.keyChanged(providerId));
+      else if (formerSlotId !== undefined) secrets.keepAlsoUnder(target, nameOf(providerId, formerSlotId));
     }
     const isNew = ({ providerId, slotId }: Choice): boolean => !file.choices.some((known) => known.providerId === providerId && known.slotId === slotId);
     if ([...this.chosen.values()].some(isNew)) this.writeChoices(file);
@@ -110,7 +113,7 @@ export class FormerKeys {
 
   /** Call when the version before can't come back any more. Stopped in the middle, it does the rest after the next start. */
   removeOthers(): void {
-    const { secrets } = this.context;
+    const { dataDir, secrets } = this.context;
     const file = this.read();
     if (!file || this.chosen.size === 0) return;
     const done = new Set<string>();
@@ -120,6 +123,7 @@ export class FormerKeys {
         // The chosen one is gone, so another one is needed: the next start chooses among those that are there then.
         if (value === undefined) continue;
         secrets.set(target, value, 'daemon-needed');
+        nameStoredKey(join(dataDir, 'providers.json'), providerId, (keyName) => keyName === target);
       }
       for (const key of file.slots) if (key.providerId === providerId) secrets.delete(nameOf(providerId, key.slotId));
       done.add(providerId);
@@ -135,7 +139,7 @@ export class FormerKeys {
   private keyChanged(providerId: string): void {
     const choice = this.chosen.get(providerId);
     if (!choice) return;
-    this.chosen.set(providerId, { ...choice, slotId: null });
+    this.chosen.set(providerId, { ...choice, slotId: null, formerSlotId: choice.slotId ?? choice.formerSlotId });
     try {
       const file = this.read();
       if (file) this.writeChoices(file);
@@ -156,7 +160,7 @@ export class FormerKeys {
         slots: slots.filter((slot): slot is FormerKey => typeof slot?.providerId === 'string' && typeof slot.slotId === 'string'),
         choices: (choices ?? []).filter((choice): choice is Choice =>
           typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)
-          && (choice.target === undefined || typeof choice.target === 'string')),
+          && [choice.target, choice.formerSlotId].every((name) => name === undefined || typeof name === 'string')),
       };
     } catch {
       return undefined;

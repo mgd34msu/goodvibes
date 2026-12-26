@@ -4,11 +4,11 @@
  */
 import { createHash, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { appendFile, open, readdir, rm, stat, statfs } from 'node:fs/promises';
+import { appendFile, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, type AttachmentRecord } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
-import { beginningOf } from '@goodvibes/tools-core';
+import { beginningOfFile } from '@goodvibes/tools-core';
 import { attachmentFilesDir, isPictureOrPdf } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
 import { heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
@@ -107,7 +107,7 @@ export async function storedFiles(
     const path = (isFromAnywhere ? heldFilePath : seenFilePath)(dataDir, sessionId, file.storedAs);
     if (path === undefined) throw new Error(`"${file.name}" is not here any more. Attach it once more.`);
     const { dataBase64: _none, ...rest } = file;
-    const { head, sizeBytes } = await beginningOf(path);
+    const { head, sizeBytes } = beginningOfFile(await realpath(path));
     const kind = mediaTypeOf(head) ?? (/\.pdf$/i.test(file.name) && head.includes('%PDF-') ? 'application/pdf' : undefined);
     return { ...rest, sizeBytes, mimeType: kind ?? (isPictureOrPdf(file) ? 'application/octet-stream' : file.mimeType) };
   }));

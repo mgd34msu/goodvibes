@@ -21,7 +21,7 @@ import {
 import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
-import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { temporaryPath } from './session-folder.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -95,8 +95,13 @@ export interface ContainedRunOptions {
    * the end of a longer output, with a line between them that says what is missing. All of it is in a file in `folder`.
    */
   readonly longOutput?: { readonly shown: number; readonly folder?: string | undefined } | undefined;
-  /** Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. */
-  readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
+  /**
+   * Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. The command goes on
+   * no faster than what this returns.
+   */
+  readonly onOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
+  /** The same for what it writes as errors, and `stderr`. */
+  readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -167,7 +172,7 @@ export async function readStreamBounded(
   maxBytes: number,
   killSignal?: AbortSignal,
   /** Gets the pieces instead, all of them. */
-  onPiece?: (piece: Uint8Array) => void,
+  onPiece?: (piece: Uint8Array) => Promise<void> | void,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   if (onPiece) {
@@ -266,11 +271,13 @@ export async function runContained(
   options: ContainedRunOptions,
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
-  const cwd = options.workspaceRoot
-    ? (options.additionalWorkspaceRoots && options.additionalWorkspaceRoots.length > 0
-        ? assertWithinAnyWorkspace([options.workspaceRoot, ...options.additionalWorkspaceRoots], options.cwd).resolvedPath
-        : assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd))
-    : assertSafeWorkspaceDir(options.cwd, 'command working directory');
+  const { workspaceRoot, additionalWorkspaceRoots = [] } = options;
+  if (workspaceRoot) assertSafeWorkspaceDir(workspaceRoot, 'workspace root');
+  const cwd = !workspaceRoot
+    ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
+    : additionalWorkspaceRoots.length > 0
+      ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
+      : assertWithinWorkspace(workspaceRoot, options.cwd);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
@@ -305,6 +312,7 @@ export async function runContained(
 
     const wrapped = wrapContainedCommand(argv, {
       cwd,
+      isCheckedCwd: true,
       withoutSystemGitSettings: isWithoutSystemGitSettings(env),
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
@@ -330,14 +338,14 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const proc = Bun.spawn(cmd, {
+    const proc = startIn(cwd, () => Bun.spawn(cmd, {
       cwd,
       env,
       stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
-    });
+    }));
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -367,7 +375,7 @@ export async function runContained(
     const { longOutput } = options;
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
-      onPiece?: (piece: Uint8Array) => void,
+      onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
       if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece);
       const { shown, folder } = longOutput;
@@ -376,7 +384,11 @@ export async function runContained(
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
     };
-    const [stdoutRes, stderrRes, exitCode] = await Promise.all([readOutput(proc.stdout, options.onOutput), readOutput(proc.stderr), proc.exited]);
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+      readOutput(proc.stdout, options.onOutput),
+      readOutput(proc.stderr, options.onErrorOutput),
+      proc.exited,
+    ]);
     const newFileNotes = release?.() ?? [];
     return {
       exitCode,
@@ -572,6 +584,7 @@ export function spawnContainedProcess(
     const wrapped = useSandbox
       ? wrapContainedCommand(argv, {
           cwd: safeCwd,
+          isCheckedCwd: true,
           withoutSystemGitSettings: isWithoutSystemGitSettings(cleanEnv),
           useBubblewrap: true,
           boundary: options.boundary ?? 'host-allowed',
@@ -607,7 +620,7 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const proc = launcher
+    const proc = startIn(safeCwd, () => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
@@ -621,7 +634,7 @@ export function spawnContainedProcess(
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
           detached: true,
-        });
+        })));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;

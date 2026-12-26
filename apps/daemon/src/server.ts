@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { existsSync, statSync, watch } from 'node:fs';
+import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
   verifyHomeCustody,
@@ -140,6 +141,7 @@ import {
   createDaemonStopper,
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
+import { NoRoomForCopyError } from './database-backup.ts';
 import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
@@ -167,6 +169,7 @@ import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
+import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
@@ -248,13 +251,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
+  const discoveryPath = join(dataDir, 'daemon.json');
   sweepStaleWebSocketOutboxes();
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
-    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
+    if (!options.checkStartOnly) {
+      clearBackupLeftovers(dataDir);
+      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+      removeUnfinishedFiles(dataDir);
+      rmSync(discoveryPath, { force: true });
+    }
   }
   bootTimer.endPhase('lockMs');
 
@@ -283,6 +292,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
+    recordings: null,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -296,7 +306,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   let bootRollbackRef: BootRollbackCoordinator | undefined;
   let bootAttemptRecorded = false;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof ModuleStartError) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof ModuleStartError || err instanceof NoRoomForCopyError) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -315,7 +325,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   };
 
   /** Has the next start go back, and says so; not when there is nothing to go back to. */
-  let noteGoingBack: ((err: ModuleStartError) => Promise<string | undefined>) | undefined;
+  let noteGoingBack: ((err: ModuleStartError | NoRoomForCopyError) => Promise<string | undefined>) | undefined;
 
   try {
     const bootRollback = new BootRollbackCoordinator({
@@ -376,8 +386,23 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       try {
         const coreLatestVersion = CORE_MIGRATIONS.length > 0 ? CORE_MIGRATIONS[CORE_MIGRATIONS.length - 1]!.version : 0;
         const daemonLatestVersion = DAEMON_MIGRATIONS.length > 0 ? DAEMON_MIGRATIONS[DAEMON_MIGRATIONS.length - 1]!.version : 0;
-        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion, always: options.checkStartOnly });
+        await bootRollback.ensurePreMigrationDbBackup({
+          coreLatestVersion,
+          daemonLatestVersion,
+          always: options.checkStartOnly,
+          whileWriting: async (write) => {
+            cleanupRefs.homeLock?.noteService('copying');
+            console.warn(`[goodvibes-daemon] ${KEEPS_COPY}`);
+            const notice = new StartNotice(host, requestedPort, KEEPS_COPY);
+            cleanupRefs.startNotice = notice;
+            await write();
+            notice.message = 'GoodVibes is starting…';
+            cleanupRefs.homeLock?.noteService('starting');
+          },
+        });
       } catch (backupErr) {
+        // Without the copy the update could not be undone.
+        if (backupErr instanceof NoRoomForCopyError) throw backupErr;
         console.warn(
           `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
         );
@@ -722,6 +747,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      shareSignIns: {
+        restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
+        forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
+      },
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
@@ -1743,7 +1772,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // other programs, so the service comes up without them; whoever needs one of them waits for it.
       await pluginHost.loadPacks();
       void pluginHost.loadAll();
-      mcpManager.restoreSavedMcpServers();
+      mcpManager.restoreSavedMcpServers(started.promise);
     }
     bootTimer.endPhase('modulesMs');
 
@@ -1769,6 +1798,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     };
 
     bootTimer.startPhase('listenMs');
+    await cleanupRefs.startNotice?.stop();
     const server = httpRouter.createBunServer();
     bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
@@ -1855,8 +1885,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
-    const discoveryPath = join(dataDir, 'daemon.json');
-
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
@@ -1983,7 +2011,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     };
   } catch (startupErr) {
     // While the data folder is still taken.
-    const goesBack = startupErr instanceof ModuleStartError
+    const goesBack = mayGoBack && (startupErr instanceof ModuleStartError || startupErr instanceof NoRoomForCopyError)
       ? await noteGoingBack?.(startupErr).catch((err) => {
           console.warn(`[goodvibes-daemon] The update cannot be undone: ${err instanceof Error ? err.message : String(err)}`);
           return undefined;
@@ -2009,6 +2037,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 }
 
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
+export { KEEPS_COPY } from './start-notice.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,

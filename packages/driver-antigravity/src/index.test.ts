@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { antigravityEnvironment } from './environment.ts';
 import {
-  ANTIGRAVITY_TESTING_NOTE,
   AntigravityAgentDriver,
   normalizeAntigravityModelSlug,
 } from './index.ts';
@@ -65,11 +64,8 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       });
 
       const status = await driver.probeStatus();
-      expect(status.e2eTestingPaused).toBe(false);
-      expect(status.testingNote).toBe(ANTIGRAVITY_TESTING_NOTE);
       expect(status.capabilities.steer).toBe(true);
       expect(status.capabilities.rollback).toBe(false);
-      expect(driver.e2eTestingPaused).toBe(false);
       expect(driver.capabilities.steer).toBe(true);
       expect(driver.capabilities.rollback).toBe(false);
 

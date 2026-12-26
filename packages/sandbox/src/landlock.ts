@@ -21,6 +21,7 @@ import {
   isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
+  leadsElsewhere,
   listGoodVibesProductHomes,
   remembered,
   resolveRealOrParent,
@@ -34,7 +35,7 @@ import { showWay, type SharedTmp } from './session-folder.ts';
 const MAX_CONFIG_BYTES = 128 * 1024;
 
 const LANDLOCK_BUN_LAUNCHER = [
-  'import { constants, fstatSync, realpathSync, statSync } from "node:fs";',
+  'import { constants, fstatSync, readlinkSync, realpathSync, statSync } from "node:fs";',
   'import { dlopen, FFIType, ptr } from "bun:ffi";',
   'const rawCfg = process.argv[1];',
   'const cmd = process.argv.slice(2);',
@@ -90,11 +91,14 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
   'const READ = (1n << 2n) | (1n << 3n);',
+  'const given = new Set();',
   'const addPaths = (paths, isRw) => {',
   '  for (const p of paths || []) {',
   '    const fd = libc.open(Buffer.from(p + "\\0"), OPEN_FLAGS);',
   '    if (fd < 0) continue;',
   '    try {',
+  '      // There may be a link in its way by now.',
+  '      if (readlinkSync("/proc/self/fd/" + fd) !== p) continue;',
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
@@ -105,6 +109,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '        process.stderr.write("landlock-launcher: landlock_add_rule failed for " + p + "\\n");',
   '        process.exit(126);',
   '      }',
+  '      given.add(p);',
   '    } finally {',
   '      libc.close(fd);',
   '    }',
@@ -112,6 +117,14 @@ const LANDLOCK_BUN_LAUNCHER = [
   '};',
   'addPaths(cfg.ro, false);',
   'addPaths(cfg.rw, true);',
+  '// It was started in this folder by its name, which may have led to another one.',
+  'const isMissed = [cfg.ro, cfg.rw].some((paths) => paths?.includes(cfg.cwd)) && !given.has(cfg.cwd);',
+  'if (cfg.cwd && (isMissed || readlinkSync("/proc/self/cwd") !== cfg.cwd)) {',
+  '  process.stderr.write("goodvibes: \\"" + cfg.cwd + "\\" leads somewhere else by now: there is a link in its way that was not there before\\n");',
+  '  process.exit(126);',
+  '}',
+  '// It ends with GoodVibes, however that ends.',
+  'libc.prctl(1, 9n, 0n, 0n, 0n);',
   'if (libc.prctl(38, 1n, 0n, 0n, 0n) !== 0) {',
   '  libc.close(rfd);',
   '  process.stderr.write("landlock-launcher: prctl(PR_SET_NO_NEW_PRIVS) failed\\n");',
@@ -176,6 +189,8 @@ export function buildLandlockWrappedCommand(
     readonly launcherPath?: string | undefined;
     readonly abiVersion: number;
     readonly cwd: string;
+    /** `cwd` is a real path, and the command has to be started there. */
+    readonly isCheckedCwd?: boolean | undefined;
     readonly isolateNetwork?: boolean | undefined;
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
@@ -218,6 +233,7 @@ export function buildLandlockWrappedCommand(
     );
   }
   const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'Landlock working directory');
+  if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
   const rawHome = options.homeDir ?? (process.env['HOME']?.trim() || homedir());
   const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
   const productHomes = listGoodVibesProductHomes(realHome);
@@ -308,8 +324,13 @@ export function buildLandlockWrappedCommand(
   };
 
   const roSet = new Set<string>();
+  /**
+   * A right is only given for a path without a link in it. Not for what lies in the project: a command may have put a link
+   * there, and the path would then name another place than the one that was checked.
+   */
+  const inRealFolder = (path: string): string => join(resolveRealOrParent(dirname(path)), basename(path));
   const addRoIfExists = (p: string): void => {
-    if (p && existsSync(p)) roSet.add(p);
+    if (p && existsSync(p)) roSet.add(inRealFolder(p));
   };
   // Everything in `/proc` can be read: Bun and other programs read their own memory map there when they start, and give up
   // without it, and ones that can't list their open files close every number a file could have, for minutes. Each new
@@ -337,7 +358,7 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
-  for (const path of databaseSockets()) roSet.add(path);
+  for (const path of databaseSockets()) roSet.add(inRealFolder(path));
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -393,8 +414,8 @@ export function buildLandlockWrappedCommand(
       const realBin = resolveRealOrParent(resolvedBin);
       if (!isBlockedSingleFileAutoBind(resolvedBin) && !isBlockedSingleFileAutoBind(realBin)) {
         for (const candidateBin of new Set([resolvedBin, realBin])) {
-          roSet.add(candidateBin);
-          const parentDir = dirname(candidateBin);
+          roSet.add(inRealFolder(candidateBin));
+          const parentDir = inRealFolder(dirname(candidateBin));
           if (isSafeLandlockExtra(parentDir, false)) {
             roSet.add(parentDir);
           }
@@ -406,7 +427,7 @@ export function buildLandlockWrappedCommand(
           for (const relMgr of SAFE_HOME_TOOL_MGR_PREFIXES) {
             const mgrPath = join(realHome, relMgr);
             if ((p === mgrPath || p.startsWith(`${mgrPath}/`)) && existsSync(mgrPath) && !overlapsDenied(mgrPath)) {
-              roSet.add(mgrPath);
+              roSet.add(inRealFolder(mgrPath));
             }
           }
         }
@@ -609,6 +630,7 @@ export function buildLandlockWrappedCommand(
   const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
+    ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
     filter: callsForLandlock(options.abiVersion)?.unanswered ?? '',
     tmpdir: tmpTarget,
@@ -646,9 +668,13 @@ export function buildLandlockWrappedCommand(
         return entries;
       });
     };
+    /** The project itself, or a folder in it, but not one of Git's. */
+    const isOfProject = (folder: string): boolean => isPathAtOrInside(folder, realCwd) && !(realHome && isPathAtOrInside(realHome, folder))
+      && !worktrees.has(folder) && !worktrees.has(join(folder, 'worktrees'));
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['databases', DATABASE_SOCKETS],
+      ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),
@@ -656,6 +682,7 @@ export function buildLandlockWrappedCommand(
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
+        ...(isOfProject(folder) ? [['project', ''] as const] : []),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
         ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),

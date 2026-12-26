@@ -9,8 +9,6 @@ export type WakeRuntimeState =
   | 'transcribing'
   | 'error';
 
-export type WakeBackendKind = 'local-wasm' | 'speech-recognition' | 'none';
-
 export const WAKE_STORAGE_KEY = 'gv_wake_word_enabled';
 export const WAKE_PHRASE_STORAGE_KEY = 'gv_wake_word_phrase';
 export const DEFAULT_WAKE_PHRASES: readonly string[] = ['hey goodvibes', 'okay goodvibes', 'ok goodvibes'];

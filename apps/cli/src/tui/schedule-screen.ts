@@ -4,6 +4,7 @@ import {
   EMPTY_SCHEDULE,
   EVERY_UNITS,
   isFailedScheduleRun,
+  isScheduleOver,
   newScheduleOf,
   SCHEDULE_NODE_PREFIX,
   scheduleRunText,
@@ -186,15 +187,14 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   }
 
   private scheduleView(schedule: Schedule): View {
-    const { name, prompt, enabled, kind, lastRunAt } = schedule;
+    const { name, prompt, enabled } = schedule;
     const { desc, detailLines = [] } = this.list.items.find(({ id }) => id === schedule.id) ?? {};
     const areOff = detailLines.find((line) => line.startsWith(SCHEDULES_AND_WATCHERS.whenOff));
-    const hasRunOnce = kind === 'at' && lastRunAt !== undefined && !enabled;
     return {
       title: name,
       lines: [...(desc ? [{ text: desc }] : []), ...(areOff ? [{ text: areOff, isWarning: true }] : [])],
       rows: [
-        ...(hasRunOnce ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', run: () => this.toggle(schedule) }]),
+        ...(isScheduleOver(schedule) ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', run: () => this.toggle(schedule) }]),
         { id: 'prompt', label: 'What it does', detail: prompt.slice(0, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
         {
           id: 'history',

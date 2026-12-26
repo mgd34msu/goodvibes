@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   approvalChoices, approvalDetailLabel, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates, fleetNodeStatus,
@@ -7,7 +7,9 @@ import {
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
@@ -440,15 +442,15 @@ export function WorkView(props: {
 
       {subTab === 'contracts' && (
         <div className="gv-dest-stack">
-        <Suspense fallback={<div className="gv-card gv-muted">Loading Kanban &amp; Forge Ops…</div>}>
-          <EcosystemOpsPanel client={client} activeProjectId={projectId} initialSection="kanban" onNotify={onNotify} />
+        <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} initialSection="kanban" isBoardOff={!contractsEnabled} onNotify={onNotify} />
         </Suspense>
         {!contractsEnabled ? (
           <div className="gv-card">
-            <strong>Work Contracts module (`mod-contracts`) is currently disabled.</strong>
-            <p className="gv-muted">Enable it live to orchestrate multi-task DAG contracts and best-of-N attempts.</p>
+            <strong>The work contracts and the board are switched off.</strong>
+            <p className="gv-muted">A contract splits a goal into tasks, and several agents can try each task. The board keeps what is to be done in columns.</p>
             <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-contracts')}>
-              Enable Work Contracts
+              Switch on
             </button>
           </div>
         ) : (
@@ -934,13 +936,7 @@ export function WorkView(props: {
                       const res = await reqClient.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Exported from WebUI' });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: 'application/json' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = 'goodvibes-support-bundle.json';
-                      a.click();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                      onNotify('Downloaded redacted support bundle', 'success');
+                      await saveFile('goodvibes-support-bundle.json', blob, onNotify, 'Downloaded redacted support bundle');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       if (isRpcNotFound(err)) setObserveEnabled(false);

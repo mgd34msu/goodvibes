@@ -22,6 +22,7 @@ import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
   isLoopbackPeerSameUid,
+  isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
@@ -113,6 +114,20 @@ function classifyStaticPathError(err: unknown): 400 | 403 | 'enoent' | null {
   }
   if (code === 'ENOENT' || code === 'ENOTDIR') return 'enoent';
   return null;
+}
+
+/** The files of the web app whose names change with every build. */
+const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
+
+/** A file of the web app as it was before the last update, which keeps it. A page opened before that still loads its parts. */
+function assetBeforeUpdate(webDistDir: string, rel: string): string | null {
+  try {
+    const root = realpathSync(`${resolve(webDistDir)}.previous`);
+    const file = realpathSync(resolve(root, rel));
+    return file.startsWith(`${root}${sep}`) && statSync(file).isFile() ? file : null;
+  } catch {
+    return null;
+  }
 }
 
 export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter {
@@ -226,7 +241,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       const isDocNav = secFetchMode === 'navigate'
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
-      if (!hostIsLoopback || !isDocNav || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
+      // An open page asks again after a restart, to sign in without being loaded anew.
+      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
         return null;
       }
       const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);
@@ -257,7 +273,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       if (realCandidate && isCandidateFile) {
         const isServiceWorker = rel === 'sw.js';
         const isManifest = rel === 'manifest.webmanifest';
-        const isImmutableAsset = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i.test(rel);
+        const isImmutableAsset = HASHED_ASSET_RE.test(rel);
         // The page that the web app shows a panel or an app page in: its scripts run, and it is kept apart from the web app.
         const isFramePage = rel === 'frame.htm';
         const noCacheShell = isServiceWorker || rel === 'index.html' || isManifest || isFramePage;
@@ -286,6 +302,19 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           },
         });
       }
+    }
+    if (HASHED_ASSET_RE.test(rel)) {
+      const kept = assetBeforeUpdate(options.webDistDir, rel);
+      if (!kept) return new Response('Not Found', { status: 404, headers: { ...securityHeaders() } });
+      const file = Bun.file(kept);
+      return new Response(req.method === 'HEAD' ? null : file, {
+        headers: {
+          ...(file.type ? { 'content-type': file.type } : {}),
+          'content-length': String(file.size),
+          ...securityHeaders(),
+          'cache-control': 'public, max-age=31536000, immutable',
+        },
+      });
     }
     const fallback = join(distRoot, 'index.html');
     if (existsSync(fallback)) {

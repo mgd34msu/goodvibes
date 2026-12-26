@@ -302,13 +302,13 @@ export class ConversationList {
     };
     let next: Reading;
     try {
-      let page = await this.call('conversations.list', { ...params, ...(isAnew ? { isAnew } : {}) }) as ConversationPage;
+      let page = await this.call('conversations.list', { ...params, ...(isAnew ? { isAnew } : {}) }, { isShown: true }) as ConversationPage;
       while (page.isPending) {
         if (this.asking.get(key) !== asked) return;
         if (this.isClosed) return this.giveUp(source);
         this.readings.set(key, { ...reading, isAsking: true, problem: { reason: 'no-answer', message: `${source.name} has not answered yet.` } });
         this.changed();
-        page = await this.call('conversations.list', params) as ConversationPage;
+        page = await this.call('conversations.list', params, { isShown: true }) as ConversationPage;
       }
       const known = new Set(reading.rows.map(({ id }) => id));
       next = page.problem ? { ...reading, isAsking: false, problem: page.problem } : {

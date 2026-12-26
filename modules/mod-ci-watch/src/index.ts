@@ -93,6 +93,12 @@ export interface CiWatchTarget {
   readonly updatedAt: number;
 }
 
+/** A watch as the lists show it. */
+export interface CiWatchRow extends CiWatchTarget {
+  /** Why the forge couldn't be asked the last time. */
+  readonly lastError?: string | undefined;
+}
+
 /** What checks the latest commit of a watched ref. */
 export type ForgeCheckFetcher = (target: CiWatchTarget) => Promise<readonly CiCheckRun[]>;
 
@@ -577,6 +583,8 @@ export class CiWatchService {
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
+  /** Why the last look at the forge failed, by watch. */
+  private readonly lastErrors = new Map<string, string>();
   private readonly keptPerWatch: ReadonlyArray<{ delete(id: string): boolean; clear(): void }> = [
     this.targetMutationRevs,
     this.stillRunning,
@@ -589,6 +597,7 @@ export class CiWatchService {
     this.newestCommits,
     this.checkedCommits,
     this.countedElsewhere,
+    this.lastErrors,
   ];
   /** The watches whose forge is being asked after a repair. */
   private readonly lookedAfter = new Set<string>();
@@ -991,6 +1000,13 @@ export class CiWatchService {
   list(includeRetired = false): CiWatchTarget[] {
     const all = [...this.targets.values()];
     return includeRetired ? all : all.filter((t) => t.retiredAt === undefined);
+  }
+
+  rows(includeRetired?: boolean): CiWatchRow[] {
+    return this.list(includeRetired).map((target) => {
+      const lastError = this.lastErrors.get(target.id);
+      return lastError === undefined || target.retiredAt !== undefined ? target : { ...target, lastError };
+    });
   }
 
   get(id: string): CiWatchTarget | undefined {
@@ -1534,14 +1550,21 @@ export class CiWatchService {
     const startMutationRev = this.targetMutationRevs.get(id) ?? 0;
     const myCheckSeq = (this.targetCheckSeqs.get(id) ?? 0) + 1;
     this.targetCheckSeqs.set(id, myCheckSeq);
+    const isNewestLook = (): boolean => this.targetCheckSeqs.get(id) === myCheckSeq && this.targets.has(id);
     let rawChecks: readonly CiCheckRun[];
-    if (this.options?.forgeCheckFetcher) {
-      rawChecks = await this.options.forgeCheckFetcher(existing);
-    } else if (existing.forge === 'github') {
-      rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
-    } else {
-      throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
+    try {
+      if (this.options?.forgeCheckFetcher) {
+        rawChecks = await this.options.forgeCheckFetcher(existing);
+      } else if (existing.forge === 'github') {
+        rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
+      } else {
+        throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
+      }
+    } catch (err) {
+      if (isNewestLook()) this.lastErrors.set(id, firstChars(err instanceof Error ? err.message : String(err), 500));
+      throw err;
     }
+    if (isNewestLook()) this.lastErrors.delete(id);
     if (this.disposed || gen !== this.stateGeneration) {
       throw new Error('CiWatchService disposed or cleared during check');
     }
@@ -1721,7 +1744,7 @@ export function createCiWatchModule(
         riskClass: 'read',
         description: 'List CI watch targets',
         inputSchema: z.object({ includeRetired: z.boolean().optional() }).optional(),
-        handler: async (p) => ({ targets: assertActive().list(p?.includeRetired ?? false) }),
+        handler: async (p) => ({ targets: assertActive().rows(p?.includeRetired) }),
       });
       ctx.registerRpc({
         method: 'ci.watch.check',

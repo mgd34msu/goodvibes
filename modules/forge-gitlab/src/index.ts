@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
@@ -10,12 +9,12 @@ import {
   type ListPage,
   nameRepository,
   notEncrypted,
-  notEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
   sayMorePages,
   serviceMoved,
+  signInFor,
   SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -83,20 +82,7 @@ const PROJECT_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/;
 const GITLAB_MR_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'merged', 'all']);
 const GITLAB_ISSUE_STATES: ReadonlySet<string> = new Set(['opened', 'closed', 'all']);
 const MAX_GL_RESPONSE_BYTES = 2 * 1024 * 1024;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -167,6 +153,7 @@ export interface GitLabForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
 }
 
 const MAX_KNOWN_ENDS = 500;
@@ -200,39 +187,14 @@ export class GitLabForgeService {
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
-    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('GITLAB_TOKEN'));
-    const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
-    const rawEnvToken = this.env['GITLAB_TOKEN'];
-    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new SignInNeededError(hasLineBreak('GITLAB_TOKEN'));
-    }
-    const vaultToken = rawVaultToken?.trim();
-    if (vaultHasToken && !vaultToken) {
-      throw new SignInNeededError(cantBeRead('GITLAB_TOKEN'));
-    }
-    const tokenFromVault = Boolean(vaultToken);
-    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('GITLAB_API_BASE'));
-    const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
-    const rawEnvBase = this.env['GITLAB_API_BASE'];
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
-    }
-    const vaultBase = rawVaultBase?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new SignInNeededError(cantBeRead('GITLAB_API_BASE'));
-    }
-    const envBase = rawEnvBase?.trim();
-    if (tokenFromVault && !vaultBase && envBase) {
-      throw new SignInNeededError(addressNotSaved('GITLAB_TOKEN', 'GITLAB_API_BASE'));
-    }
-    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
-    }
-    const selectedRawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://gitlab.com/api/v4';
+    const { token, address } = signInFor('GITLAB_TOKEN', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))

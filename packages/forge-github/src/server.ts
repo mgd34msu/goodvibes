@@ -1,4 +1,4 @@
-import { cantBeRead, hasLineBreak, notEncrypted, SignInNeededError } from '@goodvibes/contracts';
+import { cantBeRead, type EnteredKey, hasLineBreak, hasToLookLike, notEncrypted, SignInNeededError } from '@goodvibes/contracts';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 
 /** Which GitHub is asked. */
@@ -12,8 +12,10 @@ export interface GitHubServer {
 /** What was saved in GoodVibes, without what stands in the environment. */
 export interface SavedKeys {
   readonly get: (key: string) => string | undefined;
-  /** Undefined for one that isn't saved. One that can't be read has it. */
-  readonly savedAt: (key: string) => number | undefined;
+  /** Also true for one that can't be read. */
+  readonly isSaved: (key: string) => boolean;
+  /** The server that it was saved for, where that is noted. */
+  readonly savedFor: (key: string) => string | undefined;
 }
 
 export const GITHUB_COM: GitHubServer = { apiBaseUrl: 'https://api.github.com', ownHost: undefined };
@@ -23,7 +25,7 @@ const ADDRESS = 'GITHUB_API_BASE';
 /** Takes an address as it stands in the browser, and the one for programs as well. */
 export function readGitHubAddress(typed: string): GitHubServer {
   if (/[\r\n\0]/.test(typed)) throw new SignInNeededError(hasLineBreak(ADDRESS));
-  if (!URL.canParse(typed.trim())) throw new SignInNeededError('The address for GitHub has to look like https://github.example.com.');
+  if (!/^https?:/i.test(typed.trim()) || !URL.canParse(typed.trim())) throw new SignInNeededError(hasToLookLike(ADDRESS));
   const { protocol, hostname, port, pathname } = new URL(assertSafeServiceBaseUrl(typed, 'GitHub address'));
   const host = hostname.replace(/\.+$/, '');
   if (/^(?:(?:www|api|uploads)\.)?github\.com$/.test(host)) {
@@ -36,16 +38,13 @@ export function readGitHubAddress(typed: string): GitHubServer {
   return { apiBaseUrl: `${protocol}//${host}${port && `:${port}`}${folder}/api/v3`, ownHost: host.replace(/^\[|\]$/g, '') };
 }
 
-/** The GitHub of one's own whose address was entered: in GoodVibes, or else where GoodVibes was started. */
-export function readOwnServer(
+/** The GitHub whose address was entered, in GoodVibes or else where GoodVibes was started, and github.com without one. */
+export function serverInForce(
   saved: SavedKeys | undefined,
   env: Readonly<Record<string, string | undefined>>,
-): (GitHubServer & { readonly savedAt: number | undefined }) | undefined {
-  const savedAt = saved?.savedAt(ADDRESS);
+): { readonly server: GitHubServer; readonly address: EnteredKey } {
   const entered = saved?.get(ADDRESS)?.trim();
-  // Without it the token would go to github.com.
-  if (savedAt !== undefined && !entered) throw new SignInNeededError(cantBeRead(ADDRESS));
-  const address = entered || env[ADDRESS]?.trim();
-  const server = address ? readGitHubAddress(address) : undefined;
-  return server?.ownHost === undefined ? undefined : { ...server, savedAt };
+  if (!entered && saved?.isSaved(ADDRESS)) throw new SignInNeededError(cantBeRead(ADDRESS));
+  const address = entered ? { value: entered, isSaved: true } : { value: env[ADDRESS]?.trim(), isSaved: false };
+  return { server: address.value ? readGitHubAddress(address.value) : GITHUB_COM, address };
 }

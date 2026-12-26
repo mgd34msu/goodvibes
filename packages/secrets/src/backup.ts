@@ -124,6 +124,7 @@ const PortableVaultSchema = z.object({
       value: z.string(),
       scope: z.enum(['daemon-needed', 'surface-local']),
       updatedAt: z.number().nonnegative(),
+      isFor: z.string().optional(),
     }),
   ),
 });
@@ -133,6 +134,8 @@ interface PortableVaultEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  /** See `savedFor` of the store. Versions up to 4.4 write none and leave it out when they read one. */
+  readonly isFor?: string | undefined;
 }
 
 export interface PrepareHomeBackupOptions {
@@ -262,7 +265,7 @@ async function readVault(dataDir: string, options: EncryptedSecretsStoreAsyncOpt
     try {
       for (const { key, scope, updatedAt } of store.list()) {
         const value = store.get(key);
-        if (value !== undefined) entries.push({ key, value, scope, updatedAt });
+        if (value !== undefined) entries.push({ key, value, scope, updatedAt, isFor: store.savedFor(key) });
       }
     } finally {
       store.dispose();
@@ -786,9 +789,7 @@ export async function importEncryptedHomeBackup(
       // The key goes into `secrets.key`, where every service can read it. One that has an OS keychain moves it there itself.
       const newVault = new EncryptedSecretsStore(stagedHomeDir, { keyStorage: 'file' });
       try {
-        for (const entry of entriesToImport) {
-          newVault.set(entry.key, entry.value, entry.scope);
-        }
+        newVault.putFromBackup(entriesToImport);
       } finally {
         newVault.dispose();
       }

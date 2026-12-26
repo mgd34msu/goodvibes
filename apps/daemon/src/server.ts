@@ -8,6 +8,7 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  placesOfOlderKeys,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -149,6 +150,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -178,6 +180,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -1407,9 +1410,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    if (!options.checkStartOnly) {
+      noteWhatKeysAreFor(secrets, placesOfOlderKeys((name) => secrets.get(name), (name) => process.env[name]));
+    }
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), savedAt: (k) => secrets.savedAt(k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 

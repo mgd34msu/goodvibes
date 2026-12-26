@@ -1,24 +1,26 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
+  type EnteredKeys,
   type GoodVibesModule,
   hasLineBreak,
   KEEPS_NO_KEYS,
   type ListPage,
   nameRepository,
   notEncrypted,
-  notEntered,
+  readEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
+  signInFor,
   SignInNeededError,
+  usableKey,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -69,7 +71,6 @@ const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
 const AZDO_PRS_PER_PAGE = 100;
 /** So many work items are listed by their latest change, the others by their number. */
 const AZDO_LATEST_CHANGES = 1_000;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -90,18 +91,6 @@ function normalizeGitRef(branch: string): string {
     throw new Error(cantBe(branch, 'branch', 'Azure DevOps'));
   }
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
-}
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
 }
 
 function validateAzureDevOpsBaseUrl(raw: string): string {
@@ -165,22 +154,16 @@ export interface AzureDevOpsForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: AzureDevOpsSecretStorePort | undefined;
-  readonly apiBase?: string | undefined;
 }
 
 export class AzureDevOpsForgeService {
-  private configuredApiBase?: string | undefined;
-
   constructor(
     private readonly fetchImpl: AzureDevOpsFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: AzureDevOpsForgeServiceOptions,
-  ) {
-    if (options?.apiBase) {
-      this.configuredApiBase = validateAzureDevOpsBaseUrl(options.apiBase);
-    }
-  }
+  ) {}
 
   configure(input: {
     readonly pat?: string | undefined;
@@ -189,37 +172,20 @@ export class AzureDevOpsForgeService {
   }): { readonly configuredPat: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
     if (!secrets) throw new Error(KEEPS_NO_KEYS);
-    const pat = input.pat === undefined ? undefined : assertResolvedToken(input.pat, 'AZURE_DEVOPS_PAT');
-    const webhookSecret = input.webhookSecret === undefined ? undefined : assertResolvedToken(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
+    const pat = input.pat === undefined ? undefined : usableKey(input.pat, 'AZURE_DEVOPS_PAT');
+    const webhookSecret = input.webhookSecret === undefined ? undefined : usableKey(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
     const apiBase = input.apiBase === undefined ? undefined : validateAzureDevOpsBaseUrl(input.apiBase);
     secrets.setAll({ AZURE_DEVOPS_PAT: pat, AZURE_DEVOPS_WEBHOOK_SECRET: webhookSecret, AZURE_DEVOPS_API_BASE: apiBase });
-    this.configuredApiBase = apiBase ?? this.configuredApiBase;
     return {
       configuredPat: pat !== undefined,
       configuredWebhookSecret: webhookSecret !== undefined,
-      ...(this.configuredApiBase ? { apiBase: this.configuredApiBase } : {}),
+      ...(apiBase !== undefined ? { apiBase } : {}),
     };
   }
 
-  private resolveSecret(key: 'AZURE_DEVOPS_PAT' | 'AZURE_DEVOPS_WEBHOOK_SECRET'): {
-    readonly value: string;
-    readonly fromVault: boolean;
-  } {
-    const vaultHas = Boolean(this.options?.hasVaultKey?.(key));
-    const rawVault = this.options?.vaultSecretResolver
-      ? this.options.vaultSecretResolver(key)
-      : this.options?.secretStore?.get?.(key);
-    const rawEnv = this.env[key];
-    if (rawVault !== undefined && /[\r\n\0]/.test(rawVault)) {
-      throw new SignInNeededError(hasLineBreak(key));
-    }
-    const vaultVal = rawVault?.trim();
-    if (vaultHas && !vaultVal) {
-      throw new SignInNeededError(cantBeRead(key));
-    }
-    const fromVault = Boolean(vaultVal);
-    const value = assertResolvedToken(fromVault ? rawVault : rawEnv, key);
-    return { value, fromVault };
+  private get entered(): EnteredKeys {
+    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
   }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
@@ -238,32 +204,10 @@ export class AzureDevOpsForgeService {
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, webBase: string) => T,
   ): Promise<T> {
-    const { value: pat, fromVault: patFromVault } = this.resolveSecret('AZURE_DEVOPS_PAT');
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('AZURE_DEVOPS_API_BASE'));
-    const rawVaultBase = this.options?.vaultSecretResolver
-      ? this.options.vaultSecretResolver('AZURE_DEVOPS_API_BASE')
-      : this.options?.secretStore?.get?.('AZURE_DEVOPS_API_BASE');
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
-    }
-    const vaultBase = rawVaultBase?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
-    }
-    const rawEnvBase = this.env['AZURE_DEVOPS_API_BASE'];
-    const envBase = rawEnvBase?.trim();
-    const effectiveConfiguredBase = this.configuredApiBase ?? (vaultBase ? rawVaultBase : undefined);
-    if (patFromVault && !effectiveConfiguredBase && envBase) {
-      throw new SignInNeededError(addressNotSaved('AZURE_DEVOPS_PAT', 'AZURE_DEVOPS_API_BASE'));
-    }
-    if (!patFromVault && !effectiveConfiguredBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
-    }
-    const selectedRawBase = effectiveConfiguredBase ?? (patFromVault ? undefined : rawEnvBase);
-    const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://dev.azure.com';
+    const { token: pat, address } = signInFor('AZURE_DEVOPS_PAT', this.entered);
     const basicAuth = Buffer.from(`:${pat}`, 'utf8').toString('base64');
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
@@ -313,8 +257,8 @@ export class AzureDevOpsForgeService {
     readonly signatureHeader?: string | undefined;
     readonly sharedSecretHeader?: string | undefined;
   }): boolean {
-    const { value: secret } = this.resolveSecret('AZURE_DEVOPS_WEBHOOK_SECRET');
-    return verifyAzureDevOpsWebhook({ ...input, secret });
+    const { value } = readEntered('AZURE_DEVOPS_WEBHOOK_SECRET', this.entered);
+    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET') });
   }
 
   async listPullRequests(

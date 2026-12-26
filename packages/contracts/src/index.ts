@@ -79,6 +79,17 @@ export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
+export {
+  KEYS_FOR_SERVERS,
+  noteAfter,
+  placesOfOlderKeys,
+  readEntered,
+  signInFor,
+  usableKey,
+  whyNotSent,
+  type EnteredKey,
+  type EnteredKeys,
+} from './key-servers.ts';
 export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';

@@ -4,6 +4,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { placesOfOlderKeys, signInFor } from '@goodvibes/contracts';
 import {
   decryptSecretEntryValue,
   EncryptedSecretsStore,
@@ -92,6 +93,52 @@ describe('@goodvibes/secrets', () => {
         [undefined, undefined],
       ]);
       expect(reopened.list()).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a token keeps the server it was saved for when its address is changed or taken away without a new one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const goesTo = () => {
+        try {
+          return signInFor('GITLAB_TOKEN', {
+            env: {},
+            saved: (key) => store.get(key),
+            isSaved: (key) => store.has(key),
+            savedFor: (key) => new EncryptedSecretsStore(dir).savedFor(key),
+          }).address;
+        } catch (err) {
+          return (err as Error).message;
+        }
+      };
+      const refused = (server: string) => `The token for GitLab was saved for https://git.example.test and is not sent to ${server}: enter the one for ${server}.`;
+
+      store.setAll({ GITLAB_TOKEN: 'mine', GITLAB_API_BASE: 'https://git.example.test/api/v4' });
+      expect(goesTo()).toBe('https://git.example.test/api/v4');
+      const putBack = store.setAll({ GITLAB_API_BASE: 'https://other.example.test' });
+      expect(goesTo()).toBe(refused('https://other.example.test'));
+      putBack();
+      for (const same of ['https://GIT.example.test/', 'https://git.example.test:443']) {
+        store.set('GITLAB_API_BASE', same);
+        expect(goesTo()).toBe(same);
+      }
+      store.delete('GITLAB_API_BASE');
+      expect(goesTo()).toBe(refused('https://gitlab.com'));
+      store.set('GITLAB_TOKEN', 'for-gitlab-com');
+      expect(goesTo()).toBe('https://gitlab.com');
+
+      // What GoodVibes up to 4.4 saved went to the address in force, which was never one out of the environment.
+      const saved = new Map([['GITHUB_TOKEN', 'one'], ['LINEAR_API_URL', 'https://linear.example.test/graphql']]);
+      const env = new Map([['GITHUB_API_BASE', 'https://ghe.example.test'], ['BITBUCKET_API_BASE', 'https://bb.example.test']]);
+      expect(placesOfOlderKeys((key) => saved.get(key), (key) => env.get(key))).toMatchObject({
+        GITHUB_TOKEN: 'https://github.com',
+        LINEAR_API_KEY: 'https://linear.example.test',
+        GITLAB_TOKEN: 'https://gitlab.com',
+        BITBUCKET_TOKEN: '',
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

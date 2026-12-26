@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  addressNotSaved,
   BranchNotThereError,
   cantBe,
   cantBeRead,
@@ -12,13 +11,13 @@ import {
   type ListPage,
   nameRepository,
   notEncrypted,
-  notEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  signInFor,
   SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -74,20 +73,7 @@ const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_PAGES = 20;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
-}
 
 function assertSlug(raw: string, label: string): string {
   const s = raw.trim();
@@ -138,6 +124,7 @@ export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
 }
 
 export class ForgejoService {
@@ -163,40 +150,14 @@ export class ForgejoService {
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('FORGEJO_API_BASE'));
-    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('FORGEJO_TOKEN'));
-    const rawVaultBase = this.options?.vaultSecretResolver?.('FORGEJO_API_BASE');
-    const rawEnvBase = this.env['FORGEJO_API_BASE'];
-    const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
-    const rawEnvToken = this.env['FORGEJO_TOKEN'];
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
-    }
-    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new SignInNeededError(hasLineBreak('FORGEJO_TOKEN'));
-    }
-    const vaultBase = rawVaultBase?.trim();
-    const envBase = rawEnvBase?.trim();
-    const vaultToken = rawVaultToken?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new SignInNeededError(cantBeRead('FORGEJO_API_BASE'));
-    }
-    if (vaultHasToken && !vaultToken) {
-      throw new SignInNeededError(cantBeRead('FORGEJO_TOKEN'));
-    }
-    const tokenFromVault = Boolean(vaultToken);
-    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
-    }
-    if (!vaultBase && !envBase) throw new SignInNeededError(notEntered('FORGEJO_API_BASE'));
-    if (tokenFromVault && !vaultBase && envBase) {
-      throw new SignInNeededError(addressNotSaved('FORGEJO_TOKEN', 'FORGEJO_API_BASE'));
-    }
-    const rawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    if (!rawBase?.trim()) throw new SignInNeededError(notEntered('FORGEJO_API_BASE'));
-    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'FORGEJO_TOKEN');
+    const { token, address } = signInFor('FORGEJO_TOKEN', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))

@@ -78,7 +78,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
-import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
+import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -545,6 +545,7 @@ export function populateOptInCatalog(deps: {
     githubForge: github,
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     forgeAddresses: () => forgeAddresses(secrets),
+    serverOfToken: (key) => serverOfToken(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),

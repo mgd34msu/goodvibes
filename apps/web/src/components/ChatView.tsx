@@ -402,9 +402,16 @@ export function ChatView(props: {
   editedRef.current = edited;
   /** The queued message whose Edit was pressed. Its field takes the focus then, and not when it is there again later. */
   const pressedEditRef = useRef<string | undefined>(undefined);
-  /** A queued message that went out while it was being changed. */
-  const sentWhileEdited = isLoading ? undefined : Object.entries(edited)
-    .find(([id, one]) => one.isQueued && one.text.trim() !== '' && !queued.some((item) => item.id === id));
+  /** Loaded, or further up. */
+  const isInChat = (id: string, writtenAt: number): boolean =>
+    messages.some((message) => message.id === id) || (olderCount > 0 && writtenAt <= (messages[0]?.createdAt ?? Infinity));
+  /** Messages that don't stand where they were being changed any more: sent, removed, or taken back. */
+  const goneWhileEdited = isLoading ? [] : Object.entries(edited).filter(([id, one]) =>
+    !one.isBusy && (one.isQueued ? !queued.some((item) => item.id === id) : !isInChat(id, one.createdAt)));
+  const [leftOver] = goneWhileEdited.filter(([, one]) => !one.isUntouched && one.text.trim() !== '');
+  useEffect(() => {
+    for (const [id, one] of goneWhileEdited) if (one.isUntouched || one.text.trim() === '') endEdited(id);
+  }, [isLoading, edited, messages, queued, olderCount]);
   const [confirmRewind, setConfirmRewind] = useState<{
     readonly msg: MessageRecord;
     readonly sessionId: string;
@@ -1493,12 +1500,13 @@ export function ChatView(props: {
   const handleToggleTool = useCallback((callId: string) => {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
-  const handleStartEditMsg = useCallback((messageId: string, content: string) => {
+  const handleStartEditMsg = useCallback(({ id, content, createdAt }: MessageRecord) => {
     // With what it was changed to while it was still in the queue
-    setEdited(messageId, { text: editedRef.current[messageId]?.text ?? content, isQueued: false });
+    const inQueue = editedRef.current[id];
+    setEdited(id, { ...(inQueue ?? { text: content, isUntouched: true }), isQueued: false, createdAt });
   }, [setEdited]);
-  const handleChangeEditingText = useCallback((messageId: string, text: string) => {
-    setEdited(messageId, { text, isQueued: false });
+  const handleChangeEditingText = useCallback(({ id, createdAt }: MessageRecord, text: string) => {
+    setEdited(id, { text, isQueued: false, createdAt });
   }, [setEdited]);
   const handleRequestRewindMsg = useCallback((msg: MessageRecord) => {
     const sid = activeSessionIdRef.current;
@@ -1845,23 +1853,28 @@ export function ChatView(props: {
         </div>
       )}
 
-      {sentWhileEdited && (
+      {leftOver && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <span>This message was sent while you were changing it. Your changes are still here.</span>
+            <span>
+              {isInChat(leftOver[0], leftOver[1].createdAt)
+                ? 'This message was sent while you were changing it.'
+                : 'The message you were changing is no longer in this chat.'}{' '}
+              Your changes are still here.
+            </span>
             <div className="gv-row">
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
                 onClick={() => {
-                  const [id, { text }] = sentWhileEdited;
+                  const [id, { text }] = leftOver;
                   setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
                   endEdited(id);
                 }}
               >
                 Write a New Message With Them
               </button>
-              <button type="button" className="gv-btn" onClick={() => endEdited(sentWhileEdited[0])}>
+              <button type="button" className="gv-btn" onClick={() => endEdited(leftOver[0])}>
                 Dismiss
               </button>
             </div>
@@ -2014,7 +2027,7 @@ export function ChatView(props: {
                       aria-label={`Queued message ${idx + 1}`}
                       rows={Math.min(changed.split('\n').length, 6)}
                       value={changed}
-                      onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true })}
+                      onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true, createdAt: item.createdAt })}
                       onKeyDown={(e) => {
                         if (isInputMethodKey(e)) return;
                         if (e.key === 'Enter' && !e.shiftKey) {
@@ -2045,7 +2058,7 @@ export function ChatView(props: {
                         className="gv-btn"
                         onClick={() => {
                           pressedEditRef.current = item.id;
-                          setEdited(item.id, { text: item.content, isQueued: true });
+                          setEdited(item.id, { text: item.content, isQueued: true, createdAt: item.createdAt, isUntouched: true });
                         }}
                       >
                         Edit

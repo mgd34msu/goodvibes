@@ -404,6 +404,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
+  z.object({ type: z.literal('service.ending'), waitsFor: z.string() }),
   RoomCreatedEventSchema,
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
@@ -458,6 +460,8 @@ export const ShellSnapshotSchema = z.object({
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   /** The modules that are switched on and did not start. Only who may switch them gets them. */
   failedModules: z.array(FailedModuleSchema).optional(),
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
+  endsAfter: z.string().optional(),
   fleet: z.array(FleetNodeRecordSchema),
   previews: z.array(PreviewTargetRecordSchema),
 });
@@ -574,6 +578,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.program_servers':
     case 'settings.program_accounts':
     case 'settings.failed_modules':
+    case 'service.ending':
       return 'settings';
     case 'room.created':
     case 'room.message':

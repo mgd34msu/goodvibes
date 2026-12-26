@@ -277,6 +277,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private endsAfter: string | undefined;
   private readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
@@ -1053,6 +1054,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.failedModules = modules;
   }
 
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
+  setEndsAfter(waitsFor: string): void {
+    this.endsAfter = waitsFor;
+  }
+
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
   }
@@ -1737,6 +1743,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.program_servers':
       case 'settings.program_accounts':
       case 'settings.failed_modules':
+      case 'service.ending':
         break;
     }
   }
@@ -2708,6 +2715,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
+      endsAfter: this.endsAfter,
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2866,6 +2874,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
         failedModules: this.failedModules,
+        endsAfter: this.endsAfter,
       };
     } catch (err) {
       if (this.closed) throw err;

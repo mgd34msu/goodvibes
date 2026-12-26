@@ -106,6 +106,7 @@ export {
 } from './sqlite-read-worker.ts';
 export {
   acquireHomeSingleWriterLock,
+  claimIn,
   detectFilesystemTypeForPath,
   HomeLockBusyError,
   HomeLockUnavailableError,

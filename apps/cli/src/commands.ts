@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
@@ -2423,7 +2423,9 @@ export interface WriteQuitStatusFile {
 function isInsideGitRepo(cwd: string): boolean {
   let cur = resolve(cwd);
   for (;;) {
-    if (existsSync(join(cur, '.git'))) return true;
+    const dotGit = join(cur, '.git');
+    // Git passes over an empty folder of this name, as Codex leaves one in /tmp. In a worktree it is a file
+    if (existsSync(join(dotGit, 'HEAD')) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
     const parent = dirname(cur);
     if (parent === cur) return false;
     cur = parent;

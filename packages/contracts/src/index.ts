@@ -7,6 +7,7 @@ import {
   CheckpointRecordSchema,
   DriverIdSchema,
   DriverStatusRecordSchema,
+  FailedModuleSchema,
   FleetNodeRecordSchema,
   MessageRecordSchema,
   PermissionModeSchema,
@@ -41,6 +42,7 @@ export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './error-answers.ts';
+export * from './failed-modules.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
@@ -369,6 +371,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
+  z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
   RoomCreatedEventSchema,
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
@@ -406,6 +409,8 @@ export const ShellSnapshotSchema = z.object({
   approvals: z.array(ApprovalRecordSchema),
   /** The secrets agents wait for now. Only the owner gets them. */
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
+  /** The modules that are switched on and did not start. Only who may switch them gets them. */
+  failedModules: z.array(FailedModuleSchema).optional(),
   fleet: z.array(FleetNodeRecordSchema),
   previews: z.array(PreviewTargetRecordSchema),
 });
@@ -511,6 +516,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.updated':
     case 'settings.program_servers':
     case 'settings.program_accounts':
+    case 'settings.failed_modules':
       return 'settings';
     case 'room.created':
     case 'room.message':

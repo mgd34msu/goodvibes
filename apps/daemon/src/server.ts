@@ -142,6 +142,7 @@ import {
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
 import { NoRoomForCopyError } from './database-backup.ts';
+import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
@@ -332,6 +333,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       currentVersion: DAEMON_VERSION,
       targets: resolveDefaultRollbackTargets(options),
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
+      runningModules: () => runningModules(),
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
@@ -693,7 +695,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     const pendingPhoneCommands = new Map<string, PendingPhoneCommandRecord>();
     cleanupRefs.pendingPhoneCommands = pendingPhoneCommands;
     const phoneCommandResults: PhoneCommandResultRecord[] = [];
-    const failedBootModules = new Map<string, string>();
+    const failedBootModules = new FailedModules(() => {
+      const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
+      sink.setFailedModules(failedModules);
+      auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
+    });
     const activePreviewTunnels = new Set<PreviewTunnelSession>();
     cleanupRefs.activePreviewTunnels = activePreviewTunnels;
     const activeTurnPowerReasons = new Map<string, string>();
@@ -1070,6 +1076,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       if (key === 'permissions.mode' || key === 'autonomy.level' || key.startsWith('cloudflare.')) {
         auth.invalidateAuthCache();
       }
+      if (key === 'modules.enabled') bootRollback.noteRunningModules();
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {

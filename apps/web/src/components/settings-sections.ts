@@ -80,6 +80,8 @@ export interface ModuleEntry {
   readonly kind: string;
   readonly enabled: boolean;
   readonly builtIn: boolean;
+  /** Why it did not start. It isn't enabled then. */
+  readonly bootError?: string | undefined;
 }
 
 export interface ProviderEntry {

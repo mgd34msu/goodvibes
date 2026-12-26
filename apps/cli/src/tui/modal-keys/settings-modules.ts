@@ -238,7 +238,7 @@ export function toggleModuleEntry(
   const seq = nextModalEntrySeq(wm, `module:${picked.id}`);
   const nextEnabled = !picked.enabled;
   const rawIdx = wm.modules.findIndex((m) => m.id === picked.id);
-  if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled };
+  if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled, bootError: undefined };
   wm.statusNotice = `${nextEnabled ? 'Enabling' : 'Disabling'} ${picked.id}…`;
   actions.renderNow();
   void tui.client.call('modules.setEnabled', { moduleId: picked.id, enabled: nextEnabled })

@@ -64,6 +64,7 @@ import {
   createBoundedStdioLineReader,
   DEFAULT_MAX_STDIO_LINE_CHARS,
 } from './cli-mcp-commands.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
@@ -750,9 +751,9 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown modules subcommand "${sub}". Usage: goodvibes modules [list|enable <moduleId>|disable <moduleId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
+    const res = await client.call<{ modules: ListedModule[] }>('modules.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-    for (const m of res.modules) out(`[${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id).padEnd(22)} ${sanitizeDisplayText(m.name)}\n`);
+    for (const m of res.modules) out(`${moduleMark(m)} ${sanitizeDisplayText(m.id).padEnd(22)} ${moduleText(m)}\n`);
     return 0;
   }
 

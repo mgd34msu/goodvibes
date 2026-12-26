@@ -4,7 +4,6 @@ import {
   CloudflareApiClient,
   CloudflareControlPlaneManager,
   CloudflareService,
-  MAX_DISCOVERY_ITEMS,
   createCloudflareModule,
   discoverAccountResources,
   ensureTunnel,
@@ -129,7 +128,7 @@ describe('mod-cloudflare', () => {
 
     // 2. Warning steps emitted for Access foreign skip, withheld DNS, withheld connector, and switch-on
     expect(res.steps.some((s) => s.name === 'zero-trust-access-app' && s.status === 'warning')).toBe(true);
-    expect(res.steps.some((s) => s.name === 'dns-daemon-cname' && s.status === 'warning' && (s.message ?? '').includes('Zero Trust Access'))).toBe(true);
+    expect(res.steps.some((s) => s.name === 'dns-daemon-cname' && s.status === 'warning' && (s.message ?? '').includes('ask for a sign-in'))).toBe(true);
     expect(res.steps.some((s) => s.name === 'tunnel-connector' && s.status === 'warning')).toBe(true);
     expect(res.steps.some((s) => s.name === 'switch-on' && s.status === 'warning')).toBe(true);
 
@@ -247,7 +246,7 @@ describe('mod-cloudflare', () => {
 
       if (path === '/zones') {
         recordQuery('zones', url);
-        // 6 pages of 50 zones = 300 zones -> should stop at 251 and trigger discovery truncation warning at 250
+        // 6 pages of 50 zones: all of them are read
         const perPage = 50;
         const total = 300;
         const start = (page - 1) * perPage;
@@ -367,9 +366,9 @@ describe('mod-cloudflare', () => {
     expect(groups[224]?.id).toBe('pg_225');
     expect(seenQueries['permission_groups']?.length).toBe(3);
 
-    // 2. listZones preserves account.id filter and caps at MAX_DISCOVERY_ITEMS + 1 = 251
+    // 2. listZones preserves account.id filter and reads every page
     const zones = await client.listZones({ accountId: 'acc_pg' });
-    expect(zones.length).toBe(MAX_DISCOVERY_ITEMS + 1);
+    expect(zones.length).toBe(300);
     expect(seenQueries['zones']?.every((q) => q.includes('account.id=acc_pg'))).toBe(true);
 
     // 3. listAccessApplications paginates and preserves domain filter
@@ -391,7 +390,7 @@ describe('mod-cloudflare', () => {
     const stores = await client.listSecretsStores('acc_pg');
     expect(stores.map((s) => s.id)).toEqual(['ss_1', 'ss_2']);
 
-    // 7. discoverAccountResources caps zones at MAX_DISCOVERY_ITEMS (250) and emits truncation warning
+    // 7. discoverAccountResources leaves nothing out
     const discovered = await discoverAccountResources(client, {
       accountId: 'acc_pg',
       configuredAccountId: '',
@@ -399,8 +398,7 @@ describe('mod-cloudflare', () => {
       configuredZoneName: '',
       includeResources: true,
     });
-    expect(discovered.zones.length).toBe(MAX_DISCOVERY_ITEMS);
-    expect(discovered.warnings.some((w) => w.includes('zones') && w.includes(String(MAX_DISCOVERY_ITEMS)))).toBe(true);
+    expect(discovered.zones.length).toBe(300);
     expect(discovered.tunnels.map((t) => t.id)).toEqual(['tun_1', 'tun_2']);
     expect(discovered.kvNamespaces.map((k) => k.id)).toEqual(['kv_1', 'kv_2', 'kv_3']);
     expect(discovered.r2Buckets.map((b) => b.name)).toEqual(['b1', 'b2', 'b3', 'b4']);

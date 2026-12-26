@@ -93,7 +93,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { withMentionedFiles } from '../mentioned-files.ts';
+import { findFilesHere, withMentionedFiles, type FilePage } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -129,6 +129,7 @@ import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from '../yes-no.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { commandInLines, endsLine } from './command-in-lines.ts';
+import { longLinesOf } from './long-lines.ts';
 import { isLineEditor, LinesTogether, PastesInLine, type TypedLines } from './pasted-lines.ts';
 
 /** After this the picker opens without the list of a program that is still starting. */
@@ -388,7 +389,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   /** The question of a card that is answered next. */
   const nextQuestion = (card: ApprovalRecord | undefined): ApprovalQuestion | undefined =>
     card?.questions?.[questionProgress.get(card.id)?.length ?? 0];
-  // With `--accessible` the terminal itself shows what is typed into the line, so a secret has a hidden field of its own.
+  // With `--accessible` everything that is typed into the line is shown, so a secret has a hidden field of its own.
   const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
@@ -617,7 +618,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = false;
       mdStream.reset();
       flushPendingInlineUsage();
-      writeInline(env.event.isSteered ? '\n' : env.event.isPaused ? '\n[Paused]\n' : '\n[Turn cancelled]\n');
+      writeInline(env.event.isSteered ? '\n' : env.event.isPaused ? '\n[Paused]\n' : '\n[Stopped]\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'turn.failed') {
       activeTools.clear();
@@ -676,15 +677,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const queuedAccessibleLines: Array<{ readonly line: string; readonly askedThen?: string | null | undefined }> = [];
     let processingAccessibleLine = false;
 
+    // The whole list, not a first part of it: what is printed here isn't added to later.
+    const listFiles = (query: string): Promise<FilePage> =>
+      findFilesHere(activeClient, folderHereOf(state.activeSessionId), { query, limit: 25, wait: true }, new AbortController().signal);
     const completer = createInlineLineCompleter({
-      getCwd: () => folderHereOf(state.activeSessionId),
+      ...(parsed.sshTarget ? {} : { findFiles: listFiles }),
       commands,
       slashMap,
-      sshActive: Boolean(parsed.sshTarget),
       getApprovals: () => activeClient.getState().approvals,
     });
 
     const isTyped = !options.stdin && process.stdin.isTTY;
+    const longLines = isTyped ? longLinesOf(process.stdin) : undefined;
     // When its input ends, readline hands over what is in the line. In a terminal that is a line nobody has sent.
     let hasTerminalEnded = false;
     if (isTyped) process.stdin.once('end', () => { hasTerminalEnded = true; });
@@ -705,7 +709,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const noteAsked = (): void => {
       const card = openQuestionCard();
       const id = pendingPluginPrompts[0]?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
-      if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: Boolean(rl.line) };
+      if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
       else if (asked.at === Infinity) asked.at = Date.now();
@@ -746,7 +750,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         rl.on('SIGCONT', () => rl.resume());
       }
     }
-    /** The terminal itself shows and edits the line of `--accessible`, and hands it over whole. */
+    longLines?.on('typed', () => {
+      if (asked && longLines.isEmpty) asked.wasWriting = false;
+    });
+    /** With `--accessible` a line comes once it is whole. */
     const linesTogether = isTyped && inlineAccessible
       ? new LinesTogether(process.stdin, () => {
           writeInline('\n[Not sent yet. Enter sends these lines together, Ctrl+C throws them away.]\n');
@@ -756,8 +763,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** Puts a text into the line, to be sent with Enter. */
     const putInLine = (text: string): void => {
       if (pastes) pastes.insert(text);
+      else if (longLines && text.includes('\n')) linesTogether?.keep(text);
+      else if (longLines) longLines.put(text);
       else rl.write(text);
     };
+    const canPutInLine = !inlineAccessible || longLines !== undefined;
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
@@ -2002,15 +2012,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const askAgain = (line: string): void => {
       if (asked) asked.wasWriting = false;
       onePress.spend(PRESS_AGAIN_MS);
-      const isLost = inlineAccessible && line.trim() !== '';
+      const isLost = !canPutInLine && line.trim() !== '';
       writeInline(`A question has just come up${isLost ? ', so this was not sent' : '. Press Enter again to answer it'}.\n`);
       safePrompt();
-      if (!inlineAccessible && line) putInLine(line);
+      if (canPutInLine && line) putInLine(line);
     };
-    /** The line stays where it was written, to be corrected. With `--accessible` it is out of reach there. */
+    /** The line stays where it was written, to be corrected. */
     const correctLine = (line: string): void => {
       safePrompt();
-      if (!inlineAccessible) putInLine(line);
+      if (canPutInLine) putInLine(line);
     };
     /** How many messages and commands are being carried out. */
     let linesRunning = 0;
@@ -2260,10 +2270,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     if (input.onOpen) {
       let isUsed = Boolean(parsed.prompt?.trim());
       const typed: NodeJS.ReadableStream = options.stdin ?? process.stdin;
-      typed.once('data', () => { isUsed = true; });
+      typed.once(longLines ? 'typed' : 'data', () => { isUsed = true; });
       input.onOpen({
-        // The terminal itself has the line of `--accessible` until it is sent, so nobody knows here whether there is one.
-        isUsed: () => isUsed || inlineAccessible || rlClosed,
+        // A terminal that edits the line itself has it until it is sent, so nobody knows here whether there is one.
+        isUsed: () => isUsed || !canPutInLine || longLines?.isEmpty === false || rlClosed,
         say: (text) => {
           if (rlClosed) return;
           writeInline(`${text}\n`);

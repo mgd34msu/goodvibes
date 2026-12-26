@@ -115,7 +115,7 @@ export function AppTopbar(props: AppTopbarProps) {
             title={isTauriDesktop()
               ? 'Start the app again with the version of GoodVibes that is installed now'
               : 'Load the page again with the new version of GoodVibes'}
-            onClick={() => { applyPwaUpdate().catch((err: unknown) => onNotify(errMsg(err), 'error')); }}
+            onClick={() => { applyPwaUpdate((why) => onNotify(why, 'info')).catch((err: unknown) => onNotify(errMsg(err), 'error')); }}
           >
             <RefreshCw size={12} /> <span className="gv-topbar-word">Update</span>
           </button>

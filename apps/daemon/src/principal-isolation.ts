@@ -11,6 +11,7 @@ import {
   type SessionDetailSnapshot,
   type SessionEvent,
   type SessionRecord,
+  type SessionReply,
   type UserWorkspaceRole,
 } from '@goodvibes/contracts';
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
@@ -92,6 +93,7 @@ export const GUEST_VIEW_RPC_METHODS = new Set<string>([
   'shell.snapshot',
   'session.detail',
   'session.file',
+  'session.reply',
   'rooms.get',
   'rooms.list',
   'daemon.health',
@@ -1022,6 +1024,15 @@ export function* sanitizeSessionDetailForPrincipal(
     ...(agents ? { agents: cleaned.agents } : {}),
     ...(notes ? { notes: cleaned.notes } : {}),
   };
+}
+
+export function* sanitizeReplyForPrincipal(
+  reply: SessionReply,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): Generator<void, SessionReply> {
+  if (!isRestrictedDevicePrincipal(principal)) return reply;
+  return { ...reply, message: yield* cleanShownMessageInSteps(reply.message, getPrincipalRedactionContext(principal, redactionContext)) };
 }
 
 export function sanitizeAgentRunsForPrincipal(

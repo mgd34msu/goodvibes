@@ -20,6 +20,7 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RefusedError,
+  ReplyMarksSchema,
   sameValues,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
@@ -87,6 +88,7 @@ import {
   cleanRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeAgentRunsForPrincipal,
+  sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   shouldStripHostPathsForPrincipal,
@@ -108,6 +110,7 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -127,6 +130,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programActivities,
     programServers,
     programAccounts,
+    programAdditions,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -844,6 +848,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
       if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (p.before === undefined) programAdditions.lookLater(p.sessionId);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return doInSteps(sanitizeSessionDetailForPrincipal(
@@ -862,6 +867,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       ));
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.reply',
+    riskClass: 'read',
+    description: 'Fetch one reply as it is now, for an app that lacks some of its text',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      /** What the app has of its texts. Of one that begins like that it gets the rest. */
+      held: ReplyMarksSchema.optional(),
+      /** As in `session.detail`. */
+      filesLater: z.boolean().optional(),
+      filesUpTo: z.number().int().nonnegative().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      if (message?.sessionId !== p.sessionId) throw new Error(`This session has no such message: ${p.messageId}`);
+      const reply = { cursor: sink.getCurrentSeq(), message: withFilesUpTo(message, p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity)) };
+      const shown = await doInSteps(sanitizeReplyForPrincipal(reply, requestPrincipalStorage.getStore(), buildExportRedactionContext()));
+      return p.held ? withoutHeld(shown, p.held) : shown;
     },
   });
 

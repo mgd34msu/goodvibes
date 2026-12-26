@@ -1,62 +1,14 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
-import { relayBase64UrlDecode, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
-  encodeWebAuthnStepUpAssertion,
-  mintStepUpChallenge,
   nextStepUpPromptId,
-  PASSKEY_NOT_USED,
   untilRunning,
   type CallRpcWithStepUpOptions,
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
   type StepUpChallengePrompt,
-  type StepUpRpcClient,
 } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-
-export interface WebAuthnStepUpRequest {
-  readonly method: string;
-  readonly path: string;
-  readonly sessionId?: string | undefined;
-}
-
-/**
- * Mint a request-bound WebAuthn step-up challenge from the daemon and sign it with
- * a registered passkey via `navigator.credentials.get(...)`, returning the base64url
- * payload for `x-goodvibes-stepup-assertion` / `stepUpAssertion`.
- */
-export async function performWebAuthnStepUpAssertion(
-  client: StepUpRpcClient,
-  request: WebAuthnStepUpRequest,
-): Promise<string> {
-  if (typeof navigator === 'undefined' || !navigator.credentials?.get) {
-    throw new Error("This browser can't use passkeys here.");
-  }
-  const challenge = await mintStepUpChallenge(client, request);
-  const challengeBytes = relayBase64UrlDecode(challenge.challenge);
-  const allowCredentials: PublicKeyCredentialDescriptor[] | undefined = challenge.allowCredentialIds?.map((id) => {
-    const rawId = relayBase64UrlDecode(id);
-    const idBuf = new ArrayBuffer(rawId.byteLength);
-    new Uint8Array(idBuf).set(rawId);
-    return { type: 'public-key', id: idBuf };
-  });
-  const challengeBuf = new ArrayBuffer(challengeBytes.byteLength);
-  new Uint8Array(challengeBuf).set(challengeBytes);
-  const cred = await navigator.credentials.get({
-    publicKey: {
-      challenge: challengeBuf,
-      ...(challenge.rpId ? { rpId: challenge.rpId } : {}),
-      ...(allowCredentials && allowCredentials.length > 0 ? { allowCredentials } : {}),
-      userVerification: 'required',
-      timeout: challenge.timeoutMs ?? 60_000,
-    },
-  });
-  if (!cred || cred.type !== 'public-key') {
-    throw new Error(PASSKEY_NOT_USED);
-  }
-  const pk = cred as PublicKeyCredential;
-  return encodeWebAuthnStepUpAssertion(pk);
-}
 
 /** A machine that isn't open, on which something is done from here all the same. */
 export interface OtherMachine {

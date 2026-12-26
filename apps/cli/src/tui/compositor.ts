@@ -10,6 +10,7 @@ import {
   probeTermCaps,
   stringToLine,
   TerminalBuffer,
+  textColumns,
   type Line,
   type SurfaceLayer,
   type TerminalCapabilities,
@@ -22,6 +23,7 @@ import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
+  tailText,
   type KitRow,
   type SurfaceHitTarget,
 } from './surface-kit.ts';
@@ -978,6 +980,10 @@ export interface SlashCompletionItem {
 export interface SlashCompletionOverlayState {
   readonly items: readonly SlashCompletionItem[];
   readonly selectedIndex: number;
+  /** How many there are, when that is more than the list holds by now. */
+  readonly count?: string | undefined;
+  /** What is going on, or what went wrong. */
+  readonly note?: string | undefined;
 }
 
 export interface CompositorModalState {
@@ -1233,26 +1239,6 @@ export function userMessageRows(text: string, colsRaw: number, theme: TuiThemePa
     return line;
   });
   return [...top, ...(isLongText(text) ? textGroups(text, key, { cols, width: innerWidth }, rows) : rows(text)), ...bottom];
-}
-
-/** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
-export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false, signInTo?: string): string[] {
-  const safe = sanitizeDisplayText(message);
-  const ways: ReadonlyArray<readonly [command: string, label: string]> = [
-    ...(signInTo ? [[`/login ${sanitizeDisplayText(signInTo)}`, 'sign in'] as const] : []),
-    ['/retry', 'try again'],
-    ...(signInTo ? [] : [['/model', 'switch model'] as const]),
-  ];
-  if (noColor || !theme.accent) {
-    return ['', `  ✕ ${safe}`, `    ${ways.map(([command, label]) => `${command} ${label}`).join('  ·  ')}`, ''];
-  }
-  const t = getThemeTokens(theme);
-  return [
-    '',
-    `  ${hexToFgSgr(t.error, { bold: true })}✕ ${safe}\x1b[0m`,
-    `    ${ways.map(([command, label]) => `${renderKeycapPill(command, t, true)} ${hexToFgSgr(t.textFaint)}${label}\x1b[0m`).join('   ')}`,
-    '',
-  ];
 }
 
 /**
@@ -1751,7 +1737,11 @@ export function buildScreenFrame(
     leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
   }
   if (state.header.statusMessage) {
-    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(singleLine(state.header.statusMessage), Math.max(16, Math.floor(cols * 0.42)))}${rst}`);
+    const said = singleLine(state.header.statusMessage);
+    const width = cols - 6;
+    // It stands there for some seconds only. Where it doesn't fit beside the others, it is shown instead of them.
+    if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > width) leftParts.length = 0;
+    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, width)}${rst}`);
   }
   for (const ps of (state.header.pluginStatuses ?? []).slice(0, 2)) {
     leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(ps.text), 24)}${rst}`);
@@ -2050,24 +2040,29 @@ export function buildScreenFrame(
   }
 
   let popupLayer: (SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }) | null = null;
-  if (state.slashCompletions && state.slashCompletions.items.length > 0 && !state.modal) {
-    const items = state.slashCompletions.items;
-    const clampedSel = Math.max(0, Math.min(items.length - 1, state.slashCompletions.selectedIndex));
-    const isAtFile = items[0]?.command.startsWith('@') ?? false;
+  if (state.slashCompletions && !state.modal) {
+    const { items, selectedIndex, count, note } = state.slashCompletions;
+    const clampedSel = Math.max(0, Math.min(items.length - 1, selectedIndex));
+    const isAtFile = items[0]?.command.startsWith('@') ?? true;
+    const room = cols - 10;
     const popupRows: KitRow[] = items.map((item, idx) => ({
-      label: item.command.startsWith('@') ? item.command : `/${item.command}`,
+      // The end of a long path says which file it is.
+      label: !item.command.startsWith('@') ? `/${item.command}`
+        : getDisplayWidth(item.command) > room ? `@…${tailText(item.command, room - 2)}` : item.command,
+      of: item.command,
       desc: item.summary,
       selected: idx === clampedSel,
       hitId: `popup:${idx}`,
     }));
     const anchorY = headerRows.length + fittedViewportRows.length;
     popupLayer = buildComposerPopupLayer({
-      rows: popupRows,
+      rows: popupRows.length > 0 || !note ? popupRows : [{ label: note, muted: true }],
+      count: count ?? String(items.length),
       screenWidth: cols,
       anchorY,
       maxRows: 8,
       title: isAtFile ? 'workspace files' : 'commands',
-      hint: '↑↓ move · tab complete · ⏎ run',
+      hint: items.length > 0 && note ? note : isAtFile ? '↑↓ move · ⏎ insert' : '↑↓ move · tab complete · ⏎ run',
       tokens,
       isLight: state.isLightTheme,
     });
@@ -2123,6 +2118,18 @@ export function buildScreenFrame(
 
   if (secretRow && secretRowY >= 0 && !state.modal && !state.search?.active) {
     for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
+  }
+
+  if (!state.modal) {
+    // After the list above the message box, which lies over them.
+    fittedViewportCellLines.slice(0, transcriptHeight).forEach((line, at) => {
+      const offered = line[0]?.offers;
+      if (!offered?.way) return;
+      const { from, to } = textColumns(line);
+      modalHitTargets.push({
+        id: `way:${offered.replyId}:${offered.way}`, x: from, y: transcriptStartRow + at, width: to - from, height: 1, comesByItself: true,
+      });
+    });
   }
 
   if (state.modal) {

@@ -141,19 +141,20 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
     const companionNetworkGuard = await installLoopbackOnlyNetworkGuard(companionContext, 'companion');
 
     try {
-      // 1. Owner authenticates and opens Places -> Remote & Pairing.
+      // 1. Owner authenticates and opens Places -> Remote Access.
       await page.goto(`${daemon.url}/?token=${encodeURIComponent(daemon.token)}`);
       await waitForConnected(page);
 
       await ensureSidebarVisible(page);
       await page.locator('aside.gv-sidebar nav.gv-dest-nav').getByRole('button', { name: 'Places', exact: false }).click();
-      await expect(page.getByRole('heading', { name: 'Places, Automation & Infrastructure' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Places', exact: true })).toBeVisible();
 
-      await page.getByRole('button', { name: /Remote & Pairing/i }).click();
+      await page.getByRole('button', { name: 'Remote Access', exact: true }).click();
 
-      // Wait for either the module-enable gate or the pairing origin input to finish loading.
-      const enableBtn = page.getByRole('button', { name: /Enable mod-remote-access/i });
-      const originInput = page.getByLabel('Remote pairing base origin URL');
+      // The module may still have to be switched on.
+      const enableBtn = page.getByRole('button', { name: 'Switch on', exact: true });
+      const pairCard = page.getByTestId('pair-device');
+      const originInput = pairCard.locator('input[type="url"]');
       await expect(enableBtn.or(originInput)).toBeVisible();
       if (await enableBtn.isVisible()) {
         await enableBtn.click();
@@ -163,14 +164,14 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
       await originInput.fill(daemon.url);
 
       // 2. Generate a real 5-minute single-use pairing code and ISO 18004 QR SVG.
-      await page.getByRole('button', { name: /Generate Pairing Code & QR/i }).click();
+      await pairCard.getByRole('button', { name: 'Show a code', exact: true }).click();
 
-      const codeEl = page.locator('.gv-dest-root pre.gv-code').first();
+      const codeEl = pairCard.locator('strong.gv-mono');
       await expect(codeEl).toBeVisible();
       const pairingCode = (await codeEl.textContent())?.trim() ?? '';
       expect(pairingCode.length).toBeGreaterThanOrEqual(6);
 
-      const qrImage = page.locator('img[alt="Pairing QR Code"]');
+      const qrImage = pairCard.locator('img');
       await expect(qrImage).toBeVisible();
       const qrSrc = await qrImage.getAttribute('src');
       expect(qrSrc).toContain('data:image/svg+xml');

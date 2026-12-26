@@ -1,10 +1,19 @@
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { errMsg } from './rpc-helpers.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { useHostEpoch } from './use-host-epoch.ts';
 import { useStableCallback } from './use-paged-list.ts';
 
 export type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
+
+/** What a part of a screen gets that reads by itself and does something for the person. */
+export interface ScreenPart {
+  readonly client: GoodVibesClient | null;
+  /** Asks for the passkey when the host wants that. */
+  readonly call: ProgramRpcCall;
+  readonly isConnected: boolean;
+  readonly onNotify: Notify;
+}
 
 /** Asks the service and hands over the answer. False when that failed, or when nobody waits for the answer any more. */
 export type RunCall = <T>(ask: (client: GoodVibesClient) => Promise<T>, use?: (answer: T) => void | Promise<void>) => Promise<boolean>;

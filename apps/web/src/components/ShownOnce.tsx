@@ -1,10 +1,9 @@
 /** A code or key that is there only now: its text, its picture to scan where it has one, and the ways to copy and hide it. */
 import { useEffect } from 'react';
+import { CODE_SHOWN_MS } from '@goodvibes/client-runtime';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
-
-export const SHOWN_MS = 5 * 60_000;
 
 export function ShownOnce({ text, picture, onHide, onNotify }: {
   readonly text: string;
@@ -16,7 +15,7 @@ export function ShownOnce({ text, picture, onHide, onNotify }: {
 }) {
   const hide = useStableCallback(onHide);
   useEffect(() => {
-    const timer = setTimeout(hide, SHOWN_MS);
+    const timer = setTimeout(hide, CODE_SHOWN_MS);
     return () => clearTimeout(timer);
   }, [text, hide]);
 

@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import { BookOpen, Brain, ChevronDown, ChevronRight, GitBranch } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import { reachOfMemory } from '../lib/memory-words.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
@@ -480,7 +481,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                         <strong>{detail?.title ?? mem.title}</strong>
                       </div>
                       <div className="gv-row-wrap" style={{ gap: 4 }}>
-                        <span className="gv-pill">{mem.scope}</span>
+                        <span className="gv-pill">{reachOfMemory(mem.scope)}</span>
                         <span className="gv-pill">fits {Math.round(mem.relevance * 100)}%</span>
                         {mem.trustTier === 'external-agent' && (
                           <span className="gv-pill gv-pill-warn">{mem.writtenBy ?? 'external'}</span>
@@ -550,7 +551,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                   >
                     <div className="gv-row-between">
                       <strong>{detail?.title ?? id}</strong>
-                      {detail && <span className="gv-pill">{detail.scope}</span>}
+                      {detail && <span className="gv-pill">{reachOfMemory(detail.scope)}</span>}
                     </div>
                     <div className="gv-muted">
                       {detail?.content ?? (loading ? 'Loading…' : loadedKey === memoryIdsKey && 'It is not stored any more.')}
@@ -568,7 +569,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
               <div key={mem.id} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>
                 <div className="gv-row-between">
                   <strong>{mem.title}</strong>
-                  <span className="gv-pill">{mem.scope}</span>
+                  <span className="gv-pill">{reachOfMemory(mem.scope)}</span>
                 </div>
                 <div className="gv-muted">{mem.content}</div>
               </div>

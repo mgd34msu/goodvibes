@@ -208,7 +208,7 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
       expect(ops).not.toContain('DELETE /accounts/acc_f08b/access/apps/app_kept');
       expect(ops).not.toContain('DELETE /accounts/acc_f08b/access/apps/app_kept_old');
       expect(res.steps.find((s) => s.name === 'delete-access-app')?.status).toBe('warning');
-      expect(res.steps.find((s) => s.name === 'delete-access-app')?.message).toContain('deleteTunnel was not requested');
+      expect(res.steps.find((s) => s.name === 'delete-access-app')?.message).toContain('the tunnel stays');
       expect(mgr.state.readConfig().accessAppId).toBe('app_kept');
       expect(mgr.state.readConfig().accessTeamDomain).toBe('team-kept.cloudflareaccess.com');
 

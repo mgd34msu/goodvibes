@@ -1,7 +1,9 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  firstChars,
   hookEndText,
+  hookText,
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
@@ -33,7 +35,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
-import { dayOrTime } from '../modals/mail.ts';
+import { dayOrTime, oneLine } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
@@ -239,7 +241,7 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
   return {
     id,
     label: label || id,
-    desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
+    desc: [channelKindName(kind), ...(code ? [`send ${code}`] : []), project].join(' · '),
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
@@ -251,9 +253,9 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
       ...accountLines,
       ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
-      `Kind: ${kind}`,
+      `Service: ${channelKindName(kind)}`,
       `ID: ${id}`,
-      `Status: ${enabled ? 'enabled' : 'disabled'}`,
+      ...(enabled ? [] : ['It is turned off.']),
       '',
       `Press Enter to choose its project${accountRequired ? ', add your account' : ''} or send a message.`,
     ],
@@ -266,11 +268,14 @@ export interface MemoryEntry {
   readonly content: string;
 }
 
+/** How a text begins, for the row of a list. */
+const beginningOf = (text: string): string => oneLine(firstChars(text, 200));
+
 export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
   return {
     id: m.id,
     label: m.title,
-    desc: m.id,
+    beginning: beginningOf(m.content),
     status: 'ok',
     detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
   };
@@ -368,13 +373,13 @@ async function readResourceInspector(
         items: list.map((n) => ({
           id: n.id,
           label: n.title,
-          desc: n.id,
+          beginning: beginningOf(n.body),
           right: `version ${n.revision}`,
           status: 'ok' as const,
           detailLines: [
             ...(n.body ? [n.body, ''] : []),
             ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
-            ...(n.links ?? []).map((link) => (link.direction === 'outgoing' ? `${link.relation} → ${link.title}` : `← ${link.relation} ${link.title}`)),
+            ...(n.links ?? []).map(({ title, relation, direction }) => (direction === 'outgoing' ? `${relation.replaceAll('_', ' ')} ${title}` : `${title} ${relation.replaceAll('_', ' ')} this`)),
             `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
             ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
             `ID: ${n.id}`,
@@ -413,7 +418,7 @@ async function readResourceInspector(
             id: s.id,
             project: s.project ?? '',
             label: s.name,
-            desc: `${s.id}, ${where}`,
+            desc: `for ${where}`,
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [
@@ -437,16 +442,12 @@ async function readResourceInspector(
         deleteHint: 'remove',
         items: rules.map((h) => ({
           id: h.id,
-          label: `${h.stage}: ${h.toolPattern}`,
-          desc: `${h.action} · ${h.name}`,
-          right: h.stage,
+          label: h.name,
+          desc: hookText(h),
           status: 'ok' as const,
           hook: h,
           detailLines: [
-            `Name: ${h.name}`,
-            `Stage: ${h.stage}`,
-            `Tool pattern: ${h.toolPattern}`,
-            `Action: ${h.action}`,
+            hookText(h),
             `Message: ${h.message}`,
             ...(h.command ? [`Command: ${h.command}`] : []),
             ...(h.url ? [`Address: ${h.url}`] : []),
@@ -581,11 +582,11 @@ async function readResourceInspector(
         deleteHint: 'remove',
         items: list.map((w) => ({
           id: w.path,
-          label: `${w.branch}${w.isMain ? ' (main)' : ''}`,
+          label: w.branch,
           desc: w.path,
-          right: w.isMain ? 'main' : 'linked',
-          status: w.isMain ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Branch: ${w.branch}`, `Path: ${w.path}`, '', w.isMain ? 'Primary worktree.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
+          ...(w.isMain ? { right: 'main folder' } : {}),
+          status: 'ok' as const,
+          detailLines: [w.isMain ? 'This is the main folder of the project.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
         })),
       };
     }
@@ -603,14 +604,17 @@ async function readResourceInspector(
       return {
         title: 'Checkpoints',
         emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send.',
-        primaryHint: 'restore',
+        primaryHint: 'go back to it',
         items: cps.map((cp) => ({
           id: cp.id,
           label: cp.label || cp.id,
           desc: cp.commitSha.slice(0, 8),
           right: dayOrTime(cp.createdAt),
           status: 'ok' as const,
-          detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.'],
+          detailLines: [
+            ...(cp.repoPath ? [`Folder: ${cp.repoPath}`] : []),
+            `Commit: ${cp.commitSha}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.',
+          ],
         })),
       };
     }

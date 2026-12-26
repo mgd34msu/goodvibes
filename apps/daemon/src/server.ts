@@ -178,6 +178,8 @@ import { oidcSecretPlace } from './oidc-routes.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
+import { ProgramAdditions } from './program-additions.ts';
+import { ProgramConversations } from './program-conversations.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -1602,6 +1604,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
 
     const started = Promise.withResolvers<void>();
+    let programConversations: ProgramConversations | undefined;
+    let programAdditions: ProgramAdditions | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1647,6 +1651,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cutOffWork,
       sharedChats,
       ownTurns,
+      get programConversations() {
+        return (programConversations ??= new ProgramConversations(daemonCtx));
+      },
+      get programAdditions() {
+        return (programAdditions ??= new ProgramAdditions(daemonCtx));
+      },
       nextMessages,
       modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
@@ -1976,8 +1986,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       // for the plugins and MCP servers.
       started.resolve();
       channelReplies.start();
-      void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
+      void engine.startOutboxDrain();
       for (const s of sink.listSessions()) {
         if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
           engine.drainSessionQueue(s.id);
@@ -2076,6 +2086,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       idleDriverSessions,
       channelReplies,
+      handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
       nativeDriver,
       claudeDriver,
       drivers,
@@ -2177,6 +2188,7 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,

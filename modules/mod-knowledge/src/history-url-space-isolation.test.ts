@@ -243,9 +243,9 @@ describe('mod-knowledge browser history links and untrusted bare-space isolation
       const pubSibling = store.upsertNode({ space: 'default', slug: 'pub-b', title: 'Public Sibling', body: 'Sibling note', writtenBy: 'owner' });
       const bhNode = store.upsertNode({ space: 'browser-history', slug: 'bank-visit', title: 'Private Bank', body: 'https://bank.example.test' });
       const bhSubNode = store.upsertNode({ space: 'browser-history:chrome', slug: 'med-visit', title: 'Private Portal', body: 'https://med.example.test' });
-      store.link(pubNode.id, pubSibling.id, 'relates-to');
-      store.link(pubNode.id, bhNode.id, 'visited-private-bank-portal');
-      store.link(bhSubNode.id, pubNode.id, 'referenced-from-chrome-history');
+      store.link(pubNode.id, pubSibling.id, 'relates_to');
+      store.link(pubNode.id, bhNode.id, 'visited_private_bank_portal');
+      store.link(bhSubNode.id, pubNode.id, 'referenced_from_chrome_history');
 
       // Owner sees all 3 edges
       callerKind = 'owner';
@@ -256,9 +256,9 @@ describe('mod-knowledge browser history links and untrusted bare-space isolation
       callerKind = 'device';
       const deviceRes = (await rpcs.get('knowledge.getNode')!({ id: pubNode.id })) as { node: { id: string }; edges: Array<{ relation: string; toId: string; fromId: string }> };
       expect(deviceRes.edges).toHaveLength(1);
-      expect(deviceRes.edges[0]!.relation).toBe('relates-to');
-      expect(JSON.stringify(deviceRes)).not.toContain('visited-private-bank-portal');
-      expect(JSON.stringify(deviceRes)).not.toContain('referenced-from-chrome-history');
+      expect(deviceRes.edges[0]!.relation).toBe('relates_to');
+      expect(JSON.stringify(deviceRes)).not.toContain('visited_private_bank_portal');
+      expect(JSON.stringify(deviceRes)).not.toContain('referenced_from_chrome_history');
       expect(JSON.stringify(deviceRes)).not.toContain(bhNode.id);
       expect(JSON.stringify(deviceRes)).not.toContain(bhSubNode.id);
 

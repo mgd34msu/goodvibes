@@ -213,7 +213,7 @@ describe('mod-cloudflare', () => {
             dns: true,
           },
         }),
-      ).rejects.toThrow(/rollback executed/);
+      ).rejects.toThrow(/could not be set up/);
 
       // Exact strict reverse creation order: DNS -> Access App -> Access Service Token -> Tunnel -> SecretsStore -> R2 -> KV -> Queue -> DLQ
       expect(deleteOrder).toEqual([
@@ -335,7 +335,7 @@ describe('mod-cloudflare', () => {
       expect(deleteOrder).not.toContain('/accounts/acc_fail_dns/access/apps/app_fd');
       expect(res.steps.find((s) => s.name === 'delete-dns-record')?.status).toBe('warning');
       expect(res.steps.find((s) => s.name === 'delete-access-app')?.status).toBe('warning');
-      expect(res.steps.find((s) => s.name === 'delete-access-app')?.message).toContain('Withheld');
+      expect(res.steps.find((s) => s.name === 'delete-access-app')?.message).toContain('stays');
       expect(mgr.state.readProvisioned()?.access?.appId).toBe('app_fd');
       expect(mgr.state.readConfig().accessAppId).toBe('app_fd');
       expect(mgr.state.readProvisioned()?.dns).toHaveLength(1);
@@ -703,7 +703,7 @@ describe('mod-cloudflare', () => {
       });
       await expect(
         syncFailConnector.start({ tunnelId: 'tun-sync-fail', token: secretTok }),
-      ).rejects.toThrow(/Security invariant violated/);
+      ).rejects.toThrow(/would stand in the command/);
       expect(readdirSync(tokDir)).toEqual([]);
       const syncCwd = syncFailConnector.getLastWorkingDir();
       expect(syncCwd).toContain('gv-cf-cwd-');

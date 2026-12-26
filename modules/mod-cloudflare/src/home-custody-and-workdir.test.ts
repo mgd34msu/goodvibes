@@ -411,7 +411,7 @@ describe('mod-cloudflare', () => {
     }
 
     expect(caughtErr).toBeDefined();
-    expect(caughtErr!.message).toContain('rollback executed');
+    expect(caughtErr!.message).toContain('could not be set up');
     // Zero minted or late dynamic secrets leaked in error message!
     expect(caughtErr!.message).not.toContain(mintedTunnelTok);
     expect(caughtErr!.message).not.toContain(mintedAccessSecret);
@@ -568,7 +568,7 @@ describe('mod-cloudflare', () => {
         r2BucketName: 'gv-artifacts',
         secretsStoreName: 'gv-secrets',
       }),
-    ).rejects.toThrow(/rollback executed/);
+    ).rejects.toThrow(/could not be set up/);
     expect(queues).toEqual([]);
     expect(kvList).toEqual([]);
     expect(r2List).toEqual([]);
@@ -684,7 +684,7 @@ describe('mod-cloudflare', () => {
       {
         kind: 'access-service-token',
         id: 'st_p31',
-        message: 'Access service token st_p31',
+        message: 'The service token st_p31',
       },
     ]);
 
@@ -695,7 +695,7 @@ describe('mod-cloudflare', () => {
       {
         kind: 'access-service-token',
         id: 'st_p31',
-        message: 'Access service token st_p31',
+        message: 'The service token st_p31',
       },
     ]);
   });

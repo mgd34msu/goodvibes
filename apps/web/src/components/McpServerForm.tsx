@@ -13,40 +13,45 @@ import {
 } from '@goodvibes/contracts/programs';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
-const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
-const SAVED = 'Saved. Type a new one to replace it.';
+const SAVED = 'Stored';
 const COLUMN = { display: 'flex', flexDirection: 'column', gap: 6 } as const;
 
 export function McpKeyFields(props: {
   readonly value: string;
   readonly header: string;
-  readonly placeholder: string;
+  readonly label: string;
+  /** There is one already. */
+  readonly isSaved?: boolean | undefined;
   readonly onValue: (value: string) => void;
   readonly onHeader: (header: string) => void;
 }) {
   return (
     <>
-      <input
-        {...AS_TYPED}
-        className="gv-input"
-        type="password"
-        autoComplete="new-password"
-        aria-label="Key"
-        placeholder={props.placeholder}
-        value={props.value}
-        onChange={(e) => props.onValue(e.target.value)}
-      />
-      <input
-        {...AS_TYPED}
-        className="gv-input"
-        autoComplete="off"
-        aria-label="Header for the key"
-        placeholder="Header for the key (empty: Authorization: Bearer)"
-        value={props.header}
-        onChange={(e) => props.onHeader(e.target.value)}
-      />
+      <Field label={props.label} help="Or where it is kept, such as op://Work/Server/key.">
+        <SecretInput
+          {...AS_TYPED}
+          className="gv-input"
+          autoComplete="new-password"
+          aria-label="Key"
+          placeholder={props.isSaved ? SAVED : ''}
+          value={props.value}
+          onText={props.onValue}
+        />
+      </Field>
+      <Field label="Header for the key">
+        <input
+          {...AS_TYPED}
+          className="gv-input"
+          autoComplete="off"
+          aria-label="Header for the key"
+          placeholder="Authorization: Bearer"
+          value={props.header}
+          onChange={(e) => props.onHeader(e.target.value)}
+        />
+      </Field>
     </>
   );
 }
@@ -197,22 +202,24 @@ export function McpServerForm(props: {
 
   return (
     <form style={COLUMN} onSubmit={submit}>
-      <input
-        {...AS_TYPED}
-        className="gv-input"
-        autoComplete="off"
-        aria-label={isProgram ? 'Command' : 'Address'}
-        placeholder={hidden ?? (isProgram ? 'Command' : 'https://…')}
-        value={target}
-        onChange={(e) => setTarget(e.target.value)}
-      />
+      <Field label={isProgram ? 'Command that starts it' : 'Address'} help={hidden}>
+        <input
+          {...AS_TYPED}
+          className="gv-input gv-mono"
+          autoComplete="off"
+          placeholder={isProgram ? '' : 'https://…'}
+          value={target}
+          onChange={(e) => setTarget(e.target.value)}
+        />
+      </Field>
       {isProgram
         ? <McpVariableFields drafts={drafts} onChange={setDrafts} />
         : takesKey && (
           <McpKeyFields
             value={value}
             header={header}
-            placeholder={server.key ? SAVED : 'Key, or where it is kept: op://…'}
+            label="Key"
+            isSaved={Boolean(server.key)}
             onValue={setValue}
             onHeader={setHeader}
           />

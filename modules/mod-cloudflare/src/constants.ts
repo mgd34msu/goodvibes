@@ -23,9 +23,6 @@ export const MAX_CLOUDFLARE_RESPONSE_BYTES = 2 * 1024 * 1024;
 /** Bounded maximum response body size for Cloudflare Access JWKS documents (256 KiB). */
 export const MAX_ACCESS_JWKS_BYTES = 256 * 1024;
 
-/** Maximum items collected per paginated discovery list before emitting a truncation warning. */
-export const MAX_DISCOVERY_ITEMS = 250;
-
 /** The Durable Object class exported by the GoodVibes Worker module. */
 export const COORDINATOR_CLASS_NAME = 'GoodVibesCoordinator';
 

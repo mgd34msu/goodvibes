@@ -1,0 +1,50 @@
+/** Reaching this computer from other devices: pairing them, what they need a passkey for, the relay, and keys for programs. */
+import type { ReactNode } from 'react';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import type { Notify } from '../lib/use-client-calls.ts';
+import { AccessKeys } from './AccessKeys.tsx';
+import { PairDevice } from './PairDevice.tsx';
+import { PairedDevices, usePairedDevices } from './PairedDevices.tsx';
+import { Passkeys } from './Passkeys.tsx';
+import { PhonePushKeys } from './PhonePushKeys.tsx';
+import { RelayAccess } from './RelayAccess.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
+
+export function RemoteAccess({ client, call, isConnected, changes, onNotify, onError }: {
+  readonly client: GoodVibesClient | null;
+  /** Asks for the passkey when the host wants that. */
+  readonly call: ProgramRpcCall;
+  readonly isConnected: boolean;
+  /** Counts up whenever a device was paired, renamed or removed. */
+  readonly changes: number | undefined;
+  readonly onNotify: Notify;
+  readonly onError: (err: unknown) => void;
+}): ReactNode {
+  const list = usePairedDevices(client, isConnected, changes);
+  const { devices, reading, load } = list;
+  const shared = { client, call, isConnected, onNotify };
+  if (reading?.isOff) {
+    return (
+      <SwitchedOff client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={onError}>
+        Reaching this computer from other devices is switched off.
+      </SwitchedOff>
+    );
+  }
+  if (reading?.isRefused) {
+    return (
+      <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
+        This device may only use the chats. Devices are paired and changed on the computer GoodVibes runs on, or on a device that may do everything.
+      </div>
+    );
+  }
+  return (
+    <div className="gv-dest-grid">
+      <PairDevice client={client} call={call} onNotify={onNotify} />
+      <PairedDevices client={client} call={call} list={list} onNotify={onNotify} />
+      <Passkeys {...shared} devices={devices.map(({ id }) => id).join()} />
+      <RelayAccess {...shared} devices={devices} />
+      <AccessKeys {...shared} />
+      <PhonePushKeys {...shared} devices={devices} />
+    </div>
+  );
+}

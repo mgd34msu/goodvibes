@@ -149,7 +149,8 @@
 .gv-usage tbody .gv-usage-when { white-space: nowrap; }
 .gv-usage-rank { display: inline-block; min-width: 22px; font-variant-numeric: tabular-nums; }
 .gv-usage details td { white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.gv-usage details th { text-align: left; }
+/* The paths break anywhere, the names of the programs only between words */
+.gv-usage details th { overflow-wrap: break-word; text-align: left; }
 .gv-usage summary { cursor: pointer; font-weight: var(--weight-semibold); }
 .gv-usage-link {
   border: 0;

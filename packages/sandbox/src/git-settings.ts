@@ -37,25 +37,32 @@ const NAMED_SETTINGS = 20;
 /** The values of each setting. Null is a setting without a value. */
 export type Settings = Map<string, readonly (string | null)[]>;
 
-function answerOf(cmd: readonly string[], env: Readonly<Record<string, string>> = {}, open?: readonly number[]): string | null {
+type Variables = Readonly<Record<string, string>>;
+
+function answerOf(cmd: readonly string[], env: Variables = {}, open?: readonly number[]): Uint8Array | null {
   const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', ...env };
   const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore', open });
-  return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
+  return res.exitCode === 0 ? res.stdout : null;
 }
 
+const textOf = (answer: Uint8Array | null): string | null => answer && new TextDecoder().decode(answer);
+
 /** Only for files that no command can change meanwhile. */
-export const askGit = (...args: readonly string[]): string | null => answerOf(['git', '-C', '/', ...args]);
+export const askGit = (...args: readonly string[]): string | null => textOf(answerOf(['git', '-C', '/', ...args]));
 
 /**
  * The same in a repository where a command may still be at work. What it changes there stays in this Git folder, wherever a
  * link in it leads.
  */
-export function askGitIn(gitDir: string, ...args: readonly string[]): string | null {
+export const askGitIn = (gitDir: string, ...args: readonly string[]): string | null => textOf(askGitForBytes(gitDir, {}, ...args));
+
+/** The same with more variables, for names in any encoding. */
+export function askGitForBytes(gitDir: string, variables: Variables, ...args: readonly string[]): Uint8Array | null {
   const argv = ['git', '-C', '/', '--git-dir', gitDir, '-c', 'core.hooksPath=/dev/null', ...args];
-  if (!hasGitBox()) return answerOf(argv);
+  if (!hasGitBox()) return answerOf(argv, variables);
   const { cmd, env, descriptors, started } = boxGit(argv, '/', { reads: [], writes: [gitDir], seesAll: true });
   try {
-    return answerOf(cmd, env, descriptors);
+    return answerOf(cmd, { ...env, ...variables }, descriptors);
   } finally {
     started();
   }
@@ -400,10 +407,10 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    // The second line is what `GitFiles` keeps there.
+    // The first one tells the next start that there is something to save. The second line is what `GitFiles` keeps there.
     for (const ending of [
-      '', '.of', '.before', '.link', '.next', '.never', '.hooks',
-      '.files', '.files.next', '.packed-refs', '.locks', '.again', '.HEAD', '.trees',
+      '.of', '', '.before', '.link', '.next', '.never', '.hooks',
+      '.files', '.files.next', '.packed-refs', '.index', '.index.now', '.locks', '.again', '.HEAD', '.trees',
     ]) removeIfPossible(`${this.folder}${ending}`);
   }
 

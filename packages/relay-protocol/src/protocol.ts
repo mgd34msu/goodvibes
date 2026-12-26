@@ -29,8 +29,6 @@ export const RELAY_PIPE_ID_BYTES = 16;
 export const MAX_RELAY_HANDSHAKE_FRAME_BYTES = 128;
 export const DEFAULT_MAX_RELAY_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_RELAY_CONTROL_FRAME_BYTES = 64 * 1024;
-/** A client that has read this much more tells the service how much it has read, and the service sends no faster than that. */
-export const RELAY_READ_REPORT_BYTES = 128 * 1024;
 /** Both sides count a frame as at least this much, so that a client is never sent more small ones than it can keep waiting. */
 const MIN_FRAME_CHARGE_BYTES = 8 * 1024;
 export const relayFrameCharge = (frameBytes: number): number => Math.max(MIN_FRAME_CHARGE_BYTES, frameBytes);
@@ -414,6 +412,9 @@ export function decodeRelayPairingPayloadCore(
 
 // ─── Encrypted HTTP/SSE Tunnel Framing & Bounded Fragment Reassembly ─────────
 
+/** What stands around a piece of a message in its frame. */
+const FRAGMENT_ENVELOPE_BYTES = 256;
+
 export function tunnelFrameLimit(maxMessageBytes: number): number {
   return Math.max(2048, maxMessageBytes - RELAY_FRAME_OVERHEAD_BYTES);
 }
@@ -423,14 +424,17 @@ export function tunnelFrameLimit(maxMessageBytes: number): number {
  */
 export function tunnelFragmentRawChunkBytes(maxMessageBytes: number): number {
   const limit = Math.min(DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES, tunnelFrameLimit(maxMessageBytes));
-  return Math.max(1024, Math.floor(((limit - 256) * 3) / 4));
+  return Math.max(1024, Math.floor(((limit - FRAGMENT_ENVELOPE_BYTES) * 3) / 4));
 }
+
+/** How large the frame gets that carries a piece of so many bytes. */
+export const tunnelFragmentFrameBytes = (chunkBytes: number): number => Math.ceil(chunkBytes / 3) * 4 + FRAGMENT_ENVELOPE_BYTES;
 
 /**
  * `readReports` on a request says that the client can tell what it has read; on a message of the service it asks for it.
- * Neither side sends `read` to one that doesn't know it.
+ * Neither side sends `read` to one that doesn't know it. With `tellsSoon` it tells also a little within a moment.
  */
-export type RelayTunnelMessage = RelayTunnelMessageKind & { readonly readReports?: true | undefined };
+export type RelayTunnelMessage = RelayTunnelMessageKind & { readonly readReports?: true | undefined; readonly tellsSoon?: true | undefined };
 
 type RelayTunnelMessageKind =
   | {
@@ -567,7 +571,8 @@ export function decodeTunnelMessage(
     throw new Error('Malformed relay tunnel message: invalid kind or id');
   }
   const message = decodeMessageOfKind(kind, id, rec);
-  return rec['readReports'] === true ? { ...message, readReports: true } : message;
+  if (rec['readReports'] !== true) return message;
+  return { ...message, readReports: true, ...(rec['tellsSoon'] === true ? { tellsSoon: true } : {}) };
 }
 
 function decodeMessageOfKind(kind: string, id: string, rec: Record<string, unknown>): RelayTunnelMessage {

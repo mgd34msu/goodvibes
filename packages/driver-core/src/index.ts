@@ -3,6 +3,7 @@ import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScop
 import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
+import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './added-messages.ts';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
@@ -62,6 +63,17 @@ export {
   type StoredConversations,
   type StoredMessage,
 } from './stored-conversations.ts';
+export {
+  idsOfTurns,
+  isSamePlace,
+  KnownTurns,
+  withAdded,
+  type AddedMessages,
+  type AddedMessagesQuestion,
+  type AddedTurn,
+  type KnownPosition,
+} from './added-messages.ts';
+export { folderOfDay, hasNewTurn, newestIn, timeOfId, writtenAt } from './record-file.ts';
 export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
@@ -366,6 +378,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeTurns?: readonly DriverTurnPoint[] | undefined;
   /** Where a rewound conversation goes on. */
   readonly resumeHeadId?: string | undefined;
+  /** How far GoodVibes knows a reopened conversation. */
+  readonly resumeKnown?: KnownPosition | undefined;
   /** The name a reopened conversation has in the program. */
   readonly resumeTitle?: string | undefined;
   /** The mode of its own the program was in before GoodVibes set another one in this conversation. */
@@ -376,7 +390,7 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
-  /** Told when the program names its conversation during a turn: a new one, or another in its place. */
+  /** Told when `resumeState()` has changed during a turn: the program has another conversation, or got a message of GoodVibes. */
   readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` has changed. */
   readonly onBackgroundWork?: (() => void) | undefined;
@@ -474,6 +488,13 @@ export interface DriverSession {
    * that message. False: the driver has to be started again from the transcript.
    */
   rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
+  /**
+   * What the user has added to the conversation in the program itself since `resumeState().known`. Asked between two turns;
+   * `undefined` when the program tells of it by itself, or cannot be asked now.
+   */
+  readAdded?(signal: AbortSignal): Promise<AddedMessages | undefined>;
+  /** All up to there has its place in the transcript now, the messages in `turns` among it: a rewind can go back to before them. */
+  noteAdded?(turns: readonly AddedTurn[], position: KnownPosition): void;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
@@ -506,6 +527,8 @@ export interface DriverResumeState {
   readonly turns?: readonly DriverTurnPoint[] | undefined;
   /** Passed back as `resumeHeadId`. */
   readonly headId?: string | undefined;
+  /** Passed back as `resumeKnown`. */
+  readonly known?: KnownPosition | undefined;
   /** Passed back as `resumeTitle`. */
   readonly title?: string | undefined;
   /** Passed back as `resumeMode`. */
@@ -662,6 +685,11 @@ export interface AgentDriver {
    * is why there are none.
    */
   openConversations?(options: ProgramAccount & ProgramQuestion & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
+  /**
+   * For a program that `StoredConversations.readAdded` can ask: whether that is worth it, found without starting the program.
+   * True when it cannot be found this way.
+   */
+  mayHaveAdded?(question: ProgramAccount & AddedMessagesQuestion): Promise<boolean>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
   readonly signInHelp?: string | undefined;

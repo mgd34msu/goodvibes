@@ -16,13 +16,13 @@ const PART_BYTES = 512 * 1024;
 
 const megabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
-/** Calls a method there and returns its result. */
+/** Calls a method there and returns its result. It may take as long as the connection stands. */
 export async function postToWorker(request: {
   readonly node: ClusterNodeRecord;
   readonly token: string;
   readonly method: string;
   readonly params: Readonly<Record<string, unknown>>;
-  readonly signal: AbortSignal;
+  readonly signal: AbortSignal | undefined;
   /** The error for a request that never got through, so that another machine can take it. */
   readonly unreached: (err: unknown) => Error;
   /** The error for one that did, and of which nobody knows what has become. */
@@ -49,9 +49,9 @@ export async function postToWorker(request: {
     throw unreached(err);
   }
   if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
-  const post = (path: string, body: string | Uint8Array, contentType: string, isOpenEnded?: true): Promise<Response> =>
+  const post = (path: string, body: string | Uint8Array, contentType: string): Promise<Response> =>
     pinnedHttpRequestAnyAddress(new URL(`${base}${path}`), addresses, {
-      method: 'POST', headers: { 'content-type': contentType, authorization: `Bearer ${token}` }, body, signal, isOpenEnded,
+      method: 'POST', headers: { 'content-type': contentType, authorization: `Bearer ${token}` }, body, signal, isOpenEnded: true,
     });
 
   const refusesToken = (): Error => new Error(`${node.label} does not accept the access token stored for it here.`);
@@ -81,7 +81,7 @@ export async function postToWorker(request: {
     // Nothing runs there before it is whole.
     body = await sendParts(new TextEncoder().encode(body)).catch((err: unknown) => { throw unreached(err); });
   }
-  const resp = await post('/api/rpc', body, 'application/json', true).catch((err: unknown) => {
+  const resp = await post('/api/rpc', body, 'application/json').catch((err: unknown) => {
     // Another machine may only take the work over when this one never got it, or it would be done twice.
     throw wasNeverSent(err) ? unreached(err) : lost();
   });

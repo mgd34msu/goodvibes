@@ -46,6 +46,7 @@ const NAMES: readonly (readonly [string, string])[] = [
   ['session.file', 'file'],
   ['session.fork', 'fork'],
   ['session.handoff', 'handoff'],
+  ['session.reply', 'loading the chat'],
   ['session.restoreCheckpoint', 'checkpoint'],
   ['session.rewind', 'rewind'],
   ['session.search', 'search'],

@@ -31,6 +31,8 @@ export interface CodexAskingTurn {
   readonly helperName?: string | undefined;
   /** The files of each change by its item: a request to change files does not name them. */
   readonly changedFiles: ReadonlyMap<string, string>;
+  /** The user has approved something for the whole session, which only Codex remembers. */
+  readonly onSessionApproval?: (() => void) | undefined;
 }
 
 /**
@@ -61,14 +63,16 @@ export async function answerCodexRequest(
 type Scope = NonNullable<DriverApprovalOutcome['scope']>;
 
 /** For how long the user approves; undefined when they decline, and when the turn is over by the time they answer. */
-async function askUser(request: DriverApprovalRequest, { callbacks, over }: CodexAskingTurn): Promise<Scope | undefined> {
+async function askUser(request: DriverApprovalRequest, { callbacks, over, onSessionApproval }: CodexAskingTurn): Promise<Scope | undefined> {
   if (over.aborted) return undefined;
   const card = { ...request, signal: over };
   try {
     const { approved, scope = 'once' }: DriverApprovalOutcome = callbacks.onApprovalDetailed
       ? await callbacks.onApprovalDetailed(card, over)
       : { approved: await callbacks.onApproval(card, over) };
-    return approved && !over.aborted ? scope : undefined;
+    if (!approved || over.aborted) return undefined;
+    if (scope === 'session') onSessionApproval?.();
+    return scope;
   } catch {
     return undefined;
   }

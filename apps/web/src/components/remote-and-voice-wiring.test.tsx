@@ -6,6 +6,7 @@ import {
   relayBase64UrlEncode,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { fetchClusterNodeRoutes } from '../lib/cluster-routes.ts';
 import {
   buildPreviewTunnelProtocols,
   buildPreviewTunnelWsUrl,
@@ -19,16 +20,12 @@ import {
   parseDispatchEnvelope,
   resetSharedPhoneNodeExecutorForTests,
 } from '../lib/phone-node.ts';
-import {
-  STEP_UP_ASSERTION_HEADER,
-  callRpcWithStepUp,
-  resolveStepUpRpcBinding,
-} from '../lib/step-up-rpc.ts';
+import { STEP_UP_ASSERTION_HEADER } from '../lib/step-up-answer.ts';
+import { callRpcWithStepUp, resolveStepUpRpcBinding } from '../lib/step-up-rpc.ts';
 import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
 import { SignedOutGate } from '../app/SignedOutGate.tsx';
 import { buildClusterMembershipNodes } from '../App.tsx';
 import { ChatView } from './ChatView.tsx';
-import { ClusterRoutesCard, fetchClusterNodeRoutes } from './InfraView.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import {
   ConnectionGate,
@@ -415,17 +412,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     expect(routesRes.source).toBe('cluster.routes');
     expect(routesRes.routes.map((r) => r.kind)).toEqual(['loopback', 'lan', 'tailnet', 'relay']);
 
-    const cardHtml = renderToStaticMarkup(
-      <ClusterRoutesCard routes={routesRes.routes} available={routesRes.available} />,
-    );
-    expect(cardHtml).toContain('Workstation');
-    expect(cardHtml).toContain('loopback');
-    expect(cardHtml).toContain('lan');
-    expect(cardHtml).toContain('tailnet');
-    expect(cardHtml).toContain('relay');
-    expect(cardHtml).toContain('keep-awake');
-    expect(cardHtml).toContain('asleep');
-
     // Fallback to cluster.listNodes when cluster.routes is not registered
     const fallbackRes = await fetchClusterNodeRoutes({
       async call<T = unknown>(method: string): Promise<T> {
@@ -437,7 +423,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
             ],
           } as T;
         }
-        if (method === 'power.status') return { active: true } as T;
         throw new Error(`Unexpected: ${method}`);
       },
     });
@@ -633,7 +618,7 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     expect(relayBody.params['_stepUpAssertion']).toBeUndefined();
   });
 
-  test('fetchClusterNodeRoutes surfaces top-level power status, ClusterRoutesCard renders power & Switch action, and buildClusterMembershipNodes builds pool entries', async () => {
+  test('fetchClusterNodeRoutes marks the computer that was asked, and buildClusterMembershipNodes builds pool entries', async () => {
     const res = await fetchClusterNodeRoutes({
       async call<T = unknown>(): Promise<T> {
         return {
@@ -642,31 +627,10 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
             { id: 'local-host', label: 'Local Daemon', url: 'http://127.0.0.1:4878', kind: 'local', online: true, draining: false },
             { id: 'peer-1', label: 'Studio Peer', url: 'https://studio.tailnet.ts.net', kind: 'tailnet', online: true, draining: false },
           ],
-          power: {
-            active: true,
-            powerSource: 'battery',
-            blockedByBattery: true,
-            keepAwake: { enabled: true, held: false, state: 'paused', note: 'Paused on battery' },
-          },
         } as T;
       },
     });
-    expect(res.power?.powerSource).toBe('battery');
-    expect(res.power?.blockedByBattery).toBe(true);
-    expect(res.power?.label).toContain('Battery');
-
-    const html = renderToStaticMarkup(
-      <ClusterRoutesCard
-        routes={res.routes}
-        available={res.available}
-        power={res.power}
-        activeRouteUrl="http://127.0.0.1:4878"
-        onConnectRoute={noop}
-      />,
-    );
-    expect(html).toContain('Power: Battery');
-    expect(html).toContain('Connected');
-    expect(html).toContain('Switch');
+    expect(res.routes.filter(({ isAsked }) => isAsked).map(({ id }) => id)).toEqual(['local-host']);
 
     const membership = buildClusterMembershipNodes(res.routes);
     expect(membership).toHaveLength(2);

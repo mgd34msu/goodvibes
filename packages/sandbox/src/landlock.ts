@@ -215,6 +215,8 @@ export function buildLandlockWrappedCommand(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    /** Only with `helper`: what a program gets when it opens the person's own settings for Git, and where these are. */
+    readonly settingsCover?: { readonly file: string; readonly places: ReadonlySet<string> } | undefined;
     /** Another folder with settings, see `wrapContainedCommand`. */
     readonly settingsFolder?: string | undefined;
     readonly forGit?: ForGit | undefined;
@@ -649,7 +651,7 @@ export function buildLandlockWrappedCommand(
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   if (options.settingsFolder) roSet.add(options.settingsFolder);
   for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
-  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
+  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
   const config = (): string => JSON.stringify({
@@ -711,6 +713,9 @@ export function buildLandlockWrappedCommand(
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
+      ...(options.settingsCover
+        ? [['cover', options.settingsCover.file] as const, ...[...options.settingsCover.places].filter((path) => existsSync(path)).map((path) => ['covered', path] as const)]
+        : []),
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),
       ...[...rwSet].map((path) => ['rw', path] as const),
       ...[...held].flatMap(([folder, names]) => [

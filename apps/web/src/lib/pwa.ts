@@ -30,8 +30,8 @@ export interface PwaController {
   readonly dispose: () => void;
   readonly promptInstall: () => Promise<PwaInstallOutcome>;
   readonly checkForUpdate: () => Promise<boolean>;
-  /** Loads the page again, or starts the desktop app again. That fails while something would be lost by it. */
-  readonly applyUpdate: () => Promise<void>;
+  /** Loads the page again, or starts the desktop app again. That fails while something would be lost by it. `say` hears why it takes long. */
+  readonly applyUpdate: (say?: (why: string) => void) => Promise<void>;
 }
 
 export interface PwaServiceWorkerRegistrationLike {
@@ -377,8 +377,8 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       else if (files.some((file) => !open.has(file))) setState({ updateAvailable: true });
       return state.updateAvailable;
     },
-    applyUpdate: async () => {
-      if (isDesktop()) return restartDesktopApp();
+    applyUpdate: async (say) => {
+      if (isDesktop()) return restartDesktopApp(say);
       if (registration?.waiting) {
         reloadOnControllerChange = true;
         registration.waiting.postMessage({ type: 'SKIP_WAITING' });
@@ -421,8 +421,8 @@ export function checkForPwaUpdate(): Promise<boolean> {
   return getDefaultPwaController().checkForUpdate();
 }
 
-export function applyPwaUpdate(): Promise<void> {
-  return getDefaultPwaController().applyUpdate();
+export function applyPwaUpdate(say?: (why: string) => void): Promise<void> {
+  return getDefaultPwaController().applyUpdate(say);
 }
 
 export function usePwaState(): PwaState {

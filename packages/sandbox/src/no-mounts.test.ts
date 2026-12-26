@@ -57,7 +57,10 @@ test('Git saves the remote branch of a branch and commits in a Git folder that l
     'branch.third.remote origin\nbranch.third.merge refs/heads/third',
   ]);
 
-  expect((await run('apart', `echo a > a && git add a && git ${as} commit -qm apart && git log --format=%s`)).stdout).toBe('apart\n');
+  // Without the variables of the command, as pre-commit and tox start it. The person's own settings are closed to it.
+  writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = the person\n\temail = person@example.invalid\n[core]\n\tpager = closed\n');
+  const bare = await run('apart', 'echo a > a && env -i HOME="$HOME" PATH="$PATH" git add a && env -i HOME="$HOME" PATH="$PATH" git commit -qm apart && git log --format="%s %an" && git config core.pager');
+  expect([bare.stdout, bare.stderr]).toEqual(['apart the person\n', '']);
 
   for (const [cwd, folder] of [['side', 'project/.git'], ['apart', 'apart.git']] as const) {
     const settings = text(`${folder}/config`);

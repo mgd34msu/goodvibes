@@ -181,6 +181,11 @@ export class MissedMessages {
     this.goneSince = options.listenedUntil() ?? 0;
   }
 
+  /** Something that was written before may still arrive. */
+  get isBehind(): boolean {
+    return !this.isComplete && this.problem === undefined;
+  }
+
   /** The connection has begun, maybe again. */
   begin(): void {
     if (this.over.signal.aborted) return;
@@ -510,6 +515,9 @@ export const discordMessageId = (id: string): string => `discord_${id}`;
 
 /** When a message was written, from its number. */
 export const discordTime = (id: string): number => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
+
+/** The lowest id a message written then can have. */
+export const discordIdAt = (time: number): bigint => BigInt(Math.max(0, Math.floor(time) - DISCORD_EPOCH)) << 22n;
 
 export function discordHistory({ call, token, channel, own, ownId }: {
   readonly call: ServiceCall;

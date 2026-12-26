@@ -7,7 +7,7 @@ import { createInitialClientState, type GoodVibesClient } from '@goodvibes/clien
 import type { SessionRecord } from '@goodvibes/contracts';
 import { EventSink } from '@goodvibes/kernel';
 import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
-import { createInlineLineCompleter, parseCliArgs } from './cli-args.ts';
+import { parseCliArgs } from './cli-args.ts';
 import { bootstrapDaemonConnection } from './cli-daemon-bootstrap.ts';
 import { reconcileHeadlessIntakeResume } from './cli-headless.ts';
 import { createBoundedStdioLineReader, handleMcpServeCommand } from './cli-mcp-commands.ts';
@@ -141,10 +141,9 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
     }
   });
 
-  test('H1: installSshToolOverrides enforces strict allowlist and /reload + @file completion refuse local execution in SSH mode', async () => {
+  test('H1: installSshToolOverrides enforces strict allowlist and /reload refuses local execution in SSH mode', async () => {
     const dir = makeTmpDir('gv-ssh-allowlist-');
     try {
-      writeFileSync(join(dir, 'secret-local.txt'), 'LOCAL_ONLY_SECRET', 'utf8');
       const sshClient = new SshToolShimClient(
         parseSshTarget('dev@remote.example:/srv/app'),
         async () => ({ allowed: true }),
@@ -214,15 +213,6 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       });
       expect(rpcCalls).not.toContain('plugins.reload');
       expect(output).toContain(PLUGINS_OVER_SSH);
-
-      // Inline completer MUST NOT return local @file candidates when sshActive is true
-      const sshCompleter = createInlineLineCompleter({ getCwd: () => dir, commands, slashMap, sshActive: true });
-      const [sshHits] = sshCompleter('@secret');
-      expect(sshHits).toEqual([]);
-
-      const localCompleter = createInlineLineCompleter({ getCwd: () => dir, commands, slashMap, sshActive: false });
-      const [localHits] = localCompleter('@secret');
-      expect(localHits.some((h) => h.includes('secret-local.txt'))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -8,7 +8,8 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { AS_TYPED, Field } from './FormField.tsx';
+import { ConfirmDialog,StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -946,45 +947,39 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           }}
         >
           <strong style={{ fontSize: 12 }}>Install Another</strong>
-          <div className="gv-muted" style={{ fontSize: 12 }}>
-            The SHA-256 sum comes from whoever offers it. What you get is installed only when it has exactly this sum.
-          </div>
-          <div className="gv-row-wrap" style={{ gap: 6 }}>
+          <Field label="Address, or path on the computer of GoodVibes">
+            <input
+              {...AS_TYPED}
+              className="gv-input"
+              placeholder="https://example.com/plugin.tar"
+              value={installSource}
+              onChange={(e) => setInstallSource(e.target.value)}
+            />
+          </Field>
+          <Field label="What is there">
             <select
               className="gv-select"
-              aria-label="Kind of source"
               value={installSourceKind}
               onChange={(e) => setInstallSourceKind(e.target.value as 'auto' | BundleSourceKind)}
             >
               <option value="auto">Find out by itself</option>
               <option value="url">Archive on the web</option>
-              <option value="file">File on this computer</option>
+              <option value="file">File on the computer of GoodVibes</option>
               <option value="git">Git repository</option>
             </select>
+          </Field>
+          <Field label="SHA-256 sum" help="It comes from whoever offers the plugin. What you get is installed only when it has exactly this sum.">
             <input
-              className="gv-input"
-              aria-label="Address or path"
-              placeholder="https://… or /path/to/plugin.tar"
-              style={{ flex: 2, minWidth: 180 }}
-              value={installSource}
-              onChange={(e) => setInstallSource(e.target.value)}
-            />
-            <input
-              className="gv-input"
-              aria-label="SHA-256 sum"
-              placeholder="SHA-256 sum"
-              style={{ flex: 2, minWidth: 180 }}
+              {...AS_TYPED}
+              className="gv-input gv-mono"
               value={installSha256}
               onChange={(e) => setInstallSha256(e.target.value)}
             />
-            <input
-              className="gv-input"
-              aria-label="Git branch, tag or commit (optional)"
-              placeholder="Branch or tag"
-              style={{ width: 130 }}
-              value={installRef}
-              onChange={(e) => setInstallRef(e.target.value)}
-            />
+          </Field>
+          <Field label="Git branch, tag or commit (optional)">
+            <input {...AS_TYPED} className="gv-input" value={installRef} onChange={(e) => setInstallRef(e.target.value)} />
+          </Field>
+          <span>
             <button
               type="submit"
               className="gv-btn gv-btn-accent"
@@ -992,7 +987,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             >
               <Download size={12} /> Install
             </button>
-          </div>
+          </span>
         </form>
       </div>
 
@@ -1002,19 +997,21 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           It holds for the files as they were then. When one of them changes, the plugin stops until you decide again.
           With the public key of the publisher, "Check It" and "Trusted" check the signature too.
         </div>
-        <textarea
-          className="gv-input"
-          aria-label="Public key of the publisher (optional)"
-          placeholder="-----BEGIN PUBLIC KEY----- (optional)"
-          rows={2}
-          style={{ width: '100%', fontFamily: 'monospace', fontSize: 11 }}
-          value={verifyPubkeyPem}
-          onChange={(e) => {
-            // What was found holds for the key it was checked with.
-            setVerifyPubkeyPem(e.target.value);
-            setVerifyResults({});
-          }}
-        />
+        <Field label="Public key of the publisher (optional)">
+          <textarea
+            {...AS_TYPED}
+            className="gv-input gv-mono"
+            placeholder="-----BEGIN PUBLIC KEY-----"
+            rows={2}
+            style={{ fontSize: 11 }}
+            value={verifyPubkeyPem}
+            onChange={(e) => {
+              // What was found holds for the key it was checked with.
+              setVerifyPubkeyPem(e.target.value);
+              setVerifyResults({});
+            }}
+          />
+        </Field>
         <ReadingLine reading={readings['trust']} what="The trust you gave" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
           isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
@@ -1081,23 +1078,26 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         <div className="gv-muted" style={{ fontSize: 12 }}>
           A catalog is a list of plugins somebody offers at an address on the web.
         </div>
-        <div className="gv-row-wrap" style={{ gap: 6 }}>
+        <Field label="Address of the catalog">
           <input
+            {...AS_TYPED}
             className="gv-input"
             aria-label="Address of the catalog"
-            placeholder="https://catalog.example.com/index.v2.json"
-            style={{ flex: 2, minWidth: 200 }}
+            placeholder="https://example.com/index.json"
             value={catalogUrl}
             onChange={(e) => { setCatalogUrl(e.target.value); forgetCatalog(); }}
           />
+        </Field>
+        <Field label="Fingerprints of the keys you trust (optional)" help="Several with a comma between them.">
           <input
+            {...AS_TYPED}
             className="gv-input"
-            aria-label="Fingerprints of the publishers' keys you trust, with commas between them (optional)"
-            placeholder="Trusted key fingerprints"
-            style={{ flex: 1, minWidth: 160 }}
+            aria-label="Fingerprints of the keys you trust (optional)"
             value={catalogFingerprints}
             onChange={(e) => { setCatalogFingerprints(e.target.value); forgetCatalog(); }}
           />
+        </Field>
+        <div className="gv-row-wrap" style={{ gap: 6 }}>
           <label className="gv-check-label" style={{ fontSize: 12 }}>
             <input
               type="checkbox"

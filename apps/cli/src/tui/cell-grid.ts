@@ -25,6 +25,7 @@ export interface Cell {
   copyAs?: CopySource | undefined; // on row[0]: one table row drawn over several screen rows copies as this, once
   opens?: FullTable | undefined; // on row[0]: the link under a table with columns left out opens this
   folds?: FoldedCode | undefined; // on row[0]: the last row of long code in a reply, where the rest is shown or put away
+  offers?: OfferedWay | undefined; // on row[0]: a row under a failed reply that does something about it
 }
 
 /** Long code in a reply. */
@@ -42,12 +43,30 @@ export interface FullTable {
   readonly markdown: string;
 }
 
+/** What can be done about a failed reply. */
+export type WayOn = 'retry' | 'model' | 'sign-in' | 'connection' | 'permissions';
+
+/** On a row that is there only while something can be done about the reply. */
+export interface OfferedWay {
+  readonly replyId: string;
+  /** What the row does. The one that only tells how to choose has none. */
+  readonly way?: WayOn | undefined;
+  readonly reason: string;
+}
+
 /** Text that several screen rows stand for together; rows that share the same object are one row of the table. */
 export interface CopySource {
   readonly text: string;
 }
 
 export type Line = Cell[];
+
+/** From which column to which the text of a row goes, without the mark that a selected row has in the first. */
+export function textColumns(line: Line): { readonly from: number; readonly to: number } {
+  const isText = ({ char }: Cell, at: number): boolean => at > 0 && char.trim() !== '';
+  const from = line.findIndex(isText);
+  return from < 0 ? { from: 0, to: 0 } : { from, to: line.findLastIndex(isText) + 1 };
+}
 
 /** What stood between this row and the one before when both are one line of the text that was wrapped, or else undefined. */
 export const wrapJoinOf = (line: Line | undefined): string | undefined =>
@@ -122,6 +141,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.copyAs !== undefined ? { copyAs: c.copyAs } : {}),
     ...(c.opens !== undefined ? { opens: c.opens } : {}),
     ...(c.folds !== undefined ? { folds: c.folds } : {}),
+    ...(c.offers !== undefined ? { offers: c.offers } : {}),
   };
 }
 

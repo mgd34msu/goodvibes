@@ -2,6 +2,10 @@
 
 /** How often a bot is asked for messages. */
 export const TELEGRAM_POLL_MS = 5_000;
+/** An earlier version asks as often, and whether it answers a message or not, Telegram forgets it at the next time. So this machine is quicker. */
+export const BESIDE_EARLIER_POLL_MS = 2_000;
+/** While such a machine takes over, or a message waits that it may fetch. */
+export const HURRIED_POLL_MS = 250;
 /** A machine that has not asked for so long no longer knows that no other one does. */
 const GAP_MS = 2 * TELEGRAM_POLL_MS;
 /** Within this time a machine that has been asking all along has taken a message. */

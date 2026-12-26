@@ -1,0 +1,159 @@
+/** Reaching this computer through a relay: its address, whether it is on, and the codes devices connect with. */
+import { useEffect, useState } from 'react';
+import { Radio } from 'lucide-react';
+import {
+  aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, saveRelayAddress, turnRelay,
+  type GoodVibesClient, type MadeRelayCode, type ProgramRpcCall, type RelayCode, type RelayStatus,
+} from '@goodvibes/client-runtime';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useAct } from '../lib/use-act.ts';
+import type { Notify } from '../lib/use-client-calls.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { Switch } from './ProgramAccountForm.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
+import { ShownOnce } from './ShownOnce.tsx';
+
+const SMALL = { fontSize: 12 } as const;
+
+export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
+  readonly client: GoodVibesClient | null;
+  /** Asks for the passkey when the host wants that. */
+  readonly call: ProgramRpcCall;
+  readonly isConnected: boolean;
+  /** Those that are paired. */
+  readonly devices: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  readonly onNotify: Notify;
+}) {
+  const [status, setStatus] = useState<RelayStatus>();
+  const [codes, setCodes] = useState<readonly RelayCode[]>([]);
+  /** Only what is being typed; the field shows what is saved otherwise. */
+  const [typed, setTyped] = useState<string>();
+  const [deviceId, setDeviceId] = useState('');
+  const [made, setMade] = useState<MadeRelayCode>();
+  const [ending, setEnding] = useState<RelayCode>();
+  const { readings, load } = useReadings(client);
+  const { act, isBusy } = useAct(client, onNotify, () => {
+    setStatus(undefined);
+    setCodes([]);
+    setTyped(undefined);
+    setDeviceId('');
+    setMade(undefined);
+    setEnding(undefined);
+  });
+  const isOff = isBusy || !isConnected;
+  const address = (typed ?? status?.relayUrl ?? '').trim();
+  const isOn = status?.enabled === true;
+  const isThere = status?.status === 'registered';
+
+  const read = (why: WhyRead): Promise<void> => load('relay', async (from, isNewest) => {
+    const now = await readRelay((method, params) => from.call(method, params));
+    if (!isNewest()) return false;
+    setStatus(now.status);
+    setCodes(now.codes);
+    return true;
+  }, why);
+  // The codes of a device end with it.
+  useReadingByItself(client, isConnected, devices.map(({ id }) => id).join(), (why) => void read(why));
+
+  // The relay answers or goes away at any time.
+  useEffect(() => {
+    if (!isOn || !isConnected) return undefined;
+    const timer = setInterval(() => void read({}), isThere ? 5_000 : 2_000);
+    return () => clearInterval(timer);
+  }, [isOn, isThere, isConnected, client]);
+
+  const save = async (): Promise<string> => {
+    await saveRelayAddress(call, address);
+    setTyped((now) => (now?.trim() === address ? undefined : now));
+    return 'Saved the address of the relay.';
+  };
+  const change = (work: () => Promise<string>): Promise<boolean> => act(async () => {
+    try {
+      return await work();
+    } finally {
+      void read({ isChanged: true });
+    }
+  });
+  const turn = (on: boolean): Promise<boolean> => change(async () => {
+    if (on) await save();
+    return turnRelay(call, on);
+  });
+  const make = (): Promise<boolean> => change(async () => {
+    const code = await makeRelayCode(call, address, devices.find(({ id }) => id === deviceId));
+    setMade(code);
+    return code.said;
+  });
+
+  return (
+    <div className="gv-card" data-testid="relay-access">
+      <label className="gv-row-between">
+        <strong className="gv-row"><Radio size={13} /> Through a relay</strong>
+        <Switch label="Reach this computer through a relay" isOn={isOn} disabled={isOff || !status || (!isOn && !address)} onChange={(on) => void turn(on)} />
+      </label>
+      <div className="gv-muted" style={SMALL}>
+        {RELAY_WORDS.about} {RELAY_WORDS.own} <code>{RELAY_WORDS.ownCommand}</code>
+      </div>
+      <ReadingLine reading={readings['relay']} what="The relay and its codes" onLoad={() => void read({ isByPerson: true })} />
+      {isOn && <div role="status" style={SMALL}>{status.words}</div>}
+      <Field label="Address of the relay">
+        <span className="gv-row">
+          <input
+            {...AS_TYPED}
+            className="gv-input gv-mono"
+            style={{ flex: 1, minWidth: 0 }}
+            placeholder={RELAY_WORDS.example}
+            value={typed ?? status?.relayUrl ?? ''}
+            onChange={(event) => setTyped(event.target.value)}
+          />
+          {isOn && typed !== undefined && typed.trim() !== status.relayUrl && (
+            <button type="button" className="gv-btn" disabled={isOff || !address} onClick={() => void change(save)}>Save</button>
+          )}
+        </span>
+      </Field>
+      {isOn && (
+        <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
+          <Field label="Connect through it">
+            <select className="gv-select" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}>
+              <option value="">a new device</option>
+              {devices.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </Field>
+          <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !address} onClick={() => void make()}>Show the code for it</button>
+        </div>
+      )}
+      {made && (
+        <>
+          <div style={SMALL}>
+            On that device, open GoodVibes in the browser, choose &quot;Relay&quot;, and scan this or paste the text.
+            {made.pairingCode && <> The pairing code it asks for is <strong className="gv-mono">{made.pairingCode}</strong></>}
+          </div>
+          <ShownOnce text={made.text} picture={made.svg} onHide={() => setMade(undefined)} onNotify={onNotify} />
+        </>
+      )}
+      {isRead(readings['relay']) && codes.length > 0 && (
+        <>
+          <div className="gv-section-label">Devices that have a code</div>
+          {codes.map((code) => (
+            <div key={code.id} className="gv-row-between" style={SMALL}>
+              <span>{devices.find(({ id }) => id === code.deviceId)?.name ?? code.name}</span>
+              <button type="button" className="gv-btn" disabled={isOff} onClick={() => setEnding(code)}>End it</button>
+            </div>
+          ))}
+        </>
+      )}
+      <ConfirmDialog
+        open={ending !== undefined}
+        title="End This Code?"
+        message={aboutEndingCode(ending?.name ?? '')}
+        confirmLabel="End It"
+        danger
+        onCancel={() => setEnding(undefined)}
+        onConfirm={() => {
+          setEnding(undefined);
+          if (ending) void change(() => endRelayCode(call, ending.id));
+        }}
+      />
+    </div>
+  );
+}

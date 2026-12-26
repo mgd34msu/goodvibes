@@ -325,6 +325,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     };
     let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
+      const otherVersion = options.checkStartOnly ? undefined : bootRollback.finishCutOffInstallation();
+      if (otherVersion !== undefined) throw new BootRollbackTriggeredError(otherVersion);
       const noted = options.checkStartOnly ? undefined : bootRollback.notedUndo();
       if (!options.checkStartOnly) {
         const undone = await checkout?.goBackFromFailure(dataDir, bootRollback).catch((err) => {

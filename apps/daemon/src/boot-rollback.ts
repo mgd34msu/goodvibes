@@ -1,10 +1,27 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import { keptDatabaseSince, putDatabaseBack, removeDatabaseBackup, whatIsKept, type PutBack } from './kept-database.ts';
+import {
+  asideOf,
+  endInstallation,
+  exchangeWithPrevious,
+  finishInstallation,
+  isRealFolder,
+  isSameAgain,
+  keepAside,
+  normalizeVersion,
+  readPreviousVersionSidecar,
+  RELEASE_FOLDERS,
+  removePreviousVersionSidecarBestEffort,
+  takeExchangeBack,
+  writePreviousVersionSidecar,
+} from './program-places.ts';
+
+export { normalizeVersion, writePreviousVersionSidecar };
 
 /** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
 export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;
@@ -20,10 +37,6 @@ export interface ParsedSemver {
   readonly minor: number;
   readonly patch: number;
   readonly prerelease: readonly (string | number)[];
-}
-
-export function normalizeVersion(raw: string): string {
-  return raw.trim().replace(/^v/i, '');
 }
 
 export function parseSemver(raw: string): ParsedSemver | null {
@@ -88,6 +101,14 @@ export interface UndoReason {
   readonly message: string;
   /** What is wrong with the version. */
   readonly reason: string;
+}
+
+export function updateDone(from: string, to: string, at: number): BootReceipt {
+  return { at, kind: 'update', message: `Updated from ${from} to ${to}.` };
+}
+
+export function updateFailed(version: string, reason: string, stayed: string, at: number): BootReceipt {
+  return { at, kind: 'update-error', message: `The update to ${version} failed: ${reason.replace(/\.$/, '')}.`, failed: { version, reason, stayed } };
 }
 
 export function crashedAgain(version: string, failedStarts: number): UndoReason {
@@ -265,49 +286,6 @@ export class BootRollbackTriggeredError extends Error {
   }
 }
 
-const MAX_SIDECAR_VERSION_BYTES = 1_024;
-/** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
-const RELEASE_FOLDERS = ['web-dist', 'sdk'] as const;
-
-function isRealFolder(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
-}
-
-const asideOf = (path: string): string => `${path}.going-back`;
-
-/**
- * Exchanges a program or a folder with the one that was kept of the version before. It can be repeated after a power cut
- * at any step, and a program is never missing from its place. The end looks like the beginning, so `done` writes down
- * that the one before is in place.
- */
-function exchangeWithPrevious(path: string, done: () => void): void {
-  if (existsSync(`${path}.previous`)) {
-    if (existsSync(path) && !existsSync(asideOf(path))) {
-      try {
-        linkSync(path, asideOf(path));
-      } catch {
-        renameSync(path, asideOf(path)); // A folder, or a disk without links
-      }
-    }
-    renameSync(`${path}.previous`, path);
-    syncDirectoryBestEffort(dirname(path));
-  }
-  done();
-  keepAside(path);
-}
-
-function keepAside(path: string): void {
-  if (existsSync(asideOf(path))) renameSync(asideOf(path), `${path}.previous`);
-}
-
-/** Undoes an exchange, however far it got. */
-function takeExchangeBack(path: string, isDone: boolean): void {
-  if (isDone && existsSync(`${path}.previous`)) renameSync(`${path}.previous`, asideOf(path));
-  if (!existsSync(`${path}.previous`)) renameSync(path, `${path}.previous`);
-  if (existsSync(asideOf(path))) renameSync(asideOf(path), path);
-  rmSync(asideOf(path), { force: true }); // Still there when it was a link to the same file
-}
-
 function isRegularNonSymlinkFile(filePath: string): boolean {
   try {
     const st = lstatSync(filePath);
@@ -393,41 +371,6 @@ function placesToExchange(programs: readonly RollbackTargetFile[]): string[] {
     .filter((folder) => isRealFolder(folder) && isRealFolder(`${folder}.previous`));
   const running = resolveCanonicalTargetPath(process.execPath);
   return [...folders, ...paths.filter((path) => path !== running), ...paths.filter((path) => path === running)];
-}
-
-function readPreviousVersionSidecar(targetPath: string): string | undefined {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    const st = lstatSync(sidecarPath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SIDECAR_VERSION_BYTES) {
-      return undefined;
-    }
-    const text = readFileSync(sidecarPath, 'utf8').trim();
-    return text || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function writePreviousVersionSidecar(targetPath: string, version: string): void {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    writeFileAtomic(sidecarPath, `${normalizeVersion(version)}\n`, { mode: 0o600, ensurePrivateParent: false });
-  } catch {
-    // Best-effort sidecar; lifecycle.json also records previousVersion
-  }
-}
-
-function removePreviousVersionSidecarBestEffort(targetPath: string): void {
-  const sidecarPath = `${targetPath}.previous.version`;
-  try {
-    const st = lstatSync(sidecarPath);
-    if (!st.isSymbolicLink() && st.isFile()) {
-      unlinkSync(sidecarPath);
-    }
-  } catch {
-    // Best-effort cleanup; ignore missing or unwritable sidecar
-  }
 }
 
 export class BootRollbackCoordinator {
@@ -676,6 +619,37 @@ export class BootRollbackCoordinator {
       previousVersion: normalizeVersion(previousVersion),
       failedStartTimestamps: [],
     });
+  }
+
+  /**
+   * Finishes an update that a power cut has stopped while its programs came into their places. To be called before
+   * anything else of them is used. Says so when it is another version that is in place then, and this start has to end.
+   */
+  finishCutOffInstallation(): string | undefined {
+    const [program] = this.targets;
+    if (!program) return undefined;
+    const path = resolveCanonicalTargetPath(program.path);
+    const cutOff = finishInstallation(dirname(path), basename(path), (version) => this.isThisVersion(version));
+    if (!cutOff) return undefined;
+    const { from, to, at, failure, isTakenBack } = cutOff;
+    const { version, previousVersion, receipts } = this.readMarker();
+    try {
+      if (failure !== undefined) {
+        const receipt = updateFailed(to, failure, from, this.now());
+        if (!receipts.some(({ message }) => message === receipt.message)) this.appendReceipt(receipt);
+      } else {
+        if (!isSameAgain(cutOff)) {
+          const isNoted = normalizeVersion(version) === normalizeVersion(to) && previousVersion === normalizeVersion(from);
+          if (!isNoted) this.recordPreviousVersion(from, to);
+          if (!receipts.some((receipt) => receipt.kind === 'update' && receipt.at === at)) this.appendReceipt(updateDone(from, to, at));
+        }
+        endInstallation(dirname(path), cutOff);
+      }
+    } catch {
+      // The next start does it
+    }
+    if (this.isThisVersion(to)) return isTakenBack ? `The update to ${to} failed: ${failure}. ${from} comes back with the next start.` : undefined;
+    return failure === undefined ? `The update to ${to} was cut off and is finished now. ${to} comes with the next start.` : undefined;
   }
 
   /**

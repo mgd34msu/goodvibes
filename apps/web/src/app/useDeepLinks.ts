@@ -56,7 +56,7 @@ export interface UseDeepLinksParams {
   readonly pendingApprovalAction: PendingApprovalActionState | null;
   readonly setPendingApprovalAction: Dispatch<SetStateAction<PendingApprovalActionState | null>>;
   readonly setConfirmDenyApproval: Dispatch<SetStateAction<ConfirmDenyApprovalState | null>>;
-  readonly setDestination: Dispatch<SetStateAction<Destination>>;
+  readonly setDestination: (next: Destination) => void;
   readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
   readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;

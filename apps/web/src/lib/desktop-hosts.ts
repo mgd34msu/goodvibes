@@ -175,11 +175,12 @@ export async function openHost(pool: MultiEnvironmentConnectionPool, host: Saved
   const envId = environmentOfHost(host.id);
   const before = pool.getClient(envId);
   const isSameKey = before?.getAuthToken() === access.token;
-  if (isSameKey && before?.getState().connection === 'connected') return envId;
+  const isOpen = isSameKey && before?.getState().connection === 'connected';
   const running = calls.get(envId);
-  if (running && isSameKey) return running;
+  if (!isOpen && running && isSameKey) return running;
 
-  before?.disconnect();
+  if (!isOpen) before?.disconnect();
+  // Also when it is open: it may have a new name
   const client = pool.registerEnvironment({
     environmentId: envId,
     label: host.label,
@@ -187,6 +188,7 @@ export async function openHost(pool: MultiEnvironmentConnectionPool, host: Saved
     powerState: 'online',
     ...(access.token ? { token: access.token } : { clearToken: true }),
   });
+  if (isOpen && client === before) return envId;
   const call = connectOrFail(client, host.id).then(
     () => envId,
     async (err: unknown) => {

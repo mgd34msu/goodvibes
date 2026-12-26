@@ -789,7 +789,7 @@ export function PersonalView(props: {
               <div className="gv-card">
                 <div className="gv-row-between">
                   <strong>Calendar ({events.length} events)</strong>
-                  <div className="gv-row">
+                  <div className="gv-row-wrap">
                     <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o - 1)}>←</button>
                     <button type="button" className="gv-btn" onClick={() => setCalMonthOffset(0)}>Today</button>
                     <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o + 1)}>→</button>

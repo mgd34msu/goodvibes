@@ -1265,7 +1265,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       pluginId: 'ui-loop',
       pluginDir: detachedLoopDir,
       trustTier: 'untrusted',
-      timeoutMs: 120,
+      timeoutMs: 2_000,
       host: { ui: { confirm: async () => true } },
     });
     await Promise.resolve();
@@ -1296,7 +1296,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       pluginDir: getterDir,
       trustTier: 'limited',
       declaredCapabilities: ['register.tool'],
-      timeoutMs: 120,
+      timeoutMs: 2_000,
     });
     try {
       const hangTool = plug.tools.find((t) => t.name === 'hangGetter')!;

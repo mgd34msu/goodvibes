@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
 import { shownArgs } from './mounts.testing.ts';
 import { detectMountHelper } from './mounts.ts';
@@ -169,10 +169,10 @@ describe('new files of a command whose folder is the home folder', () => {
     if (!hasBubblewrap) return;
     const wrapped = wrapContainedCommand(['true'], { cwd: home, useBubblewrap: true });
     const root = listStandInRoots(home)[0] ?? '';
-    const id = own(root)[0] ?? '';
     const args = shownArgs(wrapped);
     wrapped.keepFor?.(process.pid);
     const standIn = args[args.findIndex((arg, i) => arg === '--bind' && args[i + 2] === home && args[i + 1] !== home) + 1] ?? '';
+    const id = basename(dirname(standIn));
     mkdirSync(join(standIn, 'made'));
     writeFileSync(join(standIn, 'made', 'f'), 'late');
     writeFileSync(join(standIn, 'both.txt'), 'late');

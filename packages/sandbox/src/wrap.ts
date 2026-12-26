@@ -458,7 +458,8 @@ export function wrapContainedCommand(
             for (const p of new Set([resolvedBin, realBin])) {
               const parentDir = dirname(p);
               if (isInOwnFolder(p)) continue;
-              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
+              // A folder that the command's own one lies in isn't shown for it either.
+              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir) || isPathStrictlyInside(realCwd, parentDir)) && !seenRoBinds.has(p)) {
                 seenRoBinds.add(p);
                 addedRoBinds.push(p);
                 realPlaces.set(p, realBin);

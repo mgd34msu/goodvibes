@@ -128,6 +128,7 @@ import {
 } from './palette-probe.ts';
 import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
+import { openSshScreen } from './ssh-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
@@ -1257,6 +1258,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
+    if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 

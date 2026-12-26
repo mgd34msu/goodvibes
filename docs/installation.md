@@ -178,7 +178,7 @@ goodvibes doctor --strict
 
 ## Uninstalling
 
-Remove installed shims and binaries without touching your v3 or v4 user data:
+Stop GoodVibes and remove its commands, its programs and the background service, without touching your v3 or v4 user data:
 
 ```sh
 ./scripts/uninstall.sh

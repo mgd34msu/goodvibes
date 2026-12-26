@@ -213,6 +213,16 @@ export interface OpenCodePermissionRule {
   readonly action: 'allow' | 'ask' | 'deny';
 }
 
+/** Whether the rules a session has end with these, which decides as much as adding them once more: the last that fits counts. */
+export function endsWithRules(kept: unknown, rules: readonly OpenCodePermissionRule[]): boolean {
+  if (!Array.isArray(kept) || kept.length < rules.length) return false;
+  const last: readonly unknown[] = rules.length > 0 ? kept.slice(-rules.length) : [];
+  return rules.every(({ permission, pattern, action }, at) => {
+    const rule = asRecord(last[at]);
+    return rule?.['permission'] === permission && rule['pattern'] === pattern && rule['action'] === action;
+  });
+}
+
 export interface OpenCodePolicy {
   /** Nothing may be changed: the level is Off, or a channel wrote the message. */
   readonly isReadOnly: boolean;

@@ -96,6 +96,7 @@ import {
   formatUndoSummary,
   runTreeSlashCommand,
 } from './tree-and-checkpoints.ts';
+import type { CommandView } from './typed-command.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
@@ -148,7 +149,6 @@ export type ResourceInspectorModalKind =
   | 'channels'
   | 'templates'
   | 'browser'
-  | 'ssh'
   | 'cluster'
   | 'worktrees'
   | 'work'
@@ -182,6 +182,7 @@ export type WorkspaceModalKind =
   | 'dates'
   | 'home'
   | 'purchases'
+  | 'ssh'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -216,6 +217,8 @@ export interface SlashCommandContext {
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
+  /** Shows a command that runs outside of GoodVibes while it runs, and stops it. Without it, only its output is written. */
+  readonly commandView?: CommandView | undefined;
   /** Where the terminal has no screens. */
   readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
@@ -2077,13 +2080,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'exec'] : []),
       async run(args, ctx) {
         if (args[0] === 'exec' && args[1] && args.length >= 3) {
-          const res = await callWithAutoEnable<{ exitCode: number; stdout: string; stderr: string }>(ctx, 'mod-ssh', 'ssh.exec', {
-            hostId: args[1],
-            command: args.slice(2).join(' '),
+          await callWithAutoEnable(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+          const [{ commandInLines }, { onSshHost }, { runTypedCommand }] = await Promise.all([
+            import('./cli/command-in-lines.ts'), import('./ssh-host-command.ts'), import('./typed-command.ts'),
+          ]);
+          await runTypedCommand({
+            command: `/ssh ${args.join(' ')}`,
+            sessionId: ctx.sessionId,
+            dataDir: ctx.dataDir,
+            isRemote: true,
+            start: onSshHost(ctx.client, args[1], args.slice(2).join(' ')),
+            view: ctx.commandView ?? commandInLines({ write: ctx.write, isAtLineStart: () => true, canDraw: false, isTyped: false, drawPrompt: () => {} }),
           });
-          const safeOut = stripAllAnsi(res.stdout);
-          const safeErr = stripAllAnsi(res.stderr);
-          ctx.write(`[exit ${res.exitCode}]\n${safeOut}${safeErr ? `\n${safeErr}` : ''}\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {

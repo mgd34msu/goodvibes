@@ -480,7 +480,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, hooks.buildContext());
+        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
         return;
       }
     }

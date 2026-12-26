@@ -30,7 +30,7 @@ function hasNonEmptyStringField(obj: Readonly<Record<string, unknown>>, key: str
 /**
  * Built-in GoodVibes `riskClass: 'exec'` tools whose executable payload is a structured
  * non-shell schema (QuickJS/Python code, REPL expression, subagent prompt, workflow ID,
- * or `bg_exec` inspection/stop actions) rather than a shell `command` string.
+ * or `bg_exec` and `ssh_exec` inspection/stop actions) rather than a shell `command` string.
  * External shell wrappers and unknown `exec` tools remain strictly bound to command verification.
  */
 function isVerifiedNonShellExecTool(
@@ -53,7 +53,8 @@ function isVerifiedNonShellExecTool(
     }
     case 'delegate':
       return hasNonEmptyStringField(rawInput, 'prompt');
-    case 'bg_exec': {
+    case 'bg_exec':
+    case 'ssh_exec': {
       const action = rawInput['action'];
       return action === 'list' || action === 'output' || action === 'stop';
     }

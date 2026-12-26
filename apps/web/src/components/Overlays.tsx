@@ -976,7 +976,7 @@ export function ConnectionGate(props: {
             : isShareOver
               ? <> — open a new one, or connect another way</>
             : isAuthError
-              ? <> — reconnect locally or sign in with a pairing code</>
+              ? <> — connect locally, or sign in with the code that “goodvibes pair” shows in a terminal</>
               : props.lastError && props.lastError !== NOT_REACHED
                 ? ` — ${props.lastError}`
                 : ''}
@@ -1017,7 +1017,8 @@ export function ConnectionGate(props: {
                     setBootStatus('');
                     props.onReconnect(defaultBrowserWsUrl(), '');
                   } else if (res.status === 'refused') {
-                    setBootStatus('GoodVibes wants a pairing code or a token here');
+                    setMode('pair');
+                    setBootStatus('GoodVibes can’t tell that you started this browser yourself, so it needs the code');
                   } else {
                     setBootStatus('Could not reach local daemon — make sure goodvibes daemon is running');
                   }

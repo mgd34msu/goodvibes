@@ -1,10 +1,12 @@
 /** Hands the MCP servers of GoodVibes to an OpenCode server, and takes them away again. */
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { isOpenCodeV2Before } from './given-server.ts';
 import {
   discardBody,
   encodeSafePathSegment,
   OPENCODE_REQUEST_TIMEOUT_MS,
+  pause,
   refusalOf,
   requestOpenCode,
   type OpenCodeGeneration,
@@ -24,6 +26,10 @@ export interface ServerList {
 const MAX_ANSWER_BYTES = 1024 * 1024;
 /** Connecting and reading the list of tools: GoodVibes itself gives a server 30 seconds for each. */
 const CONNECT_LIMIT_MS = 60_000;
+const CONNECTING_CHECK_MS = 100;
+const FIRST_THAT_WAITS_FOR_TOOLS = [2, 2, 6] as const;
+/** The versions before it take tools over 100 ms after the last change, and don't say when they have. */
+const TAKING_TOOLS_OVER_MS = 150;
 /** OpenCode ends a call after its limit and has no word for "never"; this is the longest a timer can run, 24 days. */
 const NO_CALL_LIMIT_MS = 2_147_483_647;
 
@@ -110,6 +116,48 @@ export async function listServers({ server, generation, directory }: ServerList,
     ? (Array.isArray(listed) ? listed : []).map((entry: unknown) => [record(entry)['name'], record(entry)['status']] as const)
     : Object.entries(answer);
   return new Map(states.map(([name, state]) => [String(name), String(record(state)['status'])]));
+}
+
+/** Gives them and waits until OpenCode has tried to connect to each. Those it could not reach are out of its list again. */
+export async function giveServers(
+  list: ServerList,
+  servers: readonly DriverMcpServerSpec[],
+  signal?: AbortSignal,
+): Promise<{ readonly taken: readonly string[]; readonly unreached: readonly DriverMcpServerSpec[] }> {
+  const given = await giveSessionServers(list, servers, signal);
+  // OpenCode 1 answers once it has tried, OpenCode 2 before that.
+  if (list.generation === 'v1') return { taken: given, unreached: servers.filter(({ id }) => !given.includes(id)) };
+  if (given.length === 0) return { taken: [], unreached: [] };
+  const states = await statesOnceTried(list, given, signal);
+  const unreached = servers.filter(({ id }) => states.get(id) === 'failed');
+  await Promise.all(unreached.map(({ id }) => removeServer(list, id).catch(() => {})));
+  const taken = given.filter((id) => !unreached.some((spec) => spec.id === id));
+  await untilOffered(list, taken, signal);
+  return { taken, unreached };
+}
+
+/** The states of all servers, once OpenCode has tried to connect to these. */
+async function statesOnceTried(list: ServerList, names: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+  const limit = withinConnectLimit(signal);
+  let states = await listServers(list, signal);
+  while (names.some((name) => states.get(name) === 'pending') && !limit.aborted) {
+    await pause(CONNECTING_CHECK_MS);
+    states = await listServers(list, signal);
+  }
+  return states;
+}
+
+/** A message to an older OpenCode 2 goes out without the tools of servers that came just before it. This waits until it has them. */
+export async function untilOffered(list: ServerList, names: readonly string[], signal?: AbortSignal): Promise<void> {
+  if (list.generation !== 'v2' || names.length === 0) return;
+  try {
+    if (!(await isOpenCodeV2Before(list.server, FIRST_THAT_WAITS_FOR_TOOLS, signal))) return;
+    await statesOnceTried(list, names, signal);
+    await pause(TAKING_TOOLS_OVER_MS);
+  } catch (err) {
+    signal?.throwIfAborted();
+    console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** OpenCode 1 can only switch a server off: it stays in the list as one that is not in use, until OpenCode ends. */

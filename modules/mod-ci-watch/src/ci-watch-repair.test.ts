@@ -4,15 +4,17 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import { resolveGitPushTarget, tokenizeShellSegment } from './auto-watch.ts';
+import { readCommand, resolveGitPushTarget, type DetectedCiPush } from './auto-watch.ts';
 import {
   buildCiRepairPrompt,
   CiWatchService,
   createCiWatchModule,
-  detectCiPushInCommand,
   formatFailingCheckSummary,
   parseGitHubRemoteSlug,
 } from './index.ts';
+
+/** The first push that a command in `/repo` shows. */
+const detectCiPushInCommand = (command: string): DetectedCiPush | null => readCommand(command, '/repo').pushes[0] ?? null;
 
 describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledger', () => {
   test('detectCiPushInCommand parses git push, non-origin remotes, -C/cd dirs, and gh pr create while skipping deletes/tags/dry-run', () => {
@@ -22,11 +24,11 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       kind: 'push',
       remote: 'origin',
       branch: 'main',
-      dir: 'sub/repo',
+      dir: '/repo/sub/repo',
     });
     expect(detectCiPushInCommand('cd packages/app && git push')).toEqual({
       kind: 'push',
-      dir: 'packages/app',
+      dir: '/repo/packages/app',
     });
     expect(detectCiPushInCommand('gh pr create --title "Fix" --head fix/auth')).toEqual({
       kind: 'pr',
@@ -38,7 +40,8 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(detectCiPushInCommand('git push origin :old-branch')).toBeNull();
     expect(detectCiPushInCommand('git push --tags')).toBeNull();
     expect(detectCiPushInCommand('git push --dry-run origin main')).toBeNull();
-    expect(detectCiPushInCommand('(cd unknown) && git push origin main')).toBeNull();
+    // The folder that a subshell goes to doesn't count for what comes after it
+    expect(detectCiPushInCommand('(cd unknown) && git push origin main')).toEqual({ kind: 'push', remote: 'origin', branch: 'main' });
 
     expect(parseGitHubRemoteSlug('git@github.com:acme/goodvibes.git')).toEqual({ owner: 'acme', repo: 'goodvibes' });
     expect(parseGitHubRemoteSlug('https://github.com/acme/goodvibes')).toEqual({ owner: 'acme', repo: 'goodvibes' });
@@ -160,16 +163,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
 
   test('enforces exec riskClass on autoMint, validates slugs/refs, parses --repo=, blocks overlapping continuations, recovers orphans, and survives malformed JSON', () => {
     // 1. --repo=X and --repo X parsing
-    expect(detectCiPushInCommand('git push --repo=upstream main')).toEqual({
-      kind: 'push',
-      remote: 'upstream',
-      branch: 'main',
-    });
-    expect(detectCiPushInCommand('git push --repo upstream feat/x')).toEqual({
-      kind: 'push',
-      remote: 'upstream',
-      branch: 'feat/x',
-    });
+    expect(detectCiPushInCommand('git push --repo=upstream')).toEqual({ kind: 'push', remote: 'upstream' });
+    expect(detectCiPushInCommand('git push --repo upstream')).toEqual({ kind: 'push', remote: 'upstream' });
+    // Git takes the first word as the repository all the same
+    expect(detectCiPushInCommand('git push --repo=upstream origin feat/x')).toEqual({ kind: 'push', remote: 'origin', branch: 'feat/x' });
 
     // 2. ci.watch.autoMint RPC has riskClass 'exec'
     const rpcs = new Map<string, string>();
@@ -242,8 +239,6 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(detectCiPushInCommand('git push origin refs/tags/v1.0.0')).toBeNull();
     expect(detectCiPushInCommand('git push origin HEAD:refs/tags/v1.0.0')).toBeNull();
     expect(detectCiPushInCommand('git push origin +refs/tags/v1.0.0')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=origin refs/tags/v1.0.0')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo origin HEAD:refs/tags/v1.0.0')).toBeNull();
     expect(detectCiPushInCommand('git push origin tag v1.0.0')).toBeNull();
     expect(detectCiPushInCommand('git push origin refs/tags/v1.0.0 refs/tags/v1.0.1')).toBeNull();
     // Mixed tag + branch push still tracks the branch
@@ -355,31 +350,15 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     }
   });
 
-  test('Round-4 audit regressions: detectCiPushInCommand handles --repo=<remote> with 2+ refspec tokens', () => {
-    expect(detectCiPushInCommand('git push --repo=origin tag v1.0.0')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo origin tag v1.0.0')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=origin refs/tags/v1.0.0 refs/tags/v1.0.1')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=origin feat/a feat/b')).toEqual({
-      kind: 'push',
-      remote: 'origin',
-      branch: 'feat/a',
-    });
-    expect(detectCiPushInCommand('git push --repo origin feat/a feat/b')).toEqual({
-      kind: 'push',
-      remote: 'origin',
-      branch: 'feat/a',
-    });
-    expect(detectCiPushInCommand('git push --repo=origin refs/tags/v1.0.0 feat/release')).toEqual({
-      kind: 'push',
-      remote: 'origin',
-      branch: 'feat/release',
-    });
-    expect(detectCiPushInCommand('git push --repo=https://github.com/acme/repo.git tag v1.0.0')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=https://github.com/acme/repo.git feat/a feat/b')).toEqual({
-      kind: 'push',
-      remoteUrl: 'https://github.com/acme/repo',
-      branch: 'feat/a',
-    });
+  test('every branch of a push counts, not only the first one', () => {
+    expect(readCommand('git push origin feat/a refs/tags/v1.0.0 main:feat/b', '/repo').pushes).toEqual([
+      { kind: 'push', remote: 'origin', branch: 'feat/a' },
+      { kind: 'push', remote: 'origin', branch: 'feat/b' },
+    ]);
+    expect(readCommand('git push origin feat/a && (cd lib && git push https://github.com/acme/lib.git main)', '/repo').pushes).toEqual([
+      { kind: 'push', remote: 'origin', branch: 'feat/a' },
+      { kind: 'push', remoteUrl: 'https://github.com/acme/lib', branch: 'main', dir: '/repo/lib' },
+    ]);
   });
 
   test('Round-5 audit regression: persistContinuation preserves immutable rowid on status updates so same-ms FIFO eviction matches Map order', () => {
@@ -460,8 +439,8 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     // Leading-hyphen remote names MUST NOT be accepted as remote names or fall back to origin
     expect(detectCiPushInCommand('git push -- -evil main')).toBeNull();
     expect(detectCiPushInCommand('git push -- --upload-pack=evil main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo -evil main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=-evil main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo -evil')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo=-evil')).toBeNull();
 
     // resolveGitPushTarget also rejects leading-hyphen remote names directly
     expect(await resolveGitPushTarget(process.cwd(), { kind: 'push', remote: '-evil', branch: 'main' })).toBeNull();
@@ -480,26 +459,23 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       remoteUrl: 'https://github.com/ownerB/repoB',
       branch: 'feat/x',
     });
-    expect(detectCiPushInCommand('git push --repo=https://github.com/ownerB/repoB.git main')).toEqual({
+    expect(detectCiPushInCommand('git push --repo=https://github.com/ownerB/repoB.git')).toEqual({
       kind: 'push',
       remoteUrl: 'https://github.com/ownerB/repoB',
-      branch: 'main',
     });
-    expect(detectCiPushInCommand('git push --repo git@github.com:ownerB/repoB.git main')).toEqual({
+    expect(detectCiPushInCommand('git push --repo git@github.com:ownerB/repoB.git')).toEqual({
       kind: 'push',
       remoteUrl: 'https://github.com/ownerB/repoB',
-      branch: 'main',
     });
 
     // 2. Non-GitHub URLs, local paths, and shell variables fail closed (null) and never fall back to origin
     expect(detectCiPushInCommand('git push https://gitlab.com/org/proj.git main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=https://gitlab.com/org/proj.git main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo https://gitlab.com/org/proj.git main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo=https://gitlab.com/org/proj.git')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo https://gitlab.com/org/proj.git')).toBeNull();
     expect(detectCiPushInCommand('git push /tmp/bare.git main')).toBeNull();
     expect(detectCiPushInCommand('git push ./local.git main')).toBeNull();
     expect(detectCiPushInCommand('git push $REMOTE main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo $REMOTE main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo= main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo $REMOTE')).toBeNull();
 
     // 3. End-to-end resolveGitPushTarget in a repo whose origin is ownerA/repoA
     const repoDir = mkdtempSync(join(tmpdir(), 'gv-ci-a5r4-'));
@@ -623,8 +599,8 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     });
     expect(detectCiPushInCommand('git push . HEAD:main')).toBeNull();
     expect(detectCiPushInCommand('git push .. HEAD:main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=. main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo .. main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo=.')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo ..')).toBeNull();
     expect(await resolveGitPushTarget(process.cwd(), { kind: 'push', remote: '.', branch: 'main' })).toBeNull();
     expect(await resolveGitPushTarget(process.cwd(), { kind: 'push', remote: '..', branch: 'main' })).toBeNull();
   });
@@ -1001,15 +977,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     });
   });
 
-  test('2 regression: quote-aware tokenizeShellSegment and gh pr create option value skipping', () => {
-    expect(tokenizeShellSegment('gh pr create --title "Fix --head evil" --body \'\' --head "feat/ok"')).toEqual([
-      'gh', 'pr', 'create', '--title', 'Fix --head evil', '--body', '', '--head', 'feat/ok',
-    ]);
-    expect(tokenizeShellSegment('git push -o "ci.skip --delete" origin "feat/quoted"')).toEqual([
-      'git', 'push', '-o', 'ci.skip --delete', 'origin', 'feat/quoted',
-    ]);
-    expect(tokenizeShellSegment('git push --title "unclosed')).toEqual([]);
-
+  test('2 regression: quoted words and gh pr create option value skipping', () => {
     // Quoted --head / -H inside --title / --body MUST NOT spoof or invalidate branch, while --repo parses remoteUrl
     expect(
       detectCiPushInCommand('gh pr create --title "Fix --head evil" --body "see -H bogus" --base main --repo acme/app --head feat/clean'),
@@ -1055,7 +1023,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       kind: 'push',
       remote: 'origin',
       branch: 'main',
-      dir: 'sub/repo',
+      dir: '/repo/sub/repo',
     });
     // Variable expansion in quoted cd still fails closed
     expect(detectCiPushInCommand('cd "$HOME/repo" && git push origin main')).toBeNull();

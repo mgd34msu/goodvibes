@@ -58,6 +58,7 @@ import {
   readToolInput,
   toolAttachments,
   toolFailureText,
+  type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
   assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
@@ -703,12 +704,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  const watchOfPush = (sessionId: string) => ({
-    /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
-    projectOf: (pushedFolder: string): string | undefined =>
-      projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
-    watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
-  });
+  /** Has the checks watched of what a command of a session has pushed. */
+  const watchPushes = ({ sessionId, ...command }: EndedCommand): void => {
+    void live.ciWatchService?.pushes.after(command, {
+      /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+      projectOf: (pushedFolder) =>
+        projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
+      watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
+      requireOsContainment: () => policy.requiresOsContainment(),
+    }).catch(() => {});
+  };
 
   /** Says in the chat what a turn waits for, as long as that takes or until the turn is stopped. */
   const showWait = async (
@@ -1023,11 +1028,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           effectClass: effectiveRiskClass,
           signal: resolveHookSignal(hctx.turnId, undefined, hctx.sessionId),
         });
-        const ciCmd = hctx.rawCommand ?? hctx.callDetail;
-        if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
-          const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, watchOfPush(hctx.sessionId)).catch(() => {});
-        }
         if (live.observeService) {
           live.observeService.recordSpan({
             name: `tool.${hctx.toolName}`,
@@ -1052,6 +1052,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
+      whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
@@ -1376,20 +1377,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           }
           if (!out.ok) throw new Error(toolFailureText(tool.name, out));
-          if (tool.name === 'exec' && live.ciWatchService) {
-            const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
-              ? (effectiveArgs as Record<string, unknown>)
-              : undefined;
-            const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
-            const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
-            if (rawCmd) {
-              void live.ciWatchService.autoMintFromCommand(
-                rawCmd,
-                rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
-                watchOfPush(ctx.sessionId),
-              ).catch(() => {});
-            }
-          }
           const contextParts = [gate.additionalContext, told].filter(Boolean);
           return contextParts.length > 0
             ? `${out.output}\n\n[Hook context]\n${contextParts.join('\n')}`
@@ -1991,6 +1978,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                     onUsageOutsideTurn: (usage) => {
                       const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
                       bookUsage(ctx.session.id, driver.id, model, usage);
+                    },
+                    onShellCommand: ({ folder, ...command }) => {
+                      watchPushes({ ...command, sessionId: ctx.session.id, folder: resolve(cwd, folder ?? '.') });
                     },
                   }),
               ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0

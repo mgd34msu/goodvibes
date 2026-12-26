@@ -39,7 +39,7 @@ export interface AuthRouteHandlers {
 }
 
 export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouterState): AuthRouteHandlers {
-  const { host, token, clockNow, managedPolicy, sink, live, auth } = daemon;
+  const { token, clockNow, managedPolicy, sink, live, auth } = daemon;
 
   // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem
   // (10 failures / 60s per client key, bounded to 10k tracked keys).
@@ -277,11 +277,11 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       presentedBootstrap.length > 0
       && constantTimeEqualUtf8(presentedBootstrap, state.localSessionBootstrapToken);
     if (
-      !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayed)
-      || !originMatchesSelfLoopback
+      !originMatchesSelfLoopback
       || !isOwnPageFetch(req.headers)
       || !bootstrapTokenValid
       || !ct.startsWith('application/json')
+      || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayed)
     ) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
     }

@@ -7,6 +7,7 @@ import {
   RECORDINGS_CHANGED,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
+import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import { createFleetModule, type FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, type GitHubForgeService } from '@goodvibes/forge-github';
@@ -757,6 +758,10 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
     },
     onRecordingsReady: (recordings) => { live.recordings = recordings; },
+    onSshRuns: (areRunning) => {
+      live.areSshCommandsRunning = areRunning;
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });
+    },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

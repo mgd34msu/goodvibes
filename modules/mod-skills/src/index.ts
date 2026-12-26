@@ -12,7 +12,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, ledFromChannel } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -1041,13 +1041,13 @@ function checkBundleSourceUrl(rawUrl: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Refused skill bundle sourceUrl: invalid URL.');
+    throw new Error('The address the skills came from is not an address on the web.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`Refused skill bundle sourceUrl: unsupported URL scheme "${parsed.protocol}" (only http: and https: are allowed).`);
+    throw new Error('The address the skills came from has to begin with https:// or http://.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Refused skill bundle sourceUrl: embedded URL credentials are not allowed.');
+    throw new Error('The address the skills came from has a name or a password in it. Leave it out.');
   }
   return parsed.href;
 }
@@ -1991,17 +1991,17 @@ export class SkillRegistry {
     const existing = this.skills.get(id);
     if (existing) {
       if (existing.sourceTier !== 'db') {
-        throw new SkillNotRewritableError(`Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`);
+        throw new SkillNotRewritableError(`Skill "${id}" is the file ${existing.path}. Change that file, or take another name.`);
       }
       if (reconcileOpts) {
         if (!reconcileOpts.ownedIds.has(id)) {
           throw new SkillNotRewritableError(
-            `Refused overwriting pre-existing unowned DB skill "${id}" (reviewState="${existing.reviewState}") during bundle reconciliation.`,
+            `There is a skill "${id}" already that doesn't come from this plugin, so it stays as it is.`,
           );
         }
       } else if (existing.reviewState === 'approved') {
         throw new SkillNotRewritableError(
-          `Refused overwriting approved skill "${id}" via upsert; demote via admin governance first.`,
+          `Skill "${id}" is approved, so it isn't overwritten. Reject it first, or take another name.`,
         );
       }
     }
@@ -2156,7 +2156,7 @@ export class SkillRegistry {
     const current = this.skills.get(entry.skillId);
     if ((entry.sourceTier && entry.sourceTier !== 'db') || (current && current.sourceTier !== 'db')) {
       throw new SkillNotRewritableError(
-        `Refused rolling back non-DB skill "${entry.skillId}" (sourceTier="${current?.sourceTier ?? entry.sourceTier ?? 'unknown'}").`,
+        `Skill "${entry.skillId}" is a file${current?.path ? `, ${current.path}` : ''}. GoodVibes doesn't change it back; do that in the file.`,
       );
     }
 
@@ -2377,7 +2377,7 @@ export class SkillRegistry {
     // Enforce governance on read so disabled, draft, or rejected skills cannot be bypassed by ID
     if (!options?.allowUnapproved && (!skill.enabled || skill.reviewState !== 'approved')) {
       throw new Error(
-        `Refused reading skill "${id}": skill is ${!skill.enabled ? 'disabled' : `not approved (reviewState="${skill.reviewState}")`}.`,
+        `Skill "${id}" is ${!skill.enabled ? 'disabled' : `not approved${skill.reviewState === 'rejected' ? '; it was rejected' : ''}`}. That is changed in the library, under Skills.`,
       );
     }
     if (skill.inlineContent !== undefined && !skill.rootDir) {
@@ -2687,10 +2687,7 @@ export function createSkillsModule(
         activityLabel: () => 'Listing available skills',
         execute: async (_i, toolCtx) => {
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
-            return {
-              output: 'Refused skills_list: non-owner / peer-exposed session cannot read private owner skills.',
-              isError: true,
-            };
+            return { output: ledFromChannel('your skills'), isError: true };
           }
           const skills = reg.list({ onlyEnabled: true, project: projectOf(toolCtx?.sessionId) });
           return { output: skills.map((s) => `- ${s.id}: ${s.description}`).join('\n') || '(no skills)', detail: `${skills.length} skills` };
@@ -2707,10 +2704,7 @@ export function createSkillsModule(
         activityLabel: (i) => `Reading skill ${(i as { id?: string }).id ?? ''}`,
         execute: async (i, toolCtx) => {
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
-            return {
-              output: 'Refused skills_read: non-owner / peer-exposed session cannot read private owner skills.',
-              isError: true,
-            };
+            return { output: ledFromChannel('your skills'), isError: true };
           }
           const parsed = i as { readonly id: string; readonly maxReadBytes?: number | undefined };
           const { skill, content } = reg.read(parsed.id, { project: projectOf(toolCtx?.sessionId) });

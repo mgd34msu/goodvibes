@@ -91,7 +91,7 @@ export function requiresLongContextFor(input: SerializedInput): boolean {
 /** Enforce the documented wire-body limit, leaving exact tokenization to Jev. */
 export function checkInputBytes(input: SerializedInput): void {
   if (input.bytes > LIMITS.maxRequestBytes) {
-    throw new JudgmentError('invalid-request', `System One request exceeds its ${LIMITS.maxRequestBytes}-byte body limit; partition the evidence into separate readings.`, { reason: 'body-too-large' });
+    throw new JudgmentError('invalid-request', `This is more than a decision model takes at once, which is ${LIMITS.maxRequestBytes / 1024 ** 2} MB.`, { reason: 'body-too-large' });
   }
 }
 

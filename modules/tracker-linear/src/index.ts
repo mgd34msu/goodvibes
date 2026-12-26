@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   firstChars,
   type GoodVibesModule,
@@ -349,34 +350,11 @@ export function createLinearTrackerModule(
       capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean =>
-        Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Linear credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Linear account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'linear', origin);
         options?.taintLedger?.recordRead(sid, 'linear', origin, text);
       };
@@ -386,7 +364,7 @@ export function createLinearTrackerModule(
         description: 'List all Linear teams with their IDs, keys and names',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('linear.teams.list', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           const teams = await service.listTeams();
           recordRead(sid, 'linear:teams', teams.map(teamLine).join('\n'));
           return { teams };
@@ -403,7 +381,7 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('linear.issues.list', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p ?? {});
           if (issues.length > 0) {
             const summary = issues
@@ -427,7 +405,7 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).refine(({ teamId, team }) => (teamId ?? team) !== undefined, 'Name the team the issue is for.'),
         handler: async (p) => {
-          assertOwnerSession('linear.issues.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createIssue(p);
         },
       });
@@ -444,29 +422,13 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('linear.issues.update', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const updated = await service.updateIssue(p);
           const summary = `${updated.identifier} [${updated.state}] ${updated.title} ${updated.url}`.trim();
           recordRead(sid, `linear:issue:${updated.id || p.id}`, summary);
           return updated;
         },
       });
-      /** The session a tool runs in, or why it may not. */
-      const sessionOfTool = (tool: string, toolCtx: { readonly sessionId?: string | undefined } | undefined): { readonly sessionId: string; readonly refused?: string } => {
-        const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-        const sessionId = toolSessionId || callerSessionId;
-        if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-          return { sessionId, refused: `Refused ${tool}: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".` };
-        }
-        if (options?.isNonOwnerSession?.(sessionId)) {
-          return { sessionId, refused: `Refused ${tool}: non-owner / peer-exposed session cannot access owner Linear credentials.` };
-        }
-        if (sessionId && options?.isKnownSession && !isVerifiedSession(sessionId)) {
-          return { sessionId, refused: `Refused ${tool}: unknown or closed sessionId "${sessionId}".` };
-        }
-        return { sessionId };
-      };
       ctx.registerTool?.({
         name: 'linear_teams',
         description: 'List the teams at Linear, each with its key.',
@@ -474,11 +436,11 @@ export function createLinearTrackerModule(
         inputSchema: z.object({}),
         activityLabel: () => 'Reading the teams at Linear',
         execute: async (_, toolCtx) => {
-          const { sessionId, refused } = sessionOfTool('linear_teams', toolCtx);
-          if (refused) return { output: refused, isError: true };
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const teams = await service.listTeams();
           const output = teams.map((team) => `- ${teamLine(team)}`).join('\n') || '(no teams)';
-          recordRead(sessionId, 'linear:teams', output);
+          recordRead(chat.sessionId, 'linear:teams', output);
           return { output, detail: teams.length === 1 ? '1 team' : `${teams.length} teams` };
         },
       });
@@ -493,15 +455,13 @@ export function createLinearTrackerModule(
         }),
         activityLabel: () => 'Querying Linear issues',
         execute: async (i, toolCtx) => {
-          const { sessionId: effectiveSessionId, refused } = sessionOfTool('linear_issues', toolCtx);
-          if (refused) return { output: refused, isError: true };
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
           const p = i as { teamKey?: string; limit?: number; cursor?: string };
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, limit: p.limit ?? 25 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
-          if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `linear:${p.teamKey?.trim() || 'all'}`, output);
-          }
+          recordRead(chat.sessionId, `linear:${p.teamKey?.trim() || 'all'}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

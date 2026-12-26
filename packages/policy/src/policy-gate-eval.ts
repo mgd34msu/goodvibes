@@ -491,7 +491,11 @@ const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
 
 const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
 
-const lostForGood = (what: string): string => `What this deletes or overwrites can't be brought back: ${what}.`;
+/** `what` is worded for the decision model. The person sees the command itself, and here which program in it does that. */
+function lostForGood(what: string): string {
+  const program = /\b(?:via|to) "([^"]+)"$/.exec(what)?.[1];
+  return `What ${program ? `"${program}"` : 'this'} deletes or overwrites can't be brought back.`;
+}
 
 /** The tools of an `--ssh` session, and the one for registered SSH hosts. */
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';

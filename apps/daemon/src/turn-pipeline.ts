@@ -61,7 +61,7 @@ import {
   toolFailureText,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, sessionFolder, shareSessionFolder,
+  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
 } from '@goodvibes/sandbox';
 import {
   createWorktree,
@@ -115,6 +115,8 @@ const MAX_CONCURRENT_SUBAGENTS = 8;
 const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 /** A program that starts faster is not worth a line in the chat. */
 const SHOW_START_AFTER_MS = 3_000;
+/** Everything else has its turn between the steps that end a longer reply. */
+const LONG_REPLY_CHARS = 100_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -2681,6 +2683,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   runDriverTurn,
                 )
               : await runDriverTurn();
+          // Keeping a very long reply for the model and storing it are two long steps.
+          if (result.content.length > LONG_REPLY_CHARS) await rest();
           // A reply that came through shows it too.
           if (!result.cancelled) onPromptSent();
           if (isCurrentTurnActive() && !result.cancelled && !ctx.signal.aborted && pendingToolResultHooks.size > 0) {

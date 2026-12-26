@@ -423,7 +423,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (isCounted) {
         const noted = bootRollback.notedUndo();
         const { start } = options;
-        const gone = await goBack(dataDir, bootRollback, checkout, start && ((why, work) => start.mayWait((signal, onWaiting) => {
+        const gone = start?.hasTriedToGoBack ? undefined : await goBack(dataDir, bootRollback, checkout, start && ((why, work) => start.mayWait((signal, onWaiting) => {
           onWaiting();
           sayWaiting(why);
           return work(signal);

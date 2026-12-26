@@ -2090,3 +2090,4 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { startArgs } from './whole-checkout.ts';

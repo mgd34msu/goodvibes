@@ -13,6 +13,8 @@ import {
   assertWithinWorkspace,
   ContainmentUnavailableError,
   hasOsContainmentBackend,
+  LEAVING_BUN_ARGS,
+  OWN_BUN_ARGS,
   runContained,
   sessionFolder,
 } from '@goodvibes/sandbox';
@@ -836,7 +838,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   let script: string;
   if (req.runtime === 'javascript' || req.runtime === 'typescript') {
     script = await instrumentJsTsScript(req.expression, req.runtime, bindings);
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...OWN_BUN_ARGS, '-e', script];
   } else if (req.runtime === 'python') {
     script = buildPythonReplScript(req.expression, bindings);
     cmd = ['python3', '-I', '-c', script];
@@ -846,7 +848,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     } catch (err) {
       return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
     }
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...LEAVING_BUN_ARGS, '-e', script];
   }
 
   if (Buffer.byteLength(script, 'utf8') > MAX_REPL_SCRIPT_BYTES) {

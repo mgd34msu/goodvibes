@@ -374,7 +374,7 @@ export class CommitHookRun extends HooksUnderWay {
       if (wrapped.release) this.releases.push(wrapped.release);
       if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
       if (wrapped.containmentStatus === 'active') {
-        command = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
+        command = wrapped.cmd.map(quote).join(' ');
       }
     }
     const at = (entry: string): string => quote(join(this.folder, entry));

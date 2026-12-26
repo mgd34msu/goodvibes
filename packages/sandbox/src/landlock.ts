@@ -6,6 +6,7 @@ import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -63,11 +64,19 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const libc = dlopen(libName, {',
   '  open: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.i32 },',
   '  close: { args: [FFIType.i32], returns: FFIType.i32 },',
+  '  fchdir: { args: [FFIType.i32], returns: FFIType.i32 },',
+  '  chdir: { args: [FFIType.cstring], returns: FFIType.i32 },',
   '  prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },',
   '  setenv: { args: [FFIType.cstring, FFIType.cstring, FFIType.i32], returns: FFIType.i32 },',
   '  unsetenv: { args: [FFIType.cstring], returns: FFIType.i32 },',
   '  execvp: { args: [FFIType.cstring, FFIType.ptr], returns: FFIType.i32 },',
   '}).symbols;',
+  '// Back to the folder that the shell above has kept.',
+  'if (libc.fchdir(9) !== 0 && libc.chdir(Buffer.from((process.env.PWD ?? "") + "\\0")) !== 0) {',
+  '  process.stderr.write("landlock-launcher: the folder of the command can\'t be opened\\n");',
+  '  process.exit(126);',
+  '}',
+  'libc.close(9);',
   'const abi = Number(cfg.abi || 1);',
   'let fsAll = (1n << 13n) - 1n;',
   'if (abi >= 2) fsAll |= 1n << 13n;',
@@ -711,5 +720,5 @@ export function buildLandlockWrappedCommand(
   // A longer argument isn't possible. Without these folders a command that writes there gets an error.
   const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+  return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
 }

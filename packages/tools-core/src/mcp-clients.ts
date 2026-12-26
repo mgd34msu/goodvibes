@@ -1099,11 +1099,7 @@ export class McpStdioPluginClient extends McpClientBase {
       const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
       proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
         cwd,
-        env: {
-          ...env,
-          // Bun can be what puts it in the sandbox. The server itself doesn't get this.
-          ...(wrapped.sandboxBackend === 'landlock' ? { BUN_BE_BUN: '1' } : {}),
-        },
+        env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',

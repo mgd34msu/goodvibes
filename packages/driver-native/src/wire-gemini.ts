@@ -17,6 +17,7 @@ import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
@@ -212,7 +213,7 @@ export async function callGemini(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       let resp: Response;
       try {
         resp = await fetchProviderOnce(
@@ -266,6 +267,14 @@ export async function callGemini(
       let finishReason: string | undefined;
       let whyStopped: string | undefined;
       let sawTerminalResponse = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
+      });
+      // Every piece says what was used up to it.
+      usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
       const consumeChunk = (chunk: Record<string, unknown>, strictNonSse: boolean): void => {
         const rawErr = chunk['error'];
         if (rawErr) {
@@ -276,6 +285,24 @@ export async function callGemini(
             errorCode: nonEmptyString(errRec?.['status']),
             secrets: allSecrets,
           });
+        }
+        const usageMetadata = asRecord(chunk['usageMetadata']);
+        if (usageMetadata) {
+          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
+          if (promptTokens !== undefined) {
+            inputTokens = promptTokens;
+          }
+          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
+          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
+          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
+          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
+          if (candTokens !== undefined || thoughtTokens !== undefined) {
+            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
+          }
+          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
+          if (cachedTokens !== undefined) {
+            cacheReadTokens = cachedTokens;
+          }
         }
         const rawCandidates = chunk['candidates'];
         if (rawCandidates !== undefined && rawCandidates !== null && !Array.isArray(rawCandidates)) {
@@ -342,24 +369,6 @@ export async function callGemini(
             }
           }
         }
-        const usageMetadata = asRecord(chunk['usageMetadata']);
-        if (usageMetadata) {
-          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
-          if (promptTokens !== undefined) {
-            inputTokens = promptTokens;
-          }
-          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
-          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
-          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
-          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
-          if (candTokens !== undefined || thoughtTokens !== undefined) {
-            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
-          }
-          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
-          if (cachedTokens !== undefined) {
-            cacheReadTokens = cachedTokens;
-          }
-        }
       };
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
@@ -394,14 +403,9 @@ export async function callGemini(
         text,
         toolCalls,
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
-        },
+        usage: usage(),
       }, { said: whyStopped, secrets: allSecrets, canAskAgain: canRetryAttempt() });
-    },
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

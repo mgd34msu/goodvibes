@@ -13,6 +13,7 @@ import {
   classifyOpenAiErrorStatus,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   errorInAnswer,
   fetchProviderOnce,
@@ -209,7 +210,7 @@ export async function callOpenAiCompatible(
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = async (): Promise<Response> => {
         try {
           return await fetchProviderOnce(
@@ -312,18 +313,20 @@ export async function callOpenAiCompatible(
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
+        const usage = usageRec
+          ? {
+              inputTokens: promptTokens,
+              outputTokens,
+              cacheReadTokens,
+              ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+            }
+          : undefined;
+        usesNow(() => ({ said: usage, uncounted: text.length }));
         return endOfAnswer(endpoint, messages, {
           text,
           toolCalls: deduplicateToolCallIds(toolCalls),
           ...(finishReason ? { finishReason } : {}),
-          usage: usageRec
-            ? {
-                inputTokens: promptTokens,
-                outputTokens,
-                cacheReadTokens,
-                ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-              }
-            : undefined,
+          usage,
         }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });
       }
 
@@ -337,6 +340,8 @@ export async function callOpenAiCompatible(
       let lastCacheReadTokens = 0;
       let lastThinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      // Most say it only after the end.
+      usesNow(() => ({ said: usage, uncounted: usage ? 0 : kept.length }));
 
       const { sawDone } = await readSseLines(classified.stream, (data) => {
         let rawChunk: unknown;
@@ -476,7 +481,7 @@ export async function callOpenAiCompatible(
         { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) },
         { secrets: allSecrets, canAskAgain: canRetryAttempt() },
       );
-    },
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

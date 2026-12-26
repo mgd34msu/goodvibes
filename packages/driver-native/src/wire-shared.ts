@@ -1167,6 +1167,14 @@ export interface ProviderResponseObserver {
   readonly onHeaders: (headers: Headers, status: number) => void;
   /** A piece of the answer arrived, also when it holds nothing to show yet. */
   readonly onPiece?: (() => void) | undefined;
+  /** A request that a provider had begun to answer ended by an error or a Stop. Each try is told once. */
+  readonly onBrokenOff?: ((used: UsedSoFar) => void) | undefined;
+}
+
+/** What a request has used until now: what the provider said, and how many characters came that it has not counted yet. */
+export interface UsedSoFar {
+  readonly said?: ParsedLlmResponse['usage'];
+  readonly uncounted: number;
 }
 
 const responseObserverStorage = new AsyncLocalStorage<ProviderResponseObserver>();
@@ -1182,6 +1190,17 @@ export function withResponseObserver<T>(
 /** Tell the observer of the running provider call that a piece of the answer arrived. */
 export function notePieceOfAnswer(): void {
   responseObserverStorage.getStore()?.onPiece?.();
+}
+
+/** One try of a request. It says how to read what it has used as soon as the provider answers, which counts also when no answer comes of it. */
+export async function countedWhenBrokenOff<T>(attempt: (usesNow: (read: () => UsedSoFar) => void) => Promise<T>): Promise<T> {
+  let read: (() => UsedSoFar) | undefined;
+  try {
+    return await attempt((usedSoFar) => { read = usedSoFar; });
+  } catch (error) {
+    if (read) responseObserverStorage.getStore()?.onBrokenOff?.(read());
+    throw error;
+  }
 }
 
 /** Race an async lifecycle hook promise against an AbortSignal without leaving unhandled rejections. */

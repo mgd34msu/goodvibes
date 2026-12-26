@@ -113,6 +113,7 @@ import {
   type NativeDriverSession,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type UsedSoFar,
   type WireMessage,
 } from './wire-shared.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
@@ -909,7 +910,12 @@ export class NativeAgentDriver implements AgentDriver {
         const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
         try {
           const lastSent = await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal);
-          const warmRes = await callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
+          const countWarming = (usage: ParsedLlmResponse['usage']): void => {
+            if (usage) sessionSpendUsd += this.usageCost(mdl, usage, ep) ?? 0;
+          };
+          const warmRes = await withResponseObserver({
+            onHeaders: () => {}, onBrokenOff: ({ said }) => countWarming(said),
+          }, () => callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
             ep,
             mdl,
             msgs,
@@ -924,8 +930,8 @@ export class NativeAgentDriver implements AgentDriver {
               isWithoutThinking: isThinkingRefused, onThinkingRefused,
             },
             this.getEffectiveSecretValues(),
-          ));
-          if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
+          )));
+          countWarming(warmRes.usage);
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
         } catch {
           return { cacheHit: false };
@@ -1237,6 +1243,7 @@ export class NativeAgentDriver implements AgentDriver {
 
         const usageByModel = new Map<string, DriverTurnUsage>();
         let isPriceMissing = false;
+        let isEstimated = false;
         const addUsage = (before: DriverTurnUsage, usage: NonNullable<ParsedLlmResponse['usage']>, cost: number | undefined): DriverTurnUsage => {
           const sum = (known: number | undefined, more: number | undefined): number | undefined =>
             (more === undefined ? known : (known ?? 0) + more);
@@ -1255,11 +1262,21 @@ export class NativeAgentDriver implements AgentDriver {
           else if (!usedEndpoint.localOnly && !this.usedModel(model).isSubscription) isPriceMissing = true;
           usageByModel.set(model, { ...addUsage(usageByModel.get(model) ?? { inputTokens: 0, outputTokens: 0 }, usage, cost), model });
           const all = addUsage(turnUsage, usage, cost);
+          const costIs = isPriceMissing ? 'incomplete' : isEstimated ? 'estimated' : undefined;
           turnUsage = {
             ...all,
-            ...(isPriceMissing && all.costUsd !== undefined ? { costIs: 'incomplete' } : {}),
+            ...(costIs && all.costUsd !== undefined ? { costIs } : {}),
             byModel: [...usageByModel.values()],
           };
+        };
+        /** Providers charge for a request that was stopped or broke off too. What they had not said by then is worked out from the length of what came. */
+        const countBrokenOff = ({ said, uncounted }: UsedSoFar, model: string, usedEndpoint: NativeProviderEndpoint, inputOfRequest: () => number): void => {
+          const known = said && said.inputTokens + said.outputTokens > 0 ? said : undefined;
+          if (!known && uncounted === 0) return;
+          if (uncounted > 0) isEstimated = true;
+          const usage = known ?? { inputTokens: inputOfRequest(), outputTokens: 0 };
+          countUsage({ ...usage, outputTokens: Math.max(usage.outputTokens, Math.ceil(uncounted / 4)) }, model, usedEndpoint);
+          reportUsage();
         };
         const reportUsage = (): void => {
           try {
@@ -1491,6 +1508,7 @@ export class NativeAgentDriver implements AgentDriver {
               for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
+            onBrokenOff: (used) => countBrokenOff(used, mdl, ep, () => Math.round(estimate() * (countedPerEstimated.get(mdl) ?? 1))),
           }, () => this.modelFiles.send({ ...fileTarget(mdl, ep, callSignal), isNew: isNewModel(mdl) }, messages, (msgs, notes) => {
             notesOnFiles = notes;
             return callWithModelNames(msgs, toolList, runWireCall);

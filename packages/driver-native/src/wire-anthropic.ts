@@ -26,6 +26,7 @@ import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
   errorInAnswer,
@@ -49,6 +50,9 @@ import {
   type WireMessage,
   type WirePart,
 } from './wire-shared.ts';
+
+/** What Anthropic charges for also when it refuses before a word of the answer. Any other such refusal is free, though it says how many tokens it had. */
+const PAID_REFUSALS: ReadonlySet<string> = new Set(['bio', 'frontier_llm', 'reasoning_extraction']);
 
 /** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
 const BEARER_ADDRESSES = new Set<string>();
@@ -693,7 +697,7 @@ async function askAnthropic(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
@@ -825,7 +829,24 @@ async function askAnthropic(
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let whyRefused: string | undefined;
+      let refusedFor: string | undefined;
+      const readRefusal = (details: unknown): void => {
+        whyRefused = nonEmptyString(asRecord(details)?.['explanation']) ?? whyRefused;
+        refusedFor = nonEmptyString(asRecord(details)?.['category']) ?? refusedFor;
+      };
       let sawMessageStop = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheWriteLongTokens,
+        ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+      });
+      // The input is said at the start, and the length of the answer only together with its end.
+      usesNow(() => (finishReason === 'refusal' && last === undefined && kept.length === 0 && !PAID_REFUSALS.has(refusedFor ?? '')
+        ? { uncounted: 0 }
+        : { said: usage(), uncounted: finishReason === undefined ? kept.length : 0 }));
 
       type AnthropicUsageWire = {
         input_tokens?: number | null;
@@ -885,7 +906,7 @@ async function askAnthropic(
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
           if (stopReason) finishReason = stopReason;
-          whyRefused = nonEmptyString(asRecord(deltaRec?.['stop_details'])?.['explanation']) ?? whyRefused;
+          readRefusal(deltaRec?.['stop_details']);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
@@ -1027,7 +1048,7 @@ async function askAnthropic(
           throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
-        whyRefused = nonEmptyString(asRecord(json.stop_details)?.['explanation']);
+        readRefusal(json.stop_details);
         if (!Array.isArray(json.content)) {
           const said = errorInAnswer(rawJson);
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
@@ -1090,7 +1111,6 @@ async function askAnthropic(
         if (json.usage) applyAnthropicUsage(json.usage, false);
       }
 
-      const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
       const bound = (): ThinkingBlockRecord[] => bindThinking(
         (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
         [...thinking.values()].at(-1),
@@ -1103,16 +1123,9 @@ async function askAnthropic(
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens: totalInputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          cacheWriteLongTokens,
-          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-        },
+        usage: usage(),
       }, { said: whyRefused, secrets: allSecrets, canAskAgain: canRetryAttempt() });
-    },
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

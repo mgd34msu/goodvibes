@@ -11,6 +11,7 @@ import {
   classifyOpenAiErrorStatus,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   fetchProviderOnce,
   finiteNumber,
@@ -137,7 +138,7 @@ export async function callOpenAiResponses(
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const resp = await fetchProviderOnce(
         fetchImpl,
         responsesUrl,
@@ -255,6 +256,21 @@ export async function callOpenAiResponses(
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawTerminalResponse = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+      });
+      /** Said once, together with the end, also when the answer failed. */
+      const readUsage = (response: Record<string, unknown> | null): void => {
+        const usageRec = asRecord(response?.['usage']);
+        inputTokens = nonNegativeFiniteNumber(usageRec?.['input_tokens']) ?? inputTokens;
+        outputTokens = nonNegativeFiniteNumber(usageRec?.['output_tokens']) ?? outputTokens;
+        cacheReadTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['input_tokens_details'])?.['cached_tokens']) ?? cacheReadTokens;
+        thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['output_tokens_details'])?.['reasoning_tokens']) ?? thinkingTokens;
+      };
+      usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
@@ -289,6 +305,7 @@ export async function callOpenAiResponses(
           };
           if (ev.type === 'response.failed' || ev.type === 'error') {
             const respRec = asRecord(ev.response);
+            readUsage(respRec);
             const rawErr = respRec?.['error'] ?? ev.error;
             const errRec = asRecord(rawErr);
             const errType = nonEmptyString(errRec?.['type']);
@@ -385,6 +402,7 @@ export async function callOpenAiResponses(
           } else if (ev.type === 'response.completed' || ev.type === 'response.done' || ev.type === 'response.incomplete') {
             sawTerminalResponse = true;
             const respRec = asRecord(ev.response);
+            readUsage(respRec);
             if (ev.type === 'response.incomplete' && !respRec) {
               finishReason = 'length';
             }
@@ -451,17 +469,6 @@ export async function callOpenAiResponses(
                   }
                 }
               }
-              const usageRec = asRecord(respRec['usage']);
-              if (usageRec) {
-                const inTok = nonNegativeFiniteNumber(usageRec['input_tokens']);
-                const outTok = nonNegativeFiniteNumber(usageRec['output_tokens']);
-                const inDetailsRec = asRecord(usageRec['input_tokens_details']);
-                const cachedTok = nonNegativeFiniteNumber(inDetailsRec?.['cached_tokens']);
-                if (inTok !== undefined) inputTokens = inTok;
-                if (outTok !== undefined) outputTokens = outTok;
-                if (cachedTok !== undefined) cacheReadTokens = cachedTok;
-                thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec['output_tokens_details'])?.['reasoning_tokens']) ?? thinkingTokens;
-              }
               if (ev.type === 'response.incomplete' || respRec['status'] === 'incomplete') {
                 const incRec = asRecord(respRec['incomplete_details']);
                 const reason = typeof incRec?.['reason'] === 'string' ? incRec['reason'].trim().toLowerCase() : '';
@@ -492,6 +499,7 @@ export async function callOpenAiResponses(
       } else {
         const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
         if (!asRecord(rawJson)) throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
+        readUsage(asRecord(rawJson));
         const json = rawJson as {
           status?: string;
           error?: { code?: string; message?: string };
@@ -570,26 +578,15 @@ export async function callOpenAiResponses(
             }
           }
         }
-        const usageRec = asRecord(json.usage);
-        const inDetailsRec = asRecord(usageRec?.['input_tokens_details']);
-        inputTokens = nonNegativeFiniteNumber(usageRec?.['input_tokens']) ?? 0;
-        outputTokens = nonNegativeFiniteNumber(usageRec?.['output_tokens']) ?? 0;
-        cacheReadTokens = nonNegativeFiniteNumber(inDetailsRec?.['cached_tokens']) ?? 0;
-        thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['output_tokens_details'])?.['reasoning_tokens']);
       }
 
       return endOfAnswer(endpoint, messages, {
         text,
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-        },
+        usage: usage(),
       }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });
-    },
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

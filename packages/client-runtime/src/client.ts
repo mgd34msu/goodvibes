@@ -1213,7 +1213,8 @@ export class GoodVibesClient {
   }
 
   /** How much of the files of its messages a session is asked for with. The rest comes later, each file by itself. */
-  private filesAlong(): { readonly filesLater: true } | { readonly filesUpTo: number } {
+  private filesAlong(): { readonly filesLater?: true; readonly filesUpTo?: number } {
+    if (this.options.showsFiles === undefined) return {};
     return this.transport.activeTransport === 'ws' ? { filesUpTo: SOCKET_FILES_CHARS } : { filesLater: true };
   }
 

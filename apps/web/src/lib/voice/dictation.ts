@@ -114,12 +114,29 @@ const withService: Way = async (task) => {
   const { client, language, stop } = task;
   if (!client?.isDaemonHere() || client.getState().connection !== 'connected') return false;
   const voice = new VoiceStreamClient(client);
-  const started = await voice.startCapture({ enableNoiseSuppression: true, language }).catch(() => undefined);
-  if (started?.mode !== 'daemon') return isStopped(task);
+  // Some microphones need a while until the first sound comes
+  const waiting = setTimeout(() => { if (!isStopped(task)) task.onNotice('Waiting for the microphone of this computer', 'info'); }, 1_000);
+  const begunAt = Date.now();
+  const left = new AbortController();
+  const leave = (): void => left.abort();
+  window.addEventListener('pagehide', leave);
+  stop.addEventListener('abort', leave);
+  const started = await voice.startCapture({ enableNoiseSuppression: true, language }, left.signal).catch(() => undefined);
+  clearTimeout(waiting);
+  window.removeEventListener('pagehide', leave);
+  stop.removeEventListener('abort', leave);
   if (isStopped(task)) {
-    void voice.cancelCapture();
+    if (started?.mode === 'daemon') {
+      void voice.cancelCapture();
+    } else {
+      // The first sound may have come just when it was stopped
+      void client.call<{ readonly activeSessionId?: string | null; readonly startedAt?: number | null }>('voice.capture.status', {}).then(async ({ activeSessionId, startedAt }) => {
+        if (activeSessionId && startedAt && startedAt >= begunAt) await client.call('voice.capture.cancel', { captureId: activeSessionId });
+      }).catch(() => {});
+    }
     return true;
   }
+  if (started?.mode !== 'daemon') return false;
   task.onKept(started.captureId);
   task.onStart();
   task.onRecording();
@@ -130,6 +147,8 @@ const withService: Way = async (task) => {
       language,
       onStopped: ({ endedBecause, diagnosis }) => { if (!isStopped(task) && !diagnosis) sayWhy(task, endedBecause); },
     });
+    // A service up to 4.4.0 answers before it has any sound
+    if (capture?.sampleCount === 0 && !capture.recordingId && !isStopped(task)) return false;
     if (text) {
       task.onText(text);
       task.onNotice(WRITTEN_DOWN, 'success');
@@ -204,7 +223,11 @@ const withRecognition: Way = async (task) => {
       one.lang = task.language;
       one.continuous = !isAndroid;
       one.interimResults = !isAndroid;
-      one.onstart = task.onRecording;
+      one.onstart = () => {
+        if (isStopped(task)) return;
+        task.onStart();
+        task.onRecording();
+      };
       one.onresult = ({ results }) => {
         emptyStarts = 0;
         unfinished = '';
@@ -257,7 +280,6 @@ const withRecognition: Way = async (task) => {
         finish(true);
       }
     };
-    task.onStart();
     task.stop.addEventListener('abort', stop, { once: true });
     again();
   });

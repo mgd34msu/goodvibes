@@ -180,7 +180,8 @@ function normalizeVoiceTtsProvider(raw?: string): VoiceTtsProvider | undefined {
 /** A recording with the microphone of this computer. */
 interface Capture {
   readonly session: PushToTalkSession;
-  readonly sound: SoundWriter;
+  /** From the first sound on. */
+  sound?: SoundWriter | undefined;
   readonly isTimed: boolean;
   backend: RecorderBackendKind | null;
   startedAt: number | null;
@@ -917,13 +918,18 @@ export class VoiceService {
     return [...this.captures].filter(([, { result }]) => !result);
   }
 
-  /** Records until `stopCapture`. The sound goes to disk as it comes. */
+  /**
+   * Records until `stopCapture`. The sound goes to disk as it comes. This answers once the first of it is there: when
+   * none can come, there is no recording, and whoever asked can still take another microphone.
+   */
   async startCapture(options?: {
     readonly backend?: RecorderBackendKind | undefined;
     readonly device?: string | undefined;
     readonly enableNoiseSuppression?: boolean | undefined;
     readonly maxDurationMs?: number | undefined;
     readonly language?: string | undefined;
+    /** Nobody waits for the answer any more. */
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly captureId: string; readonly spec: RecorderCommandSpec }> {
     if (this.disposed) {
       throw new Error('Capture cancelled');
@@ -934,31 +940,48 @@ export class VoiceService {
       );
     }
     const captureId = `vcap_${randomUUID().slice(0, 10)}`;
-    this.recordings.begin(captureId, options?.language);
-    const sound = this.recordings.soundInto(captureId);
+    const { promise: hasSound, resolve: isHeard, reject: hasNone } = Promise.withResolvers<void>();
+    hasSound.catch(() => {});
     const sessionOpts: ConstructorParameters<typeof PushToTalkSession>[0] = {
       enableNoiseSuppression: options?.enableNoiseSuppression,
       maxDurationMs: options?.maxDurationMs,
-      onSound: sound.write,
-      onEnded: () => { void this.endCapture(captureId).catch(() => {}); },
+      onSound: (samples) => {
+        if (!capture.sound) {
+          this.recordings.begin(captureId, options?.language);
+          capture.sound = this.recordings.soundInto(captureId);
+          capture.startedAt = Date.now();
+          isHeard();
+        }
+        capture.sound.write(samples);
+      },
+      onEnded: (why) => {
+        if (capture.sound) void this.endCapture(captureId).catch(() => {});
+        else hasNone(new Error(why));
+      },
     };
     const session = this.createCaptureSession ? this.createCaptureSession(sessionOpts) : new PushToTalkSession(sessionOpts);
-    const capture: Capture = { session, sound, isTimed: options?.maxDurationMs !== undefined, backend: null, startedAt: null };
+    const capture: Capture = { session, isTimed: options?.maxDurationMs !== undefined, backend: null, startedAt: null };
     this.captures.set(captureId, capture);
+    const given = AbortSignal.any([this.disposeController.signal, ...(options?.signal ? [options.signal] : [])]);
+    const giveUp = (): void => hasNone(new Error('Capture cancelled'));
+    given.addEventListener('abort', giveUp, { once: true });
     try {
       const spec = await session.start({ backend: options?.backend, device: options?.device });
-      if (this.disposed || this.captures.get(captureId) !== capture) {
-        await session.cancel().catch(() => {});
-        throw new Error('Capture cancelled');
-      }
       capture.backend = spec.backend;
-      capture.startedAt = Date.now();
+      await hasSound;
+      if (this.captures.get(captureId) !== capture) throw new Error('Capture cancelled');
       this.isWatched(captureId, capture);
       return { captureId, spec };
     } catch (err) {
       this.captures.delete(captureId);
-      this.recordings.discard(captureId);
+      await session.cancel().catch(() => {});
+      if (capture.sound) {
+        capture.sound.end();
+        this.recordings.discard(captureId);
+      }
       throw err;
+    } finally {
+      given.removeEventListener('abort', giveUp);
     }
   }
 
@@ -976,7 +999,7 @@ export class VoiceService {
     const capture = this.captures.get(captureId);
     if (!capture) throw new Error(`Unknown voice capture session: ${captureId}`);
     capture.result ??= capture.session.finish().then((result) => {
-      capture.sound.end();
+      capture.sound?.end();
       this.recordings.end(captureId);
       return capture.endedBecause === undefined ? result : { ...result, endedBecause: capture.endedBecause };
     });
@@ -1040,7 +1063,7 @@ export class VoiceService {
     if (!capture) return false;
     this.captures.delete(captureId);
     await capture.session.cancel().catch(() => {});
-    capture.sound.end();
+    capture.sound?.end();
     this.recordings.discard(captureId);
     return true;
   }
@@ -1055,7 +1078,7 @@ export class VoiceService {
     this.captures.clear();
     this.recordings.close();
     await Promise.allSettled(active.map(([, { session }]) => session.cancel()));
-    for (const [, { sound }] of active) sound.end();
+    for (const [, { sound }] of active) sound?.end();
   }
 }
 
@@ -1181,7 +1204,7 @@ export function createVoiceModule(
             }
           }
         }).optional(),
-        handler: async (p) => getService().startCapture(p),
+        handler: async (p, call) => getService().startCapture({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'voice.capture.stop',

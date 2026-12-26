@@ -16,4 +16,4 @@ setInterval(() => {
   } finally {
     process.kill(process.pid, 'SIGKILL');
   }
-}, STUCK_AFTER_MS / 20);
+}, progress.lookEveryMs);

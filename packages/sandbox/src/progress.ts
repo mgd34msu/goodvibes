@@ -23,18 +23,26 @@ export function bytesMoved(pid: number): number | undefined {
 
 /** Follows one program by what it has used so far. */
 export class Progress {
+  /** The time from one look to the next. */
+  readonly lookEveryMs: number;
   private used = 0;
   private moved = 0;
   private since = performance.now();
+  private lastLook = this.since;
 
-  constructor(private readonly stuckAfterMs: number) {}
+  constructor(private readonly stuckAfterMs: number) {
+    this.lookEveryMs = stuckAfterMs / 20;
+  }
 
-  /** To be asked now and then, with the processor time and the bytes of the whole program. */
+  /** To be asked every `lookEveryMs`, with the processor time and the bytes of the whole program. */
   isStuck(processorMs: number, bytes: number | undefined): boolean {
     const now = performance.now();
+    // The computer slept, or this program was held. Nobody knows what the other one could have done meanwhile.
+    const isLate = now - this.lastLook > 2 * this.lookEveryMs;
+    this.lastLook = now;
     const hasComputed = processorMs - this.used >= this.stuckAfterMs * WORKING_SHARE;
     const hasMoved = bytes === undefined || bytes - this.moved >= WORKING_BYTES;
-    if (!hasComputed || !hasMoved) return now - this.since >= this.stuckAfterMs;
+    if (!isLate && (!hasComputed || !hasMoved)) return now - this.since >= this.stuckAfterMs;
     this.used = processorMs;
     this.moved = bytes ?? 0;
     this.since = now;

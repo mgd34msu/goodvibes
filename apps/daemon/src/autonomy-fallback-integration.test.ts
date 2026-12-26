@@ -842,11 +842,7 @@ describe('& + model-free autonomy fallback', () => {
       },
     };
 
-    const prevApiKey = process.env['GOODVIBES_DECISION_API_KEY'];
-    const prevTypesafeKey = process.env['TYPESAFE_API_KEY'];
     const prevTypesafeUrl = process.env['TYPESAFE_BASE_URL'];
-    delete process.env['GOODVIBES_DECISION_API_KEY'];
-    delete process.env['TYPESAFE_API_KEY'];
     delete process.env['TYPESAFE_BASE_URL'];
 
     const daemon = await startDaemon({
@@ -954,8 +950,6 @@ describe('& + model-free autonomy fallback', () => {
       }
     } finally {
       await daemon.stop();
-      if (prevApiKey !== undefined) process.env['GOODVIBES_DECISION_API_KEY'] = prevApiKey;
-      if (prevTypesafeKey !== undefined) process.env['TYPESAFE_API_KEY'] = prevTypesafeKey;
       if (prevTypesafeUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = prevTypesafeUrl;
       rmSync(dir, { recursive: true, force: true });
     }

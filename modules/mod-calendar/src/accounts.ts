@@ -15,7 +15,7 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
-import { asSyncError, CalendarSyncError, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -819,7 +819,8 @@ export class CalendarAccountRegistry {
       // 304 says that a feed has not changed.
       if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+        // The address of a feed can be a secret, and the new one as well.
+        throw movedAway('The server', resp, 'Look for the new one where you got this one.');
       }
       return resp;
     }
@@ -1009,10 +1010,8 @@ export class CalendarAccountRegistry {
     );
     const getResp = await request(eventUrl, { headers: { accept: 'application/json' } });
     this.assertNotDisposed();
-    if (!getResp.ok) {
-      await getResp.body?.cancel().catch(() => {});
-      throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
-    }
+    // Without the others that are invited, the answer would take them away.
+    if (!getResp.ok) throw await refusedChange('Google', getResp, true);
     const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
@@ -1038,9 +1037,9 @@ export class CalendarAccountRegistry {
       },
       body: JSON.stringify({ attendees: existingAttendees }),
     });
+    if (!resp.ok) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Google Calendar RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1058,10 +1057,10 @@ export class CalendarAccountRegistry {
       'Google Calendar delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 
@@ -1265,9 +1264,9 @@ export class CalendarAccountRegistry {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sendResponse: true }),
     });
+    if (!resp.ok) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1283,10 +1282,10 @@ export class CalendarAccountRegistry {
       'Microsoft Graph delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 

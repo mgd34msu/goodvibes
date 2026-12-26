@@ -5,7 +5,6 @@ import { ToolRegistry, type CoreToolDefinition } from '@goodvibes/tools-core';
 import {
   applyContextEdits,
   CompactionManager,
-  CompactionSnapshotStore,
   computeToolLoadoutDelta,
   createContextEdit,
   estimateConversationTokens,
@@ -561,11 +560,9 @@ describe('Truncated tool-call rejection, cache-preserving tool deltas, context_e
     expect(afterFreshUsage).toEqual({ tokens: 1_500, source: 'reported' });
 
     // 3. CompactionManager cached usage invalidation on context_edit AND compaction boundary commit
-    const snapStore = new CompactionSnapshotStore();
     const mgr = new CompactionManager({
       sessionId: 's-ctx-edit',
       contextWindow: 16_000,
-      snapshotStore: snapStore,
     });
     mgr.recordReportedUsage(14_000);
     expect(mgr.hasValidCachedUsage()).toBe(true);

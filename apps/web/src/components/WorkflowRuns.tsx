@@ -91,7 +91,7 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
               </span>
               <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                 <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>
-                  {r.status === 'running' ? r.waitsOn ?? r.status : [r.status === 'waiting_approval' ? 'waits for you' : r.status, r.waitsOn].filter(Boolean).join(' · ')}
+                  {r.status === 'waiting_approval' ? 'waits for you' : r.status === 'running' && r.waitsOn ? 'waits' : r.status}
                 </span>
                 {CAN_BE_CANCELLED.has(r.status) && (
                   <button type="button" className="gv-btn gv-btn-danger" disabled={isBusy} onClick={() => void act('workflows.cancel', { runId: r.runId }, `Cancelled "${workflow?.name ?? r.workflowId}"`)}>
@@ -100,6 +100,7 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
                 )}
               </div>
             </div>
+            {r.waitsOn && <div className="gv-muted">{r.waitsOn}</div>}
             {(r.results ?? []).filter((step) => step.where).map((step) => (
               <div key={step.stepId} className="gv-muted">{stepName(step.stepId)}: {step.where}</div>
             ))}

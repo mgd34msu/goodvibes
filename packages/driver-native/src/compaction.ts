@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   defineBattery,
   defineFidelityChecker,
@@ -9,7 +7,7 @@ import {
   yesNo,
   type JudgmentPort,
 } from '@goodvibes/judgment';
-import { firstChars, lastChars } from '@goodvibes/contracts';
+import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
 import {
@@ -107,7 +105,12 @@ interface ContextEditSlotState<T extends CompactableMessage> {
   contentOverride?: string | undefined;
   stripToolCalls?: boolean | undefined;
   filteredToolCalls?: T['toolCalls'] | undefined;
+  /** What stands here instead of a message of the user that was left out. */
+  note?: string | undefined;
 }
+
+/** What the model gets in the place of a message the user has left out, when the answer to it stays. */
+const LEFT_OUT_NOTE = '[The user has left out this message.]';
 
 function projectWithStructuralRepair<T extends CompactableMessage>(
   messages: readonly T[],
@@ -206,7 +209,23 @@ function projectWithStructuralRepair<T extends CompactableMessage>(
       }
     }
 
-    // 4. Drop leading non-system assistant/tool messages (e.g., when index 0 user message was omitted)
+    if (changed) continue;
+
+    // 4. A left out message of the user whose answer stays becomes a note: a conversation has to begin with a
+    // message of the user, and some providers want one before every answer.
+    let next: string | undefined;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const state = slotState[i]!;
+      const { role } = messages[i]!;
+      if (role === 'system') continue;
+      if (role === 'user' && state.omitted && next === 'assistant') {
+        state.omitted = false;
+        state.note = LEFT_OUT_NOTE;
+      }
+      if (!state.omitted) next = role;
+    }
+
+    // 5. Drop other leading non-system assistant/tool messages (such as the rest of a turn whose beginning was cut off)
     // so providers requiring a leading `user` message never reject with HTTP 400.
     for (let i = 0; i < messages.length; i += 1) {
       const state = slotState[i]!;
@@ -224,7 +243,9 @@ function projectWithStructuralRepair<T extends CompactableMessage>(
     const state = slotState[i]!;
     if (state.omitted) continue;
     const msg = messages[i]!;
-    if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
+    if (state.note !== undefined) {
+      projected.push({ ...msg, content: state.note, written: '', images: undefined, attachments: undefined });
+    } else if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
       const next: T = {
         ...msg,
         ...(state.contentOverride !== undefined ? { content: state.contentOverride, written: undefined } : {}),
@@ -1995,12 +2016,10 @@ export async function distillConversation(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Pre-Compaction Snapshot Store (Atomic Disk Persistence, Max 32)
+// 7. What Is Said About a Summary
 // ---------------------------------------------------------------------------
 
-export const MAX_COMPACTION_SNAPSHOTS = 32;
-const SNAPSHOT_ID_RE = /^cmp_[a-z0-9]+_[a-z0-9]+$/;
-
+/** A summary the conversation was made shorter with. Whoever stores the conversation keeps what it takes to undo it. */
 export interface CompactionSnapshot {
   readonly snapshotId: string;
   readonly sessionId: string;
@@ -2011,9 +2030,6 @@ export interface CompactionSnapshot {
   readonly messagesAfter: number;
   readonly tokensBeforeEstimate: number;
   readonly tokensAfterEstimate: number;
-  readonly before: readonly CompactableMessage[];
-  /** The messages on screen, packed, when the summary took their place there too. */
-  readonly transcript?: string | undefined;
   readonly lineage?: { readonly originalTask: string | null; readonly entries: readonly string[] } | undefined;
 }
 
@@ -2027,140 +2043,29 @@ export function generateCompactionSnapshotId(timestamp = Date.now()): string {
   return `cmp_${tsPart}_${seqPart}${randPart}`;
 }
 
-export class CompactionSnapshotStore {
-  private readonly memory = new Map<string, CompactionSnapshot>();
-  private readonly snapshotDir?: string | undefined;
-
-  constructor(options?: { readonly snapshotDir?: string | undefined }) {
-    this.snapshotDir = options?.snapshotDir;
-    if (this.snapshotDir) {
-      this.hydrate();
-    }
-  }
-
-  private hydrate(): void {
-    if (!this.snapshotDir || !existsSync(this.snapshotDir)) return;
-    let files: string[];
-    try {
-      files = readdirSync(this.snapshotDir).filter((f) => f.endsWith('.json')).sort();
-    } catch {
-      return;
-    }
-    for (const file of files) {
-      const stem = file.slice(0, -'.json'.length);
-      if (!SNAPSHOT_ID_RE.test(stem)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(join(this.snapshotDir, file), 'utf8')) as Partial<CompactionSnapshot>;
-        if (
-          typeof parsed.snapshotId === 'string'
-          && SNAPSHOT_ID_RE.test(parsed.snapshotId)
-          && parsed.snapshotId === stem
-          && typeof parsed.sessionId === 'string'
-          && Array.isArray(parsed.before)
-        ) {
-          this.memory.set(parsed.snapshotId, parsed as CompactionSnapshot);
-        }
-      } catch {
-        // Ignore corrupt snapshot file
-      }
-    }
-    this.pruneOverflow();
-  }
-
-  save(input: Omit<CompactionSnapshot, 'snapshotId'>): CompactionSnapshot {
-    const snapshot: CompactionSnapshot = {
-      ...input,
-      snapshotId: generateCompactionSnapshotId(input.timestamp),
-      // The files are large, and are kept with the messages, which a summary is undone from.
-      before: structuredClone(input.before.map(({ images: _images, attachments: _attachments, ...message }) => message)),
-    };
-    this.keep(snapshot);
-    this.pruneOverflow();
-    return snapshot;
-  }
-
-  /** Keep the messages on screen with a summary that takes their place there. */
-  keepTranscript(snapshotId: string, transcript: string): void {
-    const snapshot = this.memory.get(snapshotId);
-    if (snapshot) this.keep({ ...snapshot, transcript });
-  }
-
-  private keep(snapshot: CompactionSnapshot): void {
-    this.memory.set(snapshot.snapshotId, snapshot);
-    if (this.snapshotDir) {
-      const targetPath = join(this.snapshotDir, `${snapshot.snapshotId}.json`);
-      const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-      try {
-        mkdirSync(this.snapshotDir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', mode: 0o600 });
-        renameSync(tmpPath, targetPath);
-      } catch {
-        try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-      }
-    }
-  }
-
-  private pruneOverflow(): void {
-    const sorted = this.list();
-    if (sorted.length <= MAX_COMPACTION_SNAPSHOTS) return;
-    const toRemove = sorted.slice(0, sorted.length - MAX_COMPACTION_SNAPSHOTS);
-    for (const victim of toRemove) {
-      this.memory.delete(victim.snapshotId);
-      if (this.snapshotDir && SNAPSHOT_ID_RE.test(victim.snapshotId)) {
-        try { rmSync(join(this.snapshotDir, `${victim.snapshotId}.json`), { force: true }); } catch { /* ignore */ }
-      }
-    }
-  }
-
-  /** List snapshots oldest-first (optionally filtered by sessionId). */
-  list(sessionId?: string): CompactionSnapshot[] {
-    const items = [...this.memory.values()]
-      .filter((s) => sessionId === undefined || s.sessionId === sessionId)
-      .sort((a, b) => a.timestamp - b.timestamp || a.snapshotId.localeCompare(b.snapshotId));
-    return items;
-  }
-
-  /** Look up by exact `cmp_*` ID, `'latest'`, 1-based index (`"1"`, `"#1"`), or unique prefix. */
-  get(idOrRef: string, sessionId?: string): CompactionSnapshot | undefined {
-    const trimmed = idOrRef.trim();
-    if (!trimmed) return undefined;
-    const scoped = this.list(sessionId);
-    if (trimmed === 'latest') {
-      return scoped[scoped.length - 1];
-    }
-    const exact = scoped.find((s) => s.snapshotId === trimmed);
-    if (exact) return exact;
-    const numMatch = /^#?(\d+)$/.exec(trimmed);
-    if (numMatch?.[1]) {
-      const idx = Number.parseInt(numMatch[1], 10) - 1;
-      return idx >= 0 && idx < scoped.length ? scoped[idx] : undefined;
-    }
-    const prefixMatches = scoped.filter((s) => s.snapshotId.startsWith(trimmed));
-    return prefixMatches.length === 1 ? prefixMatches[0] : undefined;
-  }
-
-  deleteSession(sessionId: string): number {
-    let removed = 0;
-    for (const snap of this.list(sessionId)) {
-      this.memory.delete(snap.snapshotId);
-      if (this.snapshotDir && SNAPSHOT_ID_RE.test(snap.snapshotId)) {
-        try { rmSync(join(this.snapshotDir, `${snap.snapshotId}.json`), { force: true }); } catch { /* ignore */ }
-      }
-      removed += 1;
-    }
-    return removed;
-  }
+/** What the apps say about the summary of these messages. */
+export function describeSummary(
+  about: Omit<CompactionSnapshot, 'snapshotId' | 'messagesBefore' | 'lineage'>,
+  before: readonly CompactableMessage[],
+  entries: readonly string[] = [],
+): CompactionSnapshot {
+  const first = before.find((m) => m.role === 'user');
+  return {
+    ...about,
+    snapshotId: generateCompactionSnapshotId(about.timestamp),
+    messagesBefore: before.length,
+    lineage: { originalTask: first ? firstChars(sentParts(first.content).text, 200) : null, entries },
+  };
 }
 
 // ---------------------------------------------------------------------------
-// 8. CompactionManager (Serialized State Machine + Lineage + Snapshots)
+// 8. CompactionManager (Serialized State Machine + Lineage)
 // ---------------------------------------------------------------------------
 
 export interface CompactionManagerOptions {
   readonly sessionId: string;
   readonly contextWindow: number | (() => number);
   readonly thresholdFraction?: number | undefined;
-  readonly snapshotStore?: CompactionSnapshotStore | undefined;
   readonly onEvent?: ((event: CompactionLifecycleEvent) => void) | undefined;
 }
 
@@ -2170,7 +2075,7 @@ export interface CompactionRunOutcome {
   readonly tokensBefore: number;
   readonly tokensAfter: number;
   readonly commit: BoundaryCommit | null;
-  readonly snapshot?: CompactionSnapshot | undefined;
+  readonly snapshot: CompactionSnapshot;
   readonly quality: CompactionQualityScore;
   readonly usedDistiller: boolean;
 }
@@ -2605,29 +2510,15 @@ export class CompactionManager {
           await input.beforeCommit(compactedMsgs);
           assertStillActive();
         }
-        let snapshot: CompactionSnapshot | undefined;
-        try {
-          snapshot = this.options.snapshotStore?.save({
-            sessionId: this.options.sessionId,
-            timestamp: Date.now(),
-            trigger: input.trigger === 'manual' ? 'manual' : 'auto',
-            strategy: input.strategy,
-            messagesBefore: input.messages.length,
-            messagesAfter: compactedMsgs.length,
-            tokensBeforeEstimate: tokensBefore,
-            tokensAfterEstimate: tokensAfter,
-            before: input.messages,
-            lineage: {
-              originalTask: input.messages.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
-              entries: this._lastCommit?.lineage ?? [],
-            },
-          });
-        } catch {
-          // Snapshot persistence is best-effort; never abort commit after beforeCommit has already streamed output
-          snapshot = undefined;
-        }
-
-        assertStillActive();
+        const snapshot = describeSummary({
+          sessionId: this.options.sessionId,
+          timestamp: Date.now(),
+          trigger: input.trigger === 'manual' ? 'manual' : 'auto',
+          strategy: input.strategy,
+          messagesAfter: compactedMsgs.length,
+          tokensBeforeEstimate: tokensBefore,
+          tokensAfterEstimate: tokensAfter,
+        }, input.messages, this._lastCommit?.lineage);
         this.transition('boundary_commit');
         const candidateCommit = createBoundaryCommit({
           sessionId: this.options.sessionId,
@@ -2690,7 +2581,7 @@ export class CompactionManager {
           tokensBefore,
           tokensAfter,
           commit,
-          ...(snapshot ? { snapshot } : {}),
+          snapshot,
           quality,
           usedDistiller,
         };

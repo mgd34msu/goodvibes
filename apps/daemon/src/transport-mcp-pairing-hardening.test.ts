@@ -457,7 +457,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       expect(revRes.ok).toBe(true);
       expect(revRes.result?.revoked).toBe(true);
 
-      // Direct HTTP request presenting the cascaded-revoked relay code returns 401 RELAY_CODE_REVOKED even with owner token
+      // Direct HTTP request presenting the cascaded-revoked relay code hears that its device was removed, even with owner token
       const revokedDirect = await callRpc(
         daemon.url,
         daemon.token,
@@ -466,7 +466,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
         { [RELAY_CODE_HEADER]: localPairing1.relayCode },
       );
       expect(revokedDirect.status).toBe(401);
-      expect(revokedDirect.code).toBe('RELAY_CODE_REVOKED');
+      expect(revokedDirect.code).toBe('DEVICE_REMOVED');
 
       // Re-using the revoked relay code to send a request over E2EE relay fails even with owner token!
       const revokedWs = await connectRelayWebSocket(bunRelay.url, { allowLoopback: true });

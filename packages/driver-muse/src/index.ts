@@ -73,7 +73,7 @@ import {
   type MuseCommandRunner,
 } from './capabilities.ts';
 import { thoughtOf } from './fields.ts';
-import { MuseOwnReplies, type MuseOwnReply } from './own-replies.ts';
+import { MuseOwnReplies, type MuseNotice, type MuseOwnReply } from './own-replies.ts';
 import {
   addMuseRequestUsage,
   buildMuseMcpServersConfig,
@@ -85,7 +85,7 @@ import {
   sanitizeMuseErrorText as sanitizeDriverErrorText,
 } from './session-helpers.ts';
 import { openMuseConversations } from './stored-conversations.ts';
-import { isPlan, isStep, keptOutputOf, readKeptOutput, resultOf, stepOf, type ReadOutput } from './tool-calls.ts';
+import { isPlan, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
@@ -512,6 +512,10 @@ export class MuseAgentDriver implements AgentDriver {
     const shownSteps = new Map<string, { readonly label: string; readonly startedAt: number }>();
     /** Results that wait for the rest of an output. The turn ends after them. */
     const readings = new Set<Promise<void>>();
+    /** Messages that came with "…" at the end so far, which Muse also puts where it cuts one off. */
+    const openEnds = new Set<string>();
+    /** What Muse says while the rest of a message is being read. It comes after that rest. */
+    let held: MuseNotice[] | undefined;
     const shell = new ShellCommands(sessionOpts.onShellCommand);
     let sawUnkeyedItemDelta = false;
     const abortedTurnIds = new Set<string>();
@@ -580,6 +584,7 @@ export class MuseAgentDriver implements AgentDriver {
       itemEmittedLen.clear();
       itemKinds.clear();
       thoughtParts.clear();
+      openEnds.clear();
       shownSteps.clear();
       itemRevisions.clear();
       joinedTurnIds.clear();
@@ -1050,6 +1055,10 @@ export class MuseAgentDriver implements AgentDriver {
         );
         if (!ofHelper) return;
       }
+      if (held && /^(?:item|turn|session)\//.test(method)) {
+        held.push({ method, params });
+        return;
+      }
       if (method === 'view/gap') {
         const gapErr = new Error('Muse left out a part of what happened in this conversation, so it has to be opened again.');
         clearAllHardCancelTimers();
@@ -1249,9 +1258,14 @@ export class MuseAgentDriver implements AgentDriver {
           if (trackedKind !== undefined && trackedKind !== 'message' && trackedKind !== 'agentMessage') {
             return;
           }
-          recordItemDelta(deltaKey, delta);
           if (!hasDeltaId) sawUnkeyedItemDelta = true;
-          appendMuseDelta(delta, deltaKey);
+          const said = openEnds.delete(deltaKey) ? `…${delta}` : delta;
+          const isOpen = hasDeltaId && said.endsWith('…');
+          if (isOpen) openEnds.add(deltaKey);
+          const shown = isOpen ? said.slice(0, -1) : said;
+          if (!shown) return;
+          recordItemDelta(deltaKey, shown);
+          appendMuseDelta(shown, deltaKey);
         }
       } else if (method === 'item/started' || method === 'item/updated' || method === 'item/completed') {
         const item = notifItemObj ?? params;
@@ -1312,8 +1326,9 @@ export class MuseAgentDriver implements AgentDriver {
           return;
         }
         if (kind === 'message' || kind === 'agentMessage') {
-          const text = typeof item['text'] === 'string' ? item['text'] : '';
-          if (text) {
+          const given = typeof item['text'] === 'string' ? item['text'] : '';
+          const show = (text: string): void => {
+            if (!text) return;
             const msgKey = callId || '__agent__';
             let prevText = itemAgentTexts.get(msgKey) ?? '';
             let prevLen = itemEmittedLen.get(msgKey) ?? prevText.length;
@@ -1344,7 +1359,29 @@ export class MuseAgentDriver implements AgentDriver {
                 recordItemFullText(msgKey, text);
               }
             }
+          };
+          if (method !== 'item/completed') {
+            // Of one that is cut off, its end says what it is.
+            if (item['truncated'] !== true) show(given);
+            return;
           }
+          const kept = keptOf(item);
+          if (!kept) {
+            show(messageIn(item, given));
+            return;
+          }
+          const turnRef = activeTurn;
+          const behind: MuseNotice[] = [];
+          held = behind;
+          let read: KeptRead | undefined;
+          void doneOrAborted(
+            readKept(readOutput, kept, sessionOpts.cwd).then((it) => { read = it; }),
+            AbortSignal.any([turnRef.signal, sessionAbort.signal]),
+          ).then(() => {
+            held = undefined;
+            if (activeTurn === turnRef) show(messageIn(item, given, read?.text));
+            for (const next of behind) handleNotification(next.method, next.params);
+          });
           return;
         }
         if (!isStep(kind)) return;
@@ -1364,19 +1401,19 @@ export class MuseAgentDriver implements AgentDriver {
           });
         }
         if (!isEnd || !callId) return;
-        let read: ReadOutput | undefined;
+        let read: KeptRead | undefined;
         const showResult = (): void => {
           const { status, detail, error, output } = resultOf(item, read);
           safeInvokeCallback(() => { turnRef.callbacks.onToolResult(callId, status, detail, error, output); });
         };
         shell.end(callId, resultOf(item).status === 'done');
-        const kept = keptOutputOf(item);
+        const kept = keptOf(item);
         if (!kept) {
           showResult();
           return;
         }
         const reading = doneOrAborted(
-          readKeptOutput(readOutput, kept).then((it) => { read = it; }),
+          readKept(readOutput, kept, sessionOpts.cwd).then((it) => { read = it; }),
           AbortSignal.any([turnRef.signal, sessionAbort.signal]),
         ).then(showResult).finally(() => { readings.delete(reading); });
         readings.add(reading);

@@ -98,6 +98,9 @@ export const VAPID_KEYPAIR_SECRET_KEY = 'push.vapid.keypair';
  */
 export const DEFAULT_PAIRING_SCOPES = ['session:read', 'session:write', 'admin'] as const;
 
+/** The reason that stands with a pairing which the device ended itself. */
+export const SIGNED_OUT = 'signed out';
+
 export class VapidKeypairUnreadableError extends Error {
   constructor(message: string) {
     super(message);
@@ -1005,6 +1008,18 @@ export class RemoteAccessService {
     return row !== null && row !== undefined;
   }
 
+  /** Whether a token or a code for the relay, which isn't accepted, is one of a device that was removed. One that signed out was not. */
+  isOfRemovedDevice({ token, relayCode }: { readonly token?: string | undefined; readonly relayCode?: string | undefined }): boolean {
+    const removed = (column: 'id' | 'token_hash', value: string): boolean =>
+      this.db.query<{ id: string }, [string, string]>(
+        `SELECT id FROM mod_paired_devices WHERE ${column} = ? AND revoked_at IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM mod_pairing_revocations WHERE device_id = mod_paired_devices.id AND reason = ?)`,
+      ).get(value, SIGNED_OUT) !== null;
+    if (token && removed('token_hash', sha256Hex(token.trim()))) return true;
+    const deviceId = relayCode && this.relayCodes.deviceOf(relayCode);
+    return deviceId ? removed('id', deviceId) : false;
+  }
+
   verifyDeviceToken(deviceId: string, bearerToken: string): { readonly valid: boolean; readonly scopes?: readonly string[]; readonly principalId?: string } {
     const r = this.db.query<{ token_hash: string; scopes_json: string; principal_id: string; revoked_at: number | null }, [string]>(
       'SELECT token_hash, scopes_json, principal_id, revoked_at FROM mod_paired_devices WHERE id = ?',
@@ -1026,7 +1041,7 @@ export class RemoteAccessService {
     ).get(sha256Hex(bearerToken));
     if (!device) return false;
     this.db.query('UPDATE mod_paired_devices SET minted_by = ? WHERE minted_by = ?').run(device.minted_by, device.id);
-    return this.revokeDevice(device.id, 'signed out');
+    return this.revokeDevice(device.id, SIGNED_OUT);
   }
 
   revokeDevice(deviceId: string, reason = 'revoked by owner'): boolean {

@@ -15,8 +15,8 @@ import {
 } from '@goodvibes/contracts';
 import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { redactExportText } from '@goodvibes/redaction';
-import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { redactExportInSteps } from '@goodvibes/redaction';
+import { assertWithinWorkspace, doInSteps } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs, validateMcpResourceUri } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
@@ -739,14 +739,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         client: resourcesOf(daemon, p.serverName, signal),
         uri: effectiveUri,
         allowedSchemes: [scheme],
-        ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
+        ...(redactionCtx ? { cleanText: (raw: string) => doInSteps(redactExportInSteps(raw, redactionCtx), signal) } : {}),
       });
-      if (!readOut.ok) {
-        if (readOut.code === 'PAYLOAD_TOO_LARGE') {
-          throw new Error('MCP App resource exceeds 2 MiB limit');
-        }
-        throw new Error(readOut.message);
-      }
+      if (!readOut.ok) throw new Error(readOut.message);
       const contents = readOut.contents;
       const query = new URLSearchParams({ uri: effectiveUri, ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
       return {

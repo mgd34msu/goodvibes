@@ -605,10 +605,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
-  readonly onPromptTrigger?: ((
-    outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
-    context: import('@goodvibes/mod-triggers').PromptTriggerDispatchContext,
-  ) => Promise<void> | void) | undefined;
+  readonly onPromptTrigger?: ((chat: import('@goodvibes/mod-triggers').TriggeredChat) => Promise<void> | void) | undefined;
   readonly onConsolidationReceipt?: ((receipt: import('@goodvibes/mod-memory').MemoryConsolidationReceipt, formatted: string) => void) | undefined;
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
@@ -642,6 +639,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
+  /** False for a module that the user turns on later. */
+  readonly isServiceStarting?: (() => boolean) | undefined;
+  /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
+  readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
@@ -979,6 +980,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isServiceStarting: deps.isServiceStarting,
         isOn: areSchedulesAndWatchersOn,
         ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });
@@ -1004,8 +1006,10 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
-        ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
+        onPromptTrigger: deps.onPromptTrigger,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
+        whenStarted: deps.whenStarted,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-ci-watch', async () => {

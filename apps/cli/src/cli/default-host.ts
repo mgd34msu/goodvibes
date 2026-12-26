@@ -2,7 +2,7 @@ import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { HostCall, HostNotPairedError, sameEndpointUrl } from '@goodvibes/client-runtime/hosts';
 import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
-import { loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
+import { forgetRemovedHost, keepOwnName, loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
 import { createHostClient, openHost, type OpenHost } from '../host-connection.ts';
 import { placeOnHost } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
@@ -136,10 +136,10 @@ export class DefaultHostCall {
   /** Another window may remove the host meanwhile, choose another default or change the address. */
   private async openAsLongAsDefault(): Promise<OpenHost | undefined> {
     const host = this.hostAsDefault();
-    const opened = host && await openHost(this.dataDir, host);
+    const opened = host && await openHost(this.dataDir, host, (token, { serviceId }) => forgetRemovedHost(this.dataDir, host.id, token, serviceId));
     if (!opened) return undefined;
     const now = this.hostAsDefault();
-    if (now?.url === opened.host.url) return opened;
+    if (now?.url === opened.host.url) return { ...opened, host: keepOwnName(this.dataDir, now, opened.snapshot) };
     opened.client.dispose();
     if (now) throw new Error('its address was changed just now');
     return undefined;

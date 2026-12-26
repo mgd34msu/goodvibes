@@ -1,4 +1,4 @@
-import type { AttachmentRecord, EventEnvelope, QueuedMessageRecord } from '@goodvibes/contracts';
+import type { AttachmentRecord, EventEnvelope, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
 
@@ -15,7 +15,14 @@ export interface OwnReplyListeners {
   readonly onDelta?: ((delta: string, reply: OwnReply) => void) | undefined;
 }
 
-export type OwnReplyStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+export interface ReplyTokens {
+  readonly input: number;
+  readonly output: number;
+  /** The part of `input` that came from the cache. */
+  readonly cached?: number | undefined;
+}
+
+export type OwnReplyStatus ='queued' | 'running' | 'completed' | 'failed' | 'canceled';
 
 /** The instruction a reply was stopped for, first in the queue unless the user has taken it out. What a program goes on with by itself is none. */
 export function instructionAfter(
@@ -45,6 +52,8 @@ export class OwnReply {
   private pausedTurnId: string | undefined;
   /** What was written before a pause. */
   private beforePause = '';
+  /** What each turn of the reply said last that it has used, missing as long as it has said nothing. */
+  private readonly usedByTurn = new Map<string, TurnUsage | undefined>();
   private readonly unsubscribe: () => void;
 
   private constructor(
@@ -56,6 +65,7 @@ export class OwnReply {
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
   ) {
+    if (turnId !== undefined) this.usedByTurn.set(turnId, undefined);
     if (turnId !== undefined && deps.engine.isCutOffByPause(sessionId, turnId)) {
       this.pausedTurnId = turnId;
       this.beforePause = deps.sink.listMessages(sessionId).findLast((m) => m.turnId === turnId && m.role === 'assistant')?.content ?? '';
@@ -82,7 +92,7 @@ export class OwnReply {
     const stopCollecting = deps.sink.subscribe((env) => { earlier.push(env); });
     try {
       const { explicitOwnerTurn = true, attachments } = options;
-      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, attachments });
+      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments });
       return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier);
     } finally {
       stopCollecting();
@@ -102,6 +112,24 @@ export class OwnReply {
   /** What has been written so far, and at the end the whole reply. */
   get content(): string {
     return this.ending ?? this.written;
+  }
+
+  /** The tokens of all of it, or none when a part of it has not said what it used. `input` holds the cached ones. */
+  get tokens(): ReplyTokens | undefined {
+    // Claude Code counts what came from the cache or went there apart.
+    const isApart = this.deps.sink.getSession(this.sessionId)?.driverId === 'claude-code';
+    let tokens: ReplyTokens | undefined;
+    for (const used of this.usedByTurn.values()) {
+      if (!used) return undefined;
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens = 0 } = used;
+      const cached = cacheReadTokens === undefined ? tokens?.cached : (tokens?.cached ?? 0) + cacheReadTokens;
+      tokens = {
+        input: (tokens?.input ?? 0) + inputTokens + (isApart ? (cacheReadTokens ?? 0) + cacheWriteTokens : 0),
+        output: (tokens?.output ?? 0) + outputTokens,
+        ...(cached !== undefined ? { cached } : {}),
+      };
+    }
+    return tokens;
   }
 
   get isOver(): boolean {
@@ -157,6 +185,7 @@ export class OwnReply {
       case 'queue.dequeued':
         if (event.itemId !== this.messageId) return;
         this.turnId = event.turnId;
+        this.usedByTurn.set(event.turnId, undefined);
         this.turnFrom = this.written.length;
         this.status = 'running';
         this.listeners.onChange?.(this);
@@ -167,10 +196,15 @@ export class OwnReply {
       case 'turn.delta':
         if (event.turnId === this.turnId) this.write(event.delta);
         return;
+      case 'turn.usage':
+        // Nothing at all is what GoodVibes' own agent says when the provider has not said it.
+        if (this.usedByTurn.has(event.turnId) && event.usage.inputTokens + event.usage.outputTokens > 0) this.usedByTurn.set(event.turnId, event.usage);
+        return;
       case 'turn.started':
         if (event.goesOnFrom === undefined || event.goesOnFrom !== this.pausedTurnId) return;
         this.pausedTurnId = undefined;
         this.turnId = event.turnId;
+        this.usedByTurn.set(event.turnId, undefined);
         this.status = 'running';
         this.listeners.onChange?.(this);
         if (this.beforePause) {

@@ -9,12 +9,19 @@ export interface UnsentMail {
   readonly body: string;
   /** The sender that was chosen; missing while it is the usual one. */
   readonly from?: string | undefined;
-  /** The mail it answers. A stored draft knows it by itself, so the id is missing there. */
-  readonly answers?: { readonly id?: string | undefined; readonly subject: string } | undefined;
+  /** The mail it answers: its id, or what a stored draft that is an answer says of it. */
+  readonly answers?: {
+    readonly id?: string | undefined;
+    readonly subject: string;
+    readonly inReplyTo?: string | undefined;
+    readonly references?: string | undefined;
+  } | undefined;
   /** The stored draft that is gone on with. */
   readonly draftId?: string | undefined;
   /** When that draft was saved as it is gone on with here. */
   readonly draftSavedAt?: number | undefined;
+  /** The files it had then. */
+  readonly draftFiles?: readonly MailFile[] | undefined;
   /** The files that were added to it. The service has them. */
   readonly files?: readonly MailFile[] | undefined;
   /** The ids of files of the stored draft that are not to go along any more. */
@@ -36,6 +43,7 @@ export interface MailDraft {
   readonly receivedAt: number;
   readonly accountId?: string | undefined;
   readonly inReplyTo?: string | undefined;
+  readonly references?: string | undefined;
   readonly attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string; readonly sizeBytes: number }> | undefined;
 }
 
@@ -75,59 +83,77 @@ export function replyStart(mail: AnsweredMail): { readonly to: string; readonly 
   };
 }
 
+const filesOfDraft = ({ attachments = [] }: Pick<MailDraft, 'attachments'>): readonly MailFile[] => (
+  attachments.map(({ id, filename, sizeBytes }) => ({ id, name: filename, sizeBytes }))
+);
+
 /** A draft as it is gone on with. */
-export function draftToWrite({ id, toAddr, subject, body, receivedAt, accountId, inReplyTo }: MailDraft): UnsentMail {
+export function draftToWrite(draft: MailDraft): UnsentMail {
+  const { id, toAddr, subject, body, receivedAt, accountId, inReplyTo, references } = draft;
   return {
     to: toAddr ?? '',
     subject,
     body,
     ...(accountId ? { from: accountId === 'default' ? '' : accountId } : {}),
-    ...(inReplyTo ? { answers: { subject: subject.replace(/^re:\s*/i, '') } } : {}),
+    ...(inReplyTo ? { answers: { subject: subject.replace(/^re:\s*/i, ''), inReplyTo, references } } : {}),
     draftId: id,
     draftSavedAt: receivedAt,
+    draftFiles: filesOfDraft(draft),
   };
 }
 
-/** The files that go along with a mail as it is now: those of the stored draft first. */
-export function filesOfMail({ files = [], takenOff = [] }: UnsentMail, draft: Pick<MailDraft, 'attachments'> | undefined): readonly MailFile[] {
-  const ofDraft = (draft?.attachments ?? []).filter(({ id }) => !takenOff.includes(id));
-  return [
-    ...ofDraft.map(({ id, filename, sizeBytes }) => ({ id, name: filename, sizeBytes })),
-    ...files.filter(({ id }) => !ofDraft.some((file) => file.id === id)),
-  ];
+/** The files that go along with a mail as it is now: those of the stored draft first, as they were when it was opened to go on with it. */
+export function filesOfMail(
+  { files = [], takenOff = [], draftSavedAt, draftFiles }: UnsentMail, draft: Pick<MailDraft, 'attachments' | 'receivedAt'> | undefined,
+): readonly MailFile[] {
+  const isAsBefore = draftFiles === undefined || draft?.receivedAt === draftSavedAt;
+  const ofDraft = (isAsBefore ? filesOfDraft(draft ?? {}) : draftFiles).filter(({ id }) => !takenOff.includes(id));
+  return [...ofDraft, ...files.filter(({ id }) => !ofDraft.some((file) => file.id === id))];
 }
 
-const changedFiles = ({ files = [], takenOff = [] }: UnsentMail): {
-  readonly files?: ReadonlyArray<Pick<MailFile, 'id' | 'name'>>;
-  readonly takenOff?: readonly string[];
-} => ({
-  ...(files.length > 0 ? { files: files.map(({ id, name }) => ({ id, name })) } : {}),
-  ...(takenOff.length > 0 ? { takenOff } : {}),
-});
+type FileName = Pick<MailFile, 'id' | 'name'>;
 
-/** What ties a mail to the one it answers. Nothing is said about a draft that is still an answer. */
-function threadOf<None>({ answers, draftId }: UnsentMail, none: None): { readonly repliesTo?: string; readonly inReplyTo?: string; readonly references?: None } {
-  if (answers) return answers.id ? { repliesTo: answers.id } : {};
-  return draftId ? { inReplyTo: '', references: none } : {};
+/** The files of a mail, and the version of the draft it goes on with. */
+function ofWritten({ draftId, draftSavedAt, draftFiles, files = [], takenOff = [] }: UnsentMail): {
+  readonly draftSavedAt?: number;
+  readonly draftFiles?: readonly FileName[];
+  readonly files?: readonly FileName[];
+  readonly takenOff?: readonly string[];
+} {
+  const named = (list: readonly MailFile[]): readonly FileName[] => list.map(({ id, name }) => ({ id, name }));
+  return {
+    ...(draftId && draftSavedAt !== undefined ? { draftSavedAt } : {}),
+    ...(draftId && draftFiles ? { draftFiles: named(draftFiles) } : {}),
+    ...(files.length > 0 ? { files: named(files) } : {}),
+    ...(takenOff.length > 0 ? { takenOff } : {}),
+  };
+}
+
+/** What ties a mail to the one it answers. */
+function threadOf({ answers, draftId }: UnsentMail): { readonly repliesTo?: string; readonly inReplyTo?: string; readonly references?: string } {
+  if (answers?.id) return { repliesTo: answers.id };
+  if (answers) return answers.inReplyTo ? { inReplyTo: answers.inReplyTo, references: answers.references ?? '' } : {};
+  return draftId ? { inReplyTo: '', references: '' } : {};
 }
 
 /** A mail that was sent or saved. */
 export interface MailHandedIn {
-  /** What is to be said of the draft it was sent from, once that is known. Nothing when that is gone. */
+  /** What is to be said of the draft it goes on with, once that is known. Nothing when that is gone. */
   readonly remark?: Promise<string | undefined> | undefined;
 }
 
 export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
-  const { draftId, draftSavedAt } = mail;
+  const { draftId } = mail;
+  const { references, ...thread } = threadOf(mail);
   const { stillIn, draftStays } = await client.call<{ stillIn?: string; draftStays?: boolean }>('email.send', {
     to: mail.to.trim(),
     subject: mail.subject.trim(),
     body: mail.body,
     ...(from?.id ? { accountId: from.id } : {}),
     ...(draftId ? { draftId } : {}),
-    ...(draftId && draftSavedAt !== undefined ? { draftSavedAt } : {}),
-    ...changedFiles(mail),
-    ...threadOf(mail, []),
+    ...ofWritten(mail),
+    ...thread,
+    ...(references === undefined ? {} : { references: references.split(/\s+/).filter(Boolean) }),
   });
   if (draftStays) return { remark: Promise.resolve('The mail was sent. Its draft was changed in the meantime, so it is still in Drafts.') };
   if (!stillIn || !draftId) return {};
@@ -140,19 +166,28 @@ export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: 
   };
 }
 
-/** Keeps a mail among the drafts, in place of the one it goes on with. */
+/** Keeps a mail among the drafts, in place of the one it goes on with unless that says something else by now. */
 export async function saveDraft(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
-  await client.call('email.drafts.save', {
+  const { draftStays, filesGone = [] } = await client.call<{ draftStays?: boolean; filesGone?: readonly string[] }>('email.drafts.save', {
     ...(mail.draftId ? { id: mail.draftId } : {}),
     toAddr: mail.to.trim(),
     subject: mail.subject.trim(),
     body: mail.body,
     accountId: from?.id || 'default',
     syncRemote: false,
-    ...changedFiles(mail),
-    ...threadOf(mail, ''),
+    ...ofWritten(mail),
+    ...threadOf(mail),
   });
-  return {};
+  if (!draftStays && filesGone.length === 0) return {};
+  const names = new Intl.ListFormat('en').format(filesGone.map((name) => `"${name}"`));
+  return {
+    remark: Promise.resolve([
+      filesGone.length === 0 ? 'Saved in Drafts.'
+        : filesGone.length === 1 ? `Saved in Drafts without ${names}, which is not here any more. Add it again.`
+          : `Saved in Drafts without ${names}, which are not here any more. Add them again.`,
+      ...(draftStays ? ['The draft was changed in the meantime, so there are two now: that one and yours.'] : []),
+    ].join(' ')),
+  };
 }
 
 /** Deletes a draft and says when the mail account it came from still has it. */

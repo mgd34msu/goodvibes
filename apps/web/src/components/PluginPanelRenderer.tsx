@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
-import { hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
+import { makePageSafe } from '../lib/safe-page.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -441,19 +441,6 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
   });
 
-  const showHtml = (raw: string, styleSheet: string | undefined): void => {
-    const shown = shownHtml.current;
-    if (shown?.raw === raw && shown.styleSheet === styleSheet && shown.remade === remade) return;
-    const doc = hardenSandboxedSrcDocHtml(raw, {
-      allowForms: false,
-      allowInlineScripts: true,
-      navigationRevokeToken: createNavigationRevokeToken(),
-      styleSheet,
-    });
-    shownHtml.current = { raw, styleSheet, remade };
-    setAuthHtmlDoc(doc);
-  };
-
   useEffect(() => {
     if (!hasUiHtml || !client) {
       shownHtml.current = null;
@@ -490,6 +477,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
       return text;
     };
 
+    const isWanted = (): boolean => hostGuard.isCurrent(req) && !abort?.signal.aborted;
+
     const loadHtml = async (): Promise<void> => {
       try {
         const address = buildPluginPanelHtmlUrl(isRelayTransport ? undefined : httpBaseUrl, panel.pluginId, panel.id);
@@ -502,14 +491,23 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           fetchText(sheetAddress === undefined ? address : `${address}?part=page`),
           sheetAddress === undefined ? undefined : fetchSheet(sheetAddress),
         ]);
-        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
+        if (!isWanted()) return;
         keptSheet.current = sheetAddress === undefined || styleSheet === undefined ? null : { address: sheetAddress, text: styleSheet };
-        showHtml(rawHtml, styleSheet);
+        const shown = shownHtml.current;
+        if (shown?.raw === rawHtml && shown.styleSheet === styleSheet && shown.remade === remade) return;
+        const doc = await makePageSafe(rawHtml, {
+          allowForms: false,
+          allowInlineScripts: true,
+          navigationRevokeToken: createNavigationRevokeToken(),
+          styleSheet,
+        }, abort?.signal);
+        if (!isWanted()) return;
+        shownHtml.current = { raw: rawHtml, styleSheet, remade };
+        setAuthHtmlDoc(doc);
       } catch (err) {
-        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
-        setAuthHtmlError(err instanceof Error ? err.message : String(err));
+        if (isWanted()) setAuthHtmlError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (hostGuard.isCurrent(req) && !abort?.signal.aborted) setAuthHtmlLoading(false);
+        if (isWanted()) setAuthHtmlLoading(false);
       }
     };
 

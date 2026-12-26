@@ -152,7 +152,8 @@ export function DesktopHosts(props: DesktopHostsProps) {
   useEffect(() => {
     const hasMoved = shownBefore.current !== activeEnvId;
     shownBefore.current = activeEnvId;
-    showHosts(hasMoved ? { shownId, note: undefined, callingId: undefined } : { shownId });
+    const said = hostsView().note;
+    showHosts(hasMoved ? { shownId, note: said?.isOfMove && shownId === THIS_COMPUTER ? said : undefined, callingId: undefined } : { shownId });
     if (hasMoved && isWindowUsed()) followed.current?.stop();
     if (shownId !== undefined) {
       // The app finds this computer by itself, and the page comes back to the others by way of the list, where their keys are

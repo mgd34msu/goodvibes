@@ -522,6 +522,10 @@ export interface PluginDefinition {
   readonly version?: string | undefined;
   readonly description?: string | undefined;
   activate(api: PluginAPI): void | Promise<void>;
+  /**
+   * Called when the plugin ends, for it to save what it wants to keep. `api.storage` and `api.fs` work until it is done, and
+   * only the time it computes is limited. Programs, requests, questions and events are refused by then.
+   */
   deactivate?(): void | Promise<void>;
 }
 

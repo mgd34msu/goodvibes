@@ -4,6 +4,7 @@
  */
 import {
   ACCOUNT_RESET_NOTE,
+  accountSavedLine,
   addPublicAgent,
   addTypedAgent,
   beginProgramSetup,
@@ -28,6 +29,7 @@ import {
   programKey,
   runningLine,
   sameProgram,
+  SAVED_FOR_OTHER,
   shownFields,
   typedLevels,
   variableNameProblem,
@@ -201,14 +203,15 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   /** The editor stays open until the service has taken the change. */
-  change(account: ProgramAccountSettings, change: AccountChange, said = `Saved. It counts from the next message with ${change.name ?? account.name}.`): void {
+  change(account: ProgramAccountSettings, change: AccountChange, said?: string): void {
+    let changed = account;
     this.attempt(async () => {
-      await changeProgramAccount(this.call, account, change);
+      changed = await changeProgramAccount(this.call, account, change);
       this.screen.editor = undefined;
       await this.read();
       if (change.models) await this.readModels(account);
       else if (change.isOn !== false) void this.readStatus(account).catch(() => {});
-    }, said);
+    }, said ?? (() => accountSavedLine(changed)));
   }
 
   turn(account: ProgramAccountSettings, isOn: boolean): void {
@@ -295,6 +298,10 @@ function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccou
   };
 }
 
+/** In the row of a secret that was entered for another address or program. */
+const ENTER_AGAIN = 'enter it again';
+const FOR_OTHER: PageLine = { text: SAVED_FOR_OTHER, isWarning: true };
+
 function fieldRow(account: ProgramAccountSettings, field: AccountField, shortensAt: number | 'off' | undefined): Row {
   const value = account.fields[field.id] ?? '';
   const row = { id: field.id, label: field.label };
@@ -309,12 +316,14 @@ function fieldRow(account: ProgramAccountSettings, field: AccountField, shortens
     const count = value.split('\n').filter(Boolean).length;
     return { ...row, right: count > 0 ? String(count) : 'empty', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
+  const isForOther = account.fieldsForOther?.includes(field.id) === true;
   if (account.storedFields.includes(field.id) && !value) {
-    return { ...row, right: 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
+    return { ...row, right: isForOther ? ENTER_AGAIN : 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
   const now = field.id === 'compactAt' && shortensAt !== undefined
     ? ` Now: ${shortensAt === 'off' ? 'it does not shorten by itself' : `at ${shortensAt} tokens`}.`
     : '';
+  if (isForOther) return { ...row, right: ENTER_AGAIN, run: (visit) => visit.edit(fieldEditor(account, field, '', ` ${SAVED_FOR_OTHER}`)) };
   return { ...row, right: value || 'empty', run: (visit) => visit.edit(fieldEditor(account, field, value, now)) };
 }
 
@@ -463,7 +472,7 @@ function fieldView(account: ProgramAccountSettings, field: AccountField): View {
   if (field.kind === 'secret') {
     return {
       title: `${account.name}: ${field.label}`,
-      lines: [{ text: 'A value is stored. It is not shown.' }],
+      lines: [{ text: 'A value is stored. It is not shown.' }, ...(account.fieldsForOther?.includes(field.id) ? [FOR_OTHER] : [])],
       rows: [
         { id: 'replace', label: 'Replace it…', run: (visit) => { visit.back(); visit.edit(fieldEditor(account, field, '')); } },
         { id: 'delete', label: 'Delete it', isDanger: true, decides: true, run: (visit) => set(visit, null) },
@@ -495,10 +504,10 @@ function variablesView(account: ProgramAccountSettings): View {
     title: `${account.name}: environment variables`,
     lines: [{ text: 'The program is started with these. Secret values are stored encrypted and never shown again.' }],
     rows: [
-      ...account.variables.map(({ name, value, isStored }): Row => ({
+      ...account.variables.map(({ name, value, isStored, isForOther }): Row => ({
         id: name,
         label: name,
-        right: isStored ? 'stored' : value ?? '',
+        right: isForOther ? ENTER_AGAIN : isStored ? 'stored' : value ?? '',
         run: (visit) => visit.open({ at: 'variable', account, name }),
       })),
       {
@@ -545,14 +554,20 @@ function newVariableView(account: ProgramAccountSettings, name: string): View {
 
 function variableView(account: ProgramAccountSettings, name: string): View {
   const known = account.variables.find((variable) => variable.name === name);
-  const { value, isSecret = true, isStored } = known ?? {};
+  const { value, isSecret = true, isStored, isForOther } = known ?? {};
   return {
     title: `${account.name}: ${name}`,
-    lines: isStored ? [{ text: 'A value is stored. It is not shown.' }] : [],
+    lines: [...(isStored ? [{ text: 'A value is stored. It is not shown.' }] : []), ...(isForOther ? [FOR_OTHER] : [])],
     rows: !known ? [] : [
-      { id: 'value', label: isStored ? 'Replace the value…' : 'Value…', ...(value ? { right: value } : {}), run: (visit) => visit.edit(valueEditor(account, name, isSecret, value)) },
+      {
+        id: 'value',
+        label: isStored ? 'Replace the value…' : 'Value…',
+        ...(value ? { right: value } : {}),
+        // Empty for one to be entered again: with Enter on what stands there already nothing would be saved.
+        run: (visit) => visit.edit(valueEditor(account, name, isSecret, isForOther ? '' : value)),
+      },
       ...(!isStored && value !== undefined
-        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, value, isSecret: !isSecret }] }) }]
+        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
         : []),
       {
         id: 'remove',

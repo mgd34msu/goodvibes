@@ -116,7 +116,7 @@ Full migration details: [docs/migration-v3.md](docs/migration-v3.md).
 
 ### Observable Autonomy & Process Control
 
-Agents run in parallel — in isolated git worktrees when needed — with hidden-ref checkpoints, rewind, and review loops before code lands. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
+Agents run in parallel — in isolated git worktrees when needed — with hidden-ref checkpoints, rewind, and review loops before code lands. Up to 8 of the replies that begin by themselves (of schedules, triggers, workflow steps and agents of an agent) are at work at a time, and further ones wait for a free place. A message you write, here or in a chat channel, never waits for them. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
 
 ```sh
 goodvibes ps                    # live tree of running agents, schedules, watchers & hosts

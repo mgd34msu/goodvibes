@@ -89,13 +89,10 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       expect(runs).toHaveLength(1);
       expect(runs[0]!.note).toBe(`Failed with ${syntheticSecret}`);
 
-      // 2. Missed-run catchup finds schedules due within the lookback window
-      const missed = store.findMissed(
-        new Date('2026-12-11T10:07:00Z'),
-        30,
-        'UTC',
-      );
-      expect(missed.map((m) => m.id)).toContain(created.id);
+      // 2. A time that came without a run is found, however long ago it was, and the last one counts
+      const missedAt = (now: string) => store.findMissed(new Date(now), 'UTC').map(({ schedule, dueAt }) => [schedule.id, new Date(dueAt).toISOString()]);
+      expect(missedAt('2026-12-11T10:07:00Z')).toEqual([[created.id, '2026-12-11T10:05:00.000Z']]);
+      expect(missedAt('2027-02-11T10:07:00Z')).toEqual([[created.id, '2027-02-11T10:05:00.000Z']]);
 
       // 3. delete(id) cascades and removes mod_schedule_runs rows (no orphans)
       expect(store.delete(created.id)).toBe(true);
@@ -283,8 +280,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       expect(oneShot.enabled).toBe(true);
       expect(store.findDue(new Date(atTime - 1_000)).map((s) => s.id)).not.toContain(oneShot.id);
       expect(store.findDue(new Date(atTime)).map((s) => s.id)).toContain(oneShot.id);
-      expect(store.findMissed(new Date(atTime + 5 * 60_000), 60).map((s) => s.id)).toContain(oneShot.id);
-      expect(store.findMissed(new Date(atTime + 120 * 60_000), 60).map((s) => s.id)).not.toContain(oneShot.id);
+      expect(store.findMissed(new Date(atTime + 120 * 60_000)).map(({ schedule, dueAt }) => [schedule.id, dueAt])).toEqual([[oneShot.id, atTime]]);
 
       const atRun = store.markRunRecord(oneShot.id, atTime, 'dispatched');
       expect(atRun).not.toBeNull();
@@ -292,7 +288,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       expect(oneShotAfter.enabled).toBe(false);
       expect(oneShotAfter.lastRunAt).toBe(atTime);
       expect(store.findDue(new Date(atTime + 60_000)).map((s) => s.id)).not.toContain(oneShot.id);
-      expect(store.findMissed(new Date(atTime + 5 * 60_000), 60).map((s) => s.id)).not.toContain(oneShot.id);
+      expect(store.findMissed(new Date(atTime + 5 * 60_000))).toEqual([]);
 
       // 4. Interval (`every`) schedule: anchored cadence, zero double-firing inside interval, missed-run detection
       const anchor = Date.parse('2026-12-11T10:00:00Z');
@@ -318,7 +314,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       expect(store.findDue(new Date(anchor + 599_000)).map((s) => s.id)).not.toContain(everySched.id);
       expect(store.findDue(new Date(anchor + 600_000)).map((s) => s.id)).toContain(everySched.id);
       // Missed-run detection for interval schedule after downtime
-      expect(store.findMissed(new Date(anchor + 660_000), 60).map((s) => s.id)).toContain(everySched.id);
+      expect(store.findMissed(new Date(anchor + 960_000)).map(({ schedule, dueAt }) => [schedule.id, dueAt])).toEqual([[everySched.id, anchor + 900_000]]);
       expect(computeNextScheduleRun(store.get(everySched.id)!, anchor + 315_000)).toBe(anchor + 600_000);
 
       // Reject intervals < 1000ms and invalid timezones
@@ -446,7 +442,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       );
 
       expect(store.findDue(new Date('2026-12-11T09:30:00Z'), 'Invalid/Host_Zone').map((s) => s.id)).toEqual([sched.id]);
-      expect(store.findMissed(new Date('2026-12-11T09:45:00Z'), 60, 'Invalid/Host_Zone').map((s) => s.id)).toEqual([sched.id]);
+      expect(store.findMissed(new Date('2026-12-11T09:45:00Z'), 'Invalid/Host_Zone').map(({ schedule }) => schedule.id)).toEqual([sched.id]);
     } finally {
       db.close();
     }
@@ -610,113 +606,40 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     }
   });
 
-  test('1 regression: reconcileExpiredMissed disables expired at schedules and advances overdue every schedules without dispatching', async () => {
+  test.each([true, false])('what came due while GoodVibes did not run (%p) runs once, for its last time; while schedules were turned off it is left out', async (isServiceStarting) => {
     const db = new Database(':memory:');
-    try {
-      const store = new ScheduleStore(db);
-      const baseMs = Date.UTC(2026, 6, 1, 12, 0, 0); // 12:00 UTC
-
-      // 1. Expired 'at' schedule (3 hours before startup -> outside 60m lookback)
-      const expiredAt = store.create({
-        name: 'expired-at',
-        kind: 'at',
-        runAt: baseMs - 3 * 60 * 60_000, // 09:00 UTC
-        prompt: 'Should be disabled without dispatching',
-      });
-      // 2. Recent missed 'at' schedule (20m before startup -> inside 60m lookback)
-      const recentAt = store.create({
-        name: 'recent-at',
-        kind: 'at',
-        runAt: baseMs - 20 * 60_000, // 11:40 UTC
-        prompt: 'Should be caught up',
-      });
-      // 3. Overdue 'every' schedule (2h interval, anchored at 08:30 -> missed 10:30, which is 90m ago -> outside 60m lookback!)
-      const overdueEvery = store.create({
-        name: 'overdue-every',
-        kind: 'every',
-        intervalMs: 2 * 60 * 60_000,
-        anchorAt: baseMs - 3.5 * 60 * 60_000, // 08:30 UTC
-        prompt: 'Should advance to 10:30 without dispatching',
-      });
-      // Ensure created_at is <= anchor so computeNextEveryRun uses the 10:30 slot
-      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 4 * 60 * 60_000, overdueEvery.id);
-
-      // 4. Overdue 'every' schedule whose latest missed slot is inside 60m lookback (30m interval, anchored at 10:15 -> 11:45 is 15m ago)
-      const recentEvery = store.create({
-        name: 'recent-every',
-        kind: 'every',
-        intervalMs: 30 * 60_000,
-        anchorAt: baseMs - 105 * 60_000, // 10:15 UTC
-        prompt: 'Should be caught up',
-      });
-      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 4 * 60 * 60_000, recentEvery.id);
-
-      // 5. Boundary 'every' schedule: anchor=08:00, interval=2h, now=12:00 (exact slot boundary!).
-      //    Missed slot 10:00 is outside 60m lookback -> advances last_run_at to 10:00, leaving 12:00 due on next tick!
-      const boundaryEvery = store.create({
-        name: 'boundary-every',
-        kind: 'every',
-        intervalMs: 2 * 60 * 60_000,
-        anchorAt: baseMs - 4 * 60 * 60_000, // 08:00 UTC
-        prompt: 'Boundary slot at 12:00 stays due',
-      });
-      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 5 * 60 * 60_000, boundaryEvery.id);
-
-      const dispatchedIds: string[] = [];
-      const mod = createSchedulesModule(db, {
-        now: () => new Date(baseMs),
-        onDue: async (sched) => {
-          dispatchedIds.push(sched.id);
-        },
-      });
-      try {
-        mod.setup({
-          registerRpc: () => {},
-          registerTool: () => {},
-          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: baseMs, event }),
-        });
-        await Promise.resolve();
-        await Promise.resolve();
-
-        // Only the two schedules within the 60m lookback window were dispatched
-        expect(dispatchedIds.sort()).toEqual([recentAt.id, recentEvery.id].sort());
-
-        // Expired 'at' schedule is disabled, its history says so, and it never appears in findDue
-        const reloadedExpiredAt = store.get(expiredAt.id)!;
-        expect(reloadedExpiredAt.enabled).toBe(false);
-        expect(reloadedExpiredAt.lastRunAt).toBeUndefined();
-        expect(store.listRuns(expiredAt.id).map((r) => r.status)).toEqual(['skipped']);
-
-        // Overdue 'every' schedule advanced to latest missed slot (10:30 UTC) with zero runs
-        const reloadedOverdueEvery = store.get(overdueEvery.id)!;
-        expect(reloadedOverdueEvery.enabled).toBe(true);
-        expect(reloadedOverdueEvery.lastRunAt).toBe(baseMs - 90 * 60_000); // 10:30 UTC
-        expect(store.listRuns(overdueEvery.id)).toHaveLength(0);
-
-        // Boundary 'every' schedule advanced to 10:00 UTC -> 12:00 UTC is due right now!
-        const reloadedBoundaryEvery = store.get(boundaryEvery.id)!;
-        expect(reloadedBoundaryEvery.lastRunAt).toBe(baseMs - 2 * 60 * 60_000); // 10:00 UTC
-        expect(store.listRuns(boundaryEvery.id)).toHaveLength(0);
-
-        // Subsequent findDue at startupNow (12:00 UTC) must NOT fire expiredAt or overdueEvery,
-        // and MUST include boundaryEvery (due at exact 12:00 UTC slot).
-        const dueAtStartup = store.findDue(new Date(baseMs)).map((s) => s.id);
-        expect(dueAtStartup).not.toContain(expiredAt.id);
-        expect(dueAtStartup).not.toContain(overdueEvery.id);
-        expect(dueAtStartup).toContain(boundaryEvery.id);
-
-        // At 12:30 UTC (next slot for overdueEvery), overdueEvery fires cleanly on schedule!
-        const dueAtNextSlot = store.findDue(new Date(baseMs + 30 * 60_000)).map((s) => s.id);
-        expect(dueAtNextSlot).toContain(overdueEvery.id);
-
-        // Invalid date throws cleanly
-        expect(() => store.reconcileExpiredMissed(new Date('not-a-date'))).toThrow(/Invalid date/i);
-      } finally {
-        mod.dispose?.();
-      }
-    } finally {
-      db.close();
-    }
+    const store = new ScheduleStore(db);
+    const now = Date.parse('2026-07-01T12:00:00Z');
+    const created = '2026-04-01T00:00:00Z';
+    const once = store.create({ name: 'once', kind: 'at', runAt: '2026-04-20T09:00:00Z', prompt: 'x' });
+    const daily = store.create({ name: 'daily', cron: '0 18 * * *', timezone: 'UTC', prompt: 'x' });
+    const yearly = store.create({ name: 'yearly', cron: '0 9 1 12 *', timezone: 'UTC', prompt: 'x' });
+    const interval = store.create({ name: 'interval', kind: 'every', interval: '7h', anchorAt: Date.parse(created), prompt: 'x' });
+    db.query('UPDATE mod_schedules SET created_at = ?').run(Date.parse(created));
+    const ran: string[] = [];
+    const mod = createSchedulesModule(db, {
+      now: () => new Date(now),
+      onDue: ({ name }) => { ran.push(name); },
+      isServiceStarting: () => isServiceStarting,
+    });
+    mod.setup({
+      registerRpc: () => {},
+      registerTool: () => {},
+      publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: now, event }),
+    });
+    await new Promise((done) => setImmediate(done));
+    const historyOf = ({ id }: { readonly id: string }) => store.listRuns(id).map(({ status, dueAt }) => [status, dueAt && new Date(dueAt).toISOString().slice(0, 16)]);
+    const late = (at: string): unknown[] => (isServiceStarting ? [['missed_catchup', at]] : []);
+    expect(ran.sort()).toEqual(isServiceStarting ? ['daily', 'interval', 'once'] : []);
+    expect(historyOf(once)).toEqual([[isServiceStarting ? 'missed_catchup' : 'skipped', '2026-04-20T09:00']]);
+    expect(historyOf(daily)).toEqual(late('2026-06-30T18:00'));
+    expect(historyOf(interval)).toEqual(late('2026-07-01T07:00'));
+    expect(historyOf(yearly)).toEqual([]);
+    expect(store.get(once.id)?.enabled).toBe(false);
+    expect(store.findMissed(new Date(now + 60_000))).toEqual([]);
+    expect(store.findDue(new Date('2026-07-01T14:00:00Z')).map(({ name }) => name)).toEqual(['interval']);
+    mod.dispose?.();
+    db.close();
   });
 
   test('sub-30s dynamic ticker delay, overlapPolicy (skip/queue/allow), DST fall-back slot deduplication, and explicit projectId', async () => {
@@ -804,7 +727,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       });
       db.query('UPDATE mod_schedules SET created_at = ?').run(baseMs);
 
-      ticker.start(false);
+      ticker.start();
       // First tick at +2s: all 3 launch and block on their gates
       currentMs = baseMs + 2_000;
       ticker.tickOnce();
@@ -864,55 +787,11 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
 
       // Second occurrence 1 hour later at 06:30Z (same local 01:30 slot!) MUST NOT double-fire!
       expect(store.findDue(new Date(secondOccurrenceMs)).map((s) => s.id)).not.toContain(dstSched.id);
-      expect(store.findMissed(new Date(secondOccurrenceMs + 60_000), 120).map((s) => s.id)).not.toContain(dstSched.id);
+      expect(store.findMissed(new Date(secondOccurrenceMs + 60_000)).map(({ schedule }) => schedule.id)).not.toContain(dstSched.id);
 
       // Next day 2024-11-04 01:30 EST (06:30Z) fires normally!
       const nextDayMs = Date.parse('2024-11-04T06:30:00.000Z');
       expect(store.findDue(new Date(nextDayMs)).map((s) => s.id)).toContain(dstSched.id);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('reconcileExpiredMissed updates both last_run_at and last_fired_utc_ms so expired every schedules do not fire immediately on next tick', () => {
-    const db = new Database(':memory:');
-    try {
-      const store = new ScheduleStore(db);
-      const t0 = Date.parse('2026-12-11T00:00:00.000Z');
-      const intervalMs = 2 * 60 * 60_000; // every 2 hours
-      const sched = store.create({
-        name: 'Every 2h sync',
-        kind: 'every',
-        intervalMs,
-        anchorAt: t0,
-        prompt: 'Sync repository',
-      });
-      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(t0, sched.id);
-
-      // Schedule fired cleanly at 02:00Z (sets both last_run_at and last_fired_utc_ms = 02:00Z)
-      const firstRunAt = t0 + intervalMs;
-      store.markRunRecord(sched.id, firstRunAt, 'dispatched');
-      const afterFirst = store.get(sched.id)!;
-      expect(afterFirst.lastRunAt).toBe(firstRunAt);
-      expect(afterFirst.lastFiredUtcMs).toBe(firstRunAt);
-
-      // Daemon was offline until 09:30Z with a 60m lookback window (windowStart = 08:30Z).
-      // Missed slots were 04:00Z, 06:00Z, 08:00Z — all older than 08:30Z!
-      const nowMs = Date.parse('2026-12-11T09:30:00.000Z');
-      const reconciled = store.reconcileExpiredMissed(new Date(nowMs), 60);
-      expect(reconciled.advancedEvery).toEqual([sched.id]);
-
-      const expectedLatestBeforeNow = Date.parse('2026-12-11T08:00:00.000Z');
-      const afterReconcile = store.get(sched.id)!;
-      expect(afterReconcile.lastRunAt).toBe(expectedLatestBeforeNow);
-      expect(afterReconcile.lastFiredUtcMs).toBe(expectedLatestBeforeNow);
-
-      // Next tick at 09:30Z and 09:59Z MUST NOT fire the expired schedule immediately!
-      expect(store.findDue(new Date(nowMs)).map((s) => s.id)).not.toContain(sched.id);
-      expect(store.findDue(new Date(Date.parse('2026-12-11T09:59:00.000Z'))).map((s) => s.id)).not.toContain(sched.id);
-
-      // Next genuine future occurrence at 10:00Z fires right on schedule
-      expect(store.findDue(new Date(Date.parse('2026-12-11T10:00:00.000Z'))).map((s) => s.id)).toContain(sched.id);
     } finally {
       db.close();
     }

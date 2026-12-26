@@ -2,6 +2,7 @@
  * Asks a proxy or model server for its list of models, and finds out from the answers how its address has to
  * be written and which format it speaks.
  */
+import { readableErrorBody } from '@goodvibes/contracts';
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
 import {
   isRestrictedHost,
@@ -12,7 +13,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { addressProblem } from './connection-file.ts';
-import { asRecord, finiteNumber, nonEmptyString, readableErrorBody, type FetchLike } from './wire-shared.ts';
+import { asRecord, finiteNumber, nonEmptyString, type FetchLike } from './wire-shared.ts';
 
 /** A proxy may first have to ask every service behind it. */
 const LIST_TIMEOUT_SECONDS = 20;

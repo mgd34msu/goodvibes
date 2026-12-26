@@ -179,7 +179,6 @@ export {
   parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
-  readableErrorBody,
   type ConversationMessage,
   type FetchLike,
   type LocalEnvEndpointSpec,

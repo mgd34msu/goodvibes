@@ -259,68 +259,68 @@ export function describeDeployedResources(
     out.push({
       kind: 'worker',
       id: record.worker.name,
-      message: `Worker script ${record.worker.name}${record.worker.baseUrl ? ` (${record.worker.baseUrl})` : ''}`,
+      message: `The Worker ${record.worker.name}${record.worker.baseUrl ? ` (${record.worker.baseUrl})` : ''}`,
     });
   }
   if (record.queues) {
     if (record.queues.queueId) {
-      out.push({ kind: 'queue', id: record.queues.queueId, message: `Queue ${record.queues.queueName}` });
+      out.push({ kind: 'queue', id: record.queues.queueId, message: `The queue ${record.queues.queueName}` });
     }
     if (record.queues.deadLetterQueueId) {
-      out.push({ kind: 'dead-letter-queue', id: record.queues.deadLetterQueueId, message: `Dead-letter queue ${record.queues.deadLetterQueueName}` });
+      out.push({ kind: 'dead-letter-queue', id: record.queues.deadLetterQueueId, message: `The queue ${record.queues.deadLetterQueueName}, for what could not be delivered` });
     }
   }
   if (record.tunnel) {
     if (record.tunnel.id) {
-      out.push({ kind: 'tunnel', id: record.tunnel.id, message: `Zero Trust Tunnel ${record.tunnel.name}` });
+      out.push({ kind: 'tunnel', id: record.tunnel.id, message: `The tunnel ${record.tunnel.name}` });
     }
     for (const retiredId of record.tunnel.retiredTunnelIds ?? []) {
       if (retiredId && retiredId !== record.tunnel.id) {
         out.push({
           kind: 'tunnel',
           id: retiredId,
-          message: `Retired Zero Trust Tunnel ${retiredId}`,
+          message: `An earlier tunnel, ${retiredId}`,
         });
       }
     }
   }
   if (record.access) {
     if (record.access.appId) {
-      out.push({ kind: 'access-application', id: record.access.appId, message: `Access application protecting ${record.access.hostname}` });
+      out.push({ kind: 'access-application', id: record.access.appId, message: `The sign-in for ${record.access.hostname} (Access application)` });
     }
     for (const retiredId of record.access.retiredAppIds ?? []) {
       if (retiredId && retiredId !== record.access.appId) {
         out.push({
           kind: 'access-application',
           id: retiredId,
-          message: `Retired Access application ${retiredId}`,
+          message: `An earlier sign-in (Access application ${retiredId})`,
         });
       }
     }
     if (record.access.serviceTokenId) {
-      out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `Access service token ${record.access.serviceTokenId}` });
+      out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `The service token ${record.access.serviceTokenId}` });
     }
     for (const retiredStId of record.access.retiredServiceTokenIds ?? []) {
       if (retiredStId && retiredStId !== record.access.serviceTokenId) {
         out.push({
           kind: 'access-service-token',
           id: retiredStId,
-          message: `Retired Access service token ${retiredStId}`,
+          message: `An earlier service token, ${retiredStId}`,
         });
       }
     }
   }
   for (const entry of record.dns ?? []) {
-    out.push({ kind: 'dns-record', id: entry.id ?? entry.name, message: `DNS record ${entry.name} -> ${entry.target}` });
+    out.push({ kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${entry.name}, which leads to ${entry.target}` });
   }
   if (record.kv?.namespaceId) {
-    out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `KV namespace ${record.kv.title}` });
+    out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });
   }
   if (record.r2?.bucketName) {
-    out.push({ kind: 'r2-bucket', id: record.r2.bucketName, message: `R2 bucket ${record.r2.bucketName}` });
+    out.push({ kind: 'r2-bucket', id: record.r2.bucketName, message: `The R2 bucket ${record.r2.bucketName}` });
   }
   if (record.secretsStore?.storeId) {
-    out.push({ kind: 'secrets-store', id: record.secretsStore.storeId, message: `Secrets Store ${record.secretsStore.storeName}` });
+    out.push({ kind: 'secrets-store', id: record.secretsStore.storeId, message: `The Secrets Store ${record.secretsStore.storeName}` });
   }
   return out;
 }

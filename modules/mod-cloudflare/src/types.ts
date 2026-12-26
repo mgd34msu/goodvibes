@@ -190,8 +190,8 @@ export interface CloudflareAccessPolicyInput {
 export type CloudflareAccessPolicyChanges = {
   readonly [K in keyof Omit<CloudflareAccessPolicyInput, 'otherSettings'>]?: CloudflareAccessPolicyInput[K] | undefined;
 } & {
-  /** The one person the policy lets in. Stands in place of the email address or "everyone" that the policy names now. */
-  readonly allowedEmail?: string | undefined;
+  /** Everyone the policy names by email address. They stand in place of the addresses and of "everyone" in it now. */
+  readonly allowedEmails?: readonly string[] | undefined;
 };
 
 export interface CloudflareAccessPolicyRecord {

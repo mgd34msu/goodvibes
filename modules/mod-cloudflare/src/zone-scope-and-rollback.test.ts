@@ -728,15 +728,15 @@ describe('mod-cloudflare', () => {
   });
 
   test('rejects all-numeric TLD in hostnames and allows RFC 8552 underscore labels in DNS record names only', () => {
-    expect(() => assertValidHostname('1.2')).toThrow(/all-numeric/i);
-    expect(() => assertValidHostname('_acme-challenge.example.com')).toThrow(/malformed DNS label/i);
+    expect(() => assertValidHostname('1.2')).toThrow(/is not a name on the internet/);
+    expect(() => assertValidHostname('_acme-challenge.example.com')).toThrow(/is not a name on the internet/);
 
     expect(assertValidDnsRecordName('_acme-challenge.example.com')).toBe('_acme-challenge.example.com');
     expect(assertValidDnsRecordName('_DMARC.Example.COM.')).toBe('_dmarc.example.com');
     expect(assertValidDnsRecordName('_443._tcp.example.com')).toBe('_443._tcp.example.com');
 
-    expect(() => assertValidDnsRecordName('1.2')).toThrow(/invalid top-level domain/i);
-    expect(() => assertValidDnsRecordName('*.example.com')).toThrow(/Invalid DNS hostname/i);
-    expect(() => assertValidDnsRecordName('foo._bar')).toThrow(/invalid top-level domain/i);
+    expect(() => assertValidDnsRecordName('1.2')).toThrow(/is not a name on the internet/);
+    expect(() => assertValidDnsRecordName('*.example.com')).toThrow(/has a \* in it/);
+    expect(() => assertValidDnsRecordName('foo._bar')).toThrow(/is not a name on the internet/);
   });
 });

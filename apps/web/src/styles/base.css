@@ -83,6 +83,8 @@ html, body, #root {
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   line-height: 20px;
+  /* Never narrower than its longest word, also in a list where text breaks anywhere */
+  overflow-wrap: break-word;
   cursor: pointer;
   transition: background var(--motion-fast) ease-out, border-color var(--motion-fast) ease-out, color var(--motion-fast) ease-out;
 }

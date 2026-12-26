@@ -140,7 +140,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-dns-record',
         status: 'warning',
-        message: `Failed to roll back DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new DNS record ${dns.name} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -167,7 +167,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-dns-record',
         status: 'warning',
-        message: `Failed to restore previous DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The DNS record ${dns.name} could not be set back to ${dns.previousContent}: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -187,7 +187,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-tunnel-config',
         status: 'warning',
-        message: `Failed to restore Tunnel ingress configuration for tunnel ${cfg.tunnelId}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The names in the tunnel ${cfg.tunnelId} could not be set back to what they were: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -203,14 +203,14 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-access-app',
         status: 'warning',
-        message: `Withheld rolling back Access application ${tracker.createdAccessApp.appId} because DNS or tunnel ingress rollback failed.`,
+        message: `The new sign-in (Access application ${tracker.createdAccessApp.appId}) stays, because the DNS record or the tunnel could not be set back.`,
         resourceId: tracker.createdAccessApp.appId,
       });
     } else if (hasAdoptedDnsForApp) {
       steps.push({
         name: 'rollback-access-app',
         status: 'warning',
-        message: `Withheld rolling back Access application ${tracker.createdAccessApp.appId} because an existing DNS CNAME remains active for ${appHost || 'the daemon hostname'}.`,
+        message: `The new sign-in (Access application ${tracker.createdAccessApp.appId}) stays, because ${appHost || 'the name on the internet'} still leads to GoodVibes.`,
         resourceId: tracker.createdAccessApp.appId,
       });
     } else {
@@ -226,7 +226,7 @@ export async function rollbackProvisionedResources(
         steps.push({
           name: 'rollback-access-app',
           status: 'warning',
-          message: `Failed to roll back Access application ${tracker.createdAccessApp.appId}: ${err instanceof Error ? err.message : String(err)}`,
+          message: `The new sign-in (Access application ${tracker.createdAccessApp.appId}) could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }
@@ -252,7 +252,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-access-app-update',
         status: 'warning',
-        message: `Failed to restore Access application ${appEntry.appId}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The sign-in (Access application ${appEntry.appId}) could not be set back to what it was: ${err instanceof Error ? err.message : String(err)}`,
         resourceId: appEntry.appId,
       });
     }
@@ -272,7 +272,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-access-service-token',
         status: 'warning',
-        message: `Failed to roll back Access service token ${tracker.createdAccessServiceToken.tokenId}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new service token ${tracker.createdAccessServiceToken.tokenId} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -291,7 +291,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-tunnel',
         status: 'warning',
-        message: `Failed to roll back Zero Trust Tunnel ${tracker.createdTunnel.tunnelId}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new tunnel ${tracker.createdTunnel.tunnelId} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -309,7 +309,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-secrets-store',
         status: 'warning',
-        message: `Failed to roll back Secrets Store ${store.storeName}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new Secrets Store ${store.storeName} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -327,7 +327,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-r2-bucket',
         status: 'warning',
-        message: `Failed to roll back R2 bucket ${bucket.bucketName}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new R2 bucket ${bucket.bucketName} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -345,7 +345,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-kv-namespace',
         status: 'warning',
-        message: `Failed to roll back KV namespace ${kv.title}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new KV namespace ${kv.title} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -363,7 +363,7 @@ export async function rollbackProvisionedResources(
       steps.push({
         name: 'rollback-queue',
         status: 'warning',
-        message: `Failed to roll back Queue ${queue.queueName}: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The new queue ${queue.queueName} could not be deleted again: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -392,7 +392,7 @@ export async function rollbackProvisionedResources(
         steps.push({
           name: 'rollback-vault-secret',
           status: 'warning',
-          message: `Failed to roll back vault secret ${entry.key}: ${err instanceof Error ? err.message : String(err)}`,
+          message: `The saved key ${entry.key} could not be set back here: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }
@@ -429,12 +429,12 @@ export async function configureTunnelIngress(
     input.steps.push({
       name: 'zero-trust-tunnel-config',
       status: 'warning',
-      message: 'Tunnel was provisioned without daemonHostname/tunnelServiceUrl; ingress rules were not updated.',
+      message: 'No name leads through the tunnel yet, because no name on the internet was entered.',
     });
     return { updated: false, retiredHostnameConfirmed: false };
   }
 
-  const validHost = assertValidHostname(daemonHostname, 'daemonHostname');
+  const validHost = assertValidHostname(daemonHostname);
   const retiredHosts = new Set(retireHost && retireHost !== validHost ? [retireHost] : []);
   let previousCfg: CloudflareTunnelConfig | undefined;
 
@@ -445,7 +445,7 @@ export async function configureTunnelIngress(
       input.steps.push({
         name: 'zero-trust-tunnel-config',
         status: 'warning',
-        message: `Existing Tunnel ingress rules could not be read; left unchanged to avoid overwriting unrelated hostnames.`,
+        message: `It could not be read where the names of the tunnel lead now. Nothing was changed there, so that no other name is lost.`,
       });
       return { updated: false, retiredHostnameConfirmed: false, ingressBlocked: true };
     }
@@ -533,7 +533,7 @@ export async function persistTunnelTokenToVault(input: {
     input.steps.push({
       name: 'zero-trust-tunnel-token',
       status: 'skipped',
-      message: 'Vault storage skipped (persistConfig is false or no secretStore provided).',
+      message: 'The keys were not saved here.',
     });
   }
   return { ref: tokenRef, wroteToVault };
@@ -729,7 +729,7 @@ export async function ensureCnameRecord(
   },
 ): Promise<EnsureCnameRecordOutcome | null> {
   const stepName = input.stepName ?? 'dns-cname';
-  const hostname = assertValidHostname(input.hostname, 'DNS CNAME hostname');
+  const hostname = assertValidHostname(input.hostname);
   const existing = await client.listDnsRecords(input.zoneId, { type: 'CNAME', name: hostname });
   const match = existing.find((r) => normalizeHostname(r.name) === hostname && r.type === 'CNAME');
 
@@ -751,7 +751,7 @@ export async function ensureCnameRecord(
       input.steps.push({
         name: stepName,
         status: 'warning',
-        message: `A CNAME for ${hostname} already exists pointing at ${match.content} and was not created by GoodVibes, so it was left unchanged.`,
+        message: `${hostname} leads to ${match.content} already, and GoodVibes did not make that DNS record, so it stays as it is.`,
         resourceId: match.id,
       });
       return null;
@@ -837,7 +837,7 @@ export async function persistAccessServiceTokenToVault(input: {
     input.steps.push({
       name: 'zero-trust-access-service-token-secret',
       status: 'skipped',
-      message: 'Access service token credentials were not persisted to vault.',
+      message: 'The key of the service token was not saved here.',
     });
   }
   return { ref: serviceTokenRef, wroteToVault };
@@ -905,7 +905,7 @@ export async function ensureAccess(
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: 'Access application was skipped because daemonHostname is missing.',
+      message: 'No sign-in at Cloudflare was set up, because no name on the internet was entered.',
     });
     return {
       appCreated: false,
@@ -918,7 +918,7 @@ export async function ensureAccess(
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: `Access application skipped because ${daemonHostname} is a placeholder hostname.`,
+      message: `No sign-in at Cloudflare was set up, because ${daemonHostname} is only an example.`,
     });
     return {
       appCreated: false,
@@ -931,7 +931,7 @@ export async function ensureAccess(
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: `Access application skipped because ${daemonHostname} does not belong to zone ${input.zone.name}.`,
+      message: `No sign-in at Cloudflare was set up, because ${daemonHostname} is not a name in ${input.zone.name}.`,
     });
     return {
       appCreated: false,
@@ -941,7 +941,7 @@ export async function ensureAccess(
     };
   }
 
-  const normalizedDomain = assertValidHostname(daemonHostname, 'Access application domain');
+  const normalizedDomain = assertValidHostname(daemonHostname);
 
   // Pre-validate operator & custom policies before any remote mutation
   const identityRules = [
@@ -993,7 +993,7 @@ export async function ensureAccess(
       input.steps.push({
         name: 'zero-trust-access-app',
         status: 'warning',
-        message: `Access application "${existingApp.name || 'unnamed'}" (${existingApp.id}) was not created by GoodVibes, so it was left unchanged.`,
+        message: `GoodVibes did not make the sign-in "${existingApp.name || 'without a name'}" (Access application ${existingApp.id}), so it stays as it is.`,
         resourceId: existingApp.id,
       });
       return {
@@ -1019,7 +1019,7 @@ export async function ensureAccess(
       input.steps.push({
         name: 'zero-trust-access-app',
         status: 'warning',
-        message: `An Access application named "${match.name || 'unnamed'}" already protects ${daemonHostname} and was not created by GoodVibes, so it was left unchanged.`,
+        message: `Cloudflare asks for a sign-in at ${daemonHostname} already ("${match.name || 'without a name'}"). GoodVibes did not make that, so it stays as it is.`,
         resourceId: match.id,
       });
       return {
@@ -1048,7 +1048,7 @@ export async function ensureAccess(
         input.steps.push({
           name: 'zero-trust-access-service-token-expired',
           status: 'warning',
-          message: `Configured Zero Trust Access service token ${matchedById.id} expired on ${matchedById.expiresAt}; rotating to a non-expired service token.`,
+          message: `The service token ${matchedById.id} ran out on ${matchedById.expiresAt}, so another one is used now.`,
           resourceId: matchedById.id,
         });
       } else {
@@ -1067,7 +1067,7 @@ export async function ensureAccess(
         input.steps.push({
           name: 'zero-trust-access-service-token-expired',
           status: 'warning',
-          message: `Existing Zero Trust Access service token "${st.name}" (${st.id}) expired on ${st.expiresAt}; not reusing it.`,
+          message: `The service token "${st.name}" (${st.id}) ran out on ${st.expiresAt} and is not used.`,
           resourceId: st.id,
         });
       }
@@ -1123,7 +1123,7 @@ export async function ensureAccess(
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: 'Access application was skipped because service token id is missing.',
+      message: 'No sign-in at Cloudflare was set up, because there is no service token for it.',
     });
     return {
       appCreated: false,
@@ -1180,7 +1180,7 @@ export async function ensureAccess(
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: `An Access application named "${ensured.skippedForeignApp.name || 'unnamed'}" already protects ${daemonHostname} and was not created by GoodVibes, so it was left unchanged.`,
+      message: `Cloudflare asks for a sign-in at ${daemonHostname} already ("${ensured.skippedForeignApp.name || 'without a name'}"). GoodVibes did not make that, so it stays as it is.`,
       resourceId: ensured.skippedForeignApp.id,
     });
     return {
@@ -1324,7 +1324,7 @@ export async function ensureKvNamespace(
     input.steps.push({
       name: 'kv-namespace',
       status: 'warning',
-      message: `Using configured KV namespace id ${configuredId}; it was not visible during account discovery.`,
+      message: `The KV namespace ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
       resourceId: configuredId,
     });
     return { id: configuredId, title: input.namespaceName, created: false };
@@ -1450,7 +1450,7 @@ export async function ensureSecretsStore(
     input.steps.push({
       name: 'secrets-store',
       status: 'warning',
-      message: `Using configured Cloudflare Secrets Store id ${configuredId}; it was not visible during account discovery.`,
+      message: `The Secrets Store ${configuredId} is used, though Cloudflare doesn't show it with this key.`,
       resourceId: configuredId,
     });
     return { id: configuredId, name: input.storeName, created: false, adopted: true };

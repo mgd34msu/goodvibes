@@ -522,13 +522,11 @@ export function App() {
     activePhoneExecutor,
     pluginStatuses,
     pluginWidgets,
-    syncClusterRoutesToPool,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
     ensurePool,
     handleSwitchHost,
-    handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,
   } = useClientPool({
@@ -1827,14 +1825,13 @@ export function App() {
                     activeCwd={activeCwd}
                     initialTab={placesInitialTab}
                     phoneExecutor={activePhoneExecutor}
-                    activeRouteUrl={clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url}
-                    poolEnvironments={poolEnvironments}
-                    activeEnvironmentId={activeEnvId}
-                    otherMachines={machinesOfPool().filter(({ id, isReachable }) => isReachable && id !== activeEnvId)}
-                    onConnectClusterRoute={handleConnectClusterRoute}
-                    onClusterRoutesLoaded={syncClusterRoutesToPool}
-                    onSelectEnvironment={handleSwitchPoolEnvironment}
-                    onDisconnectEnvironment={handleDisconnectPoolEnvironment}
+                    connections={{
+                      poolEnvironments,
+                      activeEnvironmentId: activeEnvId,
+                      others: machinesOfPool().filter(({ id, isReachable }) => isReachable && id !== activeEnvId),
+                      onSelectEnvironment: handleSwitchPoolEnvironment,
+                      onDisconnectEnvironment: handleDisconnectPoolEnvironment,
+                    }}
                     onNotify={notify}
                   />
                 )}

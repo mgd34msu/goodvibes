@@ -453,6 +453,7 @@ describe('component parity & defect regression proofs', () => {
       <CompactionRestoreCard
         client={null}
         sessionId="sess_1"
+        isConnected={false}
         messageCount={4}
         disabled={true}
         snapshotsOverride={[snap]}

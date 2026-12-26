@@ -1,4 +1,3 @@
-import { MAX_DISCOVERY_ITEMS } from './constants.ts';
 import type { CloudflareApiClient } from './client.ts';
 import { assertCloudflareSlug, cleanString, normalizeHostname } from './hostnames.ts';
 import {
@@ -8,14 +7,6 @@ import {
   type CloudflareZoneRecord,
 } from './types.ts';
 
-function capDiscoveryList<T>(items: readonly T[], label: string, warnings: string[]): readonly T[] {
-  if (items.length > MAX_DISCOVERY_ITEMS) {
-    warnings.push(`The Cloudflare ${label} list was cut off at ${MAX_DISCOVERY_ITEMS} items, so this result is partial.`);
-    return items.slice(0, MAX_DISCOVERY_ITEMS);
-  }
-  return items;
-}
-
 export async function tryDiscover<T>(
   label: string,
   warnings: string[],
@@ -24,7 +15,7 @@ export async function tryDiscover<T>(
   try {
     return await run();
   } catch (err) {
-    warnings.push(`Could not discover Cloudflare ${label}: ${err instanceof Error ? err.message : String(err)}`);
+    warnings.push(`The ${label} could not be read from Cloudflare: ${err instanceof Error ? err.message : String(err)}`);
     return undefined;
   }
 }
@@ -35,8 +26,7 @@ export async function discoverAccounts(
 ): Promise<{ readonly accounts: readonly CloudflareAccountRecord[]; readonly selectedAccount?: CloudflareAccountRecord | undefined }> {
   const rawRequestedId = cleanString(input.accountId) || cleanString(input.configuredAccountId);
   const requestedId = rawRequestedId ? assertCloudflareSlug(rawRequestedId, 'accountId') : '';
-  const listed = (await tryDiscover('accounts', input.warnings, () => client.listAccounts())) ?? [];
-  const accounts = capDiscoveryList(listed, 'accounts', input.warnings);
+  const accounts = (await tryDiscover('accounts', input.warnings, () => client.listAccounts())) ?? [];
 
   if (requestedId) {
     const fromList = accounts.find((a) => a.id === requestedId);
@@ -58,13 +48,12 @@ export async function discoverZones(
 ): Promise<readonly CloudflareZoneRecord[]> {
   const rawZoneName = cleanString(input.zoneName);
   const normalizedZoneName = rawZoneName ? normalizeHostname(rawZoneName) || rawZoneName : '';
-  const listed = (await tryDiscover('zones', input.warnings, () =>
+  return (await tryDiscover('domains',input.warnings, () =>
     client.listZones({
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(normalizedZoneName ? { name: normalizedZoneName } : {}),
     }),
   )) ?? [];
-  return capDiscoveryList(listed, 'zones', input.warnings);
 }
 
 function requestedZone(input: {
@@ -94,51 +83,19 @@ export async function selectDiscoveredZone(
 ): Promise<CloudflareZoneRecord | undefined> {
   const { zoneId: rawZoneId, zoneName } = requestedZone(input);
   const zoneId = rawZoneId ? assertCloudflareSlug(rawZoneId, 'zoneId') : '';
-  if (zoneId) {
-    const inList = zones.find((z) => z.id === zoneId);
-    if (inList) {
-      if (inList.accountId && input.accountId && inList.accountId !== input.accountId) {
-        input.warnings.push(
-          `Cloudflare zone "${inList.id}" belongs to account ${inList.accountId}, not ${input.accountId}; refusing to select foreign zone.`,
-        );
-        return undefined;
-      }
-      return inList;
-    }
-    const fetched = await tryDiscover(`zone ${zoneId}`, input.warnings, () => client.getZone(zoneId));
-    if (fetched) {
-      if (fetched.accountId && input.accountId && fetched.accountId !== input.accountId) {
-        input.warnings.push(
-          `Cloudflare zone "${fetched.id}" belongs to account ${fetched.accountId}, not ${input.accountId}; refusing to select foreign zone.`,
-        );
-        return undefined;
-      }
-      return fetched;
-    }
+  const ofThisAccount = (zone: CloudflareZoneRecord | undefined): CloudflareZoneRecord | undefined => {
+    if (!zone?.accountId || !input.accountId || zone.accountId === input.accountId) return zone;
+    input.warnings.push(`The domain ${zone.name || zone.id} belongs to another account at Cloudflare, so it was not chosen.`);
     return undefined;
+  };
+  if (zoneId) {
+    return ofThisAccount(zones.find((z) => z.id === zoneId) ?? await tryDiscover(`domain ${zoneId}`, input.warnings, () => client.getZone(zoneId)));
   }
   if (zoneName) {
     const normalizedTarget = normalizeHostname(zoneName) || zoneName.toLowerCase();
-    const matched = zones.find((z) => normalizeHostname(z.name) === normalizedTarget);
-    if (matched && matched.accountId && input.accountId && matched.accountId !== input.accountId) {
-      input.warnings.push(
-        `Cloudflare zone "${matched.id}" belongs to account ${matched.accountId}, not ${input.accountId}; refusing to select foreign zone.`,
-      );
-      return undefined;
-    }
-    return matched;
+    return ofThisAccount(zones.find((z) => normalizeHostname(z.name) === normalizedTarget));
   }
-  if (zones.length === 1) {
-    const only = zones[0];
-    if (only && only.accountId && input.accountId && only.accountId !== input.accountId) {
-      input.warnings.push(
-        `Cloudflare zone "${only.id}" belongs to account ${only.accountId}, not ${input.accountId}; refusing to select foreign zone.`,
-      );
-      return undefined;
-    }
-    return only;
-  }
-  return undefined;
+  return zones.length === 1 ? ofThisAccount(zones[0]) : undefined;
 }
 
 export async function resolveZone(
@@ -158,7 +115,7 @@ export async function resolveZone(
     const fetched = await client.getZone(zoneId);
     if (fetched.accountId && fetched.accountId !== input.accountId) {
       throw new CloudflareControlPlaneError(
-        `Cloudflare zone "${fetched.id}" belongs to account ${fetched.accountId}, not ${input.accountId}.`,
+        `The domain ${fetched.name || fetched.id} belongs to another account at Cloudflare. Choose one of this account.`,
         'CLOUDFLARE_ZONE_ACCOUNT_MISMATCH',
         400,
       );
@@ -178,14 +135,14 @@ export async function resolveZone(
       : undefined;
   if (!selected && zoneName && (input.required || cleanString(input.zoneName).length > 0)) {
     throw new CloudflareControlPlaneError(
-      `Cloudflare zone "${zoneName}" was not found in account ${input.accountId}.`,
+      `This account at Cloudflare has no domain ${zoneName}.`,
       'CLOUDFLARE_ZONE_NOT_FOUND',
       404,
     );
   }
   if (!selected && input.required) {
     throw new CloudflareControlPlaneError(
-      'Cloudflare zone is required (specify zoneId or zoneName).',
+      'Choose the domain at Cloudflare first.',
       'CLOUDFLARE_ZONE_REQUIRED',
       400,
     );
@@ -244,16 +201,15 @@ export async function discoverAccountResources(
     };
   }
 
+  const listOf = async <T>(label: string, run: () => Promise<readonly T[]>): Promise<readonly T[]> => (await tryDiscover(label, warnings, run)) ?? [];
   const [tunnels, dnsRecords, accessApps, workers, queues, kvNamespaces, r2Buckets] = await Promise.all([
-    tryDiscover('tunnels', warnings, () => client.listTunnels(accountId, { isDeleted: false })).then((r) => capDiscoveryList(r ?? [], 'tunnels', warnings)),
-    selectedZone
-      ? tryDiscover('DNS records', warnings, () => client.listDnsRecords(selectedZone.id)).then((r) => capDiscoveryList(r ?? [], 'DNS records', warnings))
-      : Promise.resolve([]),
-    tryDiscover('Access applications', warnings, () => client.listAccessApplications(accountId)).then((r) => capDiscoveryList(r ?? [], 'Access applications', warnings)),
-    tryDiscover('Workers', warnings, () => client.listWorkers(accountId)).then((r) => capDiscoveryList(r ?? [], 'Workers', warnings)),
-    tryDiscover('Queues', warnings, () => client.listQueues(accountId)).then((r) => capDiscoveryList(r ?? [], 'Queues', warnings)),
-    tryDiscover('KV namespaces', warnings, () => client.listKvNamespaces(accountId)).then((r) => capDiscoveryList(r ?? [], 'KV namespaces', warnings)),
-    tryDiscover('R2 buckets', warnings, () => client.listR2Buckets(accountId)).then((r) => capDiscoveryList(r ?? [], 'R2 buckets', warnings)),
+    listOf('tunnels', () => client.listTunnels(accountId, { isDeleted: false })),
+    selectedZone ? listOf('DNS records', () => client.listDnsRecords(selectedZone.id)) : [],
+    listOf('Access applications', () => client.listAccessApplications(accountId)),
+    listOf('Workers', () => client.listWorkers(accountId)),
+    listOf('Queues', () => client.listQueues(accountId)),
+    listOf('KV namespaces', () => client.listKvNamespaces(accountId)),
+    listOf('R2 buckets', () => client.listR2Buckets(accountId)),
   ]);
 
   return {

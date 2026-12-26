@@ -182,7 +182,7 @@
 
 @media (max-width: 480px) {
   .gv-topbar-word { display: none; }
-  .gv-settings-pane .gv-row-between:has(> .gv-btn, > .gv-select, > .gv-row-wrap > .gv-btn) { flex-wrap: wrap; }
+  :is(.gv-settings-pane, .gv-long-list) .gv-row-between:has(> .gv-btn, > .gv-select, > .gv-row > .gv-btn, > .gv-row-wrap > .gv-btn) { flex-wrap: wrap; }
 }
 
 .gv-composer-wrap {

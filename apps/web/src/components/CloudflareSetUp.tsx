@@ -1,0 +1,247 @@
+/** How it stands with reaching GoodVibes through Cloudflare, the key for it, and setting it up. */
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Cloud } from 'lucide-react';
+import {
+  GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, isTunnelOpen, tunnelLine,
+  type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type Named, type Step,
+} from '../lib/cloudflare.ts';
+import { useReadings } from '../lib/readings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
+
+const SMALL = { fontSize: 12 } as const;
+
+interface Typed {
+  readonly hostname?: string;
+  readonly address?: string;
+  readonly tunnel?: string;
+  readonly emails?: string;
+}
+
+interface Requirement {
+  readonly permission: string;
+  readonly scope: 'account' | 'zone' | 'user';
+  readonly reason: string;
+}
+
+const SCOPES = { account: 'Account', zone: 'Zone', user: 'User' } as const;
+
+/** What was left out or went wrong. What went well needs no line of its own. */
+const toSay = (steps: readonly Step[] = []): readonly Step[] => steps.filter(({ status, message }) => status !== 'ok' && message);
+
+export function CloudflareSetUp({ client, call, act, isOff, status, account, zone, onPlaces, onDone, children }: CloudflarePart & {
+  readonly status: CloudflareStatus;
+  readonly account: Named | undefined;
+  readonly zone: Named | undefined;
+  /** What the key that was typed can see. */
+  readonly onPlaces: (places: CloudflarePlaces) => void;
+  readonly onDone: () => void;
+  /** The choice of the account and the domain. */
+  readonly children: ReactNode;
+}) {
+  const [key, setKey] = useState('');
+  const [typed, setTyped] = useState<Typed>({});
+  const [steps, setSteps] = useState<readonly Step[]>([]);
+  const [isSwitchingOff, setSwitchingOff] = useState(false);
+  const { config, configured, tunnelConnector } = status;
+  const hasKey = configured.apiToken;
+  const form = {
+    hostname: typed.hostname ?? config.daemonHostname,
+    address: typed.address ?? (config.daemonBaseUrl || GOODVIBES_HERE),
+    tunnel: typed.tunnel ?? config.tunnelName,
+    emails: typed.emails ?? '',
+  };
+  const type = (change: Typed): void => setTyped((now) => ({ ...now, ...change }));
+  const where = { ...(account ? { accountId: account.id } : {}), ...(zone ? { zoneId: zone.id } : {}) };
+
+  const saveKey = (event: FormEvent): void => {
+    event.preventDefault();
+    const bootstrapToken = key.trim();
+    const emptied = emptiedSince();
+    void act(async () => {
+      if (!account) {
+        const found = await call('cloudflare.resources.list', { apiToken: bootstrapToken, includeResources: false }) as CloudflarePlaces;
+        onPlaces(found);
+        if (!found.selectedAccount) {
+          throw new Error(found.accounts.length > 1 ? 'This key works for several accounts. Choose one, then press the button again.' : found.warnings[0] ?? 'This key works for no account.');
+        }
+      }
+      const { warnings } = await call('cloudflare.token.create', {
+        ...where, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
+      }) as { readonly warnings: readonly string[] };
+      return ['GoodVibes has its own key for Cloudflare now.', ...warnings].join(' ');
+    }).then((isSaved) => {
+      if (isSaved) setKey(emptied(key));
+      onDone();
+    });
+  };
+
+  const setUp = (event: FormEvent): void => {
+    event.preventDefault();
+    const emails = form.emails.split(/[,\s]+/).filter(Boolean);
+    void act(async () => {
+      setSteps([]);
+      const done = await call('cloudflare.provision', {
+        ...where,
+        daemonHostname: form.hostname.trim(),
+        ...(form.address.trim() ? { tunnelServiceUrl: form.address.trim() } : {}),
+        ...(form.tunnel.trim() ? { tunnelName: form.tunnel.trim() } : {}),
+        ...(emails.length > 0 ? { accessAllowedEmails: emails } : {}),
+        components: REMOTE_ACCESS_COMPONENTS,
+        startConnector: true,
+        persistConfig: true,
+      }) as { readonly ok: boolean; readonly steps: readonly Step[] };
+      setSteps(toSay(done.steps));
+      if (!done.ok) throw new Error('Not everything could be set up. What is missing stands below.');
+      return `Set up. ${form.hostname.trim()} leads to GoodVibes as soon as the tunnel is open.`;
+    }).then((isDone) => {
+      if (isDone) setTyped((now) => (now === typed ? {} : now));
+      onDone();
+    });
+  };
+
+  const switchOff = (isDeleted: boolean): void => {
+    setSwitchingOff(false);
+    void act(async () => {
+      const done = await call('cloudflare.disable', {
+        ...(isDeleted ? { deleteTunnel: true, deleteDns: true, deleteAccess: true } : {}),
+        persistConfig: true,
+      }) as { readonly steps: readonly Step[] };
+      setSteps(toSay(done.steps));
+      return isDeleted ? 'Switched off, and what GoodVibes had made at Cloudflare is deleted.' : 'Switched off. What GoodVibes made at Cloudflare is still there.';
+    }).then(onDone);
+  };
+
+  const connector = (isOpened: boolean): void => {
+    void act(async () => {
+      await call(isOpened ? 'cloudflare.connector.start' : 'cloudflare.connector.stop', {});
+      return isOpened ? 'The tunnel is being opened.' : 'The tunnel is closed.';
+    }).then(onDone);
+  };
+
+  const isOpen = isTunnelOpen(status);
+  // The state of the tunnel stands above already.
+  const warnings = status.warnings.filter((warning) => !tunnelConnector?.detail || !warning.includes(tunnelConnector.detail));
+  return (
+    <>
+      <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
+        <strong className="gv-row"><Cloud size={14} /> Reach GoodVibes through Cloudflare</strong>
+        <div className="gv-muted" style={SMALL}>
+          Your own domain leads to GoodVibes through a tunnel of Cloudflare, and Cloudflare asks who you are before it opens the page.
+        </div>
+        <div role="status">{tunnelLine(status)}</div>
+        {warnings.map((warning) => <div key={warning} className="gv-banner-warn" style={SMALL}>{warning}</div>)}
+        {(configured.tunnel || status.enabled) && (
+          <div className="gv-row-wrap">
+            {configured.tunnel && !isOpen && <button type="button" className="gv-btn" disabled={isOff} onClick={() => connector(true)}>Open the tunnel</button>}
+            {/* After a failure GoodVibes goes on trying to open it. */}
+            {configured.tunnel && (isOpen || tunnelConnector?.state === 'failed') && (
+              <button type="button" className="gv-btn" disabled={isOff} onClick={() => connector(false)}>Close the tunnel</button>
+            )}
+            <button type="button" className="gv-btn gv-btn-danger" disabled={isOff} onClick={() => setSwitchingOff(true)}>Switch off</button>
+          </div>
+        )}
+        {status.deployed.length > 0 && (
+          <details>
+            <summary>What GoodVibes made at Cloudflare</summary>
+            <ul style={{ ...SMALL, margin: '6px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
+              {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}`}>{message}</li>)}
+            </ul>
+          </details>
+        )}
+      </div>
+
+      <form className="gv-card gv-dest-stack" style={{ gap: 10 }} onSubmit={saveKey}>
+        <strong>Key for Cloudflare</strong>
+        <Field
+          label={hasKey ? 'New key' : 'API token'}
+          help={`${hasKey ? 'GoodVibes has one. ' : ''}With the token you give here GoodVibes makes one for itself that may do less. Yours is not kept.`}
+        >
+          <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoComplete="new-password" value={key} onText={setKey} />
+        </Field>
+        <Rights client={client} />
+        {!hasKey && children}
+        <span>
+          <button type="submit" className={`gv-btn ${hasKey ? '' : 'gv-btn-accent'}`} disabled={isOff || !key.trim()}>Make a key for GoodVibes</button>
+        </span>
+      </form>
+
+      {hasKey && (
+        <form className="gv-card gv-dest-stack" style={{ gap: 10 }} onSubmit={setUp}>
+          <strong>{configured.tunnel ? 'Change how it is set up' : 'Set it up'}</strong>
+          {children}
+          <Field label="Name on the internet">
+            <input {...AS_TYPED} className="gv-input" placeholder={`goodvibes.${zone?.name ?? 'example.com'}`} value={form.hostname} onChange={(event) => type({ hostname: event.target.value })} />
+          </Field>
+          <Field
+            label="Email addresses that get in"
+            help={`Several with a comma between them. Cloudflare sends a code there before it opens the page. ${configured.tunnel ? 'Left empty, nothing changes.' : 'Without an address nobody can open it in a browser.'}`}
+          >
+            <input {...AS_TYPED} className="gv-input" placeholder="me@example.com" value={form.emails} onChange={(event) => type({ emails: event.target.value })} />
+          </Field>
+          <details>
+            <summary>More</summary>
+            <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
+              <Field label="Address of GoodVibes on its computer" help="The name on the internet leads there.">
+                <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={form.address} onChange={(event) => type({ address: event.target.value })} />
+              </Field>
+              <Field label="Name of the tunnel">
+                <input {...AS_TYPED} className="gv-input" value={form.tunnel} onChange={(event) => type({ tunnel: event.target.value })} />
+              </Field>
+            </div>
+          </details>
+          <span>
+            <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !form.hostname.trim() || !account}>{configured.tunnel ? 'Save' : 'Set up'}</button>
+          </span>
+        </form>
+      )}
+      {steps.length > 0 && (
+        <div className="gv-card gv-dest-stack" style={{ gap: 6 }} role="status">
+          <strong>What was left out or went wrong</strong>
+          {steps.map(({ name, message }, index) => <div key={`${name}:${index}`} style={{ ...SMALL, overflowWrap: 'anywhere' }}>{message}</div>)}
+        </div>
+      )}
+      <ConfirmDialog
+        open={isSwitchingOff}
+        title="Switch this off?"
+        message="The tunnel is closed, and GoodVibes can't be reached through Cloudflare any more. What GoodVibes made at Cloudflare can stay there for the next time, or be deleted: the tunnel, the name and who gets in."
+        confirmLabel="Switch off"
+        danger
+        alternative={{ label: 'Switch off and delete', onChoose: () => switchOff(true) }}
+        onConfirm={() => switchOff(false)}
+        onCancel={() => setSwitchingOff(false)}
+      />
+    </>
+  );
+}
+
+/** What the key has to be allowed at Cloudflare, read when it is opened. */
+function Rights({ client }: Pick<CloudflarePart, 'client'>) {
+  const [isShown, setShown] = useState(false);
+  const [rights, setRights] = useState<readonly Requirement[]>([]);
+  const { readings, read } = useReadings(client);
+  const load = (isByPerson: boolean): Promise<void> => read<{ readonly requirements: readonly Requirement[] }>(
+    'rights', 'cloudflare.token.requirements.get', { components: REMOTE_ACCESS_COMPONENTS, includeBootstrap: true },
+    ({ requirements }) => setRights(requirements), { isByPerson },
+  );
+  useEffect(() => {
+    if (isShown) void load(false);
+  }, [client, isShown]);
+  return (
+    <details onToggle={(event) => setShown(event.currentTarget.open)}>
+      <summary>What the token has to be allowed</summary>
+      {isShown && (
+        <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }}>
+          <div className="gv-muted" style={SMALL}>You make it at Cloudflare under My Profile, API Tokens.</div>
+          <ReadingLine reading={readings['rights']} what="The rights" onLoad={() => void load(true)} />
+          {rights.map(({ permission, scope, reason }) => (
+            <div key={`${scope}:${permission}`} style={SMALL}><strong>{SCOPES[scope]}: {permission}</strong> <span className="gv-muted">{reason}</span></div>
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}

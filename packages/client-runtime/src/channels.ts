@@ -105,7 +105,6 @@ export const channelAddress = (target: string): string => target.replace(/\[REDA
 export interface ChannelListener {
   readonly start: string;
   readonly stop: string;
-  readonly label: string;
 }
 
 /** A service whose channels need a sign-in of its own, by the kind of the channel. */
@@ -213,11 +212,11 @@ export async function saveChannelSignIn(
 
 /** How GoodVibes listens to a channel; missing where the service brings the messages by itself. */
 export function channelListener({ kind, target }: Pick<MessagingChannel, 'kind' | 'target'>): ChannelListener | undefined {
-  if (kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
+  if (kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber' };
   if (/^https?:\/\//i.test(target.trim())) return undefined;
-  if (kind === 'telegram') return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling', label: 'Polling' };
-  if (kind === 'slack') return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
-  if (kind === 'discord') return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
+  if (kind === 'telegram') return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling' };
+  if (kind === 'slack') return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket' };
+  if (kind === 'discord') return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway' };
   return undefined;
 }
 

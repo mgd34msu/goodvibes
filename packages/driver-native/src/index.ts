@@ -1266,6 +1266,8 @@ export class NativeAgentDriver implements AgentDriver {
           turnUsage = {
             ...all,
             ...(costIs && all.costUsd !== undefined ? { costIs } : {}),
+            // The reply is named after the model that wrote it, not after the one that was asked first.
+            ...(model !== activeModel ? { model } : {}),
             byModel: [...usageByModel.values()],
           };
         };

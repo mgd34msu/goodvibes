@@ -8,6 +8,7 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   type ContainmentResourceLimits,
+  letFinish,
   type SandboxBackend,
   startIn,
   wrapContainedCommand,
@@ -136,6 +137,8 @@ interface ActivePty {
   /** A shell that the user opened, not someone they let in. */
   isUsers?: boolean | undefined;
   proc: Bun.Subprocess;
+  sandboxedWithBwrap: boolean;
+  processesAbove: number;
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
   buffer: string;
@@ -627,6 +630,7 @@ export class PtyManager {
     let drainPromise: Promise<unknown> | undefined;
     let nativeDecoder: TextDecoder | undefined;
 
+    const { sandboxedWithBwrap, processesAbove } = wrapped;
     const ownershipFields = {
       ...(ownerPrincipalId !== undefined ? { ownerPrincipalId } : {}),
       ...(boundSessionId !== undefined ? { sessionId: boundSessionId } : {}),
@@ -669,6 +673,8 @@ export class PtyManager {
           ...ownershipFields,
         },
         proc,
+        sandboxedWithBwrap,
+        processesAbove,
         stdinPipe: proc.stdin,
         buffer: '',
         totalChars: 0,
@@ -689,15 +695,15 @@ export class PtyManager {
           try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
         });
         try {
-          while (!cancelled && !entry.killed) {
+          while (!cancelled) {
             const { value, done } = await reader.read();
-            if (done || cancelled || entry.killed) break;
+            if (done || cancelled) break;
             if (value) {
               const decoded = streamDecoder.decode(value, { stream: true });
               emitDecoded(entry, decoded, streamEscapeState);
             }
           }
-          if (!cancelled && !entry.killed) {
+          if (!cancelled) {
             const tail = streamDecoder.decode();
             if (tail) {
               emitDecoded(entry, tail, streamEscapeState);
@@ -775,6 +781,8 @@ export class PtyManager {
               ...ownershipFields,
             },
             proc,
+            sandboxedWithBwrap,
+            processesAbove,
             terminal: term,
             buffer: '',
             totalChars: 0,
@@ -1041,7 +1049,7 @@ export class PtyManager {
     entry.info = { ...entry.info, running: false };
     this.sessions.delete(ptyId);
 
-    const killPromise = (async () => {
+    const closePipes = (): void => {
       try {
         const endRes = entry.stdinPipe?.end?.();
         if (isPromiseLike(endRes)) {
@@ -1053,6 +1061,18 @@ export class PtyManager {
           cancel();
         }
       }
+    };
+    const closeAll = (): void => {
+      closePipes();
+      try { entry.terminal?.close(); } catch { /* already closed */ }
+    };
+
+    const killPromise = (async () => {
+      // When GoodVibes itself ends, what runs in it has as long as it goes on working, and can write to it until then.
+      const { proc, sandboxedWithBwrap, processesAbove } = entry;
+      const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark: {}, isTerminal: true, onEnd: closeAll });
+      if (told) return told;
+      closePipes();
       const rootPid = entry.proc.pid;
       const rootAliveBefore = isRootProcessStillSame(entry.proc, entry.rootStartTime, entry.exited);
       const rootPidRecycledBefore = isLinuxRootPidRecycled(rootPid, entry.rootStartTime);

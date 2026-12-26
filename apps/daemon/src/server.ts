@@ -1922,6 +1922,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       void sink.mendTexts().then((hasMended) => {
         if (hasMended) hub.startAllOver();
       });
+      void sink.fillSearchIndex();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {

@@ -13,7 +13,7 @@ import {
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -175,7 +175,7 @@ export class LinearTrackerService {
         try {
           rawParsed = JSON.parse(rawText);
         } catch {
-          if (!resp.ok) throw new Error(serviceRefused('Linear', resp.status));
+          if (!resp.ok) throw new ServiceRefusedError('Linear', resp.status);
           throw new Error('Linear gave an answer that GoodVibes can\'t read.');
         }
       }
@@ -190,7 +190,7 @@ export class LinearTrackerService {
               .filter(Boolean)
               .join('; ')
           : '';
-        if (!said) throw new Error(serviceRefused('Linear', resp.status));
+        if (!said) throw new ServiceRefusedError('Linear', resp.status);
         const safe = redactKnownValues(said, [apiKey]);
         throw new Error(`Linear refused this: ${safe.length > MAX_LINEAR_ERROR_CHARS ? `${firstChars(safe, MAX_LINEAR_ERROR_CHARS)}…` : safe}`);
       }

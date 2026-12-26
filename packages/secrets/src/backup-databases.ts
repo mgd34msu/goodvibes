@@ -2,7 +2,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
-import { runStatements } from '@goodvibes/sandbox';
+import { renewMessageIndex, runStatements } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 
 /** In a database that a version which was undone has left: the list of the rows that no older version has a place for. */
@@ -293,35 +293,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
 
   const rebuiltFtsTables: string[] = [];
   if (sqlTableExists(db, 'messages')) {
-    runStatements(db, `
-      DROP TRIGGER IF EXISTS trg_messages_fts_ai;
-      DROP TRIGGER IF EXISTS trg_messages_fts_au;
-      DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
-      DROP TRIGGER IF EXISTS trg_messages_fts_ad;
-    `);
-    recreateFts5VirtualTable(
-      db,
-      'messages_fts',
-      "content, session_id UNINDEXED, message_id UNINDEXED, tokenize='unicode61'",
-      existingFtsDdlByName,
-    );
-    runStatements(db, `
-      CREATE TRIGGER trg_messages_fts_ai AFTER INSERT ON messages WHEN new.delivery_state != 'streaming' BEGIN
-        INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id) VALUES (new.rowid, new.content, new.session_id, new.id);
-      END;
-      CREATE TRIGGER trg_messages_fts_au AFTER UPDATE OF content, delivery_state ON messages WHEN new.delivery_state != 'streaming' BEGIN
-        DELETE FROM messages_fts WHERE rowid = old.rowid;
-        INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id) VALUES (new.rowid, new.content, new.session_id, new.id);
-      END;
-      CREATE TRIGGER trg_messages_fts_au_reset AFTER UPDATE OF delivery_state ON messages WHEN old.delivery_state != 'streaming' AND new.delivery_state = 'streaming' BEGIN
-        DELETE FROM messages_fts WHERE rowid = old.rowid;
-      END;
-      CREATE TRIGGER trg_messages_fts_ad AFTER DELETE ON messages BEGIN DELETE FROM messages_fts WHERE rowid = old.rowid; END;
-      INSERT INTO messages_fts(rowid, content, session_id, message_id) SELECT rowid, content, session_id, id FROM messages WHERE delivery_state != 'streaming';
-    `);
-    if (sqlTableExists(db, 'runtime_meta')) {
-      db.exec("DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled'");
-    }
+    renewMessageIndex(db);
     rebuiltFtsTables.push('messages_fts');
   }
 

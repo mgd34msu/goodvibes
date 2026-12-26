@@ -2,9 +2,10 @@
  * Programs that were told to end. One that goes on working, as a database that still writes what it has in memory, gets
  * the time for it. One that does nothing is ended by force.
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { groupOnMac, programOnMac, workOnMac } from './mac-processes.ts';
+import { programOnMac, workOnMac } from './mac-processes.ts';
+import { saysItHelps } from './processes.ts';
 
 /** As long as systemd waits for the end of a service that says nothing about it. */
 const WORKING_MS = 90_000;
@@ -15,7 +16,7 @@ const LOOK_AGAIN_MAX_MS = 250;
 /** Whoever waits for less than this needs no explanation. */
 const SAY_AFTER_MS = 1_000;
 
-const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'dash', 'zsh', 'fish', 'ksh']);
+export const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'fish', 'ksh', 'nu', 'pwsh']);
 
 /** Each program by a number that stays its own, with the processes it has now. */
 export type RunningPrograms = ReadonlyMap<number, readonly number[]>;
@@ -39,15 +40,17 @@ async function workOf(pid: number): Promise<string> {
   return [pid, stat[11], stat[12], ...io.match(/^(?:wchar|write_bytes):.*$/gm) ?? [], wakings].join(' ');
 }
 
-/** What people call a program: the script a shell runs, but not the shell a program was started by. */
+/** What people call a program: the script a shell runs, but not the shell or the sandbox a program was started by. */
 export async function programName(pids: readonly number[]): Promise<string> {
   const names = await Promise.all(pids.map(async (pid) => {
-    if (process.platform === 'darwin') return { pid, name: basename(programOnMac(pid) ?? ''), script: undefined };
-    const [comm, args] = await Promise.all([readText(`/proc/${pid}/comm`, 'utf8'), readText(`/proc/${pid}/cmdline`, 'utf8')]);
-    const first = args.split('\0')[1];
-    return { pid, name: comm.trim(), script: first && !first.startsWith('-') ? basename(first) : undefined };
+    if (process.platform === 'darwin') return { pid, name: basename(programOnMac(pid) ?? ''), script: undefined, isOfSandbox: false };
+    const [comm, line] = await Promise.all([readText(`/proc/${pid}/comm`, 'utf8'), readText(`/proc/${pid}/cmdline`, 'utf8')]);
+    const args = line.split('\0');
+    const [name, first] = [comm.trim(), args[1]];
+    return { pid, name, script: first && !first.startsWith('-') ? basename(first) : undefined, isOfSandbox: name === 'bwrap' || saysItHelps(args) };
   }));
-  const known = names.filter(({ name }) => name).map(({ pid, name, script }) => ({ pid, name: SHELLS.has(name) ? script : name, shell: name }));
+  const known = names.filter(({ name }) => name)
+    .map(({ pid, name, script, isOfSandbox }) => ({ pid, name: isOfSandbox ? undefined : SHELLS.has(name) ? script : name, shell: name }));
   const shown = known.find(({ name }) => name) ?? known[0];
   return shown ? `${shown.name ?? shown.shell} (process ${shown.pid})` : '';
 }
@@ -65,17 +68,6 @@ export async function byProgram(pids: readonly number[]): Promise<RunningProgram
     programs.set(first, [...programs.get(first) ?? [], pid]);
   }
   return programs;
-}
-
-/** The processes of these process groups. */
-export async function processesOfGroups(groups: readonly number[]): Promise<RunningPrograms> {
-  if (process.platform === 'win32') return new Map(groups.map((group) => [group, [group]]));
-  if (process.platform === 'darwin') return new Map(groups.map((group) => [group, groupOnMac(group)]));
-  const found = new Map<number, number[]>(groups.map((group) => [group, []]));
-  const pids = (await readdir('/proc')).filter((name) => /^\d+$/.test(name)).map(Number);
-  await Promise.all(pids.map(async (pid) => found.get(Number((await statOf(pid))[2]))?.push(pid)));
-  for (const members of found.values()) members.sort((a, b) => a - b);
-  return found;
 }
 
 /** Waits until all of them have ended, and ends those by force that do nothing or take too long. */

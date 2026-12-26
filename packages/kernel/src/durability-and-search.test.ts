@@ -447,7 +447,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     }
   });
 
-  test('FTS5 searchSessionsAndMessages handles multi-word tokens, bm25 ranking, zero streaming write amplification, punctuation, quotes, updates, deletes, legacy backfill, and fail-open corruption fallback', () => {
+  test('FTS5 searchSessionsAndMessages handles multi-word tokens, bm25 ranking, zero streaming write amplification, punctuation, quotes, updates, deletes, legacy backfill, and fail-open corruption fallback', async () => {
     expect(buildFts5MatchQuery('hello world')).toBe('"hello"* AND "world"*');
     expect(buildFts5MatchQuery('say "hi" OR NOT (x:y)')).toBe('"say"* AND """hi"""* AND "OR"* AND "NOT"* AND "(x:y)"*');
     expect(buildFts5MatchQuery('foo --- bar')).toBe('"foo"* AND "bar"*');
@@ -510,10 +510,12 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
       ).run();
       legacyDb.close();
 
-      // Opening EventSink runs additive migrations AND one-time FTS5 backfill
+      // Opening EventSink runs additive migrations; the one-time FTS5 backfill runs beside it, and searches find everything before it is done
       const sink = new EventSink(dbPath);
       const engine = new SessionEngine(sink);
       try {
+        expect(sink.searchSessionsAndMessages('telemetry').messages.map((m) => m.message.id)).toEqual(['m-legacy']);
+        await sink.fillSearchIndex();
         expect(sink.getDiagnostics().fts5Enabled).toBe(true);
         const backfillHit = sink.searchSessionsAndMessages('telemetry');
         expect(backfillHit.messages.map((m) => m.message.id)).toEqual(['m-legacy']);

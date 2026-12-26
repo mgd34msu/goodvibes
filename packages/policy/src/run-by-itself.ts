@@ -1,6 +1,6 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
@@ -145,7 +145,7 @@ function containsRun(segments: readonly string[], run: readonly string[]): boole
  */
 function belowOwnFolder(segments: readonly string[], ownFolders: readonly string[]): readonly string[] {
   for (const own of ownFolders) {
-    const root = segmentsOf(own).map((segment) => segment.toLowerCase());
+    const root = segmentsOf(own).map(foldCase);
     if (segments.length >= root.length && root.every((word, at) => segments[at] === word)) {
       return segments.slice(root.length);
     }
@@ -170,14 +170,14 @@ export function pathEnclosesRunByItselfFolder(
   targetPath: string,
   homeDir?: string,
 ): boolean {
-  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const segments = segmentsOf(targetPath).map(foldCase);
   const normal = segments.length === 0 ? '/' : `/${segments.join('/')}`;
   if (SYSTEM_AUTO_EXEC_ANCESTOR_PATHS.has(normal)) return true;
   if (RELATIVE_AUTO_EXEC_ANCESTOR_SUFFIXES.some((suffix) => endsWithRun(segments, suffix))) {
     return true;
   }
   if (homeDir) {
-    const homeSegs = segmentsOf(homeDir).map((segment) => segment.toLowerCase());
+    const homeSegs = segmentsOf(homeDir).map(foldCase);
     if (homeSegs.length > 0) {
       const homeNorm = `/${homeSegs.join('/')}`;
       // Target is $HOME itself or an ancestor of $HOME (e.g. `/home`, `/Users`), or `~/Library`.
@@ -192,7 +192,7 @@ function globPathCanEncloseRunByItselfFolder(
   targetPath: string,
   homeDir?: string,
 ): boolean {
-  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const segments = segmentsOf(targetPath).map(foldCase);
   for (const suffix of RELATIVE_AUTO_EXEC_ANCESTOR_SUFFIXES) {
     if (segments.length >= suffix.length) {
       const start = segments.length - suffix.length;
@@ -208,7 +208,7 @@ function globPathCanEncloseRunByItselfFolder(
     ['library'],
   ];
   if (homeDir) {
-    const homeSegs = segmentsOf(homeDir).map((segment) => segment.toLowerCase());
+    const homeSegs = segmentsOf(homeDir).map(foldCase);
     if (homeSegs.length > 0) {
       fixedTargets.push(homeSegs, [...homeSegs, 'library']);
     }
@@ -234,7 +234,7 @@ export function pathRunsByItself(
   searchPath: readonly string[] = [],
   ownFolders: readonly string[] = [],
 ): boolean {
-  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const segments = segmentsOf(targetPath).map(foldCase);
   const name = segments.at(-1);
   if (name === undefined) return false;
   if (NAMES.has(name) || ENDINGS.some((ending) => name.endsWith(ending) && name.length > ending.length)) return true;
@@ -242,7 +242,7 @@ export function pathRunsByItself(
   if (FOLDERS_LOWER.some((run) => containsRun(inProject, run))) return true;
   const normal = `/${segments.join('/')}`;
   return searchPath.some((folder) => {
-    const at = `/${segmentsOf(folder).map((segment) => segment.toLowerCase()).join('/')}`;
+    const at = `/${segmentsOf(folder).map(foldCase).join('/')}`;
     return at !== '/' && (normal === at || (normal.startsWith(`${at}/`) && !normal.slice(at.length + 1).includes('/')));
   });
 }
@@ -267,7 +267,7 @@ function globPathCanRunByItself(
   searchPath: readonly string[] = [],
   ownFolders: readonly string[] = [],
 ): boolean {
-  const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
+  const segments = segmentsOf(targetPath).map(foldCase);
   const name = segments.at(-1);
   if (name === undefined) return false;
   if (!isOnlyWildcards(name)) {
@@ -291,7 +291,7 @@ function globPathCanRunByItself(
   if (segments.length >= 2) {
     const parentSegs = segments.slice(0, -1);
     for (const folder of searchPath) {
-      const folderSegs = segmentsOf(folder).map((s) => s.toLowerCase());
+      const folderSegs = segmentsOf(folder).map(foldCase);
       if (
         folderSegs.length > 0
         && folderSegs.length === parentSegs.length

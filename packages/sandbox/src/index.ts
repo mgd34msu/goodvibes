@@ -52,6 +52,7 @@ export { bytesMoved, Progress, STUCK_AFTER_MS } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
+export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -91,8 +92,10 @@ export {
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
   ensurePrivateSafeTmpCwd,
+  foldCase,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  inPlainLetters,
   isCaseInsensitivePlatform,
   isGoodVibesDatabaseFile,
   isInOneOf,
@@ -106,6 +109,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
@@ -203,7 +207,9 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
-export { endCommand, endingGroups, hasFinished, letCommandsFinish, markForCommand, signalCommand, startMarked, type CommandMark } from './ending-commands.ts';
+export { endCommand } from './ending-commands.ts';
+export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
+export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile, makeOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
@@ -227,7 +233,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
-export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
+export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

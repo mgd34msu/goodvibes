@@ -54,6 +54,7 @@ import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
+  blockStarts,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -869,6 +870,7 @@ function drawFrame(s: TuiSessionState): void {
       noColor: s.deps.noColor,
     },
     transcriptLines: displayLines,
+    transcriptBlocks: () => blockStarts(s),
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,

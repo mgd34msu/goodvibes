@@ -321,8 +321,9 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   db: [
     'goodvibes db <salvage> — Offline SQLite database recovery & maintenance',
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
-    '  Runs strictly offline (daemon stopped), preserves the original DB as <db>.corrupt.<timestamp>,',
-    '  salvages tables/rows, quarantines process-bound outbox rows, settles in-flight state, and rebuilds FTS5.',
+    '  GoodVibes must not run meanwhile. To end it: goodvibes service stop',
+    '  Preserves the original DB as <db>.corrupt.<timestamp>, salvages tables/rows, quarantines process-bound',
+    '  outbox rows, settles in-flight state, and rebuilds FTS5.',
   ].join('\n'),
   backup: [
     'goodvibes backup <export|import|transfer> — Encrypted portable GoodVibes v4 home backups (.gvbackup)',
@@ -1052,7 +1053,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
     '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
-    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Offline SQLite recovery (daemon stopped)',
+    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Repair a damaged database while GoodVibes is stopped',
     '  goodvibes backup <export|import|transfer> ...                      Encrypted portable home backups (.gvbackup)',
     '  goodvibes memory | knowledge | skills | trust [path] | untrust [path] | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
     '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',

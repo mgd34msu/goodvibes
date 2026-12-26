@@ -428,21 +428,21 @@ function walkCustodyRawPath(
     try {
       rootSt = lstatSync(current);
     } catch (err) {
-      return `Refused daemon home "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`;
+      return `GoodVibes keeps no data in "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`;
     }
     const ownerOk = parsed.segments.length === 0 && !allowLeafSymlink
       ? rootSt.uid === uid
       : systemOwners.has(rootSt.uid) || rootSt.uid === uid;
     if (!ownerOk) {
-      return `Refused daemon home "${absDisplay}": directory "${current}" is owned by UID ${rootSt.uid}, expected current UID ${uid}`;
+      return `GoodVibes keeps no data in "${absDisplay}": directory "${current}" is owned by UID ${rootSt.uid}, expected current UID ${uid}`;
     }
     if (!rootSt.isDirectory()) {
-      return `Refused daemon home "${absDisplay}": ancestor "${current}" is not a directory`;
+      return `GoodVibes keeps no data in "${absDisplay}": ancestor "${current}" is not a directory`;
     }
     const othersWrite = (rootSt.mode & 0o022) !== 0;
     const sticky = (rootSt.mode & 0o1000) !== 0;
     if (othersWrite && ((parsed.segments.length === 0 && !allowLeafSymlink) || !sticky)) {
-      return `Refused daemon home "${absDisplay}": directory "${current}" is group- or world-writable (fix with: chmod go-w "${current}")`;
+      return `GoodVibes keeps no data in "${absDisplay}": directory "${current}" is group- or world-writable (fix with: chmod go-w "${current}")`;
     }
     afterSticky = othersWrite && sticky;
     lastStats = rootSt;
@@ -476,7 +476,7 @@ function walkCustodyRawPath(
           continue;
         }
         return {
-          refusal: `Refused daemon home "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`,
+          refusal: `GoodVibes keeps no data in "${absDisplay}": cannot inspect ancestor "${current}" (${err instanceof Error ? err.message : String(err)})`,
         };
       }
       continue;
@@ -495,7 +495,7 @@ function walkCustodyRawPath(
         continue; // Not yet created; daemon creates with 0700
       }
       return {
-        refusal: `Refused daemon home "${absDisplay}": cannot inspect ancestor "${folder}" (${err instanceof Error ? err.message : String(err)})`,
+        refusal: `GoodVibes keeps no data in "${absDisplay}": cannot inspect ancestor "${folder}" (${err instanceof Error ? err.message : String(err)})`,
       };
     }
 
@@ -508,7 +508,7 @@ function walkCustodyRawPath(
     if (!linkOwnerOk) {
       const kind = lstatEntry.isSymbolicLink() ? 'symlink ancestor' : 'directory';
       return {
-        refusal: `Refused daemon home "${absDisplay}": ${kind} "${folder}" is owned by UID ${lstatEntry.uid}, expected current UID ${uid}`,
+        refusal: `GoodVibes keeps no data in "${absDisplay}": ${kind} "${folder}" is owned by UID ${lstatEntry.uid}, expected current UID ${uid}`,
       };
     }
 
@@ -516,17 +516,17 @@ function walkCustodyRawPath(
     let resolvedDir = folder;
     if (lstatEntry.isSymbolicLink()) {
       if (isLast && !allowLeafSymlink) {
-        return { refusal: `Refused daemon home "${absDisplay}": home directory must not be a symlink` };
+        return { refusal: `GoodVibes keeps no data in "${absDisplay}": home directory must not be a symlink` };
       }
       if (hopsRemaining <= 0 || activeLinks.has(folder)) {
-        return { refusal: `Refused daemon home "${absDisplay}": symlink loop or too many hops at "${folder}"` };
+        return { refusal: `GoodVibes keeps no data in "${absDisplay}": symlink loop or too many hops at "${folder}"` };
       }
       let linkTarget: string;
       try {
         linkTarget = readlinkSync(folder);
       } catch (err) {
         return {
-          refusal: `Refused daemon home "${absDisplay}": cannot read symlink "${folder}" (${err instanceof Error ? err.message : String(err)})`,
+          refusal: `GoodVibes keeps no data in "${absDisplay}": cannot read symlink "${folder}" (${err instanceof Error ? err.message : String(err)})`,
         };
       }
       const nextRawTarget = isAbsolute(linkTarget)
@@ -543,7 +543,7 @@ function walkCustodyRawPath(
         return { refusal: hopRes.refusal };
       }
       if (!hopRes.finalStats || !hopRes.finalPath) {
-        return { refusal: `Refused daemon home "${absDisplay}": ancestor "${folder}" is a dangling symlink` };
+        return { refusal: `GoodVibes keeps no data in "${absDisplay}": ancestor "${folder}" is a dangling symlink` };
       }
       entry = hopRes.finalStats;
       resolvedDir = hopRes.finalPath;
@@ -552,19 +552,19 @@ function walkCustodyRawPath(
         : systemOwners.has(entry.uid) || entry.uid === uid;
       if (!targetOwnerOk) {
         return {
-          refusal: `Refused daemon home "${absDisplay}": symlink target "${folder}" is owned by UID ${entry.uid}, expected current UID ${uid}`,
+          refusal: `GoodVibes keeps no data in "${absDisplay}": symlink target "${folder}" is owned by UID ${entry.uid}, expected current UID ${uid}`,
         };
       }
     }
 
     if (!entry.isDirectory()) {
-      return { refusal: `Refused daemon home "${absDisplay}": ancestor "${folder}" is not a directory` };
+      return { refusal: `GoodVibes keeps no data in "${absDisplay}": ancestor "${folder}" is not a directory` };
     }
     const othersWrite = (entry.mode & 0o022) !== 0;
     const sticky = (entry.mode & 0o1000) !== 0;
     if (othersWrite && ((isLast && !allowLeafSymlink) || !sticky)) {
       return {
-        refusal: `Refused daemon home "${absDisplay}": directory "${folder}" is group- or world-writable (fix with: chmod go-w "${folder}")`,
+        refusal: `GoodVibes keeps no data in "${absDisplay}": directory "${folder}" is group- or world-writable (fix with: chmod go-w "${folder}")`,
       };
     }
     afterSticky = othersWrite && sticky;
@@ -597,15 +597,15 @@ export function verifyHomeCustody(dataDir: string): string | null {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      return `Refused daemon home "${abs}": cannot inspect path (${err instanceof Error ? err.message : String(err)})`;
+      return `GoodVibes keeps no data in "${abs}": cannot inspect path (${err instanceof Error ? err.message : String(err)})`;
     }
   }
   if (homeEntry) {
     if (homeEntry.isSymbolicLink()) {
-      return `Refused daemon home "${abs}": home directory must not be a symlink`;
+      return `GoodVibes keeps no data in "${abs}": home directory must not be a symlink`;
     }
     if (!homeEntry.isDirectory()) {
-      return `Refused daemon home "${abs}": path exists and is not a directory`;
+      return `GoodVibes keeps no data in "${abs}": path exists and is not a directory`;
     }
   }
   if (process.platform !== 'win32' && typeof process.getuid === 'function') {

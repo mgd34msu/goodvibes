@@ -10,12 +10,16 @@ export interface StoredPhoneCommand {
   readonly command: string;
   readonly args?: Readonly<Record<string, unknown>> | undefined;
   readonly issuedAtMs: number;
+  /** `NO_END` when it waits for as long as the device needs. */
   readonly expiresAtMs: number;
   readonly status: PhoneCommandStatus;
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly updatedAtMs: number;
 }
+
+/** For one that waits until the device is there. */
+export const NO_END = Number.MAX_SAFE_INTEGER;
 
 interface PhoneCommandRow {
   command_id: string;
@@ -116,11 +120,12 @@ export class PhoneCommandStore {
       )
       .run(NO_PHONE_ANSWER, nowMs, nowMs).changes;
 
-    // Bound terminal history so long-lived daemons do not grow unboundedly
+    // An answer the session has not got yet stays.
     this.db
       .query(
         `DELETE FROM daemon_phone_commands
          WHERE status != 'pending'
+           AND session_id IS NULL
            AND command_id NOT IN (
              SELECT command_id FROM daemon_phone_commands
              WHERE status != 'pending'
@@ -140,6 +145,8 @@ export class PhoneCommandStore {
     readonly args?: Readonly<Record<string, unknown>> | undefined;
     readonly issuedAtMs: number;
     readonly expiresAtMs: number;
+    /** The session that waits for the answer, also over a restart. */
+    readonly sessionId?: string | undefined;
   }): StoredPhoneCommand {
     this.pruneExpired(input.issuedAtMs);
     const argsJson = JSON.stringify(input.args ?? {});
@@ -147,8 +154,8 @@ export class PhoneCommandStore {
       .query(
         `INSERT INTO daemon_phone_commands (
           command_id, device_id, command, args_json, issued_at_ms, expires_at_ms,
-          status, result_json, error, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)`,
+          status, result_json, error, updated_at_ms, session_id
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
       )
       .run(
         input.commandId,
@@ -158,6 +165,7 @@ export class PhoneCommandStore {
         input.issuedAtMs,
         input.expiresAtMs,
         input.issuedAtMs,
+        input.sessionId ?? null,
       );
     return {
       commandId: input.commandId,
@@ -243,6 +251,25 @@ export class PhoneCommandStore {
     return rows.map(rowToStoredCommand);
   }
 
+  /** What sessions have asked and have not got the answer to yet, the oldest first. */
+  listAsked(sessionId?: string): readonly (StoredPhoneCommand & { readonly sessionId: string })[] {
+    const rows = this.db
+      .query<PhoneCommandRow & { session_id: string }, [string | null]>(
+        `SELECT command_id, device_id, command, args_json, issued_at_ms, expires_at_ms,
+                status, result_json, error, updated_at_ms, session_id
+         FROM daemon_phone_commands
+         WHERE session_id = COALESCE(?, session_id)
+         ORDER BY issued_at_ms ASC`,
+      )
+      .all(sessionId ?? null);
+    return rows.map((row) => ({ ...rowToStoredCommand(row), sessionId: row.session_id }));
+  }
+
+  /** The session has the answer, or waits for it no longer. What the device gave is not kept here any more. */
+  handOver(commandId: string): void {
+    this.db.query('UPDATE daemon_phone_commands SET session_id = NULL, result_json = NULL WHERE command_id = ?').run(commandId);
+  }
+
   markExpired(commandId: string, nowMs: number = this.now(), error: string = NO_PHONE_ANSWER): boolean {
     const changes = this.db
       .query(
@@ -264,7 +291,7 @@ export class PhoneCommandStore {
     readonly output?: unknown;
     readonly error?: string | undefined;
     readonly completedAt: number;
-  }): { readonly resolvedPending: boolean; readonly record: PhoneCommandResultRecord } {
+  }): { readonly record: PhoneCommandResultRecord } {
     this.pruneExpired(input.completedAt);
     const existing = this.db
       .query<PhoneCommandRow, [string]>(
@@ -312,7 +339,6 @@ export class PhoneCommandStore {
     this.pruneExpired(input.completedAt);
 
     return {
-      resolvedPending: true,
       record: {
         commandId: input.commandId,
         deviceId: effectiveDeviceId,

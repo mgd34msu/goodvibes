@@ -3,6 +3,7 @@ import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
   permissionModeToAutonomyLevel,
+  withoutFileTexts,
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -60,7 +61,7 @@ import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice } from '../tui-helpers.ts';
+import { filesNotice } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
@@ -539,12 +540,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
     if (!isProgramCommand) {
-      const named = await withMentionedFiles(activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`));
       // With `onSend`, the message shown says which files it came with.
-      if (named.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
-        hooks.out(`${attachedFilesNotice(named.attachedFiles)}\n`);
-      }
-      contentToSend = named.content;
+      const isShown = hooks.onSend !== undefined;
+      contentToSend = await withMentionedFiles(
+        activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`), isShown,
+      );
+      const attached = isShown || parsed.quiet ? [] : withoutFileTexts(contentToSend).files.filter(({ missing }) => missing === undefined);
+      if (attached.length > 0) hooks.out(`${filesNotice(attached)}\n`);
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>

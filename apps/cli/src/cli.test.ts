@@ -204,10 +204,10 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
 
       // @file expansion + traversal block
       writeFileSync(join(dir, 'hello.txt'), 'hello world', 'utf8');
-      const exp = expandAtFileMentions('Check @hello.txt and @../../etc/passwd', dir);
+      const exp = expandAtFileMentions('Check @hello.txt and @/etc/passwd', dir);
       expect(exp.attachedFiles).toEqual(['hello.txt']);
       expect(exp.expanded).toContain('<file path="hello.txt">');
-      expect(exp.warnings.some((w) => w.includes('outside workspace root'))).toBe(true);
+      expect(exp.warnings).toEqual(['Skipped @/etc/passwd: outside of the project']);
 
       // Persistent redacted history
       const map = buildSlashCommandMap(createBuiltinSlashCommands());
@@ -237,12 +237,11 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(parseCliArgs(['run', 'hi', '--max-budget-usd=1.5abc']).parseError).toContain('Invalid --max-budget-usd');
       expect(parseCliArgs(['run', 'hi', '-c', ' =val']).parseError).toContain('Invalid --config');
 
-      // In-workspace symlink rejection in @file mentions
+      // A link inside the project is followed in @file mentions
       writeFileSync(join(dir, 'real.txt'), 'real content', 'utf8');
       symlinkSync(join(dir, 'real.txt'), join(dir, 'link.txt'));
       const symExp = expandAtFileMentions('Read @link.txt please', dir);
-      expect(symExp.attachedFiles).toEqual([]);
-      expect(symExp.warnings.some((w) => w.includes('not a regular file'))).toBe(true);
+      expect(symExp.expanded).toContain('<file path="link.txt">\nreal content\n</file>');
 
       // Non-streaming driver in text mode + transient -c permissions.mode=yolo cleanup
       const nonStreamingDriver: AgentDriver = {

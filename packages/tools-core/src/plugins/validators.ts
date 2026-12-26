@@ -55,15 +55,15 @@ export const DEFAULT_UI_PROMPT_TIMEOUT_MS = 60_000;
 export const MAX_UI_PROMPT_WAIT_MS = 65_000;
 export const MAX_CHANNEL_WEBHOOK_BODY_BYTES = 1024 * 1024;
 export const MAX_SANDBOX_EVENT_DEPTH = 8;
-export const MAX_SANDBOX_PENDING_EVENTS = 128;
-export const MAX_SANDBOX_EVENTS_PER_WINDOW = 64;
-export const SANDBOX_EVENT_WINDOW_MS = 1_000;
+/** Each one also goes to every connected app, so further ones wait for the next second. */
+export const MAX_PLUGIN_EVENTS_IN_A_SECOND = 64;
+/** So many events a plugin works on at a time. Further ones wait for their turn. */
+export const MAX_PLUGIN_EVENTS_AT_ONCE = 128;
 export const MAX_SANDBOX_CONCURRENT_UI_PROMPTS = 4;
 export const MAX_SANDBOX_UI_PROMPTS_PER_WINDOW = 16;
 export const SANDBOX_UI_PROMPT_WINDOW_MS = 10_000;
-export const MAX_SANDBOX_CONCURRENT_HOST_CALLS = 32;
-export const MAX_SANDBOX_HOST_CALLS_PER_WINDOW = 256;
-export const SANDBOX_HOST_CALL_WINDOW_MS = 1_000;
+/** So many files, as many requests and as many programs of a plugin at a time. Further ones wait for their turn. */
+export const MAX_PLUGIN_CALLS_AT_ONCE = 32;
 export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
 export const MAX_PLUGIN_STORAGE_VALUE_BYTES = 64 * 1024;
 export const MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN = 500;

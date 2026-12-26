@@ -1,5 +1,5 @@
-import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertLeadsWhereAdded,
   assertSafeWorkspaceDir,
@@ -8,12 +8,8 @@ import {
   foldCase,
   isCaseInsensitivePlatform,
   newFolderBehindLink,
-  openInPlace,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
-import { firstChars } from '@goodvibes/contracts';
-import { readableFileText } from './file-text.ts';
-import { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
@@ -674,186 +670,6 @@ export function inspectMultiWorkspacePathNoSymlinks(
     };
   }
   return { ...inspected, matchedRoot: matched.root, isReadOnly: readOnly };
-}
-
-/**
- * Canonical workspace-contained `@path` mention expander shared by Daemon (`turn.send`), WebUI, Desktop, and CLI/TUI.
- * Supports primary + optional attached workspace roots (fan-out across roots, `<repoName>/<path>` prefix or bare path),
- * blocks path traversal and symlinks escaping any allowed root, bounds total expanded text, and masks verified secrets.
- */
-export function expandWorkspaceAtFileMentions(
-  prompt: string,
-  workspaceRoot: string | readonly string[],
-  maxFileBytes = 64 * 1024,
-  maxFiles = 8,
-  allowPath?: (relPath: string, fullPath: string) => boolean,
-  additionalWorkspaceRoots?: readonly string[],
-): { readonly expanded: string; readonly attachedFiles: string[]; readonly warnings: string[] } {
-  const rootCandidates: string[] = [];
-  if (Array.isArray(workspaceRoot)) {
-    for (const r of workspaceRoot) {
-      if (typeof r === 'string' && r.trim()) rootCandidates.push(r);
-    }
-  } else if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
-    rootCandidates.push(workspaceRoot);
-  }
-  for (const r of additionalWorkspaceRoots ?? []) {
-    if (typeof r === 'string' && r.trim()) rootCandidates.push(r);
-  }
-  if (rootCandidates.length === 0) {
-    return { expanded: prompt, attachedFiles: [], warnings: [] };
-  }
-
-  const primary = rootCandidates[0]!;
-  const resolved = resolveWorkspaceRoots({
-    workspaceRoot: primary,
-    additionalWorkspaceRoots: rootCandidates.slice(1),
-  });
-  const roots = resolved.allRoots;
-
-  // Pre-validate all roots fail-closed if extra roots are attached
-  const canonicalRoots = roots.map((r) => ({
-    raw: r,
-    canonical: canonicalizeRootBestEffort(r),
-    label: basename(canonicalizeRootBestEffort(r)),
-  }));
-
-  const attachedFiles: string[] = [];
-  const warnings: string[] = [];
-  const seen = new Set<string>();
-  const blocks: string[] = [];
-  const re = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(prompt)) !== null) {
-    if (attachedFiles.length >= maxFiles) break;
-    const rawRel = match[1]!;
-    if (seen.has(rawRel)) continue;
-    seen.add(rawRel);
-
-    let inspected: WorkspacePathInspection | undefined;
-    let sawSymlink = false;
-    let sawOutside = false;
-    let sawUnreadable = false;
-
-    const tryRoot = (rootRaw: string, candidatePath: string): WorkspacePathInspection | undefined => {
-      try {
-        const res = inspectWorkspacePathNoSymlinks(rootRaw, candidatePath, {
-          displayPath: rawRel,
-          requireExisting: true,
-          actionLabel: 'expand',
-        });
-        if (res.ok) return res;
-        if (res.reason === 'symlink') sawSymlink = true;
-        return undefined;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code && code !== 'ENOENT' && code !== 'ENOTDIR') {
-          sawUnreadable = true;
-        } else {
-          sawOutside = true;
-        }
-        return undefined;
-      }
-    };
-
-    if (isAbsolute(rawRel)) {
-      try {
-        const anyMatched = assertWithinAnyWorkspace(roots, rawRel);
-        inspected = tryRoot(anyMatched.root, rawRel);
-      } catch {
-        sawOutside = true;
-      }
-    } else {
-      // 1. Primary root first
-      inspected = tryRoot(primary, rawRel);
-
-      // 2. Attached roots: match explicit `<repoName>/<rel>` prefix first, then direct relative fan-out
-      if (!inspected && canonicalRoots.length > 1) {
-        const slashIdx = rawRel.indexOf('/');
-        if (slashIdx > 0) {
-          const prefix = rawRel.slice(0, slashIdx);
-          const tail = rawRel.slice(slashIdx + 1);
-          for (let i = 1; i < canonicalRoots.length; i += 1) {
-            const entry = canonicalRoots[i]!;
-            if (entry.label === prefix && tail.length > 0) {
-              const found = tryRoot(entry.raw, tail);
-              if (found) {
-                inspected = found;
-                break;
-              }
-            }
-          }
-        }
-        if (!inspected) {
-          for (let i = 1; i < canonicalRoots.length; i += 1) {
-            const entry = canonicalRoots[i]!;
-            const found = tryRoot(entry.raw, rawRel);
-            if (found) {
-              inspected = found;
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    if (!inspected || !inspected.ok) {
-      if (sawSymlink) {
-        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
-      } else if (sawUnreadable) {
-        warnings.push(`Skipped @${rawRel}: unreadable file`);
-      } else if (sawOutside) {
-        warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
-      }
-      continue;
-    }
-
-    const full = inspected.fullPath;
-    const relFromMatched = relative(inspected.matchedRoot, full).replace(/\\/g, '/');
-    if (isSensitiveWorkspaceFilePath(relFromMatched)) {
-      warnings.push(`Skipped @${rawRel}: sensitive file is not expanded`);
-      continue;
-    }
-    if (allowPath && !allowPath(rawRel, full)) {
-      warnings.push(`Skipped @${rawRel}: blocked by policy`);
-      continue;
-    }
-    try {
-      // With the rest of a character that the limit cuts in two.
-      const readLimit = maxFileBytes + 4;
-      const readBuf = Buffer.allocUnsafe(readLimit);
-      const fd = openInPlace(full, inspected.realPath);
-      let bytesRead = 0;
-      let isRegularFile = false;
-      try {
-        isRegularFile = fstatSync(fd).isFile();
-        if (isRegularFile) {
-          while (bytesRead < readLimit) {
-            const n = readSync(fd, readBuf, bytesRead, readLimit - bytesRead, bytesRead);
-            if (n <= 0) break;
-            bytesRead += n;
-          }
-        }
-      } finally {
-        closeSync(fd);
-      }
-      if (!isRegularFile) continue;
-      const truncated = bytesRead > maxFileBytes;
-      const windowSlice = readBuf.subarray(0, bytesRead);
-      if (windowSlice.subarray(0, Math.min(bytesRead, maxFileBytes)).includes(0)) {
-        warnings.push(`Skipped @${rawRel}: binary file`);
-        continue;
-      }
-      const content = firstChars(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
-      const safePath = rawRel.replace(/"/g, '&quot;');
-      blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
-      attachedFiles.push(rawRel);
-    } catch {
-      warnings.push(`Skipped @${rawRel}: unreadable file`);
-    }
-  }
-  const expanded = blocks.length > 0 ? `${blocks.join('\n\n')}\n\n${prompt}` : prompt;
-  return { expanded, attachedFiles, warnings };
 }
 
 /** Validate a set of workspace roots using `@goodvibes/sandbox`'s `assertSafeWorkspaceDir`. */

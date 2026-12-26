@@ -216,6 +216,8 @@ export type MainToWorkerMessage =
       readonly syncBuf: SharedArrayBuffer;
     }
   | { readonly type: 'vm-call'; readonly callId: number; readonly call: VmCallPayload }
+  /** Who waits for this call has stopped it: nothing more begins for it. */
+  | { readonly type: 'vm-stop'; readonly callId: number; readonly reason: string }
   | { readonly type: 'vm-unregister'; readonly target: VmUnregisterTarget; readonly handleId: number }
   | { readonly type: 'dispose' }
   | {

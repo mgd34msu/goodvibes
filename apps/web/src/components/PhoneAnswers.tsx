@@ -1,6 +1,6 @@
-/** What this phone has for the agent and only sends with a press, because the passkey is needed for it. */
+/** What the agent asks of this device: whether it may, and what is only sent with a press because the passkey is needed for it. */
 import { useEffect, useState } from 'react';
-import { askedOfPhone, type PhoneNodeExecutor, type UnsentPhoneAnswer } from '../lib/phone-node.ts';
+import { askedOfDevice, type PhoneNodeExecutor, type UnsentPhoneAnswer } from '../lib/phone-node.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -43,10 +43,14 @@ export function PhoneAnswers({ client, executor, onNotify }: {
   readonly executor: PhoneNodeExecutor;
   readonly onNotify: Notify;
 }) {
+  const [questions, setQuestions] = useState(() => executor.getQuestions());
   const [answers, setAnswers] = useState(() => executor.getUnsentAnswers());
   const [sending, setSending] = useState<string>();
   useEffect(() => {
-    const show = (): void => setAnswers(executor.getUnsentAnswers());
+    const show = (): void => {
+      setQuestions(executor.getQuestions());
+      setAnswers(executor.getUnsentAnswers());
+    };
     show();
     return executor.subscribe(show);
   }, [executor]);
@@ -68,14 +72,28 @@ export function PhoneAnswers({ client, executor, onNotify }: {
     }
   };
 
-  return answers.map((answer) => (
-    <div key={answer.workId} className="gv-toast info gv-phone-answer" role="group" aria-label={askedOfPhone(answer.capability)}>
-      <strong>{askedOfPhone(answer.capability)}</strong>
-      <Contents {...answer} />
-      <span className="gv-row-wrap">
-        <button type="button" className="gv-btn gv-btn-accent" disabled={sending !== undefined} onClick={() => void send(answer.workId)}>Send</button>
-        <button type="button" className="gv-btn" disabled={sending === answer.workId} onClick={() => void executor.dropAnswer(client, answer.workId)}>Don&apos;t send</button>
-      </span>
-    </div>
-  ));
+  return (
+    <>
+      {questions.map(({ workId, capability, notification }) => (
+        <div key={workId} className="gv-toast info gv-phone-answer" role="group" aria-label={askedOfDevice(capability)}>
+          <strong>{askedOfDevice(capability)}</strong>
+          {notification !== undefined && <span>{notification}</span>}
+          <span className="gv-row-wrap">
+            <button type="button" className="gv-btn gv-btn-accent" onClick={() => executor.decide(workId, true)}>Allow</button>
+            <button type="button" className="gv-btn" onClick={() => executor.decide(workId, false)}>Don&apos;t allow</button>
+          </span>
+        </div>
+      ))}
+      {answers.map((answer) => (
+        <div key={answer.workId} className="gv-toast info gv-phone-answer" role="group" aria-label={askedOfDevice(answer.capability)}>
+          <strong>{askedOfDevice(answer.capability)}</strong>
+          <Contents {...answer} />
+          <span className="gv-row-wrap">
+            <button type="button" className="gv-btn gv-btn-accent" disabled={sending !== undefined} onClick={() => void send(answer.workId)}>Send</button>
+            <button type="button" className="gv-btn" disabled={sending === answer.workId} onClick={() => void executor.dropAnswer(client, answer.workId)}>Don&apos;t send</button>
+          </span>
+        </div>
+      ))}
+    </>
+  );
 }

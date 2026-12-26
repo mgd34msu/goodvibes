@@ -267,15 +267,14 @@ def open_outputs(name):
     except OSError:
       continue
     OUTPUTS["folder"] = os.path.join(folder, name)
+    finish_left()
     for other in left:
       at = os.path.join(folder, other)
       try:
-        if other.startswith(("change-", "unfinished-")):
-          clear_up(at)
         # Of a session that was cut off
-        elif other != name and os.lstat(at).st_mtime < time.time() - 30 * 86400:
+        if other != name and not other.startswith(("change-", "unfinished-")) and os.lstat(at).st_mtime < time.time() - 30 * 86400:
           shutil.rmtree(at, ignore_errors=True)
-      except (OSError, ValueError, IndexError):
+      except OSError:
         pass
     return
 

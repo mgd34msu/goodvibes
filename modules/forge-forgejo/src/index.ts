@@ -5,6 +5,7 @@ import {
   cantBeRead,
   chatsOf,
   defineModule,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   isBranchName,
@@ -506,7 +507,7 @@ export function createForgejoModule(
         }),
         activityLabel: (i) => {
           const { owner, repo } = i as { readonly owner?: string; readonly repo?: string };
-          return `Listing Forgejo PRs${owner && repo ? ` (${owner}/${repo})` : ''}`.slice(0, 120);
+          return firstChars(`Listing Forgejo PRs${owner && repo ? ` (${owner}/${repo})` : ''}`, 120);
         },
         execute: async (i, toolCtx) => {
           const chat = chats.ofTool(toolCtx.sessionId);

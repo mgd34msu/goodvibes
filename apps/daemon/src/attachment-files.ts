@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileSizeText, firstChars, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
@@ -20,6 +20,7 @@ import type { LongText } from '@goodvibes/mod-contracts';
 import { freeMemory, removeTree } from '@goodvibes/sandbox';
 import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
+import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */
@@ -31,10 +32,6 @@ const SMALLER_PICTURE: PictureLimits = { maxSide: 8_000, maxBytes: 3.75 * 1024 *
 const MODEL_PDF_BYTES = 20 * 1024 * 1024;
 /** Reading a picture takes about this many times the size of its file. */
 const PICTURE_MEMORY = 4;
-/** How much of a model's window the texts of one message's files can take: the conversation and the answer need the rest. */
-const TEXTS_IN_WINDOW = 0.6;
-const USUAL_WINDOW = 128_000;
-const CHARS_PER_TOKEN = 4;
 
 interface MessageWithFiles {
   /** Missing for what the user writes now. */
@@ -275,22 +272,6 @@ function textBlock(name: string, text: string): string {
   return `<attachment name="${name}">\n${text}\n</attachment>`;
 }
 
-/** The text of a file, or its beginning. */
-interface FileText {
-  readonly text: string;
-  readonly isWhole: boolean;
-  /** It ends in the middle of its first line. */
-  readonly isLineCut: boolean;
-  /** How many lines the whole text has, if it was read to its end. */
-  readonly lines?: number | undefined;
-}
-
-function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
-  const end = text.lastIndexOf('\n', maxChars);
-  const isLineCut = end <= 0;
-  return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines };
-}
-
 /** How many lines the kept texts of Office files have. Those files stay as they are. */
 const lineCounts = new Map<string, Promise<number>>();
 
@@ -317,20 +298,7 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   const place = await realpath(office?.path ?? path);
   const part = await readTextPart(place, { maxChars });
   if (!part) return NO_TEXT;
-  const lines = part.total ?? (office && await linesOfKept(place));
-  return { text: part.lines.join('\n'), isWhole: part.last === lines && !part.isLineCut, isLineCut: part.isLineCut, lines };
-}
-
-/** What each gets of `room`: the small ones all they want, the others the same. */
-function sharesOf(wanted: readonly number[], room: number): readonly number[] {
-  const shares = [...wanted];
-  let left = room;
-  wanted.map((size, i) => ({ size, i })).sort((a, b) => a.size - b.size).forEach(({ size, i }, before) => {
-    const share = Math.min(size, Math.floor(left / (wanted.length - before)));
-    shares[i] = share;
-    left -= share;
-  });
-  return shares;
+  return asFileText(part, part.total ?? (office && await linesOfKept(place)));
 }
 
 const pathForAgent = ({ id, name }: AttachmentRecord): string => `${ATTACHMENT_PATH}${id}/${name}`;
@@ -344,7 +312,7 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
   dataDir: string,
   sessionId: string,
   message: M,
-  window = USUAL_WINDOW,
+  window?: number,
   signal?: AbortSignal,
 ): Promise<M> {
   const attachments = message.attachments ?? [];
@@ -361,21 +329,17 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
     return `[${attached(file)}. ${why} Commands find it at "${await workingCopy(dataDir, sessionId, path)}".]`;
   };
 
-  const room = window * TEXTS_IN_WINDOW;
+  // The message can hold the texts of files it names, which leave at least half of the room.
+  const room = Math.max(roomForTexts(window) / 2, roomForTexts(window) - tokensOfText(message.content));
   const texts = await Promise.all(files.map((file) => textOf(dataDir, sessionId, file, room * CHARS_PER_TOKEN, signal)));
-  const tokens = texts.map((text) => (typeof text === 'string' ? 0 : tokensOfText(text.text)));
-  const shares = sharesOf(tokens, room);
-  const blocks = await Promise.all(files.map(async (file, i) => {
-    const all = texts[i]!;
-    if (typeof all === 'string') return without(file, all);
-    const given = shares[i]! < tokens[i]! ? beginningOf(all, Math.floor(all.text.length * shares[i]! / tokens[i]!)) : all;
+  const blocks = await Promise.all(withinRoom(texts, room).map(async (given, i) => {
+    const file = files[i]!;
+    if (typeof given === 'string') return without(file, given);
     const block = textBlock(file.name, given.text);
     if (given.isWhole) return block;
-    const last = given.text.split('\n').length;
-    const of = given.lines === undefined ? '' : ` of ${given.lines}`;
-    const shown = given.isLineCut ? `the first ${given.text.length} characters of line 1${of}` : `lines 1-${last}${of}${/\.xlsx$/i.test(file.name) ? ', one for each row' : ''}`;
-    const next = given.isLineCut ? `startLine 1, startColumn ${given.text.length + 1}` : `startLine ${last + 1}`;
-    return `${block}\n\n${await without(file, `These are only ${shown}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.`)}`;
+    const { shown, next } = partShown(given);
+    const rows = !given.isLineCut && /\.xlsx$/i.test(file.name) ? ', one for each row' : '';
+    return `${block}\n\n${await without(file, `These are only ${shown}${rows}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.`)}`;
   }));
 
   const media = await Promise.all(attachments.filter((file) => !isToRead(file)).map(async (file): Promise<{ readonly files?: AttachmentRecord[]; readonly note?: string }> => {

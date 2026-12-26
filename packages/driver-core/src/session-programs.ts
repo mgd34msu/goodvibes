@@ -3,7 +3,7 @@
  * the session or sent a message, so the session is taken from there and not from the driver.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isInUnit, listensOnPort, readProcesses, type SeenProcess } from '@goodvibes/sandbox';
+import { isInUnit, listensOnPort, OUT_OF_MEMORY, readProcesses, watchMemory, type SeenProcess } from '@goodvibes/sandbox';
 import { belongsTo, type ProgramIdentity } from './program-remains.ts';
 
 interface SessionProgram extends ProgramIdentity {
@@ -12,12 +12,32 @@ interface SessionProgram extends ProgramIdentity {
   firstMessageAt?: number | undefined;
 }
 
+/** The end of a program can be seen this much later than what it did to the reply. */
+const SEEN_LATER_MS = 1_000;
+
 const currentSession = new AsyncLocalStorage<string>();
 const running = new Map<string, Set<SessionProgram>>();
+/** For each session that works on a reply: called when a program of it ends meanwhile. */
+const onProgramEnd = new Map<string, () => void>();
 
-/** The programs started during `work` run for this session. */
-export function workForSession<Result>(sessionId: string, work: () => Result): Result {
-  return currentSession.run(sessionId, work);
+/** The programs started during `work`, a reply, run for this session. When one of them ended for want of memory, the error says so. */
+export async function workForSession<Result>(sessionId: string, work: () => Promise<Result>): Promise<Result> {
+  const hasRunOut = watchMemory();
+  const { promise: programEnd, resolve: noteEnd } = Promise.withResolvers<true>();
+  const onEnd = (): void => noteEnd(true);
+  onProgramEnd.set(sessionId, onEnd);
+  try {
+    return await currentSession.run(sessionId, work);
+  } catch (err) {
+    if (err instanceof Error && hasRunOut()) {
+      const isSeen = await Promise.race([programEnd, new Promise((resolve) => { setTimeout(resolve, SEEN_LATER_MS); })]);
+      // Not every error lets its message be set.
+      if (isSeen) Object.defineProperty(err, 'message', { value: `${err.message.replace(/\.$/, '')}. ${OUT_OF_MEMORY}`, configurable: true, writable: true });
+    }
+    throw err;
+  } finally {
+    if (onProgramEnd.get(sessionId) === onEnd) onProgramEnd.delete(sessionId);
+  }
 }
 
 /** Call when a program has started. */
@@ -29,6 +49,7 @@ export function noteStart(program: ProgramIdentity & { readonly pid: number }, e
   const entry: SessionProgram = { ...program };
   programs.add(entry);
   const remove = (): void => {
+    onProgramEnd.get(sessionId)?.();
     programs.delete(entry);
     if (programs.size === 0 && running.get(sessionId) === programs) running.delete(sessionId);
   };

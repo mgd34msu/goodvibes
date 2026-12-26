@@ -97,6 +97,7 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -553,8 +554,10 @@ export function populateOptInCatalog(deps: {
     screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
-      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      set: (k, v, isFor) => { secrets.setAll({ [k]: v }, isFor); },
       setAll: (changes) => { secrets.setAll(changes); },
+      savedFor: (k) => secrets.savedFor(k),
+      noteFor: (places) => { noteWhatKeysAreFor(secrets, places); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },

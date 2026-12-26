@@ -384,7 +384,11 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) removeIfPossible(`${this.folder}${ending}`);
+    // The second line is what `GitFiles` keeps there.
+    for (const ending of [
+      '', '.of', '.before', '.link', '.next', '.never', '.hooks',
+      '.files', '.files.next', '.packed-refs', '.locks', '.again', '.HEAD', '.trees',
+    ]) removeIfPossible(`${this.folder}${ending}`);
   }
 
   /**

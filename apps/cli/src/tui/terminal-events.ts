@@ -580,7 +580,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
           } else if (hit.id.startsWith('compaction:') && tui.activeWorkspaceModal?.kind === 'compaction') {
             const idx = Number.parseInt(hit.id.slice('compaction:'.length), 10);
-            if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.entries.length) {
+            if (idx >= tui.activeWorkspaceModal.entries.length && tui.activeWorkspaceModal.selectedIndex === idx) {
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
+            } else if (Number.isFinite(idx) && idx >= 0) {
               tui.activeWorkspaceModal.selectedIndex = idx;
               actions.renderNow();
             }

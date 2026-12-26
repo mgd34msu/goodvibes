@@ -29,6 +29,8 @@ import {
   ModuleRegistry,
   SessionEngine,
   sweepStaleWebSocketOutboxes,
+  whyItWaits,
+  type WayOut,
 } from '@goodvibes/kernel';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
@@ -65,7 +67,14 @@ import {
   whyNoRoom,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { clearBackupLeftovers, EncryptedSecretsStore, KeyOutOfReachError, type KeychainWait } from '@goodvibes/secrets';
+import {
+  clearBackupLeftovers,
+  EncryptedSecretsStore,
+  KeyOutOfReachError,
+  SecretStoreUnreadableError,
+  VaultShutError,
+  type KeychainWait,
+} from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -163,6 +172,7 @@ import { storedContextEdits } from './model-conversation.ts';
 import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
+import { oidcSecretPlace } from './oidc-routes.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
@@ -171,6 +181,7 @@ import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
+import { mcpKeyPlaces } from './mcp-keys.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -338,9 +349,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
   /** Whether an error already tells a person all there is to know. */
   const saysItself = (err: unknown): boolean =>
-    err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError;
+    err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError
+    || err instanceof KeyOutOfReachError || err instanceof VaultShutError;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (saysItself(err) || isDiskFull(err)) return true;
+    // Another version could not open the vault either.
+    if (saysItself(err) || err instanceof SecretStoreUnreadableError || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -363,13 +376,14 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
   let saidWaiting: string | undefined;
   /** Says wherever a person may look for what the start waits. */
-  const sayWaiting = (why: string): void => {
+  const sayWaiting = (why: string, wayOut?: WayOut): void => {
     if (why === saidWaiting) return;
     saidWaiting = why;
-    cleanupRefs.homeLock?.noteService('waiting', why);
-    console.warn(`[goodvibes-daemon] ${why}`);
-    if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = why;
-    else cleanupRefs.startNotice = new StartNotice(host, requestedPort, why);
+    cleanupRefs.homeLock?.noteService('waiting', why, wayOut);
+    const all = whyItWaits(dataDir, { why, wayOut }) ?? why;
+    console.warn(`[goodvibes-daemon] ${all}`);
+    if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = all;
+    else cleanupRefs.startNotice = new StartNotice(host, requestedPort, all);
   };
 
   try {
@@ -457,7 +471,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(wait ? { wait } : {}),
     });
     const secrets = await (options.start
-      ? options.start.mayWait((signal, onWaiting) => openVault({ signal, onWaiting: (why) => { onWaiting(); sayWaiting(why); } }))
+      ? options.start.mayWait((signal, onWaiting) => openVault({
+        signal,
+        onWaiting: (why, isLost) => {
+          onWaiting();
+          sayWaiting(why, isLost ? 'without-secrets' : undefined);
+        },
+      }))
       : openVault());
     if (saidWaiting !== undefined) {
       cleanupRefs.homeLock?.noteService('starting');
@@ -1215,6 +1235,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    if (!options.checkStartOnly) {
+      noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
+    }
     const driversBundle = createDaemonDrivers({
       programAccounts,
       options,

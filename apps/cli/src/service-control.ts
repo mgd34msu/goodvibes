@@ -6,7 +6,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isDaemonSupervised } from '@goodvibes/daemon';
-import { homeHolder, type HomeOwnerClaim } from '@goodvibes/kernel';
+import { homeHolder, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import { compareVersions } from '../../daemon/src/boot-rollback.ts';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import {
@@ -125,10 +125,11 @@ const HOW_FAR: Readonly<Record<NonNullable<HomeOwnerClaim['service']>, string>> 
 };
 
 /** What runs, for a person. */
-async function describe({ isInstalled, notInstalled, keptPid }: Place, running: Running): Promise<readonly string[]> {
+async function describe({ dataDir, isInstalled, notInstalled, keptPid }: Place, running: Running): Promise<readonly string[]> {
   if (!running.address) {
     if (running.service === undefined) return [`Another GoodVibes program${numbered(running)} is at work on the data.`];
-    return [`GoodVibes${numbered(running)} ${HOW_FAR[running.service]}.`, ...(running.why === undefined ? [] : [running.why])];
+    const why = whyItWaits(dataDir, running);
+    return [`GoodVibes${numbered(running)} ${HOW_FAR[running.service]}.`, ...(why === undefined ? [] : [why])];
   }
   const where = `${running.address.url} (process ${running.pid})`;
   const pid = await keptPid();

@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { programState, rankProviders, ruleLine, type SavedRule } from '@goodvibes/client-runtime';
+import { programState, rankProviders, ruleLine, setupJobLine, type SavedRule } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
@@ -944,7 +944,7 @@ function driverSetupLines(setup: ProgramSetup, tokens: TuiThemeTokens): InsetLin
   const terminalCommand = updateForTerminal(setup);
   return [
     { text: programVersionLine(setup), style: { fg: setup.isBehind ? tokens.warning : tokens.textMuted } },
-    ...(job ? [{ text: sanitizeDisplayText(job.message), style: { fg: job.status === 'failed' ? tokens.warning : tokens.brand } }] : []),
+    ...(job ? [{ text: sanitizeDisplayText(setupJobLine(job)), style: { fg: job.status === 'failed' ? tokens.warning : tokens.brand } }] : []),
     ...(problem ? [{ text: sanitizeDisplayText(problem), style: { fg: tokens.warning } }] : []),
     ...(programSetupAction(setup) === 'install'
       ? [{ text: `Press i to run the model provider's own installer: ${setup.installCommand}`, style: { fg: tokens.textFaint } }]

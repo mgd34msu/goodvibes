@@ -50,6 +50,10 @@ export interface Edited {
   readonly text: string;
   /** It waited in the queue when that was begun. It has the same id there and in the conversation. */
   readonly isQueued: boolean;
+  /** When the message was written. */
+  readonly createdAt: number;
+  /** Nothing was typed over it yet. */
+  readonly isUntouched?: boolean | undefined;
   /** It is on its way into a branch. */
   readonly isBusy?: boolean | undefined;
 }
@@ -115,7 +119,7 @@ function put(key: string, draft: Draft): void {
 /** Nothing is under way any more on a page that has just been loaded. */
 function editedIn(key: string): Draft['edited'] {
   const kept = JSON.parse(safeGetLocalStorage(EDITED_PREFIX + key) ?? '{}') as Draft['edited'];
-  return Object.fromEntries(Object.entries(kept).map(([id, { text, isQueued }]) => [id, { text, isQueued }]));
+  return Object.fromEntries(Object.entries(kept).map(([id, { isBusy: _isBusy, ...one }]) => [id, one]));
 }
 
 function draftOf(key: string): Draft {

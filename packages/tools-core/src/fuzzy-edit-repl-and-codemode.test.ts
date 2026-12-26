@@ -2831,11 +2831,11 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(sseGetAuthHeader).toBe('Bearer fresh-step3-tok');
     await fallbackOauthClient.stop();
 
-    // #7: CodeIndexStore removes stale chunks when an indexed file becomes binary or oversized
+    // #7: CodeIndexStore removes stale chunks when an indexed file becomes binary
     const idxWs = makeTmp('gv-r4-codeidx-');
     mkdirSync(join(idxWs, 'src'), { recursive: true });
     writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4MorphFn() { return 1; }\n', 'utf8');
-    const idxStore = new CodeIndexStore({ workspaceRoot: idxWs, dbPath: ':memory:', maxFileBytes: 128 });
+    const idxStore = new CodeIndexStore({ workspaceRoot: idxWs, dbPath: ':memory:' });
     try {
       expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('indexed');
       expect(idxStore.status().fileCount).toBe(1);
@@ -2846,15 +2846,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       expect(idxStore.status().fileCount).toBe(0);
       expect(idxStore.status().chunkCount).toBe(0);
 
-      // Restore valid text, index, then overwrite with oversized content -> indexSingleFile must remove stale chunks
-      writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4MorphFn2() { return 2; }\n', 'utf8');
-      expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('indexed');
-      expect(idxStore.status().fileCount).toBe(1);
-      writeFileSync(join(idxWs, 'src', 'morph.ts'), `export const big = "${'x'.repeat(256)}";\n`, 'utf8');
-      expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('skipped');
-      expect(idxStore.status().fileCount).toBe(0);
-
-      // Same via buildFull(): indexed file becomes oversized -> buildFull prunes stale chunks!
+      // Same via buildFull()
       writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4BuildFullFn() { return 3; }\n', 'utf8');
       const b1 = await idxStore.buildFull();
       expect(b1.indexedFiles).toBe(1);

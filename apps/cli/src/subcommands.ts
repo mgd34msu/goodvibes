@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { isUnknownMethod, nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  aboutDeletingWorkflow,
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   pastedSecret,
@@ -16,6 +17,7 @@ import {
   type ListedSchedule,
   type PermissionMode,
   type ProjectRecord,
+  type WorkflowUse,
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
@@ -1388,8 +1390,27 @@ export async function handleExtendedSubcommand(input: {
       printVal({ runs: runs.map(({ run }) => run) });
       return 0;
     }
+    if (act === 'delete') {
+      const id = subArgs[1];
+      if (!id) {
+        return emitUsageError('Usage: goodvibes workflows delete <workflowId> [--yes]', output, out, errOut);
+      }
+      const use = await ensureModuleRpc<WorkflowUse>(client, 'mod-workflows', 'workflows.usedBy', { id }, { autoEnable: false });
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(yes),
+        isTty,
+        output,
+        stdin,
+        out,
+        errOut,
+        prompt: sanitizeDisplayText([`Delete workflow "${id}"?`, ...aboutDeletingWorkflow(use)].join(' ')),
+      });
+      if (!confirmed) return 2;
+      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.delete', { id }, { autoEnable: false }));
+      return 0;
+    }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs]`, output, out, errOut);
+      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|delete <workflowId>]`, output, out, errOut);
     }
     printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }), 'workflows'));
     return 0;

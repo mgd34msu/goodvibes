@@ -3,6 +3,7 @@ import {
   beginProgramSetup,
   followProgramSetup,
   loadProgramSetups,
+  setupProgress,
   withNewestVersion,
   type GoodVibesClient,
   type ProgramRpcCall,
@@ -154,7 +155,12 @@ export function ProgramSetupLine({ setup, setups }: { readonly setup: ProgramSet
       {terminalCommand && (
         <span className="gv-muted">Update it in a terminal: <code className="gv-mono">{terminalCommand}</code></span>
       )}
-      {job && <span role="status" style={{ color: job.status === 'failed' ? 'var(--warn)' : 'var(--text-2)' }}>{job.message}</span>}
+      {job && (
+        <div style={{ color: job.status === 'failed' ? 'var(--warn)' : 'var(--text-2)' }}>
+          <span role="status">{job.message}</span>
+          {setupProgress(job) && <span className="gv-muted">{` ${setupProgress(job)}`}</span>}
+        </div>
+      )}
     </div>
   );
 }

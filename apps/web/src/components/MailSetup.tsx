@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
-  awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, MAIL_PROVIDERS, mailAccountAgain,
-  mailAccountProblem, NEW_AWAITED_MAIL, waitForMail,
+  awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, IMAP_SERVER_HELP, MAIL_PROVIDERS,
+  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
@@ -25,8 +25,8 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   const [draft, setDraft] = useState(EMPTY_MAIL_ACCOUNT);
   const formRef = useRef<HTMLDivElement>(null);
   const problem = mailAccountProblem(draft);
-  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, example?: string) => (
-    <Field label={name}>
+  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
+    <Field label={name} help={help}>
       <input
         {...(part === 'label' ? {} : AS_TYPED)}
         className="gv-input"
@@ -59,8 +59,8 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
         {field('address', 'Email address', 'me@example.com')}
         {draft.provider === 'imap-smtp' ? (
           <>
-            {field('imapHost', 'IMAP server', 'imap.example.com')}
-            {field('smtpHost', 'SMTP server, to send mails', 'smtp.example.com')}
+            {field('imapHost', 'IMAP server', 'imap.example.com', IMAP_SERVER_HELP)}
+            {field('smtpHost', 'SMTP server, to send mails', 'smtp.example.com', SMTP_SERVER_HELP)}
             {field('password', 'Password or app password')}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}

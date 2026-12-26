@@ -10,6 +10,7 @@ import {
   type GoodVibesModule,
   type HookRunWatcher,
   type KeptRecording,
+  type KeyPlaces,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -68,6 +69,7 @@ import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
+import { workflowStarters } from './workflow-starters.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -500,13 +502,13 @@ export function createDefaultOptInCatalog(deps: {
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretPort?: {
+  readonly secretPort?: (KeyPlaces & {
     get(key: string): string | undefined;
-    set(key: string, value: string): void;
+    set(key: string, value: string, isFor?: string): void;
     setAll(changes: SecretChanges): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
-  } | undefined;
+  }) | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
     list?: (() => readonly { readonly key: string }[]) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
@@ -772,8 +774,10 @@ export function createDefaultOptInCatalog(deps: {
     ? {
         get: vaultSecretResolver,
         getAsync: vaultSecretResolverAsync,
-        set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        set: (key: string, value: string, isFor?: string): void => { deps.secretPort!.set(key, value, isFor); },
         setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
+        savedFor: (key: string): string | undefined => deps.secretPort!.savedFor?.(key),
+        noteFor: (places: Parameters<NonNullable<KeyPlaces['noteFor']>>[0]): void => { deps.secretPort!.noteFor?.(places); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -1131,6 +1135,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         onRunRead: deps.onWorkflowRunRead,
+        starters: () => workflowStarters(deps.db),
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,

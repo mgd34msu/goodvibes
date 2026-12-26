@@ -227,7 +227,7 @@ is_own_entry() {
 
 find_installation() {
   # In the second are no programs any more, only what still runs may have been started from there.
-  FOLDERS=() GONE_FOLDERS=() CHECKOUTS=() ENTRIES=() DATA_DIRS=() FOUND=0
+  FOLDERS=() GONE_FOLDERS=() CHECKOUTS=() ENTRIES=() DATA_DIRS=() LINKED="" FOUND=0
   local found=() file folder name self
   if command -v systemctl >/dev/null 2>&1; then
     # Where systemd has it from. The shell may have another XDG_CONFIG_HOME, or none.
@@ -267,7 +267,13 @@ find_installation() {
   if [ -n "${DATA_DIR}" ]; then DATA_DIRS+=("${DATA_DIR}"); fi
   for file in ${found[@]+"${found[@]}"}; do
     if [ ! -f "${file}" ] || [ ! -w "${file%/*}" ] || ! is_own_entry "${file}"; then continue; fi
-    for folder in ${ENTRIES[@]+"${ENTRIES[@]}"}; do if [ "${folder}" -ef "${file}" ]; then continue 2; fi; done
+    for folder in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
+      if [ "${folder}" -ef "${file}" ]; then
+        # Somebody has linked the entry that GoodVibes wrote to the usual folder, so that systemd finds it.
+        if [ -L "${folder}" ] && [ ! -L "${file}" ]; then LINKED="${file}"; fi
+        continue 2
+      fi
+    done
     ENTRIES+=("${file}")
     folder="$(data_of "${file}")"
     if [ -n "${folder}" ] && ! has "${folder}" ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; then DATA_DIRS+=("${folder}"); fi
@@ -466,8 +472,8 @@ end_running() {
 # Deleting
 
 remove_entry() {
-  # A link belongs to somebody who keeps the file elsewhere. That one stays.
-  rm -f -- "$1"
+  # A link belongs to somebody who keeps the file elsewhere. That one stays, unless GoodVibes wrote it.
+  rm -f -- "$1" ${LINKED:+"${LINKED}"}
   case "$1" in
     *.service)
       rm -f -- "${1%/*}/default.target.wants/${UNIT}"

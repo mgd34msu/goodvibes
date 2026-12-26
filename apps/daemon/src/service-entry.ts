@@ -1,7 +1,7 @@
 /** The entry `goodvibes service install` writes for the system's service manager. */
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit, runCommand } from '@goodvibes/driver-core';
 import { waitingFor, writeFileAtomic } from '@goodvibes/sandbox';
 
@@ -91,15 +91,76 @@ export function lifeOfService(kind: ServiceManager): readonly string[] {
   return [restart, ...rest.flatMap(({ lines }) => lines)];
 }
 
-export function resolveServiceFilePath(kind: ServiceManager): string {
-  return kind === 'launchd'
-    ? join(homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`)
-    : join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
+const ownEnv = (): Record<string, string> => (
+  Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
+);
+
+const isSameFile = (one: string, other: string): boolean => {
+  try {
+    return realpathSync(one) === realpathSync(other);
+  } catch {
+    return false;
+  }
+};
+
+const isPlainFile = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+
+/**
+ * The folder of the user's own entries, among those that systemd reads: its `XDG_CONFIG_HOME` may be another one than that
+ * of this program. Undefined without an answer, and for the systemd of a session with another home folder.
+ */
+async function folderSystemdReads(): Promise<string | undefined> {
+  if (Bun.which('systemctl') === null) return undefined;
+  const { stdout } = await runCommand(['systemctl', '--user', 'show', '--property=UnitPath', '--property=Environment'], { env: ownEnv() });
+  // One with a space in it stands in quotes.
+  const wordsOf = (property: string): string[] => {
+    const line = stdout.split('\n').find((one) => one.startsWith(`${property}=`))?.slice(property.length + 1) ?? '';
+    return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|\S+/g)].map(([word, quoted]) => quoted?.replace(/\\(.)/g, '$1') ?? word);
+  };
+  const home = wordsOf('Environment').find((word) => word.startsWith('HOME='))?.slice('HOME='.length);
+  if (home === undefined || !isSameFile(home, homedir())) return undefined;
+  return wordsOf('UnitPath').find((folder) => folder.endsWith('/systemd/user'));
+}
+
+export interface ServiceFile {
+  readonly path: string;
+  /** An entry that GoodVibes 4.4.0 and earlier wrote to `~/.config`, although systemd reads another folder. */
+  readonly unread?: string;
+}
+
+export async function findServiceFile(kind: ServiceManager): Promise<ServiceFile> {
+  if (kind === 'launchd') return { path: join(homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`) };
+  const usual = join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
+  const stated = process.env['XDG_CONFIG_HOME']?.trim();
+  const folder = await folderSystemdReads().catch(() => undefined)
+    ?? (stated && isAbsolute(stated) ? join(stated, 'systemd', 'user') : dirname(usual));
+  const path = join(folder, SYSTEMD_UNIT);
+  // Somebody may have linked the one to the other, so that systemd finds it.
+  if (isSameFile(path, usual)) return { path: isPlainFile(path) ? path : usual };
+  return { path, ...(isPlainFile(usual) ? { unread: usual } : {}) };
+}
+
+/** Deletes an entry that systemd doesn't read, with the link that says when it is started. */
+export function dropUnreadEntry({ unread }: ServiceFile): void {
+  if (unread === undefined) return;
+  rmSync(join(dirname(unread), 'default.target.wants', SYSTEMD_UNIT), { force: true });
+  rmSync(unread, { force: true });
+}
+
+/** Brings an entry that systemd doesn't read to where it does. Says whether there was something to do. */
+export function moveUnreadEntry(file: ServiceFile): boolean {
+  const { path, unread } = file;
+  if (unread === undefined || lstatSync(path, { throwIfNoEntry: false })) return false;
+  const text = readFileSync(unread, 'utf8');
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileAtomic(path, text, { mode: 0o600, ensurePrivateParent: false });
+  dropUnreadEntry(file);
+  return true;
 }
 
 async function changeServiceEntry(change: (text: string, kind: ServiceManager) => string): Promise<void> {
   const kind = process.platform === 'darwin' ? 'launchd' : 'systemd';
-  const path = resolveServiceFilePath(kind);
+  const { path } = await findServiceFile(kind);
   let text: string;
   try {
     // A link belongs to somebody who keeps the file elsewhere.
@@ -113,8 +174,7 @@ async function changeServiceEntry(change: (text: string, kind: ServiceManager) =
   writeFileAtomic(path, changed, { mode: 0o600, ensurePrivateParent: false });
   // launchd reads it at the next login.
   if (kind === 'launchd') return;
-  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  await runCommand(['systemctl', '--user', 'daemon-reload'], { env });
+  await runCommand(['systemctl', '--user', 'daemon-reload'], { env: ownEnv() });
 }
 
 const isLineAfterTheEnd = (line: string): boolean => line.startsWith(AFTER_THE_END);

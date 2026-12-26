@@ -19,13 +19,16 @@ import {
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
 import {
+  dropUnreadEntry,
+  findServiceFile,
   LAUNCHD_LABEL,
   lifeOfService,
-  resolveServiceFilePath,
+  moveUnreadEntry,
   SYSTEMD_UNIT,
   systemdCommand,
   systemdVariable,
   watchEndOfService,
+  type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
@@ -348,7 +351,6 @@ export async function handleServiceSubcommand(
   const action = (subArgs[0] ?? 'print').toLowerCase();
   const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
   const kind: 'systemd' | 'launchd' = explicitKind ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
-  const unitPath = opts?.unitPathOverride ?? resolveServiceFilePath(kind);
   const whichFn = opts?.whichImpl ?? ((cmd: string) => Bun.which(cmd));
   const runContainedFn = opts?.runContainedImpl ?? runContained;
   const resolveBinaryFn = opts?.resolveBinaryImpl ?? (() => resolvePreferredServiceBinary({ which: whichFn }));
@@ -378,8 +380,14 @@ export async function handleServiceSubcommand(
     out(generateServiceConfig(kind, binPath, home));
     return 0;
   }
+  const serviceFile: ServiceFile = opts?.unitPathOverride === undefined ? await findServiceFile(kind) : { path: opts.unitPathOverride };
+  const { path: unitPath } = serviceFile;
   if (action === 'check') {
     const installed = existsSync(unitPath);
+    if (!installed && serviceFile.unread !== undefined) {
+      out(`Service (${kind}): installed at ${serviceFile.unread}, where systemd does not look for it. This puts it in the right folder: goodvibes service install\n`);
+      return 1;
+    }
     out(`Service (${kind}): ${installed ? `installed at ${unitPath}` : `not installed (${unitPath})`}\n`);
     return installed ? 0 : 1;
   }
@@ -401,6 +409,7 @@ export async function handleServiceSubcommand(
     }
     removeUnfinishedFiles(dirname(unitPath), 'project');
     writeFileAtomic(unitPath, generateServiceConfig(kind, resolvedBin, home), { mode: 0o600, ensurePrivateParent: false });
+    dropUnreadEntry(serviceFile);
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
       await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false }).catch(() => {});
@@ -437,12 +446,17 @@ export async function handleServiceSubcommand(
       });
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
+    dropUnreadEntry(serviceFile);
     out(`Removed ${kind} service (${unitPath}).\n`);
     return 0;
   }
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
+      if (action !== 'status' && moveUnreadEntry(serviceFile)) {
+        await run(['systemctl', '--user', 'daemon-reload']);
+        await run(['systemctl', '--user', 'enable', SYSTEMD_UNIT]);
+      }
       const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
       // A start, too, waits for the end of one that is still ending.
       const res = await (action === 'status' ? job : whileWaiting(job));

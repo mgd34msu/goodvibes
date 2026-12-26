@@ -852,7 +852,7 @@ export class EmailAccountRegistry {
   /** Asks a mail service in the name of an account. */
   async accountRequest(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal?: AbortSignal): Promise<AccountRequest> {
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal);
-    return (url, within) => this.publicHttpsRequest(url, { headers: { authorization: `Bearer ${token}` }, signal: within });
+    return (url, within, method) => this.publicHttpsRequest(url, { method, headers: { authorization: `Bearer ${token}` }, signal: within });
   }
 
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */

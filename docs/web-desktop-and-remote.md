@@ -97,6 +97,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
   - Enabling `relay` or `all-remote` fails closed until at least one owner passkey is registered locally, preventing accidental remote lockout.
   - What you change for several machines at once, such as a model's price, asks for the passkey of each machine that needs one. The question names the machine when it isn't the open one.
   - Only something you press or send brings up the question for your passkey. A list that needs it says so when its page opens, and a button there loads it.
+  - Opening or saving a file of a mail asks for the passkey once, however large the file is. While a PDF or a mail with pictures is open, its other pages and pictures follow without another question.
 - **Per-Principal Isolation & Origin Validation**: Owner, paired device, restricted device, peer-link, and session-scoped principals are strictly isolated across HTTP, WebSocket, SSE, and RPC streams, with strict `Origin` checks on WebSocket upgrades and cookie logouts.
 
 ---

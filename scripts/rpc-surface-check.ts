@@ -284,6 +284,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'email.accounts.register': 'admin',
   'email.accounts.remove': 'admin',
   'email.accounts.sync': 'admin',
+  'email.attachments.close': 'ui',
   'email.attachments.get': 'ui',
   'email.attachments.list': 'agent',
   'email.attachments.pdf': 'ui',

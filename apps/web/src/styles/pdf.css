@@ -25,7 +25,10 @@
   max-width: none;
 }
 
+/* Above the layer with the words, for its button to be pressed. */
 .gv-pdf-problem {
+  position: relative;
+  z-index: 1;
   margin: 16px;
   color: #444;
 }

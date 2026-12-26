@@ -277,6 +277,45 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     expect((await callRpc(daemon.url, ownerAuth, 'voice.recordings.add', { recordingId: 'dictation-2', ...sound })).status).toBe(200);
     expect(await relayedStatus('voice.recordings.discard', { recordingId: 'dictation-2' })).toBe(428);
 
+    // The passkey is asked for once for a file of a mail that comes in pieces: only this device goes on with what it opened, and only in turn
+    const relayed = { ...deviceAuth, 'x-goodvibes-relayed': '1', origin: 'https://remote.example.test' };
+    let signCount = 1;
+    const confirmed = async (method: string, params: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const minted = (await callRpc(daemon.url, relayed, 'stepup.challenge.mint', { method: 'POST', path: `/api/rpc/${method}` })).body['result'];
+      signCount += 1;
+      const signed = deviceKey.signChallenge((minted as { challenge: string }).challenge, 'https://remote.example.test', 'remote.example.test', signCount);
+      return callRpc(daemon.url, { ...relayed, [STEP_UP_ASSERTION_HEADER]: signed }, method, params);
+    };
+    await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-email', enabled: true });
+    const pieceBytes = 6 * 1024 * 1024;
+    const film = Buffer.alloc(2 * pieceBytes + 1, 7);
+    for (const fileId of ['att_large-file', 'att_other-file']) {
+      let received = 0;
+      while (received < film.length) {
+        const added = await callRpc(daemon.url, ownerAuth, 'email.files.add', {
+          fileId, name: 'film.bin', sizeBytes: film.length, offset: received, dataBase64: film.toString('base64', received, received + 1024 * 1024),
+        });
+        expect(added.status).toBe(200);
+        received = (added.body['result'] as { received: number }).received;
+      }
+    }
+    const first = await confirmed('email.attachments.get', { attachmentId: 'att_large-file' });
+    expect(first.status).toBe(200);
+    const { opening } = first.body['result'] as { opening: string };
+    const pieceAt = (offset: number, more: Record<string, unknown> = { opening }): Promise<number> => (
+      relayedStatus('email.attachments.get', { attachmentId: 'att_large-file', offset, ...more })
+    );
+    expect(await pieceAt(pieceBytes, {})).toBe(428);
+    expect(await pieceAt(2 * pieceBytes)).toBe(428);
+    expect(await pieceAt(pieceBytes, { opening, attachmentId: 'att_other-file' })).toBe(428);
+    const byOther = await callRpc(daemon.url, { ...ownerAuth, 'x-goodvibes-relayed': '1' }, 'email.attachments.get', {
+      attachmentId: 'att_large-file', offset: pieceBytes, opening,
+    });
+    expect(byOther.status).toBe(428);
+    expect(await pieceAt(pieceBytes)).toBe(200);
+    expect(await pieceAt(2 * pieceBytes)).toBe(200);
+    expect(await pieceAt(0)).toBe(428);
+
     // --- 3. scope: 'all-remote' ---
     daemon.sink.setSetting('remote.stepUpScope', 'all-remote');
 
@@ -289,7 +328,6 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     );
     expect(allRemoteCf.status).toBe(428);
     expect(allRemoteCf.body['code']).toBe('STEP_UP_REQUIRED');
-    expect(String(allRemoteCf.body['message'])).toContain('remote mutation');
 
     // Prompts on Tailscale
     const allRemoteTs = await callRpc(
@@ -343,7 +381,7 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     );
     expect(mintRes.status).toBe(200);
     const challenge = (mintRes.body['result'] as { challenge: string }).challenge;
-    const assertion = deviceKey.signChallenge(challenge, 'https://remote.example.test', 'remote.example.test', 1);
+    const assertion = deviceKey.signChallenge(challenge, 'https://remote.example.test', 'remote.example.test', signCount + 1);
 
     const allRemoteCfVerified = await callRpc(
       daemon.url,

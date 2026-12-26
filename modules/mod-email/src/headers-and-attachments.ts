@@ -5,6 +5,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
+import type { FileOpenings } from './file-openings.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
@@ -104,6 +105,10 @@ export interface EmailTransportOptions {
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
   readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
+  /** The device whose call is being worked on. */
+  readonly device?: (() => string) | undefined;
+  /** Gets, at the start, which files are open where. */
+  readonly onOpenings?: ((openings: FileOpenings) => void) | undefined;
   /** Writes much into the database, a small piece at a time. */
   readonly writeInSteps?: WriteInSteps | undefined;
   /** Does one large write, so that nothing else waits for the disk because of it. */

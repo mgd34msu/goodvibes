@@ -23,7 +23,6 @@ import {
 } from '../lib/sandbox-html-csp.ts';
 import { createStepUpAwareClientProxy } from '../lib/step-up-rpc.ts';
 import { ChatView } from './ChatView.tsx';
-import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
@@ -31,7 +30,6 @@ import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
 
 const CONNECTED: ClientRuntimeState = { ...createInitialClientState(), connection: 'connected' };
@@ -837,7 +835,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('All 6 WebUI components handle relayed 428 STEP_UP_REQUIRED via StepUpVerificationModal without failing raw', async () => {
+  test('WebUI components handle relayed 428 STEP_UP_REQUIRED via StepUpVerificationModal without failing raw', async () => {
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
 
@@ -950,34 +948,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     expect(plugClient.calls.filter((c) => c.method === 'plugins.verify')).toHaveLength(2);
 
-    // 4. AcpAgentsPanel: acp.agents.install triggers StepUpVerificationModal on 428
-    const acpClient = new StepUpTestClient({
-      'acp.agents.list': () => ({ agents: [], presets: [] }),
-      'acp.agents.install': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('acp.agents.install');
-        return { ok: true };
-      },
-    });
-    await act(async () => {
-      root.render(<AcpAgentsPanel client={acpClient} connected onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      changeInput(rootEl.querySelector('input[placeholder*="registry manifest"]')!, 'https://registry.example/acp.json');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Install ACP Agent');
-      await flushMicrotasks();
-    });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
-    await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
-      await flushMicrotasks();
-    });
-    expect(acpClient.calls.filter((c) => c.method === 'acp.agents.install')).toHaveLength(2);
-
-    // 5. EcosystemOpsPanel: skills.promoteProposal triggers StepUpVerificationModal on 428
+    // 4. EcosystemOpsPanel: skills.promoteProposal triggers StepUpVerificationModal on 428
     let isTaken = false;
     const ecoClient = new StepUpTestClient({
       'skills.proposals.list': () => (isTaken ? { proposals: [], total: 0 } : { proposals: [{ id: 'p_step', name: 'verified-skill' }], total: 1 }),
@@ -1001,28 +972,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     expect(rootEl.textContent).toContain('No proposals at the moment.');
-
-    // 6. SessionOpsPanel: session.contextEdit (list) triggers StepUpVerificationModal on 428
-    const sessClient = new StepUpTestClient({
-      'session.contextEdit': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('session.contextEdit');
-        return { ok: true, edits: [{ id: 'ed_1', operation: 'omit' }] };
-      },
-    });
-    await act(async () => {
-      root.render(<SessionOpsPanel client={sessClient} activeSessionId="sess_1" onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'List Edits');
-      await flushMicrotasks();
-    });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
-    await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
-      await flushMicrotasks();
-    });
-    expect(rootEl.textContent).toContain('ed_1');
 
     await act(async () => { root.unmount(); });
   });

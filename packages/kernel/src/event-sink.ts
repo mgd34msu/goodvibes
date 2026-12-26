@@ -2576,7 +2576,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
   appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
-  getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
+  getSessionTree(sessionId: string, previewChars?: number): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId, previewChars); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }
   saveBranchSummary(input: treeDurable.SaveBranchSummaryInput): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input); }
   listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }

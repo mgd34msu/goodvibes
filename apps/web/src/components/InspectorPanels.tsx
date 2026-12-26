@@ -824,7 +824,7 @@ export function InspectorPanels(props: {
                     : tab === 'preview'
                       ? 'Preview'
                       : tab === 'ops'
-                        ? 'Session Ops'
+                        ? 'Chat'
                         : `Plugins${pluginPanels.panels?.length ? ` (${pluginPanels.panels.length})` : ''}`}
             </button>
           ))}
@@ -1957,8 +1957,8 @@ export function InspectorPanels(props: {
         )}
 
         {activeTab === 'ops' && (
-          <Suspense fallback={<div className="gv-card gv-muted">Loading Session Ops, Share Links &amp; Rooms…</div>}>
-            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onNotify={onNotify} />
+          <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onNotify={onNotify} />
           </Suspense>
         )}
       </div>

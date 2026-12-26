@@ -163,7 +163,8 @@ export interface DaemonExecutionRuntime {
 
 /** What is sent after a signal when whoever waited for it left no message of their own. */
 export function promptOfSignal(signalName: string, payload: unknown): string {
-  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : JSON.stringify(payload).slice(0, 2_000)}`;
+  const hasData = payload !== undefined && payload !== null && JSON.stringify(payload) !== '{}';
+  return `The signal "${signalName}" has come. Go on.${hasData ? `\n\n${typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)}` : ''}`;
 }
 
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
@@ -726,7 +727,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       if (!resumePrompt && opts?.signalName) {
         resumePrompt = promptOfSignal(opts.signalName, opts.signalPayload);
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
-        resumePrompt = `[Resumed after durable suspension "${suspension.reason}"]`;
+        resumePrompt = `The time to wait is over. Go on.\n\nYou waited for this: ${suspension.reason}`;
       }
       if (!resumePrompt) return { resumed: true, turnTriggered: false };
       // In a session that is paused the message waits in the queue.

@@ -7,8 +7,8 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
+import { ChatMove } from './ChatMove.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -428,60 +428,42 @@ afterEach(() => {
 });
 
 describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () => {
-  test('SessionOpsPanel requires masked Target Bearer Token for Target URL, sends the git flag, and clears token after submit', async () => {
+  test('a chat moves to a computer that is not linked only with its token, and the token leaves the screen afterwards', async () => {
     const { rootEl } = installMiniDom();
     const client = new MockUiClient({
+      'peers.listLinks': () => ({ links: [] }),
+      'settings.get': () => ({ value: null }),
       'session.handoff': () => ({ ok: true, handoffId: 'ho_1' }),
     });
-    const notifications: string[] = [];
 
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
         root.render(
-          <SessionOpsPanel
+          <ChatMove
             client={client}
-            activeSessionId="sess_ho_1"
-            onNotify={(m) => notifications.push(m)}
+            call={(method, params) => client.call(method, params)}
+            isConnected
+            session={{ id: 'sess_ho_1', status: 'idle' }}
+            onNotify={() => {}}
           />,
         );
-      });
-
-      // Switch to Handoff sub-tab
-      const handoffTabBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Handoff'));
-      expect(handoffTabBtn).toBeDefined();
-      await act(async () => { handoffTabBtn!.click(); });
-
-      // Fill in Target URL (no Peer Link ID)
-      const urlInput = rootEl.querySelectorAll('input').find((i) => i.placeholder.includes('Target URL'));
-      expect(urlInput).toBeDefined();
-      await act(async () => { fireInputChange(urlInput!, 'https://peer.example.test:4878'); });
-
-      // Masked password input for Target Bearer Token MUST appear, and Send Handoff MUST be disabled while token is empty
-      const tokenInput = rootEl.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === 'Target Bearer Token');
-      expect(tokenInput).toBeDefined();
-      expect(tokenInput!.type).toBe('password');
-
-      const sendBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Send Handoff'));
-      expect(sendBtn).toBeDefined();
-      expect(sendBtn!.disabled).toBe(true);
-
-      const includeGitCb = rootEl.querySelectorAll('input').find((i) => i.type === 'checkbox');
-      expect(includeGitCb?.checked).toBe(true);
-
-      // Enter bearer token -> Send Handoff becomes enabled
-      await act(async () => { fireInputChange(tokenInput!, 'synthetic-peer-bearer-val'); });
-      expect(sendBtn!.disabled).toBe(false);
-
-      // Submit handoff -> passes targetBearerToken, includeGit and clears token input after submit!
-      await act(async () => {
-        sendBtn!.click();
         await flushMicrotasks();
       });
 
-      const hoCall = client.calls.find((c) => c.method === 'session.handoff');
-      expect(hoCall).toBeDefined();
-      expect(hoCall!.params).toEqual({
+      const urlInput = rootEl.querySelectorAll('input').find((i) => i.placeholder.startsWith('https://'));
+      await act(async () => { fireInputChange(urlInput!, 'https://peer.example.test:4878'); });
+      const tokenInput = rootEl.querySelectorAll('input').find((i) => i.type === 'password');
+      const moveBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Move it'));
+      expect(moveBtn?.disabled).toBe(true);
+      await act(async () => { fireInputChange(tokenInput!, 'synthetic-peer-bearer-val'); });
+      expect(moveBtn?.disabled).toBe(false);
+      await act(async () => {
+        moveBtn!.click();
+        await flushMicrotasks();
+      });
+
+      expect(client.calls.find((c) => c.method === 'session.handoff')?.params).toEqual({
         sessionId: 'sess_ho_1',
         targetUrl: 'https://peer.example.test:4878',
         targetBearerToken: 'synthetic-peer-bearer-val',
@@ -490,10 +472,7 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
         version: 2,
       });
 
-      // Token input cleared from memory after submit
-      const tokenAfter = rootEl.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === 'Target Bearer Token');
-      expect(tokenAfter?.value).toBe('');
-      expect(notifications.some((m) => m.includes('Completed thread handoff'))).toBe(true);
+      expect(tokenInput?.value).toBe('');
     } finally {
       await act(async () => { root.unmount(); });
     }

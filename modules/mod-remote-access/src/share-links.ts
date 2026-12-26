@@ -388,11 +388,9 @@ export class ShareLinkStore {
     readonly sessionId?: string | undefined;
     readonly roomId?: string | undefined;
     readonly includeRevoked?: boolean | undefined;
-    readonly limit?: number | undefined;
   }): ShareLinkRecord[] {
-    const limit = Math.max(1, Math.min(500, Math.floor(Number.isFinite(options?.limit) ? options!.limit! : 200)));
     const clauses: string[] = [];
-    const params: Array<string | number> = [];
+    const params: string[] = [];
 
     if (options?.sessionId?.trim()) {
       clauses.push('session_id = ?');
@@ -407,14 +405,12 @@ export class ShareLinkStore {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    params.push(limit);
-    const rows = this.db.query<ShareLinkRow, Array<string | number>>(
+    const rows = this.db.query<ShareLinkRow, string[]>(
       `SELECT id, token_hash, session_id, room_id, role, expires_at, max_uses, uses_count,
               passcode_hash, created_by, created_at, revoked_at
        FROM mod_share_links
        ${where}
-       ORDER BY created_at DESC
-       LIMIT ?`,
+       ORDER BY created_at DESC, rowid DESC`,
     ).all(...params);
     return rows.map(mapShareLinkRow);
   }

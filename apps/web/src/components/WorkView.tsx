@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
@@ -28,6 +28,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
+import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -53,7 +54,25 @@ interface ContractTaskRow {
 
 type AttemptRow = ContractAttemptView;
 
-/** The states of a chat that aren't a plain word by themselves. */
+/** Drawn again only when a chat changes, not with every other change on the page. */
+const ChatRows = memo(function ChatRows({ chats, onSelect }: {
+  readonly chats: ClientRuntimeState['sessions'];
+  readonly onSelect: (id: string) => void;
+}) {
+  return (
+    <div className="gv-long-list">
+      <ListParts rows={chats}>
+        {(chat) => (
+          <button type="button" className="gv-nav-item" onClick={() => onSelect(chat.id)}>
+            <span style={{ minWidth: 0 }}>{chat.title}</span>
+            <span className="gv-pill">{nameOfProgram(chat.driverId)} · {stateWords(chat.status)}</span>
+          </button>
+        )}
+      </ListParts>
+    </div>
+  );
+});
+
 export function WorkView(props: {
   readonly client: GoodVibesClient | null;
   readonly hostId?: string | undefined;
@@ -71,6 +90,9 @@ export function WorkView(props: {
   const {
     client, hostId, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
   } = props;
+  const onSelect = useRef(onSelectSession);
+  onSelect.current = onSelectSession;
+  const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const [contractsEnabled, setContractsEnabled] = useState(true);
@@ -779,12 +801,7 @@ export function WorkView(props: {
         <div className="gv-dest-grid">
           <div className="gv-card">
             <strong>Chats ({state.sessions.length})</strong>
-            {state.sessions.map((s) => (
-              <button key={s.id} type="button" className="gv-nav-item" onClick={() => onSelectSession(s.id)}>
-                <span>{s.title}</span>
-                <span className="gv-pill">{nameOfProgram(s.driverId)} · {stateWords(s.status)}</span>
-              </button>
-            ))}
+            <ChatRows chats={state.sessions} onSelect={selectChat} />
           </div>
           <div className="gv-card">
             <strong>Running Agents ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>

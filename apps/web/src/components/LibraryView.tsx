@@ -776,7 +776,11 @@ export function LibraryView(props: {
                               setRenderVars(init);
                               setRenderModalTpl(t);
                             } else {
-                              onInsertPrompt(t.body);
+                              // The text as it is saved can have a head, and take in other templates.
+                              void runGuardedMutation(
+                                (c) => c.call<{ rendered: string }>('templates.render', { nameOrId: t.id, values: {}, ...(t.projectId ? { projectId: t.projectId } : {}) }),
+                                ({ rendered }) => onInsertPrompt(rendered),
+                              );
                             }
                           }}
                         >

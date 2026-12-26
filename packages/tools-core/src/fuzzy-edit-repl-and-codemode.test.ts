@@ -390,17 +390,18 @@ describe('Semantic Code Index', () => {
     writeFileSync(join(ws, '.gitignore'), 'ignored_dir/\n*.secret\n');
     writeFileSync(
       join(ws, 'src', 'auth.ts'),
-      'export function verifyBearerToken(header: string): boolean {\n  return header.startsWith("Bearer ");\n}\n',
+      '// Everything about sessions\nimport { log } from "./log.ts";\n\n/** Turns cookies down. */\nexport function verifyBearerToken(header: string): boolean {\n  return header.startsWith("Bearer ");\n}\n',
     );
     writeFileSync(
       join(ws, 'src', 'worker.py'),
-      'def process_invoice(amount: int) -> int:\n    return amount * 2\n',
+      '# Rounding is up to the bank.\n@audited\ndef process_invoice(amount: int) -> int:\n    return amount * 2\n',
     );
     writeFileSync(join(ws, 'ignored_dir', 'skip.ts'), 'export const hidden = true;\n');
     writeFileSync(join(ws, 'src', 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
 
     const tsChunks = await chunkCodeFile('src/auth.ts', readFileSync(join(ws, 'src', 'auth.ts'), 'utf8'));
-    expect(tsChunks.chunks.some((c) => c.symbol === 'verifyBearerToken')).toBe(true);
+    // A comment belongs to what it stands above.
+    expect(tsChunks.chunks.map(({ symbol, startLine, endLine }) => [symbol, startLine, endLine])).toEqual([['verifyBearerToken', 4, 7], ['', 1, 1]]);
 
     const store = new CodeIndexStore({ workspaceRoot: ws, dbPath: ':memory:' });
     try {
@@ -417,6 +418,7 @@ describe('Semantic Code Index', () => {
       const searchRes = await store.search('verifyBearerToken');
       expect(searchRes.hits.length).toBeGreaterThan(0);
       expect(searchRes.hits[0]!.path).toBe('src/auth.ts');
+      expect((await store.search('rounding bank')).hits[0]).toMatchObject({ path: 'src/worker.py', symbol: 'process_invoice' });
 
       // Scheduler pause/resume tracks missedEdits cleanly
       store.setKeepCurrent(true);
@@ -1886,7 +1888,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
   });
 
   test('CodeIndex gitignore/canonical/O_NOFOLLOW, QuickJS DAG & OOM, MCP OAuth lock, SafeRegex edit, SQL REPL, MCP lifecycle, bundle channels, hygiene (#1-#4, #6-#8, #10)', async () => {
-    // #1: CodeIndexStore.indexSingleFile canonicalization, ALWAYS_IGNORE_DIRS, nested .gitignore, and symlinked/oversized .gitignore
+    // #1: CodeIndexStore.indexSingleFile canonicalization, folders of what is made or installed, nested .gitignore, and symlinked/oversized .gitignore
     const ws1 = makeTmp('gv-r3-codeidx-');
     mkdirSync(join(ws1, '.git'));
     mkdirSync(join(ws1, 'src', 'sub'), { recursive: true });
@@ -1908,7 +1910,15 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       expect(await store1.indexSingleFile('src//app.ts')).toBe('unchanged');
       expect((await store1.status()).fileCount).toBe(1);
 
-      // ALWAYS_IGNORE_DIRS and root/nested .gitignore rules must skip
+      // A folder that Git doesn't ignore is part of the project, whatever its name
+      mkdirSync(join(ws1, 'src', 'target'));
+      writeFileSync(join(ws1, 'src', 'target', 'aim.ts'), 'export function aimAtTarget() { return 1; }\n');
+      expect(await store1.indexSingleFile('src/target/aim.ts')).toBe('indexed');
+      expect((await store1.buildFull()).indexedFiles).toBe(2); // the two .gitignore
+      expect((await store1.status()).fileCount).toBe(4);
+      expect((await store1.search('aimAtTarget')).hits[0]!.path).toBe('src/target/aim.ts');
+
+      // Installed packages and root/nested .gitignore rules must skip
       expect(await store1.indexSingleFile('node_modules/pkg/index.ts')).toBe('skipped');
       expect(await store1.indexSingleFile('ignored_dir/file.ts')).toBe('skipped');
       expect(await store1.indexSingleFile('src/leak.secret.ts')).toBe('skipped');
@@ -1917,7 +1927,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       // Updating .gitignore to ignore an already-indexed file must remove its existing chunks
       writeFileSync(join(ws1, '.gitignore'), 'ignored_dir/\n*.secret.ts\nsrc/app.ts\n');
       expect(await store1.indexSingleFile('src/app.ts')).toBe('skipped');
-      expect((await store1.status()).fileCount).toBe(0);
+      expect((await store1.status()).fileCount).toBe(3);
     } finally {
       store1.close();
     }

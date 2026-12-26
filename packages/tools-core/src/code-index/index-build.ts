@@ -3,7 +3,7 @@
  * for an index that is only kept in memory.
  */
 import { closeSync, fstatSync, realpathSync, type Stats } from 'node:fs';
-import { basename, dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import {
   assertLeadsWhereAdded,
@@ -16,7 +16,7 @@ import {
   sizeText,
   TO_READ,
 } from '@goodvibes/sandbox';
-import { isGoneError, pathPattern, walkFiles, type LeftOut, type WhatIsNamed } from '../file-walk.ts';
+import { ALL_OF_PROJECT, isGoneError, pathPattern, walkFiles, type LeftOut } from '../file-walk.ts';
 import { Ignored, isFileIgnored } from '../ignored-files.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import { chunkedRevision, type CodeChunkDraft } from './chunking.ts';
@@ -36,10 +36,8 @@ const ROOM_KNOWN_MS = 1_000;
 const UNSURE_MS = 2_000;
 const MAX_PROBLEM_CHARS = 300;
 
-/** They hold what is made or installed, also where no list of ignored files names them. */
-const ALWAYS_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', '.goodvibes']);
-/** Hidden ones too, such as the settings of a project. */
-const ALL_FILES: WhatIsNamed = { isAny: false, folder: '', isHidden: true, never: [] };
+/** Whether a path leads into the folder of Git or of GoodVibes. */
+const isInOwnFolder = (path: string): boolean => path.split('/').some((name) => ALL_OF_PROJECT.never.includes(name));
 
 /** The provider of the vectors failed, not the index or a file. */
 class EmbeddingFailedError extends Error {}
@@ -395,7 +393,7 @@ class IndexUpdate {
     const hasParentTraversal = relCandidate.split('/').includes('..');
     const lexRelPath = withSlashes(relative(rootReal, resolve(rootReal, relCandidate)));
     if (!lexRelPath || escapesRelativePath(lexRelPath)) return result('skipped');
-    if (lexRelPath.split('/').some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
+    if (isInOwnFolder(lexRelPath)) {
       if (!hasParentTraversal) await this.forgetFile(lexRelPath);
       return result('skipped');
     }
@@ -410,7 +408,7 @@ class IndexUpdate {
       return result('skipped');
     }
     const { relPath, fullPath } = checked;
-    if (relPath.split('/').some((seg) => ALWAYS_IGNORE_DIRS.has(seg)) || isSensitiveWorkspaceFilePath(relPath) || await isFileIgnored(rootReal, relPath, this.pace)) {
+    if (isInOwnFolder(relPath) || isSensitiveWorkspaceFilePath(relPath) || await isFileIgnored(rootReal, relPath, this.pace, ALL_OF_PROJECT.isMade)) {
       await this.forgetFile(relPath);
       return result('skipped');
     }
@@ -465,9 +463,8 @@ class IndexUpdate {
     const left: LeftOut = { unreadable: [], unnamed: [], onIgnored: () => { skipped.ignoredByGitignore += 1; } };
     const top = openFolder(root);
     try {
-      const rules = { named: ALL_FILES, above: await Ignored.above(root, root, this.pace) };
-      const isMade = (path: string): boolean => path.endsWith('/') && ALWAYS_IGNORE_DIRS.has(basename(path));
-      for await (const { path, name, folder } of walkFiles(top, pathPattern('**'), left, signal, isMade, rules)) {
+      const rules = { named: ALL_OF_PROJECT, above: await Ignored.above(root, root, this.pace) };
+      for await (const { path, name, folder } of walkFiles(top, pathPattern('**'), left, signal, undefined, rules)) {
         if (this.isOver()) break;
         if (isSensitiveWorkspaceFilePath(path)) {
           skipped.ignoredByGitignore += 1;

@@ -666,7 +666,7 @@ export function createCodebaseTools(
   const buildTool: CoreToolDefinition<Record<string, never>> = {
     name: 'codebase_build',
     riskClass: 'write',
-    description: 'Build or incrementally refresh the workspace semantic code index (reads only what has changed; leaves out what is ignored, as grep does; a build that was stopped goes on from there).',
+    description: 'Build or incrementally refresh the workspace semantic code index (reads only what has changed; leaves out what is ignored, as grep does, and node_modules, without a Git repository also dist, target and the like; a build that was stopped goes on from there).',
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Building codebase semantic index' }),
     async execute(_input, ctx) {
@@ -683,7 +683,7 @@ export function createCodebaseTools(
   const searchTool: CoreToolDefinition<{ query: string; limit?: number | undefined }> = {
     name: 'codebase_search',
     riskClass: 'read',
-    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text.',
+    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text. Plain import lines are left out: find those with `grep`.',
     inputSchema: z.object({
       query: z.string().min(1).describe('Natural language or symbol query'),
       limit: z.number().int().positive().max(50).optional().describe('Maximum results (default 10)'),

@@ -681,6 +681,8 @@ export interface DaemonContext {
   ) => Promise<T>;
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  /** Why a program of the server is still there after it was stopped; nothing when none is. */
+  whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

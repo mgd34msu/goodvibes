@@ -1,5 +1,6 @@
-import type { RiskClass } from '@goodvibes/contracts';
+import { fileSizeText, type RiskClass } from '@goodvibes/contracts';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import { roomForGrowing } from '@goodvibes/sandbox';
 import {
   describeStepUpRefusal,
   isMutatingMethod,
@@ -37,14 +38,13 @@ export class BodyTooLargeError extends Error {
   }
 }
 
-export async function readBoundedRequestBytes(req: Request, maxBytes: number): Promise<Buffer> {
+/** `check` refuses with an error how many bytes were announced or have come. */
+async function readRequestBytes(req: Request, check: (bytes: number) => void): Promise<Buffer> {
   const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    throw new BodyTooLargeError(maxBytes);
-  }
+  if (Number.isFinite(cl)) check(cl);
   if (!req.body) {
     const buf = Buffer.from(await req.arrayBuffer());
-    if (buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
+    check(buf.byteLength);
     return buf;
   }
   const reader = req.body.getReader();
@@ -56,9 +56,11 @@ export async function readBoundedRequestBytes(req: Request, maxBytes: number): P
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
-      if (total > maxBytes) {
-        try { await reader.cancel(); } catch { /* ignore */ }
-        throw new BodyTooLargeError(maxBytes);
+      try {
+        check(total);
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
       }
       chunks.push(value);
     }
@@ -68,8 +70,59 @@ export async function readBoundedRequestBytes(req: Request, maxBytes: number): P
   return Buffer.concat(chunks, total);
 }
 
+export const readBoundedRequestBytes = (req: Request, maxBytes: number): Promise<Buffer> =>
+  readRequestBytes(req, (bytes) => {
+    if (bytes > maxBytes) throw new BodyTooLargeError(maxBytes);
+  });
+
 export async function readBoundedRequestText(req: Request, maxBytes: number): Promise<string> {
   return (await readBoundedRequestBytes(req, maxBytes)).toString('utf8');
+}
+
+/** Reads a body of any size that there is memory for. */
+export async function readRequestText(req: Request): Promise<string> {
+  const hasRoom = roomForGrowing();
+  const body = await readRequestBytes(req, (bytes) => {
+    if (!hasRoom(bytes)) throw new BodyTooLargeError(bytes, `This request has ${fileSizeText(bytes)} or more, too much for the memory that is free.`);
+  });
+  return body.toString('utf8');
+}
+
+/** What a slow reader of a stream has not taken yet. The reply is written on meanwhile, and none of it is lost. */
+export class UnreadPieces {
+  private pieces: Uint8Array[] = [];
+  private next = 0;
+  private bytes = 0;
+  private readonly hasRoom = roomForGrowing();
+
+  get isEmpty(): boolean {
+    return this.next === this.pieces.length;
+  }
+
+  /** `false` when there is no memory left for what waits. */
+  add(piece: Uint8Array): boolean {
+    this.pieces.push(piece);
+    this.bytes += piece.byteLength;
+    return this.hasRoom(this.bytes);
+  }
+
+  take(): Uint8Array | undefined {
+    const piece = this.pieces[this.next];
+    if (piece === undefined) return undefined;
+    this.next += 1;
+    this.bytes -= piece.byteLength;
+    if (this.next * 2 > this.pieces.length) {
+      this.pieces = this.pieces.slice(this.next);
+      this.next = 0;
+    }
+    return piece;
+  }
+
+  clear(): void {
+    this.pieces = [];
+    this.next = 0;
+    this.bytes = 0;
+  }
 }
 
 /**
@@ -225,6 +278,11 @@ export interface HttpRequestHelpers {
     readonly boundPort: number;
     readonly isRelayed?: boolean | undefined;
   }) => Promise<StepUpDenial | null>;
+}
+
+/** For whoever has tried too often, beside the `retry-after` header that programs read. */
+export function tryAgainIn(seconds: number): string {
+  return `Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
 }
 
 /**

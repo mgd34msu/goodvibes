@@ -7,7 +7,7 @@
  * daemon holds: the pipe closes when the daemon dies, however it dies, and the shell ends what is left.
  */
 import { randomUUID } from 'node:crypto';
-import { PROGRAM_NAMES, type DriverId } from '@goodvibes/contracts';
+import { PROGRAM_NAMES, unrefTimer, type DriverId } from '@goodvibes/contracts';
 import { detectLinuxCgroupAvailability } from '@goodvibes/sandbox';
 import { hasVariable, isInUnit, readProcesses, signalProcesses, stillRunning, type SeenProcess } from './processes.ts';
 import { runCommand } from './run-command.ts';
@@ -23,9 +23,9 @@ const ID = 'GOODVIBES_PROGRAM_ID';
 const WATCHES = 'GOODVIBES_WATCHED_PROGRAM';
 const GRACE_SECONDS = PROGRAM_STOP_GRACE_MS / 1_000;
 /** On macOS every look starts a program. */
-const LOOK_AGAIN_MS = process.platform === 'linux' ? 10 : 50;
+export const LOOK_AGAIN_MS = process.platform === 'linux' ? 10 : 50;
 /** How long the system may take to clear away a process that was killed. */
-const KILLED_MS = 1_000;
+export const KILLED_MS = 1_000;
 /** systemd kills what is left in a scope after the grace itself; the rest is for it to answer. */
 const STOP_SCOPE_MS = PROGRAM_STOP_GRACE_MS + 10_000;
 
@@ -168,8 +168,15 @@ export interface RunningProgram extends ProgramIdentity {
   readonly signal: (signal: 'SIGTERM' | 'SIGKILL') => void;
 }
 
+/** Something of a program that nobody can end any sooner. */
+export interface NotEnded {
+  /** That as a sentence. */
+  readonly text: string;
+  readonly whenGone: Promise<void>;
+}
+
 /** Not so for one that runs as another user, as with `sudo`: it ends when its input does, or not at all. */
-function mayEnd(pid: number): boolean {
+export function mayEnd(pid: number): boolean {
   try {
     return process.kill(pid, 0);
   } catch (err) {
@@ -177,11 +184,19 @@ function mayEnd(pid: number): boolean {
   }
 }
 
+async function whenGone(processes: readonly SeenProcess[]): Promise<void> {
+  for (let left = processes; left.length > 0; left = await stillRunning(left)) {
+    await new Promise<void>((resolve) => unrefTimer(setTimeout(resolve, KILLED_MS)));
+  }
+}
+
 /**
  * Ends a program with everything it started, also what has left its group, and returns when nothing of it is left. That
- * takes a moment longer than the program itself: a sandbox ends at once, and then the system ends what was in it.
+ * takes a moment longer than the program itself: a sandbox ends at once, and then the system ends what was in it. What
+ * hangs in the system, as with a network folder that doesn't answer, can't be ended before that goes on: it is killed
+ * and then returned.
  */
-export async function endWholeProgram(program: RunningProgram, graceMs: number): Promise<void> {
+export async function endWholeProgram(program: RunningProgram, graceMs: number): Promise<NotEnded | undefined> {
   let hasExited = false;
   void program.exited.then(() => { hasExited = true; });
   const find = async (): Promise<SeenProcess[]> => {
@@ -196,19 +211,31 @@ export async function endWholeProgram(program: RunningProgram, graceMs: number):
     }
     return seen.filter(({ pid }) => own.has(pid));
   };
+  const nameOf = ({ pid, startTime }: SeenProcess): string => `${pid} ${startTime}`;
   let left = await find();
   program.signal('SIGTERM');
   await signalProcesses(left, 'SIGTERM');
+  let killed: ReadonlySet<string> | undefined;
   for (let giveUpAt = Date.now() + graceMs; ; giveUpAt = Date.now() + KILLED_MS) {
     while ((left.length > 0 || !hasExited) && Date.now() < giveUpAt) {
       await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
       left = await stillRunning(left);
     }
     // Something may have been started since the last look.
-    left = [...left, ...await find()];
-    if (left.length === 0 && (hasExited || !mayEnd(program.pid))) return;
+    left = [...new Map([...left, ...await find()].map((one) => [nameOf(one), one])).values()];
+    if (left.length === 0) {
+      if (hasExited) return undefined;
+      if (!mayEnd(program.pid)) {
+        return { text: 'A program of it runs as another user, so GoodVibes can\'t end it.', whenGone: program.exited.then(() => {}) };
+      }
+      if (killed) return undefined;
+    }
+    if (killed && left.every((one) => killed?.has(nameOf(one)))) {
+      return { text: 'A program of it was killed, but the system has not cleared it away yet.', whenGone: whenGone(left) };
+    }
     program.signal('SIGKILL');
     await signalProcesses(left, 'SIGKILL');
+    killed = new Set([...killed ?? [], ...left.map(nameOf)]);
   }
 }
 

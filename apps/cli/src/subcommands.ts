@@ -18,7 +18,7 @@ import {
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import { freeEndedService, LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -365,12 +365,19 @@ export async function handleServiceSubcommand(
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
   /** For what ends when the service has ended, and that has stored everything first. */
   const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
-    const notice = setTimeout(() => errOut('Waiting until GoodVibes has stored everything and ended…\n'), 1_000);
-    try {
-      return await job;
-    } finally {
-      clearTimeout(notice);
+    let isDone = false;
+    const done = job.then(() => { isDone = true; }, () => { isDone = true; });
+    const doneOrLater = async (): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([done, new Promise<void>((wake) => { timer = setTimeout(wake, 1_000); })]);
+      clearTimeout(timer);
+    };
+    await doneOrLater();
+    if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    for (; !isDone; await doneOrLater()) {
+      if (kind === 'systemd') await freeEndedService((line) => errOut(`${line}\n`));
     }
+    return job;
   };
   const run = (argv: readonly string[]): ReturnType<typeof runContained> => runContained(argv, { cwd, useBubblewrap: false });
 
@@ -444,7 +451,8 @@ export async function handleServiceSubcommand(
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
       const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
-      const res = await (action === 'stop' || action === 'restart' ? whileWaiting(job) : job);
+      // A start, too, waits for the end of one that is still ending.
+      const res = await (action === 'status' ? job : whileWaiting(job));
       if (res.stdout) out(res.stdout);
       if (res.stderr) errOut(res.stderr);
       return res.exitCode;

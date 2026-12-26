@@ -22,7 +22,7 @@ import {
 } from './cli-daemon-bootstrap.ts';
 import { SUBCOMMAND_ALIASES } from './cli-args.ts';
 import { launchdJob } from './launchd.ts';
-import { completeServiceEntry, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import { completeServiceEntry, freeEndedService, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 
 const LOOK_MS = 100;
 const IDLE_LOOK_MS = 1_000;
@@ -128,9 +128,12 @@ async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boo
 
 async function restartUnit(dataDir: string, pid: number, say: Say): Promise<DiscoveryFile | undefined> {
   // Otherwise systemd would end the version before by force when it takes long to store everything.
-  await completeServiceEntry().catch(() => {});
+  await completeServiceEntry('version before').catch(() => {});
   await output(['systemctl', '--user', '--no-block', 'restart', SYSTEMD_UNIT]);
-  const isComing = async (): Promise<boolean> => !/^(?:failed|inactive)$/.test(await output(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', SYSTEMD_UNIT]));
+  const isComing = async (): Promise<boolean> => {
+    await freeEndedService(say);
+    return !/^(?:failed|inactive)$/.test(await output(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', SYSTEMD_UNIT]));
+  };
   return untilNewRuns(dataDir, pid, isComing, IDLE_LOOK_MS, say);
 }
 

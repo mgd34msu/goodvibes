@@ -182,8 +182,8 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await page.keyboard.press('Control+k');
       await expect(page.getByRole('dialog', { name: 'Command Palette' })).toHaveCount(0);
 
-      // Verify Session Ops lazy tab loads without console errors
-      await inspector.getByRole('button', { name: 'Session Ops', exact: true }).click();
+      // The tab about the open chat loads without console errors
+      await inspector.getByRole('button', { name: 'Chat', exact: true }).click();
       await expect(inspector.locator('[data-testid="session-ops-panel"]')).toBeVisible({ timeout: 10_000 });
 
       // Close inspector and verify Ctrl+K works normally outside xterm

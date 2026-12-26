@@ -348,7 +348,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         await flushMicrotasks();
         expect(openedKind).not.toBeNull();
         expect(gridText(ctrl!)).toContain(expectedTitle);
-        ctrl!.feedInput('\x1b');
+        pressAnew(ctrl!, '\x1b');
         await flushMicrotasks();
       }
 
@@ -537,7 +537,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('Auto (');
       ctrl!.feedInput('\x1b[<65;10;10M'); // mouse wheel down inside modal
       await flushMicrotasks();
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
 
       // 6. Sessions modal displays branch name and message count
@@ -546,7 +546,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       const sessView = gridText(ctrl!);
       expect(sessView).toContain('Branch: feat/ui');
       expect(sessView).toContain('Messages: 2');
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
 
       // 7. MCP modal `Ctrl+O` requires 2-step confirmation before importing `.mcp.json` via `mcp.servers.importProjectConfig`
@@ -571,7 +571,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(helpView).toContain('✦ GoodVibes Keyboard Shortcuts');
       expect(helpView).toContain('✦ navigation & modals');
       expect(helpView).toContain('✦ slash commands');
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
 
       // 9. Settings Autonomy: row 1 shows slider & cycles inline; row 2 (`OS Contained Sandbox`) hides slider; Left in topics NEVER toggles sandbox; modal height stays 100% locked across all topics, rows, and search!
@@ -1011,7 +1011,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x1b'); // Esc steps back to Provider List (modal stays open!)
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Multi-Provider Synthetic');
-      ctrl!.feedInput('\x1b'); // second Esc closes Model Workspace
+      pressAnew(ctrl!, '\x1b'); // second Esc closes Model Workspace
       await flushMicrotasks();
 
       // 2. `/providers open`: opens interactive `Providers & Auth` modal (ZERO raw `[off] openai` text dump!), inline key save updates status live!

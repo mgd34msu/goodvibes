@@ -365,6 +365,7 @@ function resetView(account: ProgramAccountSettings): View {
         id: 'reset',
         label: 'Reset',
         isDanger: true,
+        decides: true,
         run: (visit) => visit.attempt(async () => {
           await resetProgramAccount(visit.call, account);
           await visit.read();
@@ -384,6 +385,7 @@ function offView(account: ProgramAccountSettings): View {
       {
         id: 'off',
         label: 'Turn off',
+        decides: true,
         run: (visit) => visit.attempt(async () => {
           await changeProgramAccount(visit.call, account, { isOn: false });
           await visit.read();
@@ -419,7 +421,7 @@ function fieldView(account: ProgramAccountSettings, field: AccountField): View {
       lines: [{ text: 'A value is stored. It is not shown.' }],
       rows: [
         { id: 'replace', label: 'Replace it…', run: (visit) => { visit.back(); visit.edit(fieldEditor(account, field, '')); } },
-        { id: 'delete', label: 'Delete it', isDanger: true, run: (visit) => set(visit, null) },
+        { id: 'delete', label: 'Delete it', isDanger: true, decides: true, run: (visit) => set(visit, null) },
       ],
     };
   }
@@ -511,6 +513,7 @@ function variableView(account: ProgramAccountSettings, name: string): View {
         id: 'remove',
         label: 'Remove it',
         isDanger: true,
+        decides: true,
         run: (visit) => { visit.back(); visit.change(account, { variables: [{ name, value: null }] }); },
       },
     ],
@@ -609,6 +612,7 @@ function modelView(screen: ProgramAccountsScreen, account: ProgramAccountSetting
               id: 'remove',
               label: 'Remove it',
               isDanger: true,
+              decides: true,
               run: (visit: AccountsVisit) => {
                 visit.back();
                 save({ own: (wanted.own ?? []).filter((model) => model.id !== id) })(visit);

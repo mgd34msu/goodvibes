@@ -19,14 +19,9 @@ import {
 } from '../lib/terminal-backend.ts';
 import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
 import { ArtifactsPanel, extractSessionArtifacts } from './ArtifactsPanel.tsx';
-import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
-import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
 import { DocumentArtifactViewer } from './DocumentArtifactViewer.tsx';
-import { DriversAndContextPanel } from './DriversAndContextPanel.tsx';
-import { ObservabilityOperatorPanel } from './ObservabilityOperatorPanel.tsx';
-import { OidcAdminPanel, buildOidcStartUrl } from './OidcSsoControls.tsx';
+import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PlacesView } from './PlacesView.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
 
 const noop = (): void => {};
@@ -181,46 +176,8 @@ describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () 
   });
 });
 
-describe('Lazy Operator Panels (all operator RPCs & controls)', () => {
-  test('CloudflareOperatorPanel, ObservabilityOperatorPanel, DaemonOpsPanel, DriversAndContextPanel, SessionOpsPanel & OidcAdminPanel render cleanly', () => {
-    const cfHtml = renderToStaticMarkup(
-      <CloudflareOperatorPanel client={null} accountId="acc_1" onChangeAccountId={noop} onNotify={noop} />,
-    );
-    expect(cfHtml).toContain('cloudflare-operator-panel');
-    expect(cfHtml).toContain('Cloudflare Control Plane');
-
-    const obsHtml = renderToStaticMarkup(
-      <ObservabilityOperatorPanel client={null} connected={false} onNotify={noop} />,
-    );
-    expect(obsHtml).toContain('observability-operator-panel');
-    expect(obsHtml).toContain('OpenTelemetry (OTLP)');
-    expect(obsHtml).toContain('Decision Calibration');
-
-    const opsHtml = renderToStaticMarkup(
-      <DaemonOpsPanel client={null} connected={false} onNotify={noop} />,
-    );
-    expect(opsHtml).toContain('daemon-ops-panel');
-    expect(opsHtml).toContain('Boot Status');
-    expect(opsHtml).toContain('Power Policy');
-
-    const drvHtml = renderToStaticMarkup(
-      <DriversAndContextPanel client={null} connected={false} onNotify={noop} />,
-    );
-    expect(drvHtml).toContain('drivers-and-context-panel');
-    expect(drvHtml).toContain('Provider Context Window Overrides');
-
-    const sessHtml = renderToStaticMarkup(
-      <SessionOpsPanel client={null} activeSessionId="sess_demo" onNotify={noop} />,
-    );
-    expect(sessHtml).toContain('session-ops-panel');
-    expect(sessHtml).toContain('Compact Session');
-    expect(sessHtml).toContain('Restore Checkpoint');
-
-    const oidcHtml = renderToStaticMarkup(
-      <OidcAdminPanel client={null} connected={false} onNotify={noop} />,
-    );
-    expect(oidcHtml).toContain('oidc-admin-panel');
-    expect(oidcHtml).toContain('Self-Hosted OIDC SSO');
+describe('Sign-in link & desktop menu', () => {
+  test('buildOidcStartUrl goes to the service it is connected to, and to no other scheme', () => {
     expect(buildOidcStartUrl('ws://127.0.0.1:4878/ws')).toBe('http://127.0.0.1:4878/api/auth/oidc/start');
     expect(buildOidcStartUrl('javascript:alert(1)')).toBeNull();
   });

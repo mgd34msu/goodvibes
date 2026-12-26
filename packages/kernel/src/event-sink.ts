@@ -47,6 +47,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import {
   AUTONOMY_LEVELS,
@@ -378,6 +379,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     } catch (err) {
       if (err instanceof SqliteReadWorkerClosedError) return;
       console.error(`[goodvibes:event-sink] The database ${this.db.filename} could not be checked: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Gives back the texts that an earlier version has stored wrong, beside everything else, and says whether there were
+   * any. What a stop cuts off goes on at the next start.
+   */
+  async mendTexts(): Promise<boolean> {
+    if (!hasTextsToMend(this.db)) return false;
+    try {
+      const torn = this.checkWorker ? await this.checkWorker.tornTexts() : tornTexts(this.db);
+      await this.stepwise.run(mendTexts(this.db, torn));
+      if (!this.isToBeChecked) this.checkWorker?.close();
+      return torn.length > 0;
+    } catch (err) {
+      if (!this.closed) {
+        console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return false;
     }
   }
 
@@ -2578,7 +2598,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
   appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
-  getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
+  getSessionTree(sessionId: string, previewChars?: number): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId, previewChars); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }
   saveBranchSummary(input: treeDurable.SaveBranchSummaryInput): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input); }
   listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }
@@ -2849,7 +2869,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     readonly limit?: number | undefined;
   }): ExternalProtocolRunRecord[] {
     if (this.closed) return [];
-    const limit = Math.max(1, Math.min(2_000, Math.floor(opts?.limit ?? 500)));
+    // To SQLite, less than nothing means all.
+    const limit = opts?.limit ?? -1;
     const statuses = opts?.statuses?.filter((s) => s.length > 0) ?? [];
     if (statuses.length === 0) {
       return this.db.query<RawExternalProtocolRunRow, [number]>(
@@ -2862,38 +2883,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).all(...statuses, limit).map(rowToExternalProtocolRun);
   }
 
-  pruneExternalProtocolRuns(opts?: {
-    readonly maxRows?: number | undefined;
-    readonly maxAgeMs?: number | undefined;
-    readonly now?: number | undefined;
-  }): number {
+  /** Forgets the runs that ended before a time, and gives their number. */
+  pruneExternalProtocolRuns({ endedBefore }: { readonly endedBefore: number }): number {
     if (this.closed) return 0;
-    const now = opts?.now ?? Date.now();
-    const maxRows = Math.max(1, Math.floor(opts?.maxRows ?? 2_000));
-    let removed = 0;
-    if (opts?.maxAgeMs !== undefined && opts.maxAgeMs > 0) {
-      const cutoff = now - Math.floor(opts.maxAgeMs);
-      const ageRes = this.db.query(
-        "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
-      ).run(cutoff);
-      removed += ageRes.changes;
-    }
-    const countRow = this.db.query<{ cnt: number }, []>(
-      'SELECT COUNT(*) AS cnt FROM external_protocol_runs',
-    ).get();
-    const excess = (countRow?.cnt ?? 0) - maxRows;
-    if (excess > 0) {
-      const capRes = this.db.query(
-        `DELETE FROM external_protocol_runs WHERE id IN (
-          SELECT id FROM external_protocol_runs
-          WHERE status IN ('completed', 'failed', 'canceled')
-          ORDER BY updated_at ASC, id ASC
-          LIMIT ?
-        )`,
-      ).run(excess);
-      removed += capRes.changes;
-    }
-    return removed;
+    return this.db.query(
+      "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
+    ).run(endedBefore).changes;
   }
 
   /**

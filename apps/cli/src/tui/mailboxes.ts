@@ -230,7 +230,14 @@ class MailboxesScreen extends PagesScreen<Page> {
       ],
       rows: [
         { id: 'again', label: 'Sign in again', run: () => this.openForm(account) },
-        { id: 'disconnect', label: 'Disconnect', detail: 'the mails that came from it stay here', isDanger: true, run: () => this.disconnect(account) },
+        {
+          id: 'disconnect',
+          label: 'Disconnect',
+          detail: 'the mails that came from it stay here',
+          isDanger: true,
+          decides: true,
+          run: () => this.disconnect(account),
+        },
       ],
     };
   }

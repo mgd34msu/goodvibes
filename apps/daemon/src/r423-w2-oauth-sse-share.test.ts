@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
-import { MAX_OPENAI_SSE_PENDING_BYTES, MAX_OPENAI_SSE_PENDING_EVENTS } from './external-protocols.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -161,14 +160,11 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
     }
   });
 
-  test('R423-W2 #7: OpenAI-compatible SSE stream enforces bounded backpressure for slow/stalled readers and delivers all chunks to active readers', async () => {
-    expect(MAX_OPENAI_SSE_PENDING_BYTES).toBe(4 * 1024 * 1024);
-    expect(MAX_OPENAI_SSE_PENDING_EVENTS).toBe(512);
-
+  test('R423-W2 #7: OpenAI-compatible SSE stream delivers all chunks, also to a reader that only reads once the reply has ended', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r423-openai-sse-'));
-    let emitCount = 0;
     // The end of so long a reply is stored only together with all of it.
-    const longPiece = 'b'.repeat(60_000);
+    const smallPieces = Array.from({ length: 4 }, (_, i) => `chunk-${i}-${'b'.repeat(60_000)}`);
+    const floodPieces = Array.from({ length: 6_000 }, (_, i) => `chunk-${i}-${'a'.repeat(1_000)}\n`);
 
     const burstDriver: AgentDriver = {
       id: 'native',
@@ -195,20 +191,12 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
           driverId: 'native',
           sessionId: options.sessionId,
           async sendTurn(prompt, callbacks) {
-            const isFlood = prompt.includes('FLOOD');
-            const count = isFlood ? MAX_OPENAI_SSE_PENDING_EVENTS + 40 : 4;
-            const pad = isFlood ? 'a'.repeat(MAX_OPENAI_SSE_PENDING_BYTES / MAX_OPENAI_SSE_PENDING_EVENTS) : longPiece;
-            let content = '';
-            for (let i = 0; i < count; i += 1) {
-              const part = isFlood ? `chunk-${i}-${pad}\n` : `chunk-${i}-${pad}`;
-              content += part;
-              callbacks.onDelta(part);
-              emitCount += 1;
-            }
+            const pieces = prompt.includes('FLOOD') ? floodPieces : smallPieces;
+            for (const piece of pieces) callbacks.onDelta(piece);
             return {
-              content,
+              content: pieces.join(''),
               cancelled: false,
-              usage: { inputTokens: 1, outputTokens: count },
+              usage: { inputTokens: 1, outputTokens: pieces.length },
             };
           },
           async interrupt() {},
@@ -231,6 +219,15 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
       const sessNormal = daemon.engine.createSession({ projectId: proj.id, title: 'Normal', driverId: 'native' });
       const sessFlood = daemon.engine.createSession({ projectId: proj.id, title: 'Flood', driverId: 'native' });
 
+      const contentOf = (body: string): string => body
+        .split('\n')
+        .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+        .map((l) => {
+          const parsed = JSON.parse(l.slice(6)) as { readonly choices?: ReadonlyArray<{ readonly delta?: { readonly content?: string } }> };
+          return parsed.choices?.[0]?.delta?.content ?? '';
+        })
+        .join('');
+
       // 1. Active reader receives every chunk + [DONE]
       const normalResp = await daemon.dispatchHttp(
         new Request(`${daemon.url}/v1/chat/completions`, {
@@ -249,23 +246,13 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
       );
       expect(normalResp.status).toBe(200);
       const normalBody = await normalResp.text();
-      const assembled = normalBody
-        .split('\n')
-        .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
-        .map((l) => {
-          const parsed = JSON.parse(l.slice(6)) as { readonly choices?: ReadonlyArray<{ readonly delta?: { readonly content?: string } }> };
-          return parsed.choices?.[0]?.delta?.content ?? '';
-        })
-        .join('');
-      expect(assembled).toBe(`chunk-0-${longPiece}chunk-1-${longPiece}chunk-2-${longPiece}chunk-3-${longPiece}`);
+      expect(contentOf(normalBody) === smallPieces.join('')).toBe(true);
       expect(normalBody).toContain('data: [DONE]');
 
-      // 2. Stalled reader that never drains while more than may wait for it is written is evicted cleanly
-      emitCount = 0;
-      const floodTurnDone = new Promise<void>((resolve) => {
+      // 2. Somebody who takes nothing before the reply has ended gets all of it afterwards
+      const floodTurnDone = new Promise<string>((resolve) => {
         daemon.sink.subscribe(({ event }) => {
-          // Cutting off its reader stops the turn, unless it has ended by then.
-          if ((event.type === 'turn.completed' || event.type === 'turn.cancelled') && event.sessionId === sessFlood.id) resolve();
+          if ((event.type === 'turn.completed' || event.type === 'turn.cancelled') && event.sessionId === sessFlood.id) resolve(event.type);
         });
       });
       const stalledResp = await daemon.dispatchHttp(
@@ -284,14 +271,10 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         }),
       );
       expect(stalledResp.status).toBe(200);
-      // Do NOT read stalledResp.body until the turn has written all of it
-      await floodTurnDone;
-      expect(emitCount).toBe(MAX_OPENAI_SSE_PENDING_EVENTS + 40);
-
-      // Reading after overflow terminates cleanly WITHOUT buffered flood tail or [DONE]
+      expect(await floodTurnDone).toBe('turn.completed');
       const stalledText = await stalledResp.text();
-      expect(stalledText).not.toContain('data: [DONE]');
-      expect(stalledText).not.toContain(`chunk-${MAX_OPENAI_SSE_PENDING_EVENTS + 20}-`);
+      expect(contentOf(stalledText) === floodPieces.join('')).toBe(true);
+      expect(stalledText).toContain('data: [DONE]');
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

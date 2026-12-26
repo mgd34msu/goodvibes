@@ -64,14 +64,15 @@ function sanitizeWorkspaceRootForCaller(
 }
 
 function buildAutoBranchSummary(messages: readonly { readonly role: string; readonly content: string }[]): string {
-  if (messages.length === 0) return 'Empty branch (0 messages).';
+  if (messages.length === 0) return 'There are no messages in it.';
   const recent = messages.slice(-6);
-  const parts = recent.map((m) => {
-    const oneLine = m.content.replace(/\s+/g, ' ').trim();
-    const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine;
-    return `${m.role}: ${clipped || '(no text)'}`;
+  const lines = recent.map(({ role, content }) => {
+    const oneLine = content.replace(/\s+/g, ' ').trim();
+    const start = oneLine.length > 140 ? `${oneLine.slice(0, 140)}…` : oneLine;
+    return `${role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note'}: ${start || '(no text)'}`;
   });
-  return `Branch (${messages.length} message${messages.length === 1 ? '' : 's'}): ${parts.join(' | ')}`.slice(0, 1200);
+  const count = messages.length === 1 ? 'One message' : `${messages.length} messages`;
+  return [`${count}${recent.length < messages.length ? `, the last ${recent.length} begin like this` : ''}:`, ...lines].join('\n');
 }
 
 export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -346,15 +347,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     description: 'Fetch the non-linear message tree, branches, leaves, and branch summaries for a session',
     inputSchema: z.object({
       sessionId: z.string().min(1),
+      /** Each message comes with this much of its text, and without its tools, thoughts and files. */
+      previewChars: z.number().int().min(1).optional(),
     }),
     handler: async (p) => {
       assertSessionAccess(p.sessionId, 'session.tree');
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      const tree = sink.getSessionTree(p.sessionId);
-      const summaries = sink.listBranchSummaries(p.sessionId);
       return cleanRpcOutputForPrincipal(
-        { ...tree, summaries },
+        sink.getSessionTree(p.sessionId, p.previewChars),
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );

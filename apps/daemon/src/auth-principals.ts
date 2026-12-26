@@ -392,6 +392,14 @@ export function isLoopbackHostName(hostname: string): boolean {
   return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1' || norm === '[::1]';
 }
 
+/**
+ * Whether a service that listens at `host` isn't reached at 127.0.0.1 by that. It listens there as well then: the apps on this
+ * computer look for it there, and passkeys work at localhost only.
+ */
+export function needsLocalAddress(host: string): boolean {
+  return !isLoopbackHostName(host) && !['0.0.0.0', '::', '[::]'].includes(host.trim());
+}
+
 export const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 export const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
 export const requestRpcTransportStorage = new AsyncLocalStorage<'http' | 'ws' | 'internal'>();

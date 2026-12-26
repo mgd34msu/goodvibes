@@ -1,13 +1,18 @@
 /** Of a longer text only this much is kept. */
 export const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 
+/** On a slow line the mails that came in this time are kept and shown before the next ones are fetched. */
+export const KEEP_AFTER_MS = 20_000;
+
+/** A page of a list of mails is much shorter; an answer that never ends stops here. */
+export const MAX_LIST_BYTES = 32 * 1024 * 1024;
+
 /** Why a text is not all there. */
-export type MissingText = 'too-long' | 'no-time' | 'refused';
+export type MissingText = 'too-long' | 'refused';
 /** In the note of every text that another try can still bring. */
 export const SAYS_MISSING = ' is missing: the mail server ';
 const MISSING_TEXT_NOTE: Readonly<Record<MissingText, string>> = {
   'too-long': ' is not shown: of a mail up to 4 MB of text are kept.',
-  'no-time': `${SAYS_MISSING}was too slow to send it.`,
   refused: `${SAYS_MISSING}did not send it.`,
 };
 
@@ -38,8 +43,6 @@ export class MailTextError extends Error {
   }
 }
 
-/** Time for one mail, however long its text is. */
-export const MAIL_FETCH_MS = 25_000;
 /** An answer that breaks off before this is a short one, and is simply fetched again with the next sync. */
 const SHORT_ANSWER_BYTES = 512 * 1024;
 /** Enough for several parts of the greatest length. */
@@ -105,7 +108,7 @@ export async function readLongTextJson(resp: Response, maxStringBytes: number): 
   } catch (err) {
     await reader.cancel().catch(() => {});
     if (err instanceof MailTextError || received <= SHORT_ANSWER_BYTES) throw err;
-    throw new MailTextError(err instanceof Error && err.name === 'TimeoutError' ? 'no-time' : 'refused', true);
+    throw new MailTextError('refused', true);
   } finally {
     reader.releaseLock();
   }

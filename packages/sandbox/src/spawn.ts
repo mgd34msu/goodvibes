@@ -75,6 +75,8 @@ export interface ContainedRunOptions {
   readonly readOnlyCwd?: boolean | undefined;
   /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
   readonly ownFolderOnly?: boolean | undefined;
+  /** `argv` begins with `bun` and is a program of GoodVibes: see `wrapContainedCommand`. */
+  readonly isOwnBun?: boolean | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
@@ -354,6 +356,7 @@ export async function runContained(
       extraRwBinds: options.extraRwBinds,
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
+      isOwnBun: options.isOwnBun,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       isDetached: true,

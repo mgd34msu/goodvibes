@@ -418,6 +418,8 @@ async function instrumentJsTsScript(
 
   const lines = [
     `import { log as ${logFn} } from 'node:console';`,
+    // It has done its work, and would turn other compiled programs that are started here into a Bun, too.
+    `delete process.env.BUN_BE_BUN;`,
     `{`,
     `  const __b = JSON.parse(${JSON.stringify(bindingsJson)}, ${LONG_AS_BIGINT});`,
     `  const __defs = Object.create(null);`,
@@ -878,6 +880,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
       ...(req.sessionFolder ? { sessionFolder: req.sessionFolder } : {}),
+      isOwnBun: req.runtime !== 'python',
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),

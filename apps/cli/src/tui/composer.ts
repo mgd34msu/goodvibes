@@ -66,11 +66,6 @@ export interface PasteBlock {
   readonly image?: AttachmentRecord | undefined;
 }
 
-/** Images one message can carry. */
-export const MAX_COMPOSER_IMAGES = 16;
-/** The most they can be together, as in the web app. */
-export const MAX_COMPOSER_IMAGE_BYTES = 10 * 1024 * 1024;
-
 export interface WrappedComposerView {
   readonly lines: string[];
   readonly cursorRow: number;
@@ -197,9 +192,9 @@ function offsetForDisplayCol(line: string, targetCol: number): number {
 
 const UNDO_COALESCE_MS = 500;
 const MAX_UNDO_DEPTH = 100;
+/** So much is kept of what was pasted and taken out again, for undo. What still stands in the text always stays. */
 const MAX_PASTE_BLOCKS = 32;
 const MAX_PASTE_TOTAL_CHARS = 4 * 1024 * 1024;
-const MAX_EXPANDED_TEXT_CHARS = 4 * 1024 * 1024;
 
 export interface ComposerDraft {
   readonly text: string;
@@ -213,38 +208,16 @@ export function foldPaste(rawContent: string, id: number): { readonly shown: str
   const lineCount = normalized.split('\n').length;
   if (lineCount < 4 && normalized.length < 400) return { shown: normalized };
   const token = `[Pasted ${lineCount} lines #${id}]`;
-  return { shown: token, block: { token, content: normalized.slice(0, MAX_PASTE_TOTAL_CHARS), lineCount } };
+  return { shown: token, block: { token, content: normalized, lineCount } };
 }
 
-/** The text with everything that was pasted, in place of the tokens, in a single bounded pass. */
+/** The text with everything that was pasted, in place of the tokens. */
 export function unfoldPastes(text: string, blocks: ReadonlyMap<string, PasteBlock>): string {
   if (blocks.size === 0) return text;
   const escapedTokens = [...blocks.keys()]
     .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
     .sort((a, b) => b.length - a.length);
-  const re = new RegExp(escapedTokens.join('|'), 'g');
-  let out = '';
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
-    const prefix = text.slice(lastIndex, match.index);
-    if (out.length + prefix.length >= MAX_EXPANDED_TEXT_CHARS) {
-      return out + prefix.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
-    }
-    out += prefix;
-    const replacement = blocks.get(match[0])?.content ?? match[0];
-    const room = MAX_EXPANDED_TEXT_CHARS - out.length;
-    if (replacement.length >= room) {
-      return out + replacement.slice(0, room);
-    }
-    out += replacement;
-    lastIndex = match.index + match[0].length;
-  }
-  const tail = text.slice(lastIndex);
-  if (out.length + tail.length > MAX_EXPANDED_TEXT_CHARS) {
-    return out + tail.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
-  }
-  return out + tail;
+  return text.replace(new RegExp(escapedTokens.join('|'), 'g'), (token) => blocks.get(token)?.content ?? token);
 }
 
 /**
@@ -486,19 +459,12 @@ export class ComposerBuffer {
     if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) {
       return;
     }
-    // First evict unreferenced paste blocks not present in current text
     for (const key of [...this.pasteBlocks.keys()]) {
       if (key === keepToken) continue;
       if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) return;
       if (!this.text.includes(key)) {
         this.pasteBlocks.delete(key);
       }
-    }
-    // If still over budget, evict oldest blocks other than the newly inserted one
-    for (const key of [...this.pasteBlocks.keys()]) {
-      if (key === keepToken) continue;
-      if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) return;
-      this.pasteBlocks.delete(key);
     }
   }
 

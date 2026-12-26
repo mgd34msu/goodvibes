@@ -153,6 +153,7 @@ export type ApprovalScope = z.infer<typeof ApprovalScopeSchema>;
 export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
+/** The largest file that stands in a message itself. */
 export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 export const MAX_ATTACHMENT_BASE64_CHARS = 24 * 1024 * 1024;
 
@@ -160,8 +161,13 @@ export const AttachmentRecordSchema = z.object({
   id: z.string().min(1).max(256),
   name: z.string().min(1).max(512),
   mimeType: z.string().min(1).max(256),
-  sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
+  sizeBytes: z.number().int().nonnegative(),
   dataBase64: z.string().max(MAX_ATTACHMENT_BASE64_CHARS).optional(),
+  /**
+   * In place of `dataBase64`, for a file that came in pieces (`session.addFile`): the SHA-256 of its content, under which
+   * the service keeps it with the session's files.
+   */
+  storedAs: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   path: z.string().max(4096).optional(),
   /** A file with the text of an Office document. */
   textPath: z.string().max(4096).optional(),

@@ -694,7 +694,7 @@ export class ClaudeConversation implements DriverSession {
       supportedDialogKinds: ['resume_return'],
       hooks: { Stop: [{ hooks: [onStop] }] },
       // Claude Code would ask before it reads what the user attached.
-      additionalDirectories: [session.cwd, ...extraRoots, ...(session.attachmentsDir ? [session.attachmentsDir] : [])],
+      additionalDirectories: [session.cwd, ...extraRoots, ...[session.attachmentsDir, session.workingCopiesDir].filter((dir) => dir !== undefined)],
     };
   }
 

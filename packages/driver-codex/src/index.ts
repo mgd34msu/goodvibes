@@ -104,6 +104,7 @@ export class CodexAgentDriver implements AgentDriver {
       readonly sessionId: string;
       readonly workspace: ReturnType<typeof partitionWorkspaceBinds>;
       readonly attachments: string | undefined;
+      readonly workingCopies: string | undefined;
     },
   ): Promise<CodexSubprocessLike> {
     const { home } = this.options;
@@ -127,6 +128,7 @@ export class CodexAgentDriver implements AgentDriver {
       sessionId: folders?.sessionId,
       workspaceRoots: folders?.workspace,
       extraRoBinds: folders?.attachments ? [folders.attachments] : undefined,
+      extraRwBinds: folders?.workingCopies ? [folders.workingCopies] : undefined,
       stateDir: this.options.stateDir,
       spawnContainedImpl: this.options.spawnContainedImpl,
     });
@@ -334,7 +336,7 @@ export class CodexAgentDriver implements AgentDriver {
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('codex', sessionOpts.model);
-    const { cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, attachmentsDir, turnInputParty } = sessionOpts;
+    const { cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, attachmentsDir, workingCopiesDir, turnInputParty } = sessionOpts;
     const isNonOwner = isNonOwnerTurn(resolveEffectiveTurnInputParty(turnInputParty, this.env), this.env);
     const level = sessionAutonomyLevel(sessionOpts);
     const marked = partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots);
@@ -343,13 +345,14 @@ export class CodexAgentDriver implements AgentDriver {
         sessionId: sessionOpts.sessionId,
         workspace: partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, level === 'off' || isNonOwner),
         attachments: attachmentsDir,
+        workingCopies: workingCopiesDir,
       }),
       sessionOpts,
       level,
       isNonOwner,
       // A turn from a channel keeps the strictest settings, whatever the level.
       permissions: codexPermissionsForLevel(isNonOwner ? 'low' : level, {
-        writableRoots: marked.rwRoots,
+        writableRoots: [...marked.rwRoots, ...(workingCopiesDir ? [workingCopiesDir] : [])],
         cwdReadOnly: marked.primaryReadOnly,
       }),
       startTimeoutMs: Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS),

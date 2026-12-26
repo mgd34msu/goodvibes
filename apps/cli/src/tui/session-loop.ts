@@ -58,7 +58,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
+import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
@@ -2527,9 +2527,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const messageHooksFor = (draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
     const sessionId = tui.activeSessionId;
     return {
+      onFiles: (files) => {
+        tui.sentFiles = files && { sessionId, files };
+        if (!tui.closed) scheduleRender();
+      },
       onFailed: (err) => {
         if (draft) putBackDraft(sessionId, draft, sent);
         if (tui.closed) return;
+        if (err instanceof SendingStoppedError) {
+          setTransientStatus('Stopped. The message was not sent.');
+          return;
+        }
         const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
         if (sessionId === tui.activeSessionId) {
           showNote(tui, `Error: ${reason}`, true);

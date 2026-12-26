@@ -6,7 +6,9 @@ export interface DraftFile {
   readonly name: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
-  readonly dataBase64: string;
+  readonly dataBase64?: string | undefined;
+  /** In place of `dataBase64`, for a file that is too large for a message and goes to the service in pieces. */
+  readonly content?: Blob | undefined;
 }
 
 /** What is on its way, and the client that sends it. */
@@ -16,11 +18,19 @@ export interface Sending {
   readonly files: readonly DraftFile[];
 }
 
+/** How far the large files of a message are, which go before it. */
+export interface FilesOnTheWay {
+  readonly sentBytes: number;
+  readonly totalBytes: number;
+  readonly stop: () => void;
+}
+
 /** What stands in the message box of a session. */
 interface Draft {
   readonly text: string;
   readonly files: readonly DraftFile[];
   readonly sending?: Sending | undefined;
+  readonly onTheWay?: FilesOnTheWay | undefined;
 }
 
 const TEXT_PREFIX = 'gv_draft:';
@@ -75,23 +85,27 @@ function moveDraft(from: string, to: string): void {
     text: [now.text, draft.text].filter(Boolean).join('\n'),
     files: [...now.files, ...draft.files],
     sending: draft.sending ?? now.sending,
+    onTheWay: draft.onTheWay ?? now.onTheWay,
   }));
 }
 
-/**
- * The draft may stand in another session's box than it began in: there was none yet.
- * @param done what went out; a command takes no files along, and what failed stays as it is
- */
+/** The draft may stand in another session's box than it began in: there was none yet. */
+function changeSent(sending: Sending, next: (now: Draft) => Draft): void {
+  const key = [...drafts.keys()].find((known) => drafts.get(known)?.sending === sending);
+  if (key !== undefined) change(key, next);
+}
+
+export function showOnTheWay(sending: Sending, onTheWay: FilesOnTheWay): void {
+  changeSent(sending, (now) => ({ ...now, onTheWay }));
+}
+
+/** @param done what went out; a command takes no files along, and what failed stays as it is */
 export function endSending(sending: Sending, done: 'message' | 'command' | undefined): void {
-  for (const [key, draft] of drafts) {
-    if (draft.sending !== sending) continue;
-    change(key, ({ text, files }) => ({
-      // More may have been typed or attached by now.
-      text: done && text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
-      files: done === 'message' ? files.filter((file) => !sending.files.includes(file)) : files,
-    }));
-    return;
-  }
+  changeSent(sending, ({ text, files }) => ({
+    // More may have been typed or attached by now.
+    text: done && text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
+    files: done === 'message' ? files.filter((file) => !sending.files.includes(file)) : files,
+  }));
 }
 
 /** For a deleted session. */

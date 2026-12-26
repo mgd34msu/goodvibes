@@ -1,27 +1,40 @@
 /**
  * What is attached to a message, by the user or by a tool of a reply, for the one who is to read it: Claude Code, Codex
- * and other outside programs get files they can open, GoodVibes' own agent the text of each file in the message.
+ * and other outside programs get files they can open, GoodVibes' own agent the text of each file in the message, as much
+ * of it as its model has room for, and its tool for reading and its commands get to the rest.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { constants, mkdirSync } from 'node:fs';
+import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { freemem } from 'node:os';
 import { join } from 'node:path';
-import type { AttachmentRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
-import { picturesWithin } from '@goodvibes/documents/pictures';
+import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
-import { removeUnfinished, writeWhole } from '@goodvibes/documents/whole-files';
+import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documents/whole-files';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { removeTree } from '@goodvibes/sandbox';
-import type { ToolFile } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type ToolFile } from '@goodvibes/tools-core';
+import { heldFilePath } from './seen-files.ts';
+import { workingCopy } from './working-copies.ts';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */
 const SHORT_TEXT_BYTES = 16_000;
 /** The most pixels a side of a picture in the chat has: enough for a whole screen, and little to send. */
 const SHOWN_SIDE = 2048;
+/** What the models of outside programs take of a file that did not come in the message itself; they have its path too. */
+const SMALLER_PICTURE: PictureLimits = { maxSide: 8_000, maxBytes: 3.75 * 1024 * 1024 };
+const MODEL_PDF_BYTES = 20 * 1024 * 1024;
+/** Reading a picture takes about this many times the size of its file. */
+const PICTURE_MEMORY = 4;
+/** How much of a model's window the texts of one message's files can take: the conversation and the answer need the rest. */
+const TEXTS_IN_WINDOW = 0.6;
+const USUAL_WINDOW = 128_000;
+const CHARS_PER_TOKEN = 4;
 
 interface MessageWithFiles {
   /** Missing for what the user writes now. */
@@ -44,16 +57,16 @@ export function attachmentFilesDir(dataDir: string, sessionId: string): string {
   return dir;
 }
 
-function keptPath(dataDir: string, sessionId: string, name: string, bytes: Buffer): string {
-  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-  return join(attachmentFilesDir(dataDir, sessionId), `${hash}-${fileSafe(name)}`);
-}
+const keptPath = (dataDir: string, sessionId: string, name: string, hash: string): string =>
+  join(attachmentFilesDir(dataDir, sessionId), `${hash.slice(0, 16)}-${fileSafe(name)}`);
+
+const hashOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
 const keeping = new Map<string, Promise<string>>();
 
 /** The file with this content, written if it is not there. */
 function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
-  const path = keptPath(dataDir, sessionId, name, bytes);
+  const path = keptPath(dataDir, sessionId, name, hashOf(bytes));
   // The same file can be attached twice to a message.
   const known = keeping.get(path);
   if (known) return known;
@@ -64,6 +77,31 @@ function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): 
   keeping.set(path, kept);
   return kept;
 }
+
+/** A file that came in pieces, under its name; `undefined` when it is not there any more. */
+async function keepStored(dataDir: string, sessionId: string, name: string, storedAs: string): Promise<string | undefined> {
+  const content = heldFilePath(dataDir, sessionId, storedAs);
+  if (content === undefined) return undefined;
+  const path = keptPath(dataDir, sessionId, name, storedAs);
+  const isThere = (): Promise<boolean> => stat(path).then(() => true, () => false);
+  if (!await isThere()) {
+    // Not every drive has links.
+    await link(content, path).catch(async () => {
+      if (await isThere()) return;
+      await copyFile(content, unfinishedPath(path), constants.COPYFILE_FICLONE);
+      await rename(unfinishedPath(path), path);
+    });
+  }
+  return path;
+}
+
+/** The file an attachment is kept in; `undefined` when its content is gone. */
+async function keptFile(dataDir: string, sessionId: string, { name, dataBase64, storedAs }: AttachmentRecord): Promise<string | undefined> {
+  if (dataBase64 !== undefined) return keep(dataDir, sessionId, name, Buffer.from(dataBase64, 'base64'));
+  return storedAs === undefined ? undefined : keepStored(dataDir, sessionId, name, storedAs);
+}
+
+const hasContent = ({ dataBase64, storedAs }: AttachmentRecord): boolean => dataBase64 !== undefined || storedAs !== undefined;
 
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
 const shownFiles = new Map<string, Promise<string>>();
@@ -79,12 +117,15 @@ async function shown(key: string, make: () => Promise<string>): Promise<string> 
   return made;
 }
 
+async function neededFile(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<string> {
+  const path = await keptFile(dataDir, sessionId, file);
+  if (path === undefined) throw new Error(`"${file.name}" is not here any more.`);
+  return path;
+}
+
 /** The file an attachment is kept in, for a viewer. */
 export const shownFile = (dataDir: string, sessionId: string, id: string, find: () => AttachmentRecord): Promise<string> =>
-  shown(`${dataDir}\n${sessionId}\n${id}`, async () => {
-    const { name, dataBase64 = '' } = find();
-    return keep(dataDir, sessionId, name, Buffer.from(dataBase64, 'base64'));
-  });
+  shown(`${dataDir}\n${sessionId}\n${id}`, async () => neededFile(dataDir, sessionId, find()));
 
 const mailFilesDir = (dataDir: string): string => join(dataDir, 'attachments', 'mail');
 const mailFileKey = (dataDir: string, id: string): string => `${dataDir}\nmail\n${id}`;
@@ -122,27 +163,35 @@ export async function removeMailFiles(dataDir: string, ids?: readonly string[]):
   await Promise.all(kept.filter((name) => names.has(name.replace(/\.\d+\.(?:png|jpg)$/, ''))).map((name) => rm(join(dir, name), { force: true })));
 }
 
+/** Whether a model is to look at the file itself. A drawing in SVG is a text, and browsers do not know every picture. */
+export function isPictureOrPdf({ mimeType, dataBase64 = '' }: AttachmentRecord): boolean {
+  const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+  if (type === 'image/svg+xml') return false;
+  return type === 'application/pdf' || type.startsWith('image/') || mediaTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')) !== undefined;
+}
+
 /**
  * The attachments, each with the file it is kept in. The same content is kept once. A picture of a kind that not every
- * model reads, or that is to be turned first, comes as the PNG or JPEG made of it, one for each of its pages.
+ * model reads, that is to be turned first or is too large, comes as the PNG or JPEG made of it, one for each of its pages.
  */
-async function saveAttachmentFiles(
-  dataDir: string,
-  sessionId: string,
-  attachments: readonly AttachmentRecord[],
-): Promise<AttachmentRecord[]> {
+async function savedFiles(dataDir: string, sessionId: string, attachments: readonly AttachmentRecord[]): Promise<AttachmentRecord[]> {
   return (await Promise.all(attachments.map(async (attachment) => {
-    if (attachment.dataBase64 === undefined) return [attachment];
-    const bytes = Buffer.from(attachment.dataBase64, 'base64');
-    const path = await keep(dataDir, sessionId, attachment.name, bytes);
+    if (!hasContent(attachment)) return [attachment];
+    const bytes = attachment.dataBase64 === undefined ? undefined : Buffer.from(attachment.dataBase64, 'base64');
+    const path = await keptFile(dataDir, sessionId, attachment);
+    if (path === undefined) return [attachment];
     const textPath = await officeTextFile(path);
     const file = { ...attachment, path, ...(textPath ? { textPath } : {}) };
-    const picture = pictureTypeOf(bytes);
+    if (!bytes && !isPictureOrPdf(attachment)) return [file];
+    if (!bytes && attachment.mimeType === 'application/pdf') {
+      return [attachment.sizeBytes > MODEL_PDF_BYTES ? file : { ...file, dataBase64: (await readFile(path)).toString('base64') }];
+    }
+    const picture = bytes ? pictureTypeOf(bytes) : attachment.mimeType;
     if (!picture) return [file];
     const isCommon = COMMON_PICTURES.has(picture);
-    if (isCommon && orientationOf(picture, bytes) === 1) return [{ ...file, mimeType: picture }];
+    if (bytes && isCommon && orientationOf(picture, bytes) === 1) return [{ ...file, mimeType: picture }];
     // One that cannot be read is still there for the program to open.
-    const made = await pictureFiles(path, bytes).catch(() => []);
+    const made = await (bytes ? pictureFiles(path, bytes) : smallerPictures(path, attachment.sizeBytes)).catch(() => []);
     return made.length === 0 ? [isCommon ? { ...file, mimeType: picture } : file] : made.map((page, i) => ({
       ...file,
       ...(i > 0 ? { id: `${file.id}_${i + 1}` } : {}),
@@ -156,6 +205,11 @@ async function saveAttachmentFiles(
   }))).flat();
 }
 
+function smallerPictures(path: string, sizeBytes: number): ReturnType<typeof pictureFiles> {
+  if (sizeBytes * PICTURE_MEMORY > freemem()) throw new Error('There is not enough free memory to open this picture.');
+  return pictureFiles(path, undefined, SMALLER_PICTURE);
+}
+
 /** What there is to do once after a start with the files that are kept. */
 export async function tidyAttachmentFiles(dataDir: string): Promise<void> {
   const folder = join(dataDir, 'attachments');
@@ -163,58 +217,132 @@ export async function tidyAttachmentFiles(dataDir: string): Promise<void> {
   await renewOfficeTexts(folder);
 }
 
-/** Puts a file a tool brought beside the attachments of the session, where an outside program can open it, and gives its path. */
-export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile): Promise<string | undefined> {
-  const [kept] = await saveAttachmentFiles(dataDir, sessionId, [{ id: name, name, mimeType, sizeBytes: Buffer.byteLength(dataBase64, 'base64'), dataBase64 }]);
-  return kept?.path;
+/** The same for an outside program: with copies it can work with, outside of GoodVibes' own data. */
+async function filesForProgram(dataDir: string, sessionId: string, attachments: readonly AttachmentRecord[]): Promise<AttachmentRecord[]> {
+  const files = await savedFiles(dataDir, sessionId, attachments);
+  const copy = (path: string): Promise<string> => workingCopy(dataDir, sessionId, path);
+  return Promise.all(files.map(async (file) => (file.path === undefined ? file : {
+    ...file,
+    path: await copy(file.path),
+    ...(file.textPath === undefined ? {} : { textPath: await copy(file.textPath) }),
+    ...(file.originalPath === undefined ? {} : { originalPath: await copy(file.originalPath) }),
+  })));
 }
 
-/** Whether a model is to look at the file itself. A drawing in SVG is a text, and browsers do not know every picture. */
-function isPictureOrPdf({ mimeType, dataBase64 = '' }: AttachmentRecord): boolean {
-  const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
-  if (type === 'image/svg+xml') return false;
-  return type === 'application/pdf' || type.startsWith('image/') || mediaTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')) !== undefined;
+/** Puts a file a tool brought beside the attachments of the session, and a copy of it where an outside program can open it. Gives the path of the copy. */
+export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile): Promise<string | undefined> {
+  const [kept] = await filesForProgram(dataDir, sessionId, [{ id: name, name, mimeType, sizeBytes: Buffer.byteLength(dataBase64, 'base64'), dataBase64 }]);
+  return kept?.path;
 }
 
 function textBlock(name: string, text: string): string {
   return `<attachment name="${name}">\n${text}\n</attachment>`;
 }
 
-/** A message for GoodVibes' own agent: the text of every attached file is in it, only pictures and PDFs stay attached. */
-export async function withAttachedTexts<M extends MessageWithFiles>(dataDir: string, sessionId: string, message: M): Promise<M> {
+/** The text of a file, or its beginning. */
+interface FileText {
+  readonly text: string;
+  readonly isWhole: boolean;
+  /** How many lines the whole text has. */
+  readonly lines: number;
+}
+
+function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
+  const end = text.lastIndexOf('\n', maxChars);
+  return { text: end > 0 ? text.slice(0, end) : text.slice(0, maxChars).replace(/[\ud800-\udbff]$/, ''), isWhole: false, lines };
+}
+
+async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord, maxChars: number): Promise<FileText | undefined> {
+  const text = file.dataBase64 === undefined ? undefined : attachedText(file.dataBase64);
+  if (text !== undefined) return { text, isWhole: true, lines: text.split('\n').length };
+  const path = await keptFile(dataDir, sessionId, file);
+  const place = path && (await officeTextFile(path) ?? (file.storedAs === undefined ? undefined : path));
+  const part = place && await readTextPart(place, { maxChars });
+  return part ? { text: part.lines.join('\n'), isWhole: part.last === part.total && !part.isLineCut, lines: part.total } : undefined;
+}
+
+/** What each gets of `room`: the small ones all they want, the others the same. */
+function sharesOf(wanted: readonly number[], room: number): readonly number[] {
+  const shares = [...wanted];
+  let left = room;
+  wanted.map((size, i) => ({ size, i })).sort((a, b) => a.size - b.size).forEach(({ size, i }, before) => {
+    const share = Math.min(size, Math.floor(left / (wanted.length - before)));
+    shares[i] = share;
+    left -= share;
+  });
+  return shares;
+}
+
+const pathForAgent = ({ id, name }: AttachmentRecord): string => `${ATTACHMENT_PATH}${id}/${name}`;
+
+/**
+ * A message for GoodVibes' own agent: the text of every attached file is in it, or its beginning with how to get at the
+ * rest, and only pictures and PDFs stay attached. `window` is how much its model takes, in tokens.
+ */
+export async function withAttachedTexts<M extends MessageWithFiles>(
+  dataDir: string,
+  sessionId: string,
+  message: M,
+  window = USUAL_WINDOW,
+): Promise<M> {
   const attachments = message.attachments ?? [];
-  const isToRead = (a: AttachmentRecord): boolean => a.dataBase64 !== undefined && !isPictureOrPdf(a);
+  const isToRead = (file: AttachmentRecord): boolean => hasContent(file) && !isPictureOrPdf(file);
+  const isStoredMedia = (file: AttachmentRecord): boolean => file.dataBase64 === undefined && file.storedAs !== undefined && isPictureOrPdf(file);
   const files = attachments.filter(isToRead);
-  if (files.length === 0) return message;
-  const blocks = await Promise.all(files.map(async (file) => {
-    const text = attachedText(file.dataBase64 ?? '') ?? await officeText(dataDir, sessionId, file);
-    return text === undefined
-      ? `[${whoAttached(message.role)} the file "${file.name}", but it holds no text that can be read.]`
-      : textBlock(file.name, text);
+  if (files.length === 0 && !attachments.some(isStoredMedia)) return message;
+
+  const attached = (file: AttachmentRecord): string => `${whoAttached(message.role)} the file "${file.name}" (${fileSizeText(file.sizeBytes)})`;
+  /** What the model is told of a file it can't be given. */
+  const without = async (file: AttachmentRecord, why: string): Promise<string> => {
+    const path = await keptFile(dataDir, sessionId, file);
+    if (path === undefined) return `[${attached(file)}, but it is not here any more.]`;
+    return `[${attached(file)}. ${why} Commands find it at "${await workingCopy(dataDir, sessionId, path)}".]`;
+  };
+
+  const room = window * TEXTS_IN_WINDOW;
+  const texts = await Promise.all(files.map((file) => textOf(dataDir, sessionId, file, room * CHARS_PER_TOKEN)));
+  const tokens = texts.map((text) => (text ? tokensOfText(text.text) : 0));
+  const shares = sharesOf(tokens, room);
+  const blocks = await Promise.all(files.map(async (file, i) => {
+    const all = texts[i];
+    if (!all) return without(file, 'It holds no text that can be read.');
+    const given = shares[i]! < tokens[i]! ? beginningOf(all, Math.floor(all.text.length * shares[i]! / tokens[i]!)) : all;
+    const block = textBlock(file.name, given.text);
+    if (given.isWhole) return block;
+    const last = given.text.split('\n').length;
+    const isPartOfLine = last === 1 && given.text.length > 0;
+    const shown = isPartOfLine ? `the first ${given.text.length} characters of line 1 of ${given.lines}` : `lines 1-${last} of ${given.lines}`;
+    const more = last < given.lines ? ` \`read\` gives more of it: path "${pathForAgent(file)}", startLine ${last + 1}.` : '';
+    return `${block}\n\n${await without(file, `These are only ${shown}.${more}`)}`;
+  }));
+
+  const media = await Promise.all(attachments.filter((file) => !isToRead(file)).map(async (file) => {
+    if (!isStoredMedia(file)) return { files: [file] };
+    if (file.mimeType === 'application/pdf') {
+      const path = await keptFile(dataDir, sessionId, file);
+      return path === undefined ? { note: await without(file, '') } : { files: [{ ...file, path }] };
+    }
+    const pictures = (await savedFiles(dataDir, sessionId, [file])).filter((picture) => picture.dataBase64 !== undefined);
+    return pictures.length > 0 ? { files: pictures } : { note: await without(file, "It can't be shown.") };
   }));
   return {
     ...message,
-    content: [message.content, ...blocks].filter(Boolean).join('\n\n'),
-    attachments: attachments.filter((a) => !isToRead(a)),
+    content: [message.content, ...blocks, ...media.flatMap(({ note }) => note ?? [])].filter(Boolean).join('\n\n'),
+    attachments: media.flatMap(({ files: shownToModel = [] }) => shownToModel),
   };
 }
 
 /** A file of the conversation for the agent's own tool for reading, by the ID and the name a message has it under. */
-export async function readAttachment(
-  sink: EventSink,
-  dataDir: string,
-  sessionId: string,
-  idAndName: string,
-): Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined> {
+export async function readAttachment(sink: EventSink, dataDir: string, sessionId: string, idAndName: string): Promise<AttachedFile | undefined> {
   const file = sink.findAttachment(sessionId, idAndName.split('/', 1)[0]!) ?? sink.findAttachment(sessionId, idAndName.replace(/^[^/]*\/(?=.)/, ''));
-  if (!file?.dataBase64) return undefined;
-  const text = isPictureOrPdf(file) ? undefined : attachedText(file.dataBase64) ?? await officeText(dataDir, sessionId, file);
-  return { bytes: Buffer.from(file.dataBase64, 'base64'), ...(text === undefined ? {} : { text }) };
-}
-
-async function officeText(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<string | undefined> {
-  const [saved] = await saveAttachmentFiles(dataDir, sessionId, [file]);
-  return saved?.textPath ? readFile(saved.textPath, 'utf8') : undefined;
+  if (!file) return undefined;
+  if (file.dataBase64 !== undefined) {
+    if (isPictureOrPdf(file)) return { bytes: Buffer.from(file.dataBase64, 'base64') };
+    const text = attachedText(file.dataBase64);
+    if (text !== undefined) return { bytes: Buffer.from(file.dataBase64, 'base64'), text };
+  }
+  const path = await neededFile(dataDir, sessionId, file);
+  return { file: await officeTextFile(path) ?? path, forCommands: await workingCopy(dataDir, sessionId, path) };
 }
 
 export interface ShownPicture {
@@ -224,16 +352,17 @@ export interface ShownPicture {
 }
 
 /** One page of the picture kept at `path`, counted from 1, as a PNG or JPEG that every browser shows. */
-async function pageToShow(path: string, bytes: Uint8Array, page: number): Promise<ShownPicture> {
-  const { picture, pageCount } = await picturePage(path, bytes, page);
+async function pageToShow(path: string, bytes: Uint8Array | undefined, page: number, limits?: PictureLimits): Promise<ShownPicture> {
+  const { picture, pageCount } = await picturePage(path, bytes, page, limits);
   if (!picture) throw new Error(`It has only ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}.`);
   const [shown] = await picturesWithin(picture.bytes, { alsoTakes: ['image/webp', 'image/gif'], maxSide: SHOWN_SIDE });
   return { mimeType: shown!.mimeType, dataBase64: Buffer.from(shown!.bytes).toString('base64'), pageCount };
 }
 
-export async function pictureToShow(dataDir: string, sessionId: string, { name, dataBase64 }: AttachmentRecord, page: number): Promise<ShownPicture> {
-  const bytes = Buffer.from(dataBase64 ?? '', 'base64');
-  return pageToShow(keptPath(dataDir, sessionId, name, bytes), bytes, page);
+export async function pictureToShow(dataDir: string, sessionId: string, file: AttachmentRecord, page: number): Promise<ShownPicture> {
+  if (file.dataBase64 === undefined) return pageToShow(await neededFile(dataDir, sessionId, file), undefined, page, SMALLER_PICTURE);
+  const bytes = Buffer.from(file.dataBase64, 'base64');
+  return pageToShow(keptPath(dataDir, sessionId, file.name, hashOf(bytes)), bytes, page);
 }
 
 export const mailPictureToShow = (dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, page: number): Promise<ShownPicture> =>
@@ -246,7 +375,7 @@ export async function withAttachedFiles(
   text: string,
   attachments: readonly AttachmentRecord[],
 ): Promise<{ readonly text: string; readonly files: readonly AttachmentRecord[] }> {
-  const files = await saveAttachmentFiles(dataDir, sessionId, attachments);
+  const files = await filesForProgram(dataDir, sessionId, attachments);
   // Older messages hold the text of a file in their own, and only its name beside it.
   const named = files.filter((file) => file.path !== undefined || !text.includes(`<attachment name="${file.name}">`));
   const texts = files.flatMap((file) => {
@@ -264,7 +393,7 @@ export async function withLongTexts(
   prompt: string,
   texts: readonly LongText[],
 ): Promise<string> {
-  const files = chat.driverId === 'native' ? [] : await saveAttachmentFiles(dataDir, chat.id, texts.map(({ name, text }) => {
+  const files = chat.driverId === 'native' ? [] : await filesForProgram(dataDir, chat.id, texts.map(({ name, text }) => {
     const bytes = Buffer.from(text);
     return { id: name, name, mimeType: 'text/plain', sizeBytes: bytes.length, dataBase64: bytes.toString('base64') };
   }));
@@ -282,7 +411,7 @@ export async function earlierMessages(
   historyTokens: number,
 ): Promise<Pick<DriverSessionOptions, 'history' | 'historyTokens'>> {
   const history = await Promise.all(messages.slice(newestWithin(messages, historyTokens).from).map(async ({ role, content, attachments }) => {
-    const files = await saveAttachmentFiles(dataDir, sessionId, (attachments ?? []).filter((a) => a.dataBase64 !== undefined));
+    const files = await filesForProgram(dataDir, sessionId, (attachments ?? []).filter(hasContent));
     return { role, content: files.length === 0 ? content : [withAttachmentPaths('', files, role), content].filter(Boolean).join('\n\n') };
   }));
   return { history, historyTokens };

@@ -404,7 +404,7 @@ export class MuseAgentDriver implements AgentDriver {
 
   private serve(
     command: readonly string[],
-    { cwd, env, sessionId, workspaceRoots, extraRoBinds }: Pick<ExternalProgramOptions, 'cwd' | 'sessionId' | 'workspaceRoots' | 'extraRoBinds'>
+    { cwd, env, sessionId, workspaceRoots, extraRoBinds, extraRwBinds }: Pick<ExternalProgramOptions, 'cwd' | 'sessionId' | 'workspaceRoots' | 'extraRoBinds' | 'extraRwBinds'>
       & { readonly env: Record<string, string> },
   ): MuseSubprocessLike {
     if (this.options.spawnImpl) return this.options.spawnImpl(command, { cwd, env });
@@ -416,6 +416,7 @@ export class MuseAgentDriver implements AgentDriver {
       sessionId,
       workspaceRoots,
       extraRoBinds,
+      extraRwBinds,
       stateDir: this.options.stateDir,
       spawnContainedImpl: this.options.spawnContainedImpl,
     });
@@ -466,6 +467,7 @@ export class MuseAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       workspaceRoots: workspaceBinds,
       extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
+      extraRwBinds: sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : undefined,
     });
 
     let nextId = 1;

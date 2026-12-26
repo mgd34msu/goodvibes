@@ -14,7 +14,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import { handlePluginSubcommand } from './plugin-command.ts';
 import type { LineTerminal } from './program-login.ts';
 import { PROGRAM_OVER_SSH } from './tui/setting-switches.ts';
-import { expandAtFileMentions } from './tui-helpers.ts';
+import { expandAtFileMentions } from './mentioned-files.ts';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));

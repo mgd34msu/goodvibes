@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -33,7 +33,7 @@ import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE, removeIfUnfinished } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -63,6 +63,7 @@ import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
+import { findFiles } from './workspace-files.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -345,36 +346,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const root = containment.assertContainedInRegisteredProject(p.cwd, 'workspace.files');
-      const maxFiles = p.limit ?? 120;
-      const q = (p.query ?? '').trim().toLowerCase();
-      const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
-      const out: string[] = [];
-      let visited = 0;
-      const MAX_VISITED = 5_000;
-      const walk = (dir: string, depth: number): void => {
-        if (out.length >= maxFiles || visited >= MAX_VISITED || depth > 6) return;
-        let entries: string[];
-        try { entries = readdirSync(dir); } catch { return; }
-        for (const name of entries) {
-          if (out.length >= maxFiles || visited >= MAX_VISITED) return;
-          visited += 1;
-          if (ignore.has(name)) continue;
-          const full = join(dir, name);
-          let st: ReturnType<typeof lstatSync>;
-          try { st = lstatSync(full); } catch { continue; }
-          if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) {
-            walk(full, depth + 1);
-          } else if (st.isFile() && !removeIfUnfinished(full)) {
-            const relPath = relative(root, full).replace(/\\/g, '/');
-            if (!q || relPath.toLowerCase().includes(q)) {
-              out.push(relPath);
-            }
-          }
-        }
-      };
-      walk(root, 0);
-      return { files: out };
+      return { files: await findFiles(root, p.query ?? '', p.limit ?? 120) };
     },
   });
 

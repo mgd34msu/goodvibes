@@ -107,7 +107,12 @@ interface ContextEditSlotState<T extends CompactableMessage> {
   contentOverride?: string | undefined;
   stripToolCalls?: boolean | undefined;
   filteredToolCalls?: T['toolCalls'] | undefined;
+  /** What stands here instead of a message of the user that was left out. */
+  note?: string | undefined;
 }
+
+/** What the model gets in the place of a message the user has left out, when the answer to it stays. */
+const LEFT_OUT_NOTE = '[The user has left out this message.]';
 
 function projectWithStructuralRepair<T extends CompactableMessage>(
   messages: readonly T[],
@@ -206,7 +211,23 @@ function projectWithStructuralRepair<T extends CompactableMessage>(
       }
     }
 
-    // 4. Drop leading non-system assistant/tool messages (e.g., when index 0 user message was omitted)
+    if (changed) continue;
+
+    // 4. A left out message of the user whose answer stays becomes a note: a conversation has to begin with a
+    // message of the user, and some providers want one before every answer.
+    let next: string | undefined;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const state = slotState[i]!;
+      const { role } = messages[i]!;
+      if (role === 'system') continue;
+      if (role === 'user' && state.omitted && next === 'assistant') {
+        state.omitted = false;
+        state.note = LEFT_OUT_NOTE;
+      }
+      if (!state.omitted) next = role;
+    }
+
+    // 5. Drop other leading non-system assistant/tool messages (such as the rest of a turn whose beginning was cut off)
     // so providers requiring a leading `user` message never reject with HTTP 400.
     for (let i = 0; i < messages.length; i += 1) {
       const state = slotState[i]!;
@@ -224,7 +245,9 @@ function projectWithStructuralRepair<T extends CompactableMessage>(
     const state = slotState[i]!;
     if (state.omitted) continue;
     const msg = messages[i]!;
-    if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
+    if (state.note !== undefined) {
+      projected.push({ ...msg, content: state.note, written: '', images: undefined, attachments: undefined });
+    } else if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
       const next: T = {
         ...msg,
         ...(state.contentOverride !== undefined ? { content: state.contentOverride, written: undefined } : {}),

@@ -37,6 +37,7 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type HooksThatCannotRun,
   type RunningHook,
   type SessionNote,
   type SessionRecord,
@@ -304,6 +305,7 @@ export type ActiveWorkspaceModal =
       items: ResourceInspectorItem[];
       /** In the list of hooks. */
       runningHooks?: readonly RunningHook[] | undefined;
+      hooksThatCannotRun?: readonly HooksThatCannotRun[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;

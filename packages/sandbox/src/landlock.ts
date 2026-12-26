@@ -647,7 +647,7 @@ export function buildLandlockWrappedCommand(
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   if (options.settingsFolder) roSet.add(options.settingsFolder);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
-  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
+  for (const path of options.gitCommand?.writable ?? []) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
   const config = (): string => JSON.stringify({

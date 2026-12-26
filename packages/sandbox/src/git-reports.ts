@@ -1,8 +1,11 @@
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, type FSWatcher,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
 import { GIT_THAT_STAYS } from './git-files.ts';
 import { askGit, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
+import { STEP_MS } from './pace.ts';
 import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
 /**
@@ -14,9 +17,9 @@ import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
  * could not write the settings. GoodVibes then saves what that Git was to save. The command could write such a report
  * itself, so nothing comes of it but what a command may save anyway (see `git-settings.ts`).
  *
- * A Git that starts later has to find it saved. So each one says that it starts (at a socket), and goes on only when the
- * reports of the ones before it have been read: the last thing it opens for its reports is a named pipe, and opening one
- * waits until somebody opens the other end.
+ * A Git that starts later has to find it saved. So each one goes on only when the reports of the ones before it have been
+ * read: the last thing it opens for its reports is a named pipe, and opening one waits until somebody opens the other end.
+ * GoodVibes hears that it starts at a socket, or, where a command may have none, by the file that it makes for its report.
  */
 export const REPORTS = 'reports';
 const GATE = 'gate';
@@ -50,7 +53,12 @@ is_at_work() {
 for locks in "$1"-*/git-*.locks "$1"-*/git-*.trees/*.locks; do
   [ -f "$locks" ] || continue
   folder=\${locks%.locks}
-  while is_at_work "\${folder%%.trees/*}"; do sleep 0.1 || sleep 1; done
+  step=0.1
+  while is_at_work "\${folder%%.trees/*}"; do
+    sleep $step || sleep 1
+    # An editor can be open for hours.
+    case $step in 0.1) step=0.3 ;; 0.3) step=1 ;; *) step=2 ;; esac
+  done
   while IFS= read -r lock; do
     rm -rf "$lock.goodvibes" "\${lock%.lock}.goodvibes"
     [ ! -f "$lock" ] || ! IFS= read -r owner < "$lock" || [ "$owner" != "$locks" ] || rm -f "$lock"
@@ -434,6 +442,10 @@ class Entrance {
   private readonly free: { readonly path: string; readonly fd: number }[] = [];
   private made = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private outlook: ReturnType<typeof setTimeout> | undefined;
+  private isToCheck = false;
+  /** How long it took last time to see whether a Git starts. A command can make any number of files there. */
+  private searchMs = 0;
 
   constructor(readonly folder: string) {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -469,7 +481,8 @@ class Entrance {
 
   enter(reports: GitReports): void {
     this.active.add(reports);
-    if (this.server) return;
+    if (reports.heardBy === 'looking') this.lookOut(1);
+    if (reports.heardBy !== 'socket' || this.server) return;
     rmSync(this.address, { force: true });
     this.server = Bun.listen({
       unix: this.address,
@@ -488,21 +501,55 @@ class Entrance {
     });
   }
 
+  /** Something has changed in the folder with the reports of a command. A Git writes its report in several pieces. */
+  hear(): void {
+    if (this.isToCheck) return;
+    this.isToCheck = true;
+    const check = (): void => {
+      this.isToCheck = false;
+      this.check();
+    };
+    if (this.searchMs < 1) setImmediate(check);
+    else setTimeout(check, 2 * this.searchMs);
+  }
+
+  private check(): void {
+    if (this.isWaitedFor()) return this.letThrough(1);
+    for (const each of this.active) {
+      each.closeGate();
+      each.read();
+    }
+  }
+
+  /** For the folders that can't be watched. Less and less often, for as long as no Git starts. */
+  private lookOut(step: number): void {
+    clearTimeout(this.outlook);
+    this.outlook = setTimeout(() => {
+      if (![...this.active].some(({ heardBy }) => heardBy === 'looking')) return;
+      const isOneThere = this.isWaitedFor();
+      this.check();
+      this.lookOut(isOneThere ? 1 : Math.min(step * 2, LONGEST_STEP_MS));
+    }, Math.max(step, 2 * this.searchMs));
+  }
+
   leave(reports: GitReports): void {
     if (!this.active.delete(reports) || this.active.size > 0) return;
     this.server?.stop(true);
     this.server = undefined;
     this.starting.clear();
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    for (const timer of [this.timer, this.outlook]) clearTimeout(timer);
   }
 
   isWaitedFor(): boolean {
-    return this.starting.size > 0;
+    if (this.starting.size > 0) return true;
+    const began = performance.now();
+    const isOneThere = [...this.active].some((each) => each.hasOneThatStarts());
+    this.searchMs = performance.now() - began;
+    return isOneThere;
   }
 
   private goneOn(git: object): void {
-    if (!this.starting.delete(git) || this.starting.size > 0) return;
+    if (!this.starting.delete(git) || this.isWaitedFor()) return;
     for (const each of this.active) each.closeGate();
   }
 
@@ -511,8 +558,8 @@ class Entrance {
     for (const each of this.active) each.letThrough();
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      if (this.starting.size > 0) this.letThrough(Math.min(step * 2, LONGEST_STEP_MS));
-    }, step);
+      if (this.isWaitedFor()) this.letThrough(Math.min(step * 2, LONGEST_STEP_MS));
+    }, Math.max(step, 2 * this.searchMs));
   }
 }
 
@@ -553,14 +600,22 @@ export class GitReports {
   private readonly begun = new Set<string>();
   private readonly waiting = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Those that have not been looked at yet since the folder was listed. */
+  private left: string[] = [];
+  /** How large the reports were that have been read and go on. */
+  private readonly sizes = new Map<string, number>();
+  /** How GoodVibes hears that a Git starts. With `watcher` there is no helper, and before Linux 7 a command has no sockets then. */
+  heardBy: 'socket' | 'watching' | 'looking';
+  private folderWatch: FSWatcher | undefined;
 
   constructor(private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[], private readonly watcher?: GitWatcher | undefined) {
     this.folder = join(dir, REPORTS);
     this.gate = join(dir, GATE);
+    this.heardBy = watcher ? 'watching' : 'socket';
   }
 
-  /** The variables that make every Git report, and what the command must be able to write to for it. */
-  begin(): { readonly env: Readonly<Record<string, string>>; readonly writable: readonly string[]; readonly socket?: string | undefined } {
+  /** The variables that make every Git report, and what the command must be able to write to for it. `isGated`: each one waits until it may go on. */
+  begin(): { readonly env: Readonly<Record<string, string>>; readonly writable: readonly string[]; readonly socket?: string | undefined; readonly isGated: boolean } {
     mkdirSync(this.folder, { mode: 0o700 });
     const env = { GIT_TRACE2: this.folder, GIT_TRACE2_BRIEF: '1' };
     // The folder of a command is called like this process, with a number.
@@ -571,17 +626,42 @@ export class GitReports {
       const pipes = [this.pipe(0), this.pipe(1)];
       entrance.addGates(pipes);
       symlinkSync(this.pipe(0), this.gate);
+      if (this.heardBy === 'watching') this.watchFolder();
       entrance.enter(this);
       this.entrance = entrance;
+      const socket = this.heardBy === 'socket' ? entrance.address : undefined;
       return {
-        env: { ...env, GIT_TRACE2_PERF: `af_unix:stream:${entrance.address}`, GIT_TRACE2_EVENT: this.gate },
+        env: { ...env, ...(socket ? { GIT_TRACE2_PERF: `af_unix:stream:${socket}` } : {}), GIT_TRACE2_EVENT: this.gate },
         writable: [this.folder, this.gate, ...pipes],
-        socket: entrance.address,
+        socket,
+        isGated: true,
       };
     } catch {
       for (const path of [this.gate, this.pipe(0), this.pipe(1)]) rmSync(path, { force: true });
-      return { env, writable: [this.folder] };
+      return { env, writable: [this.folder], isGated: false };
     }
+  }
+
+  private watchFolder(): void {
+    try {
+      this.folderWatch = watch(this.folder, { persistent: false }, () => this.entrance?.hear());
+      this.folderWatch.on('error', () => {
+        this.heardBy = 'looking';
+        this.entrance?.enter(this);
+      });
+    } catch {
+      // The person's programs watch as many folders already as the system lets them.
+      this.heardBy = 'looking';
+    }
+  }
+
+  /** Whether a Git has made the file for its report and has written nothing yet: it is on its way to the gate, or waits there. */
+  hasOneThatStarts(): boolean {
+    if (this.heardBy === 'socket') return false;
+    return (this.hasLeft && this.left.length > 0) || namesIn(this.folder).some((name) => {
+      const st = this.done.has(name) || this.sizes.get(name) ? undefined : lstatSync(join(this.folder, name), { throwIfNoEntry: false });
+      return st?.size === 0 && st.isFile() && isRunning(name);
+    });
   }
 
   private pipe(i: number): string {
@@ -590,11 +670,13 @@ export class GitReports {
 
   /**
    * Lets the Gits go on that are at the gate. Before their reports are read, everybody who comes later is sent to the other
-   * pipe: a Git begins its report before it goes to the gate, so none of those at this one can get past unseen.
+   * pipe: a Git begins its report before it goes to the gate, so none of those at this one can get past unseen. `isForAll`:
+   * also those whose report the command has deleted.
    */
-  letThrough(): void {
-    if (!this.entrance || namesIn(this.folder).length === 0) return;
+  letThrough(isForAll = false): void {
+    if (!this.entrance) return;
     if (!this.hasLeft) {
+      if (!isForAll && namesIn(this.folder).length === 0) return;
       this.closeGate();
       const next = `${this.gate}.next`;
       rmSync(next, { force: true });
@@ -602,9 +684,11 @@ export class GitReports {
       renameSync(next, this.gate);
       this.now = 1 - this.now;
       this.hasLeft = true;
+      // From here on, what counts is what is there now.
+      this.left = [];
     }
     this.read();
-    if (this.waiting.size > 0) return;
+    if (this.left.length > 0 || this.waiting.size > 0) return;
     this.hasLeft = false;
     this.open = this.openPipe(1 - this.now);
   }
@@ -627,26 +711,49 @@ export class GitReports {
 
   /** Every now and then: a Git that could not say that it starts would wait for ever. */
   look(): void {
-    this.letThrough();
+    this.letThrough(true);
     this.read();
     if (!this.entrance?.isWaitedFor()) this.closeGate();
   }
 
-  /** Reads what the Gits that have ended have left, and saves what they could not. */
+  /**
+   * Reads what the Gits that have ended have left, and saves what they could not. A command can put any number of files there
+   * itself, so this is done in steps, and everything else goes on in between.
+   */
   read(isLast = false): void {
+    // The next step comes by itself.
+    if (!isLast && this.timer && this.left.length > 0) return;
     // It is GoodVibes' own, so a command that closes it only keeps its Gits from being heard.
     openIfPossible(this.folder, OWNER);
-    for (const name of namesIn(this.folder)) {
+    let began: number | undefined;
+    if (isLast || this.left.length === 0) this.left = [...namesIn(this.folder)].reverse();
+    for (let name = this.left.pop(); name !== undefined; name = this.left.pop()) {
       if (this.done.has(name)) continue;
       const path = join(this.folder, name);
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (!st.isFile()) {
+        // No Git has made that. It goes with the folder.
+        this.done.add(name);
+        continue;
+      }
+      const isAtWork = !isLast && isRunning(name);
+      if (isAtWork && this.sizes.get(name) === st.size && !this.waiting.has(name)) continue;
+      const now = performance.now();
+      if (!isLast && now - (began ??= now) >= STEP_MS) {
+        this.left.push(name);
+        break;
+      }
       let report: Report | undefined;
       try {
         openIfPossible(path, 0o600);
         const text = readFileAt(path).text.toString();
-        if (!/^atexit /m.test(text) && isRunning(name) && !isLast) {
+        if (isAtWork && !/^atexit /m.test(text)) {
+          this.sizes.set(name, st.size);
           this.letBegin(name);
           continue;
         }
+        this.sizes.delete(name);
         this.waiting.delete(name);
         // Nobody waits for this one any more once its report is gone.
         if (this.begun.delete(name)) this.watcher?.end(pidOf(name));
@@ -663,13 +770,14 @@ export class GitReports {
         else if (report?.isRefused && codeOf(err) !== 'ENOENT') this.notes.add(`What a Git has set for a branch could not be saved (${err instanceof Error ? err.message : String(err)}).`);
       }
       if (report?.command === 'push') this.pushes.push(report);
-      if (!removeIfPossible(path)) this.done.add(name);
+      // Then all of it goes together.
+      if (!isLast && !removeIfPossible(path)) this.done.add(name);
     }
-    if (this.waiting.size > 0) this.timer ??= setTimeout(() => {
+    if (this.left.length > 0 || this.waiting.size > 0) this.timer ??= setTimeout(() => {
       this.timer = undefined;
       if (this.entrance) this.letThrough();
       else this.read();
-    }, LOCK_STEP_MS);
+    }, this.left.length > 0 ? 0 : LOCK_STEP_MS);
   }
 
   private letBegin(name: string): void {
@@ -709,6 +817,7 @@ export class GitReports {
 
   /** Once the command has ended. Returns what the person or the model should know. */
   finish(): readonly string[] {
+    this.folderWatch?.close();
     this.read(true);
     clearTimeout(this.timer);
     this.waiting.clear();
@@ -731,8 +840,8 @@ export class GitReports {
   }
 }
 
-/** The name of a report ends with the number of its process. */
-const pidOf = (name: string): number => Number.parseInt(/-P([0-9a-f]+)$/i.exec(name)?.[1] ?? '', 16) || 0;
+/** The name of a report ends with the number of its process, and another one if there was something with this name. */
+const pidOf = (name: string): number => Number.parseInt(/-P([0-9a-f]+)(?:\.\d+)?$/i.exec(name)?.[1] ?? '', 16) || 0;
 
 function isRunning(name: string): boolean {
   const pid = pidOf(name);

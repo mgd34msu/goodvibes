@@ -649,7 +649,7 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {
         content: [
           { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
-          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file)),
+          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file, signal)),
         ],
         isError: !res.ok,
       });

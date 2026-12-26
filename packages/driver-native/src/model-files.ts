@@ -4,6 +4,7 @@
  * with a simpler form of it.
  */
 import { firstChars, type AttachmentRecord } from '@goodvibes/contracts';
+import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import type { PdfPage } from '@goodvibes/documents/pdf';
 import { pictureTypeOf, type EncodedPicture, type PictureLimits } from '@goodvibes/documents/pictures';
 import {
@@ -510,8 +511,13 @@ export class ModelFiles {
     if (form === 'named') return { parts: [], missing: why };
     const made = await this.made.pictures(file, limits, signal);
     if ('problem' in made) return notShown(made.problem);
-    if (made.pictures.length > left.pictures || sum(made.pictures.map(({ dataBase64 }) => dataBase64.length)) > left.size) return { parts: [], missing: NO_ROOM };
-    return { parts: made.pictures.map((picture) => ({ type: 'picture', ...picture })) };
+    const pictures = made.pictures.flatMap((page) => (isLost(page) ? [] : [page]));
+    if (pictures.length > left.pictures || sum(pictures.map(({ dataBase64 }) => dataBase64.length)) > left.size) return { parts: [], missing: NO_ROOM };
+    const notes = notesOnLostPages(nameOf(file) || 'the picture', made.pictures);
+    return {
+      parts: [...pictures.map((picture): WirePart => ({ type: 'picture', ...picture })), ...notes.map((note): WirePart => ({ type: 'text', text: `[${note}]` }))],
+      notes: 'name' in file ? notes : [],
+    };
   }
 
   private async shownPdf(

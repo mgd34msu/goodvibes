@@ -1,5 +1,6 @@
 /** What is made of the files of a conversation for a model. Each is made once and kept as long as the file is in memory. */
 import { readFile } from 'node:fs/promises';
+import type { LostPage } from '@goodvibes/documents/pages';
 import { cutPdf, drawPdf, readPdf, type PagePictures, type PdfPage } from '@goodvibes/documents/pdf';
 import { encodedPictures, type EncodedPicture, type PictureLimits } from '@goodvibes/documents/pictures';
 import { pagesBefore, pagesOfWhole, type PdfOrPart } from '@goodvibes/tools-core';
@@ -71,8 +72,8 @@ export class MadeFiles {
     return file.dataBase64 ?? (await bytesOf(file)).toString('base64');
   }
 
-  /** The picture as it can go out. */
-  pictures(file: FileData, limits: PictureLimits, signal: AbortSignal): Promise<Made<{ readonly pictures: readonly EncodedPicture[] }>> {
+  /** The picture as it can go out, or its pages, with the reason in the place of one that can't be shown. */
+  pictures(file: FileData, limits: PictureLimits, signal: AbortSignal): Promise<Made<{ readonly pictures: ReadonlyArray<EncodedPicture | LostPage> }>> {
     return this.once(file, `picture ${JSON.stringify(limits)}`, signal, async () =>
       ({ pictures: await encodedPictures(file.dataBase64 ?? '', limits, signal) }));
   }

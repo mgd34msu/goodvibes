@@ -13,6 +13,9 @@ export class DocumentSafetyLimitError extends Error {
   }
 }
 
+/** It unpacks to more than there is room for now. */
+export class NoRoomError extends Error {}
+
 export interface ArchiveOptions {
   /** Which files to unpack; all of them when it is not given. */
   readonly wants?: ((path: string) => boolean) | undefined;
@@ -21,9 +24,9 @@ export interface ArchiveOptions {
   readonly maxEntryBytes?: number | undefined;
   /** For all files that are unpacked. */
   readonly maxTotalBytes?: number | undefined;
-  /** Needed in a thread that can be ended: `inBackground` of the sandbox. The web app reads files as well, and has none. */
-  readonly inBackground?: (<T>(work: () => Promise<T>) => Promise<T>) | undefined;
 }
+
+const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1024 / 1024)} MB`;
 
 export async function inflateStreamBytes(
   compressed: Uint8Array,
@@ -84,10 +87,6 @@ export async function parseSafeZipArchive(bytes: Uint8Array, options: ArchiveOpt
   const maxEntries = options.maxEntries ?? MAX_ZIP_ENTRIES;
   const maxEntryBytes = options.maxEntryBytes ?? MAX_ZIP_ENTRY_BYTES;
   const maxTotalBytes = options.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
-  const inBackground: NonNullable<ArchiveOptions['inBackground']> = options.inBackground ?? ((work) => work());
-  if (bytes.byteLength > MAX_DOCUMENT_BYTES) {
-    throw new Error('Document exceeds 16 MB safety limit');
-  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const files = new Map<string, Uint8Array>();
@@ -145,14 +144,14 @@ export async function parseSafeZipArchive(bytes: Uint8Array, options: ArchiveOpt
     }
     if (options.wants && !options.wants(entryName)) continue;
     if (uncompressedSize > maxEntryBytes) {
-      throw new Error(`Archive entry "${entryName}" exceeds uncompressed size cap`);
+      throw new NoRoomError(`"${entryName}" in it unpacks to ${megabytes(uncompressedSize)}, and there is only room for ${megabytes(maxEntryBytes)}.`);
     }
     if (compressedSize > 0 && uncompressedSize / compressedSize > MAX_ZIP_RATIO) {
       throw new Error(`Archive entry "${entryName}" rejected (suspicious compression ratio)`);
     }
     totalUncompressed += uncompressedSize;
     if (totalUncompressed > maxTotalBytes) {
-      throw new Error('Archive total uncompressed size exceeds safety limit');
+      throw new NoRoomError(`It unpacks to more than the ${megabytes(maxTotalBytes)} there is room for.`);
     }
 
     if (localHeaderOffset + 30 > bytes.byteLength || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
@@ -179,7 +178,7 @@ export async function parseSafeZipArchive(bytes: Uint8Array, options: ArchiveOpt
       files.set(entryName, slice);
     } else if (method === 8) {
       const entryCap = Math.min(maxEntryBytes, remainingBudget);
-      const inflated = await inBackground(() => inflateStreamBytes(slice, 'deflate-raw', entryCap));
+      const inflated = await inflateStreamBytes(slice, 'deflate-raw', entryCap);
       if (inflated.byteLength / Math.max(1, compressedSize) > MAX_ZIP_RATIO) {
         throw new Error(`Archive entry "${entryName}" rejected (suspicious actual compression ratio)`);
       }

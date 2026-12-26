@@ -332,7 +332,7 @@ export function createEmailModule(
           if (refused) return refused;
           const { id, offset = 0 } = input as { id: string; offset?: number };
           const file = await getService().openAttachment(id, sessionId, toolCtx?.signal);
-          return { ...(await attachmentView(file, offset, transport?.officeText)), detail: file.filename };
+          return { ...(await attachmentView(file, offset, transport?.officeText, toolCtx?.signal)), detail: file.filename };
         },
       });
       ctx.registerTool?.({

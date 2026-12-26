@@ -265,38 +265,13 @@ describe('mod-cluster regression suite', () => {
         state: { deviceName: 'Operator Phone', active: true },
       });
 
-      const keysB = generateNodeKeyBundle();
-      const admitRes = (await rpcA.invoke('cluster.group.admit', {
-        candidateNodeId: 'rpc-node-b',
-        candidateLabel: 'Node B',
-        candidateVersion: '4.0.0',
-        candidatePublicKeys: {
-          identityPublicPem: keysB.identityPublicPem,
-          agreementPublicPem: keysB.agreementPublicPem,
-        },
-        joinKey: created.joinKey,
-      })) as {
-        ok: true;
-        bundle: {
-          groupId: string;
-          groupName: string;
-          joinVerifier: string;
-          joinKeyFingerprint: string;
-          authorityDelta: SignedAuthorityDelta;
-          senderPublicKeys: { identityPublicPem: string; agreementPublicPem: string };
-          configSnapshot: { entries: Record<string, unknown> };
-        };
-      };
-      expect(admitRes.ok).toBe(true);
-      expect(admitRes.bundle.authorityDelta.sealedEntries?.['rpc-node-b']).toBeDefined();
+      const { joinKey } = created;
+      const { text: request } = (await rpcB.invoke('cluster.group.request', {})) as { text: string };
+      const { text: answer } = (await rpcA.invoke('cluster.group.admit', { request, joinKey })) as { text: string };
 
       // Join Node B via RPC (Zod parses SignedAuthorityDeltaSchema — MUST NOT strip sealedEntries!)
-      const joinRes = (await rpcB.invoke('cluster.group.join', {
-        nodeKeys: keysB,
-        bundle: admitRes.bundle,
-      })) as { ok: boolean; keyGeneration?: number; reason?: string };
-      expect(joinRes.ok).toBe(true);
-      expect(joinRes.keyGeneration).toBe(1);
+      const { members } = (await rpcB.invoke('cluster.group.join', { answer, joinKey })) as { members: { nodeId: string }[] };
+      expect(members.map(({ nodeId }) => nodeId).sort()).toEqual(['rpc-node-a', 'rpc-node-b']);
 
       // Node B unsealed and merged BOTH sensitive entries cleanly
       const authStatusB = (await rpcB.invoke('cluster.authority.status', {})) as {

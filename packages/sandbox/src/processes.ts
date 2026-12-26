@@ -2,10 +2,13 @@
  * What the system says about this user's processes: who started them, when, and with which variables.
  * Read when it is needed, never followed. Linux and macOS only.
  */
+import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { runContained } from '@goodvibes/sandbox';
-import { resolveSafeProbeCwd } from './env.ts';
+import { childrenOnMac } from './mac-processes.ts';
+import { HELPER } from './mount-helper.ts';
+import { openFileOf } from './open-file.ts';
+import { ensurePrivateSafeTmpCwd } from './paths.ts';
+import { runContained } from './spawn.ts';
 
 const LOOK_MS = 5_000;
 /** `ps` prints the environment of every process of the user. */
@@ -17,6 +20,8 @@ export interface SeenProcess {
   readonly pid: number;
   readonly parentPid: number;
   readonly groupId: number;
+  /** The `ps` of macOS doesn't tell it. */
+  readonly sessionId?: number | undefined;
   /** With the number, this names one process: a later one that gets the number has another. */
   readonly startTime: string;
   readonly startedAt: number;
@@ -26,10 +31,53 @@ export interface SeenProcess {
 
 export const canReadProcesses = process.platform === 'linux' || process.platform === 'darwin';
 
+/** Not so for one that runs as another user, as with `sudo`: it ends when its input does, or not at all. */
+export function mayEnd(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && err.code === 'EPERM');
+  }
+}
+
 /** Whether a process was started with a variable; `value` holds only letters, digits and hyphens. */
 export function hasVariable(seen: SeenProcess, name: string, value: string): boolean {
   return new RegExp(`(?:^|[\\0\\s])${name}=${value}(?:[\\0\\s]|$)`).test(seen.variables);
 }
+
+/** Those of a list for which `isOwn` holds, with everything that runs below them. */
+export function withChildren(seen: readonly SeenProcess[], isOwn: (one: SeenProcess) => boolean): SeenProcess[] {
+  const own = new Set(seen.filter(isOwn).map(({ pid }) => pid));
+  for (let known = 0; known !== own.size;) {
+    known = own.size;
+    for (const { pid, parentPid } of seen) if (own.has(parentPid)) own.add(pid);
+  }
+  return seen.filter(({ pid }) => own.has(pid));
+}
+
+/** Nothing when it has ended, or when this kernel doesn't tell. */
+function orNone<T>(read: () => readonly T[]): readonly T[] {
+  try {
+    return read();
+  } catch {
+    return [];
+  }
+}
+
+/** A child stands with the thread that has started it. */
+const childrenOnLinux = (pid: number): readonly number[] => orNone(() => readdirSync(`/proc/${pid}/task`))
+  .flatMap((thread) => orNone(() => readFileSync(`/proc/${pid}/task/${thread}/children`, 'latin1').split(' ').filter(Boolean).map(Number)));
+
+/** The numbers of all that runs below a process at this moment. */
+export function numbersBelow(pid: number): readonly number[] {
+  const below = [pid];
+  // It grows on the way.
+  for (const one of below) below.push(...(process.platform === 'darwin' ? childrenOnMac(one) : childrenOnLinux(one)));
+  return below.slice(1);
+}
+
+/** For the programs that are asked here, which need no other. */
+const probeFolder = (): string => ensurePrivateSafeTmpCwd('goodvibes-probe');
 
 const readText = (path: string): Promise<string | undefined> => readFile(path, 'latin1').catch(() => undefined);
 
@@ -40,20 +88,20 @@ async function readLinux(pids: readonly number[]): Promise<SeenProcess[]> {
   bootId ??= readText('/proc/sys/kernel/random/boot_id');
   const [boot, uptime] = await Promise.all([bootId, readText('/proc/uptime')]);
   const bootedAt = Date.now() - Number.parseFloat(uptime ?? '') * 1_000;
-  const seen = await Promise.all(pids.map(async (pid): Promise<SeenProcess | undefined> => {
-    // Fails for the processes of other users, most of all there are.
-    const variables = await readText(`/proc/${pid}/environ`);
-    if (variables === undefined) return undefined;
-    const stat = await readText(`/proc/${pid}/stat`);
+  // The processes of other users are most of all there are.
+  const seen = await Promise.all(pids.filter(mayEnd).map(async (pid): Promise<SeenProcess | undefined> => {
+    // Some don't let even their own user read their variables, as one that keeps passwords.
+    const [stat, variables = ''] = await Promise.all([readText(`/proc/${pid}/stat`), readText(`/proc/${pid}/environ`)]);
     // The name comes second, in parentheses, and may hold spaces and parentheses itself.
     const fields = stat?.slice(stat.lastIndexOf(')') + 2).split(' ') ?? [];
-    const [state, parent, group] = fields;
+    const [state, parent, group, session] = fields;
     const ticks = fields[19];
     if (ticks === undefined || state === 'Z' || state === 'X') return undefined;
     return {
       pid,
       parentPid: Number(parent),
       groupId: Number(group),
+      sessionId: Number(session),
       startTime: `${boot?.trim()}:${ticks}`,
       startedAt: bootedAt + Number(ticks) * TICK_MS,
       variables,
@@ -67,7 +115,7 @@ async function readMac(pids: readonly number[] | undefined, hasVariables = true)
   const { stdout } = await runContained(
     ['/bin/ps', '-ww', ...(hasVariables ? ['-E'] : []), ...(pids ? ['-p', pids.join(',')] : ['-x']), '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
     {
-      cwd: resolveSafeProbeCwd(homedir()),
+      cwd: probeFolder(),
       env: { LC_ALL: 'C', TZ: 'UTC' },
       exactEnv: true,
       timeoutMs: LOOK_MS,
@@ -123,14 +171,13 @@ export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
  * Who has an empty file of this user open, by the file itself and not only by its name. Only on macOS, which hides the
  * variables of its own programs but not this.
  */
-export async function holdersOf(path: string): Promise<ReadonlySet<number>> {
+async function whoKeepsOpen(path: string): Promise<ReadonlySet<number>> {
   const found = new Set<number>();
-  if (process.platform !== 'darwin') return found;
   const file = await lstat(path).catch(() => undefined);
   if (!file?.isFile() || file.size > 0 || file.uid !== process.getuid?.()) return found;
   const { stdout } = await runContained(
     ['/usr/sbin/lsof', '-nPw', '-F', 'pDi', '--', path],
-    { cwd: resolveSafeProbeCwd(homedir()), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
+    { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
   );
   let pid = 0;
   let isOnDevice = false;
@@ -145,6 +192,14 @@ export async function holdersOf(path: string): Promise<ReadonlySet<number>> {
   return found;
 }
 
+/** Every process of this user, and which of them have the file of the program with this id open. */
+export async function readWithHolders(id: string): Promise<{ readonly seen: readonly SeenProcess[]; readonly holders: ReadonlySet<number> }> {
+  const file = openFileOf(id);
+  const none = new Set<number>();
+  const [seen, holders] = await Promise.all([readProcesses(), file ? whoKeepsOpen(file).catch(() => none) : none]);
+  return { seen, holders };
+}
+
 /** The processor time a process has used so far, in milliseconds; undefined when that cannot be read. */
 export async function processorTime(pid: number): Promise<number | undefined> {
   if (process.platform === 'linux') {
@@ -157,7 +212,7 @@ export async function processorTime(pid: number): Promise<number | undefined> {
   if (process.platform !== 'darwin') return undefined;
   const { stdout } = await runContained(
     ['/bin/ps', '-o', 'time=', '-p', String(pid)],
-    { cwd: resolveSafeProbeCwd(homedir()), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
+    { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
   );
   // Minutes and seconds, `123:45.67`; the hours stand apart in some versions.
   const parts = stdout.trim().split(':').map(Number);
@@ -171,9 +226,13 @@ export async function stillRunning(processes: readonly SeenProcess[]): Promise<S
   return processes.filter((one) => now.some(({ pid, startTime }) => pid === one.pid && startTime === one.startTime));
 }
 
-/** Signals each of them that is still the one that was seen. */
+/**
+ * Signals each of them that is still the one that was seen. A helper of GoodVibes is left alone: it ends by itself as soon
+ * as nothing runs below it, and puts things in order then.
+ */
 export async function signalProcesses(processes: readonly SeenProcess[], signal: NodeJS.Signals): Promise<void> {
   for (const { pid } of await stillRunning(processes)) {
+    if (process.platform === 'linux' && (await readText(`/proc/${pid}/cmdline`))?.slice(0, 500).includes(HELPER)) continue;
     try {
       process.kill(pid, signal);
     } catch {
@@ -194,7 +253,7 @@ export async function listensOnPort(pids: readonly number[]): Promise<boolean> {
   if (process.platform === 'darwin') {
     const { stdout } = await runContained(
       ['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-t', '-p', pids.join(',')],
-      { cwd: resolveSafeProbeCwd(homedir()), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
+      { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
     );
     return /\d/.test(stdout);
   }

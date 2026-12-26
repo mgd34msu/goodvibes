@@ -1,5 +1,8 @@
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
+/** Stands at the beginning of the programs that run beside a command and do things for it. */
+export const HELPER = 'A helper of GoodVibes.';
+
 /**
  * How a helper in Perl opens the paths it was given. They were checked some time ago, and a command may have put a link in the
  * way since. 38 and 1: the kernel, or what GoodVibes itself runs in, doesn't have the call for it.
@@ -1087,10 +1090,10 @@ sub read_changes {
 `;
 
 /** Runs the program in the arguments that begins with `BUN_CALLS`: Bun would go through all of it first if it was in here. */
-export const BUN_START = 'import * as ffi from "bun:ffi"; globalThis.ffi = ffi; (0, eval)(process.argv.find((one) => one.startsWith("/* A helper of GoodVibes. */")));';
+export const BUN_START = `import * as ffi from "bun:ffi"; globalThis.ffi = ffi; (0, eval)(process.argv.find((one) => one.startsWith("/* ${HELPER} */")));`;
 
 /** How a helper in JavaScript calls the kernel. Texts are kept byte for byte, as `latin1`. `all` are the arguments of Bun. */
-export const BUN_CALLS = String.raw`/* A helper of GoodVibes. */
+export const BUN_CALLS = String.raw`/* ${HELPER} */
 const { dlopen, FFIType, ptr, read } = ffi;
 const { i64, i64_fast, i32 } = FFIType;
 const numbered = (count, returns = i32) => ({ args: Array(count).fill(i64), returns });

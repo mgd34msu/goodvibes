@@ -18,10 +18,12 @@ import {
   detectBubblewrapPath,
   endCommand,
   fetchSafePublicText,
+  hasFinished,
   hasOsContainmentBackend,
   isPathAtOrInside,
   JoinedOutput,
   listenForPushes,
+  markForCommand,
   openFolder,
   openInPlace,
   openOrMakeFolder,
@@ -36,11 +38,13 @@ import {
   sessionFolder,
   startExpendable,
   startIn,
+  startMarked,
   temporaryPath,
   TO_READ,
   watchMemory,
   wrapContainedCommand,
   writeWholeIn,
+  type CommandMark,
   type DnsLookupFn,
   type GitPush,
   type HeldFolder,
@@ -411,6 +415,7 @@ interface BackgroundProcessRecord {
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
+  readonly mark: CommandMark;
 }
 
 function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
@@ -503,7 +508,8 @@ const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
 function terminateBgProcess(rec: BackgroundProcessRecord): void {
   if (rec.stopping) return;
   rec.stopping = true;
-  endCommand(rec.proc, { sandboxedWithBwrap: rec.sandboxedWithBwrap, onForced: () => rec.streamAbort.abort() });
+  const { proc, sandboxedWithBwrap, mark, streamAbort } = rec;
+  endCommand(proc, { sandboxedWithBwrap, mark, onForced: () => streamAbort.abort() });
 }
 
 /** Terminate all spawned background tool processes cleanly (e.g. on daemon shutdown). */
@@ -2214,6 +2220,7 @@ export function createBuiltinCoreTools(options?: {
       let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let hasRunOut: ReturnType<typeof watchMemory>;
+      let mark: CommandMark;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2234,14 +2241,13 @@ export function createBuiltinCoreTools(options?: {
         const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
         hasRunOut = watchMemory();
-        proc = startIn(safeCwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
+        mark = markForCommand(wrapped);
+        proc = startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: commandEnv,
-          stdin: 'ignore',
-          stdout: 'pipe',
-          stderr: 'pipe',
+          env: { ...commandEnv, ...mark },
+          stdio: ['ignore', 'pipe', 'pipe', ...descriptors],
           detached: true,
-        })));
+        }))));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -2271,6 +2277,7 @@ export function createBuiltinCoreTools(options?: {
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+        mark,
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
@@ -2280,6 +2287,7 @@ export function createBuiltinCoreTools(options?: {
       };
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
+        hasFinished(mark);
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
         const drainGraceTimer = setTimeout(() => {

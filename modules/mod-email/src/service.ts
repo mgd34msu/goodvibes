@@ -884,6 +884,13 @@ export class EmailService {
     return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row), question);
   }
 
+  /** One page of a picture that came with a mail, for a browser that does not show its kind. */
+  async pictureToShow(attachmentId: string, page: number): Promise<object> {
+    const row = this.attachmentRow(attachmentId);
+    if (!this.transport?.pictureAnswer) throw new Error('This kind of picture cannot be read here.');
+    return this.transport.pictureAnswer(row.id, () => this.attachmentBytes(row), page);
+  }
+
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {
     const rows = this.db.query<
       {

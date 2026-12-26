@@ -389,13 +389,15 @@ export function slackMessageId(channel: string, { clientMsgId, ts }: { readonly 
   return ts ? `slack_ts_${channel}_${ts}` : undefined;
 }
 
-export function slackHistory({ call, token, channel, own, hearsAll }: {
+export function slackHistory({ call, token, channel, own, hearsAll, read }: {
   readonly call: ServiceCall;
   readonly token: () => Promise<string | undefined>;
   readonly channel: string;
   readonly own: OwnMessages;
   /** Whether Slack brings everything that is written there, and not only what mentions the app. */
   readonly hearsAll: () => boolean;
+  /** Makes of a text as Slack writes it what a person sees of it. */
+  readonly read: (text: string) => string | Promise<string>;
 }): ChannelHistory {
   const ask = (method: string, params: Readonly<Record<string, string>>, asking: Asking): Promise<z.infer<typeof SlackPageSchema>> => answered(async () => {
     const bearer = await token();
@@ -458,7 +460,7 @@ export function slackHistory({ call, token, channel, own, hearsAll }: {
   const written = async (m: SlackMessage, asking: Asking): Promise<WrittenMessage> => {
     const id = slackMessageId(channel, { clientMsgId: m.client_msg_id, ts: m.ts });
     const isMessage = id !== undefined && isWrittenByPerson(m) && await isForGoodVibes(m, asking);
-    return { position: m.ts, message: isMessage ? { id, sender: m.user, content: m.text } : undefined };
+    return { position: m.ts, message: isMessage ? { id, sender: m.user, content: await read(m.text) } : undefined };
   };
   return {
     end: async (asking) => slackMessages((await ask('conversations.history', { channel, limit: '1' }, asking)).messages)[0]?.ts ?? '0',

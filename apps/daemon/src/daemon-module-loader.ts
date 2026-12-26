@@ -544,6 +544,7 @@ export function populateOptInCatalog(deps: {
     getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     githubForge: github,
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
+    forgeAddresses: () => forgeAddresses(secrets),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),

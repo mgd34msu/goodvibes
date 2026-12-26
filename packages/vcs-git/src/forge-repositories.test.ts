@@ -64,6 +64,10 @@ describe('the repository that an address leads to', () => {
     expect(findRepository('https://tfs.example.com/tfs/Main/project/_git/app', SET_UP)).toEqual({
       forge: 'azure-devops', server: 'https://tfs.example.com/tfs', isSetUp: true, organization: 'Main', project: 'project', repository: 'app',
     });
+    const own: ForgeAddresses = { bitbucket: 'https://git.example.com/tools/rest/api/1.0/' };
+    const ofUser: ForgeRepository = { forge: 'bitbucket', server: 'https://git.example.com/tools', isSetUp: true, workspace: '~me', repoSlug: 'app' };
+    expect(findRepository('https://git.example.com/tools/scm/~me/app.git', own)).toEqual(ofUser);
+    expect(findRepository('ssh://git@git.example.com:7999/~me/app.git', own)).toEqual(ofUser);
     // One forge in a folder of another one, which only SSH doesn't say
     const both: ForgeAddresses = { gitlab: 'http://127.0.0.1:3000/lab', forgejo: 'http://127.0.0.1:3000' };
     expect(findRepository('http://127.0.0.1:3000/lab/group/app', both)?.forge).toBe('gitlab');

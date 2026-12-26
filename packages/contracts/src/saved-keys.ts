@@ -1,3 +1,4 @@
+import { RefusedError } from './rpc-parts.ts';
 import { firstChars } from './text-piece.ts';
 
 /**
@@ -5,6 +6,7 @@ import { firstChars } from './text-piece.ts';
  * the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its tool.
  */
 const SERVICES: readonly (readonly [string, string])[] = [
+  ['GITHUB_', 'GitHub'],
   ['GITLAB_', 'GitLab'],
   ['BITBUCKET_', 'Bitbucket'],
   ['AZURE_DEVOPS_', 'Azure DevOps'],
@@ -47,6 +49,10 @@ export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be 
 export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
   `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
 
+/** The address was changed without entering a token for it. */
+export const savedBeforeAddress = (tokenKey: string): string =>
+  `The ${nameOf(tokenKey)} was saved before the address, so it is not sent there. Enter the one for this address.`;
+
 export const notEncrypted = (tokenKey: string, host: string): string =>
   `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
 
@@ -61,9 +67,30 @@ const REFUSALS: Readonly<Record<number, string>> = {
   429: 'got too many requests, so try again later',
 };
 
-export class ServiceRefusedError extends Error {
-  constructor(service: string, readonly status: number) {
-    super(`${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`);
+/** What is entered for the service is missing or can't be used. The apps offer the fields for it. */
+export class SignInNeededError extends RefusedError {
+  constructor(message: string) {
+    super('SIGN_IN_NEEDED', message);
+  }
+}
+
+/** With another token these may be answered. */
+const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+
+export class ServiceRefusedError extends RefusedError {
+  /** `said` is the reason that the service gave. */
+  constructor(service: string, readonly status: number, said?: string) {
+    const refusal = said === undefined
+      ? REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')
+      : `refused this: ${said.replace(/\.$/, '')}`;
+    super(NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED', `${service} ${refusal} (HTTP ${status}).`);
+  }
+}
+
+/** A branch that is asked for is only on this computer so far. */
+export class BranchNotThereError extends RefusedError {
+  constructor(service: string, branch: string) {
+    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} yet.`);
   }
 }
 

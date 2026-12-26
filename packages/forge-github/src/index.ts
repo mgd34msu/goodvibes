@@ -3,12 +3,26 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  BranchNotThereError,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  isBranchName,
+  type ListPage,
+  notEncrypted,
+  readListPage,
+  RefusedError,
+  savedBeforeAddress,
+  serviceMoved,
+  ServiceRefusedError,
+  SignInNeededError,
+} from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   asItCounts,
-  assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   type FailedJobMeans,
@@ -26,16 +40,19 @@ import {
   planGitFilters,
   readBoundedJsonStrict,
   readStreamBounded,
+  reasonGiven,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
   spawnContainedProcess,
   untilSandboxIsKnown,
   type DnsLookupFn,
+  type ResolvedDestination,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
 import { commitStaged, leavesSubmodules, stageFiles } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
+import { GITHUB_COM, type GitHubServer, readGitHubAddress, readOwnServer, type SavedKeys } from './server.ts';
 
 export { ForgeGitHardeningError };
 
@@ -50,7 +67,10 @@ const MAX_KNOWN_WORKFLOWS = 100;
 /** The app that the jobs of a workflow report as. */
 export const GITHUB_ACTIONS_APP = 'github-actions';
 const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 'neutral']);
-const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
+
+interface GitHubAccess extends GitHubServer {
+  readonly token: string | undefined;
+}
 
 function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
   const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
@@ -182,11 +202,13 @@ export interface GitHubWebhookEvent {
 export type GitHubFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export interface GitHubForgeOptions {
+  /** With this or `token`, what was entered by the user isn't looked at. */
   readonly apiBaseUrl?: string | undefined;
   readonly token?: string | undefined;
   readonly fetchImpl?: GitHubFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly savedKeys?: SavedKeys | undefined;
   /**
    * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for git subprocesses
    * (`commit()` / `push()`). Accepts a boolean or live predicate (e.g. `() => policy.requiresOsContainment()`).
@@ -393,33 +415,68 @@ function formatPinnedCurloptResolve(
   return `${cleanHost}:${port}:${formattedAddrs.join(',')}`;
 }
 
-function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): string | null {
-  if (!linkHeader) return null;
-  const baseUrl = new URL(apiBaseUrl);
-  const basePathPrefix = baseUrl.pathname.replace(/\/+$/, '');
-  for (const part of linkHeader.split(',')) {
-    const m = /<([^>]+)>\s*;\s*rel="next"/i.exec(part.trim());
-    if (!m?.[1]) continue;
-    let nextUrl: URL;
-    try {
-      nextUrl = new URL(m[1]);
-    } catch {
-      continue;
-    }
-    if (nextUrl.origin !== baseUrl.origin) {
-      throw new Error(`Refused cross-origin GitHub pagination link: "${nextUrl.origin}"`);
-    }
-    if (basePathPrefix && nextUrl.pathname !== basePathPrefix && !nextUrl.pathname.startsWith(`${basePathPrefix}/`)) {
-      throw new Error(`Refused out-of-scope GitHub pagination link: "${nextUrl.pathname}"`);
-    }
-    const relPath = basePathPrefix ? nextUrl.pathname.slice(basePathPrefix.length) : nextUrl.pathname;
-    return `${relPath}${nextUrl.search}`;
-  }
-  return null;
+/** The page after this one. It is asked where this one was, whatever server and path stand in the link. */
+function pageAfter(path: string, headers: Headers): string | undefined {
+  const query = nextPageQuery(headers);
+  return query && `${path.replace(/\?.*$/, '')}?${query}`;
 }
 
 /** GitHub hides or refuses this; asking less often would not help. */
-class GitHubForbiddenError extends Error {}
+class GitHubForbiddenError extends SignInNeededError {}
+
+const inMinutes = (waitMs: number): string => {
+  const minutes = Math.max(1, Math.ceil(waitMs / 60_000));
+  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+};
+
+/** How long GitHub says to wait, in seconds or until a date. */
+function retryAfterMs({ headers }: Response): number | undefined {
+  const said = headers.get('retry-after');
+  if (said === null) return undefined;
+  const waitMs = /^\d+$/.test(said.trim()) ? Number(said) * 1000 : Date.parse(said) - Date.now();
+  return Number.isFinite(waitMs) ? waitMs : undefined;
+}
+
+const isHourSpent = ({ headers }: Response): boolean => headers.get('x-ratelimit-remaining') === '0';
+
+/**
+ * GitHub counts what it is asked in an hour, 60 times without a token and several thousand with one, and how much it is
+ * asked at once. Over either limit it answers with 429, or with 403 as for what a token may not do. Any other number is
+ * about the request itself, also when that was the last one of the hour.
+ */
+const isOverLimit = (resp: Response, said: string | undefined): boolean =>
+  isHourSpent(resp) || resp.headers.has('retry-after') || /\brate limit\b/i.test(said ?? '');
+
+function overLimitError(resp: Response, hasToken: boolean): RefusedError {
+  const resetsAt = isHourSpent(resp) ? Number(resp.headers.get('x-ratelimit-reset')) * 1000 : 0;
+  const waitMs = retryAfterMs(resp) ?? (resetsAt > 0 ? resetsAt - Date.now() : undefined);
+  const again = waitMs === undefined ? 'Try again later.' : `It answers again in ${inMinutes(waitMs)}.`;
+  return hasToken || !isHourSpent(resp)
+    ? new RefusedError('SERVICE_REFUSED', `GitHub was asked too often. ${again}`)
+    : new SignInNeededError(`GitHub was asked too often: without a token it answers only 60 times an hour. ${again}`);
+}
+
+/** Where the number alone doesn't say it: what the token lacks, an empty repository, issues that are switched off, or a branch without new commits. */
+const SAYS_WHY: ReadonlySet<number> = new Set([403, 409, 410, 422]);
+
+async function refusalOf(resp: Response, token: string | undefined): Promise<RefusedError> {
+  const { status } = resp;
+  const hasToken = token !== undefined;
+  const said = SAYS_WHY.has(status) ? await reasonGiven('GitHub', resp, (text) => redactKnownValues(text, [token])) : undefined;
+  if (!resp.bodyUsed) await resp.body?.cancel().catch(() => {});
+  const refused = new ServiceRefusedError('GitHub', status, said);
+  // A repository can do without issues, and a comment or an issue can be deleted.
+  if (status === 410) return new RefusedError('NOT_ON_THIS_SERVER', refused.message);
+  if (status === 429 || (status === 403 && isOverLimit(resp, said))) return overLimitError(resp, hasToken);
+  const waitMs = status >= 500 ? retryAfterMs(resp) : undefined;
+  if (waitMs !== undefined) return new RefusedError(refused.code, `${refused.message} It expects to answer again in ${inMinutes(waitMs)}.`);
+  // A server of one's own can ask for a token before it shows anything.
+  if (status !== 403 && status !== 404 && !(status === 401 && !hasToken)) return refused;
+  if (hasToken) return new GitHubForbiddenError(refused.message);
+  return new GitHubForbiddenError(status === 404
+    ? `GitHub finds nothing there, or shows it only with a token, as for a private repository (HTTP ${status}).`
+    : `GitHub does this only with a token (HTTP ${status}).`);
+}
 
 function assertPositiveInt(value: number, label: string): number {
   if (!Number.isInteger(value) || value <= 0) {
@@ -566,41 +623,24 @@ function isUnresolvedSecretRef(value: string): boolean {
 }
 
 export class GitHubForgeService {
-  private readonly apiBaseUrl: string;
-  private readonly isCustomApiBaseUrl: boolean;
-  private readonly customApiHostname?: string | undefined;
+  /** The one that `options` name, without looking at what the user has entered. */
+  private readonly given: GitHubServer | undefined;
   private readonly fetchImpl: GitHubFetchLike;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly tokenOverride?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  private readonly savedKeys?: SavedKeys | undefined;
   private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   private readonly useBubblewrap: boolean;
   private readonly workflowsOfSuites = new Map<string, string>();
 
   constructor(options: GitHubForgeOptions = {}) {
-    const rawBase = options.apiBaseUrl ?? 'https://api.github.com';
-    const validatedBase = assertSafeServiceBaseUrl(rawBase, 'GitHub API base URL');
-    const parsedBase = new URL(validatedBase);
-    const canonicalHost = canonicalizeGitHubHost(parsedBase.hostname);
-    if (!canonicalHost) {
-      throw new Error(`Invalid GitHub API base URL hostname: "${rawBase}"`);
-    }
-    if (parsedBase.hostname.endsWith('.')) {
-      parsedBase.hostname = canonicalHost;
-      this.apiBaseUrl = assertSafeServiceBaseUrl(parsedBase.toString(), 'GitHub API base URL');
-    } else {
-      this.apiBaseUrl = validatedBase;
-    }
-    const isDefaultPublicHost = DEFAULT_PUBLIC_GITHUB_API_HOSTS.has(canonicalHost);
-    if (isDefaultPublicHost && parsedBase.protocol !== 'https:') {
-      throw new Error(`Public GitHub API base URL must use HTTPS: "${rawBase}"`);
-    }
-    this.isCustomApiBaseUrl = !isDefaultPublicHost;
-    this.customApiHostname = this.isCustomApiBaseUrl ? canonicalHost : undefined;
+    this.given = options.apiBaseUrl !== undefined ? readGitHubAddress(options.apiBaseUrl) : options.token !== undefined ? GITHUB_COM : undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dnsLookupFn = options.dnsLookupFn;
     this.tokenOverride = options.token;
     this.secretResolver = options.secretResolver;
+    this.savedKeys = options.savedKeys;
     this.requireOsContainment = options.requireOsContainment;
     this.useBubblewrap = Boolean(options.useBubblewrap);
   }
@@ -639,12 +679,31 @@ export class GitHubForgeService {
         return undefined;
       }
     };
-    return (
-      safeResolveKey('GITHUB_TOKEN')
-      ?? safeResolveKey('GH_TOKEN')
-      ?? this.resolveSafeTokenCandidate(process.env['GITHUB_TOKEN'])
-      ?? this.resolveSafeTokenCandidate(process.env['GH_TOKEN'])
-    );
+    return safeResolveKey('GITHUB_TOKEN') ?? safeResolveKey('GH_TOKEN') ?? this.environmentToken();
+  }
+
+  private environmentToken(): string | undefined {
+    return this.resolveSafeTokenCandidate(process.env['GITHUB_TOKEN']) ?? this.resolveSafeTokenCandidate(process.env['GH_TOKEN']);
+  }
+
+  /**
+   * Which GitHub is asked, and with which token. One that was entered for a server of the user's own goes only there: what
+   * is saved belongs together, and so does what stands in the environment.
+   */
+  private access(): GitHubAccess {
+    const own = this.given === undefined ? readOwnServer(this.savedKeys, process.env) : undefined;
+    if (own === undefined) return { ...(this.given ?? GITHUB_COM), token: this.getToken() };
+    const savedAs = ['GITHUB_TOKEN', 'GH_TOKEN'].find((key) => this.savedKeys?.savedAt(key) !== undefined);
+    if (own.savedAt === undefined) {
+      const token = this.environmentToken();
+      if (token === undefined && savedAs !== undefined) throw new SignInNeededError(addressNotSaved(savedAs, 'GITHUB_API_BASE'));
+      return { ...own, token };
+    }
+    if (savedAs === undefined) return { ...own, token: undefined };
+    if ((this.savedKeys?.savedAt(savedAs) ?? 0) < own.savedAt) throw new SignInNeededError(savedBeforeAddress(savedAs));
+    const token = this.resolveSafeTokenCandidate(this.savedKeys?.get(savedAs));
+    if (token === undefined) throw new SignInNeededError(cantBeRead(savedAs));
+    return { ...own, token };
   }
 
   private secretValues(): string[] {
@@ -652,8 +711,16 @@ export class GitHubForgeService {
     return token ? [token] : [];
   }
 
-  private headers(): Record<string, string> {
-    const token = this.getToken();
+  private async destinationOf({ apiBaseUrl, ownHost, token }: GitHubAccess): Promise<ResolvedDestination> {
+    if (ownHost === undefined) return resolveSafePublicDestination(apiBaseUrl, this.dnsLookupFn, { requireHttps: true });
+    const to = await resolveSafeServiceDestination(apiBaseUrl, 'GitHub address', { dnsLookupFn: this.dnsLookupFn });
+    if (token !== undefined && to.url.protocol === 'http:' && !to.addresses.every(isRestrictedHost)) {
+      throw new SignInNeededError(notEncrypted('GITHUB_TOKEN', ownHost));
+    }
+    return to;
+  }
+
+  private headers(token: string | undefined): Record<string, string> {
     const h: Record<string, string> = {
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
@@ -670,52 +737,25 @@ export class GitHubForgeService {
     label: string,
     maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
-    const targetUrl = `${this.apiBaseUrl}${path}`;
-    const useRealTransport = this.fetchImpl === fetch;
-    let resp: Response;
-    if (useRealTransport) {
-      const dest = this.isCustomApiBaseUrl
-        ? await resolveSafeServiceDestination(this.apiBaseUrl, 'GitHub API base URL', {
-            dnsLookupFn: this.dnsLookupFn,
-          })
-        : await resolveSafePublicDestination(this.apiBaseUrl, this.dnsLookupFn, { requireHttps: true });
-      resp = await pinnedHttpRequestAnyAddress(new URL(targetUrl), dest.addresses, {
-        method: init.method ?? 'GET',
-        headers: this.headers(),
-        signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
-        ...(init.body !== undefined ? { body: init.body } : {}),
-      });
-    } else {
-      if (this.dnsLookupFn !== undefined) {
-        if (this.isCustomApiBaseUrl) {
-          await resolveSafeServiceDestination(this.apiBaseUrl, 'GitHub API base URL', {
-            dnsLookupFn: this.dnsLookupFn,
-          });
-        } else {
-          await resolveSafePublicDestination(this.apiBaseUrl, this.dnsLookupFn, { requireHttps: true });
-        }
-      } else {
-        assertSafeServiceBaseUrl(this.apiBaseUrl, 'GitHub API base URL');
-      }
-      resp = await this.fetchImpl(targetUrl, {
-        method: init.method ?? 'GET',
-        headers: this.headers(),
-        redirect: 'error',
-        signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
-        ...(init.body !== undefined ? { body: init.body } : {}),
-      });
-    }
+    const access = this.access();
+    const { token } = access;
+    const targetUrl = `${access.apiBaseUrl}${path}`;
+    const isOnNetwork = this.fetchImpl === fetch;
+    const to = isOnNetwork || this.dnsLookupFn !== undefined ? await this.destinationOf(access) : undefined;
+    const request = {
+      method: init.method ?? 'GET',
+      headers: this.headers(token),
+      signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+    };
+    const resp = isOnNetwork
+      ? await pinnedHttpRequestAnyAddress(new URL(targetUrl), to?.addresses ?? [], request)
+      : await this.fetchImpl(targetUrl, { ...request, redirect: 'error' });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`${label} refused HTTP redirect (${resp.status})`);
+      throw new Error(serviceMoved('GitHub', resp.status));
     }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      const message = `${label} failed: HTTP ${resp.status}`;
-      const overLimit = resp.headers.get('x-ratelimit-remaining') === '0' || resp.headers.has('retry-after');
-      if ((resp.status === 403 || resp.status === 404) && !overLimit) throw new GitHubForbiddenError(message);
-      throw new Error(message);
-    }
+    if (!resp.ok) throw await refusalOf(resp, token);
     const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
     return { data, headers: resp.headers };
   }
@@ -893,9 +933,10 @@ export class GitHubForgeService {
     if (configuredUrls.length > MAX_FORGE_PUSH_URLS) {
       throw new Error(`Refused git push: remote "${safeRemote}" has too many push URLs (${configuredUrls.length} > ${MAX_FORGE_PUSH_URLS})`);
     }
+    const { ownHost } = this.given ?? readOwnServer(this.savedKeys, process.env) ?? GITHUB_COM;
     const pinnedByHostPort = new Map<string, string>();
     for (const configuredUrl of configuredUrls) {
-      const parsedRemote = parseAllowedForgeRemoteUrl(configuredUrl, this.customApiHostname);
+      const parsedRemote = parseAllowedForgeRemoteUrl(configuredUrl, ownHost);
       if (!parsedRemote) {
         throw new Error(`Refused unsafe git remote protocol or host for "${safeRemote}"`);
       }
@@ -905,7 +946,7 @@ export class GitHubForgeService {
         continue;
       }
       const dest =
-        this.customApiHostname !== undefined && canonicalRemoteHost === this.customApiHostname
+        ownHost !== undefined && canonicalRemoteHost === ownHost
           ? await resolveSafeServiceDestination(parsedRemote.origin, `git remote "${safeRemote}"`, {
               dnsLookupFn: this.dnsLookupFn,
             })
@@ -1100,7 +1141,9 @@ export class GitHubForgeService {
       const hasFailed = c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion);
       if (hasFailed && c.app?.slug === GITHUB_ACTIONS_APP && c.check_suite?.id !== undefined) failedJobs.set(check, c);
       return check;
-    }));
+    })).catch((err: unknown) => {
+      throw err instanceof ServiceRefusedError && err.status === 422 ? new BranchNotThereError('GitHub', trimmedRef) : err;
+    });
     if (options?.verdict && failedJobs.size > 0) {
       const suiteIds = [...new Set([...failedJobs.values()].map((c) => c.check_suite?.id ?? 0))];
       const verdicts = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.judgeFailedJob(owner, repo, id)] as const)));
@@ -1112,7 +1155,7 @@ export class GitHubForgeService {
     }
     const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
     // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
-    if (options?.sparing && !this.getToken() && !out.every(isOver)) return out;
+    if (options?.sparing && !this.access().token && !out.every(isOver)) return out;
     const statuses = await this.unlessForbidden(() => this.everyPage<
       { sha?: string; statuses?: Array<{ id?: number; context: string; state: string; target_url?: string | null }> },
       GitHubCheckRun
@@ -1142,11 +1185,11 @@ export class GitHubForgeService {
 
   private async everyPage<TBody, TItem>(firstPath: string, label: string, items: (body: TBody) => readonly TItem[]): Promise<TItem[]> {
     const out: TItem[] = [];
-    let nextPath: string | null = firstPath;
-    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
+    let nextPath: string | undefined = firstPath;
+    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== undefined; page += 1) {
       const res: { readonly data: TBody; readonly headers: Headers } = await this.requestJsonWithHeaders<TBody>(nextPath, {}, label);
       out.push(...items(res.data));
-      nextPath = extractNextPagePath(res.headers.get('link'), this.apiBaseUrl);
+      nextPath = pageAfter(nextPath, res.headers);
     }
     return out;
   }
@@ -1252,17 +1295,17 @@ export class GitHubForgeService {
     const num = assertPositiveInt(input.number, 'GitHub PR/issue number');
     const owner = safeSlug(input.owner, 'owner');
     const repo = safeSlug(input.repo, 'repo');
-    let nextPath: string | null = input.kind === 'pr-review'
+    let nextPath: string | undefined = input.kind === 'pr-review'
       ? `/repos/${owner}/${repo}/pulls/${num}/reviews?per_page=100`
       : `/repos/${owner}/${repo}/issues/${num}/comments?per_page=100${sinceIso !== undefined ? `&since=${encodeURIComponent(sinceIso)}` : ''}`;
-    for (let page = 0; page < MAX_MARKER_PAGINATION_PAGES && nextPath !== null; page += 1) {
-      const { data: items, headers } = await this.requestJsonWithHeaders<unknown>(nextPath, {}, 'GitHub marker check');
+    for (let page = 0; page < MAX_MARKER_PAGINATION_PAGES && nextPath !== undefined; page += 1) {
+      const { data: items, headers }: { readonly data: unknown; readonly headers: Headers } = await this.requestJsonWithHeaders<unknown>(nextPath, {}, 'GitHub marker check');
       if (!Array.isArray(items)) return false;
       const found = items.some(
         (item) => Boolean(item) && typeof item === 'object' && typeof (item as { body?: unknown }).body === 'string' && ((item as { body: string }).body).includes(input.marker),
       );
       if (found) return true;
-      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+      nextPath = pageAfter(nextPath, headers);
     }
     return false;
   }

@@ -39,7 +39,7 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
-export { removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
+export { isLeftBehind, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';

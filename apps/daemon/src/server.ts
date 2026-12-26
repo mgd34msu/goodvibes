@@ -215,6 +215,7 @@ import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
+import { WorkflowCalls } from './workflow-calls.ts';
 
 export {
   DAEMON_MIGRATIONS,
@@ -803,6 +804,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cleanupRefs.auth?.broadcastCustomEvent(event, { targetDeviceId: deviceId });
     });
     cleanupRefs.deviceRequests = deviceRequests;
+    const workflowCalls = new WorkflowCalls(live, sink);
     const failedBootModules = new FailedModules(() => {
       const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
       sink.setFailedModules(failedModules);
@@ -1693,6 +1695,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       phoneCommandStore,
       lentDevices,
       deviceRequests,
+      workflowCalls,
       failedBootModules,
       activePreviewTunnels,
       activeRemotePowerIds,
@@ -2025,6 +2028,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       started.resolve();
       channelReplies.start();
       deviceRequests.tellCutOff();
+      workflowCalls.tellAllCutOff((sessionId, text) => cutOffWork.addResult(sessionId, text));
       cutOffWork.continueAfterStart(cutOffTurns);
       deviceRequests.endUnwaited();
       void engine.startOutboxDrain();

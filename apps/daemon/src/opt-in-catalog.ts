@@ -555,6 +555,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly workflowRemoteStepExecutor?: import('@goodvibes/mod-workflows').WorkflowRemoteStepExecutor<import('@goodvibes/mod-workflows').WorkflowStepDef, import('@goodvibes/mod-workflows').WorkflowStepRunContext> | undefined;
   readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly onWorkflowRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
+  /** Whether the reply of a session is stopped only for a message or a pause. */
+  readonly isReplyInterrupted?: ((sessionId: string) => boolean) | undefined;
+  /** Waits for work that the reply of a session started, without the place the reply has. */
+  readonly whileOthersWork?: (<T>(sessionId: string, wait: () => Promise<T>) => Promise<T>) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
@@ -1149,6 +1153,8 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         onRunRead: deps.onWorkflowRunRead,
+        isInterrupted: deps.isReplyInterrupted,
+        whileOthersWork: deps.whileOthersWork,
         starters: () => workflowStarters(deps.db),
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,

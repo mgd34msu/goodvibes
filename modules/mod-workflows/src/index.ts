@@ -163,9 +163,25 @@ interface WorkflowExecutionFrame {
   readonly parentSignal?: AbortSignal | undefined;
   readonly ancestorSignals?: readonly AbortSignal[] | undefined;
   readonly runId?: string | undefined;
+  readonly stepId?: string | undefined;
   readonly parentRunId?: string | undefined;
   readonly ancestorRunIds?: readonly string[] | undefined;
   readonly callerSessionId?: string | undefined;
+}
+
+/** A call of a workflow that was cut off while its run goes on. */
+export interface OpenWorkflowCall {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly isOver: boolean;
+  /** What the agent reads at the call. */
+  readonly forAgent: string;
+}
+
+/** A step that called another workflow and waits for it. */
+interface CallingStep {
+  readonly runId: string;
+  readonly stepId: string;
 }
 
 const workflowCallStack = new AsyncLocalStorage<WorkflowExecutionFrame>();
@@ -411,6 +427,11 @@ function interpolateWorkflowPrompt(
   });
 }
 
+/** The same text for the same inputs, in whatever order they were given. */
+function inputsInOrder(inputs: Readonly<Record<string, string>> | undefined): string {
+  return JSON.stringify(Object.entries(inputs ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
 function safeParseStepResults(raw: string | null | undefined): WorkflowStepResult[] {
   if (!raw) return [];
   try {
@@ -496,8 +517,14 @@ export class WorkflowEngine {
   private readonly places: RunPlaces;
   /** The runs that have a place. One they have called goes on on theirs. */
   private readonly placeOf = new Map<string, LeavePlace>();
-  /** Lets a run that waits for a place go on without one. */
-  private readonly letOn = new Map<string, () => void>();
+  /** What a run waits for while none of its steps is at work. */
+  private readonly rests = new Map<string, string>();
+  /** The runs that somebody waits for here, with the step if it is one. */
+  private readonly calls = new Map<string, CallingStep | undefined>();
+  /** Has a run look again at what its steps wait for. */
+  private readonly wakers = new Map<string, () => void>();
+  /** Settles when a run is over, or with nothing when the engine stops. */
+  private readonly ends = new Map<string, PromiseWithResolvers<WorkflowRunRecord | null>>();
   private readonly maxRecursionDepth: number;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   private readonly writeLarge: (write: () => void) => void;
@@ -507,8 +534,6 @@ export class WorkflowEngine {
   /** The steps of a run that wait for something on another machine, with the notice for each. */
   private readonly stepWaits = new Map<string, Map<string, string>>();
   private readonly unreported = new Map<string, () => WorkflowRunRecord>();
-  /** Runs that went on after a restart, until the step or session that had called one calls it again. */
-  private readonly carriedOver = new Map<string, Promise<WorkflowRunRecord | null>>();
   /** Called with a run a session started whenever it moves on. */
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
   /** Called with every run when it starts, waits, goes on or ends. */
@@ -1081,6 +1106,7 @@ export class WorkflowEngine {
       ...(existing.inputs ? { inputs: existing.inputs } : {}),
     };
     this.persistRunHeader(cancelledRecord, false);
+    this.setRest(runId, undefined);
     this.upsertInMemoryRun(cancelledRecord);
     return true;
   }
@@ -1160,6 +1186,8 @@ export class WorkflowEngine {
     }
     this.activeControllers.clear();
     this.activeRunPromises.clear();
+    for (const { resolve } of this.ends.values()) resolve(null);
+    this.ends.clear();
     this.defs.clear();
     this.runDefinitions.clear();
     this.runs.length = 0;
@@ -1212,6 +1240,10 @@ export class WorkflowEngine {
     if (over) this.stepSessions.delete(record.runId);
     const waits = this.stepWaits.get(record.runId);
     if (this.disposed) return;
+    if (over) {
+      this.ends.get(record.runId)?.resolve(record);
+      this.ends.delete(record.runId);
+    }
     this.tellStatus(record, waits?.values().next().value);
     if (!this.onRunChanged || !record.callerSessionId) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
@@ -1632,22 +1664,21 @@ export class WorkflowEngine {
   }
 
   /**
-   * Gives a run its place. The answer is there when it has to wait for one, and settles when it can begin or was
-   * cancelled. A called run needs none, or it could wait for a place that only its caller gives back.
+   * Sees to it that a run has a place before a step of it begins. The answer is there when it has to wait for one, and
+   * settles when it has it or was cancelled. One that a run with a place has called needs none of its own.
    */
   private waitForPlace(runId: string, ancestorRunIds: readonly string[], signal: AbortSignal): Promise<void> | undefined {
-    if (signal.aborted || ancestorRunIds.some((id) => this.placeOf.has(id))) return undefined;
+    if (signal.aborted || [runId, ...ancestorRunIds].some((id) => this.placeOf.has(id))) return undefined;
     const { promise, resolve: goOn } = Promise.withResolvers<void>();
     const leaveLine = this.places.enter((leave) => {
-      this.placeOf.set(runId, leave);
+      if (signal.aborted) leave();
+      else this.placeOf.set(runId, leave);
       goOn();
     });
     if (this.placeOf.has(runId)) return undefined;
-    this.letOn.set(runId, goOn);
     signal.addEventListener('abort', goOn, { once: true });
     return promise.finally(() => {
       leaveLine();
-      this.letOn.delete(runId);
       signal.removeEventListener('abort', goOn);
     });
   }
@@ -1656,6 +1687,23 @@ export class WorkflowEngine {
     const leave = this.placeOf.get(runId);
     this.placeOf.delete(runId);
     leave?.();
+  }
+
+  /**
+   * Says that a run only waits, or with nothing that it is at work. The step that called it then only waits too. Such a
+   * run gives its place back: whatever it waits for may need one.
+   */
+  private setRest(runId: string, waitsOn: string | undefined): void {
+    if (this.rests.get(runId) === waitsOn) return;
+    if (waitsOn === undefined) this.rests.delete(runId);
+    else this.rests.set(runId, waitsOn);
+    this.lookAtCaller(this.calls.get(runId));
+  }
+
+  private lookAtCaller(caller: CallingStep | undefined): void {
+    if (!caller) return;
+    const waits = [...this.calls].flatMap(([runId, by]) => (by?.runId === caller.runId && by.stepId === caller.stepId ? [this.rests.get(runId)] : []));
+    if (this.noteStepWait(caller.runId, caller.stepId, waits.includes(undefined) ? undefined : waits[0])) this.wakers.get(caller.runId)?.();
   }
 
   private async executeDag(
@@ -1776,6 +1824,14 @@ export class WorkflowEngine {
       startedAt,
       results: ordered.map((s) => stepState.get(s.id)!),
     });
+    let news = Promise.withResolvers<void>();
+    /** What a step waits for has changed. */
+    const lookAgain = (): void => {
+      this.report(progress());
+      news.resolve();
+      news = Promise.withResolvers<void>();
+    };
+    this.wakers.set(runId, lookAgain);
     const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
       if (this.disposed) return;
       stepState.set(res.stepId, res);
@@ -1843,15 +1899,16 @@ export class WorkflowEngine {
                 this.report(progress());
               },
               onWaiting: (waitsOn) => {
-                if (this.noteStepWait(runId, step.id, waitsOn)) this.report(progress());
+                if (this.noteStepWait(runId, step.id, waitsOn)) lookAgain();
               },
             };
+            const frame: WorkflowExecutionFrame = { ...stepFrame, stepId: step.id };
             const localExecute = async (): Promise<string> => {
               if (kind === 'tool') {
                 if (!toolRunner) throw new Error(`No toolRunner configured for tool step "${step.id}"`);
-                return workflowCallStack.run(stepFrame, () => toolRunner(effectiveStep, stepContext));
+                return workflowCallStack.run(frame, () => toolRunner(effectiveStep, stepContext));
               }
-              return workflowCallStack.run(stepFrame, () => runner(effectiveStep, { ...outputs }, controller.signal, stepContext));
+              return workflowCallStack.run(frame, () => runner(effectiveStep, { ...outputs }, controller.signal, stepContext));
             };
             const placed = await executePlacedWorkflowStep({
               runId,
@@ -1907,17 +1964,14 @@ export class WorkflowEngine {
 
     let internalFailureError: string | undefined;
 
+    const noPlace = `Waits for a free place: ${this.places.count} workflow runs are going, which is as many as can run at once`;
+    /** While the run stands in line for one. */
+    let place: Promise<void> | undefined;
+
     try {
-      const next = ordered.find(({ id }) => pendingSteps.has(id))?.id;
-      const place = next === undefined ? undefined : this.waitForPlace(runId, effectiveAncestorRunIds, controller.signal);
-      if (next !== undefined && place) {
-        this.noteStepWait(runId, next, `Waits for a free place: ${this.places.count} workflow runs are going, which is as many as can run at once`);
-        this.report(progress());
-        await place;
-        this.noteStepWait(runId, next, undefined);
-        this.report(progress());
-      }
+      this.setRest(runId, undefined);
       while (pendingSteps.size > 0 || inFlight.size > 0) {
+        const { promise: somethingNew } = news;
         let progressed = false;
 
         for (const stepId of [...pendingSteps]) {
@@ -1928,6 +1982,7 @@ export class WorkflowEngine {
 
           if (controller.signal.aborted) {
             pendingSteps.delete(stepId);
+            this.noteStepWait(runId, stepId, undefined);
             finishStep({
               stepId,
               status: 'skipped',
@@ -2045,14 +2100,24 @@ export class WorkflowEngine {
           }
 
           if (inFlight.size < maxConcurrency) {
+            place ??= this.waitForPlace(runId, effectiveAncestorRunIds, controller.signal)?.finally(() => { place = undefined; });
+            if (place) {
+              if (this.noteStepWait(runId, stepId, noPlace)) this.report(progress());
+              continue;
+            }
+            this.noteStepWait(runId, stepId, undefined);
             pendingSteps.delete(stepId);
             launchStep(step);
             progressed = true;
           }
         }
 
-        if (inFlight.size > 0) {
-          await Promise.race(inFlight.values());
+        if (inFlight.size > 0 || place) {
+          const waits = [...inFlight.keys()].map((id) => this.stepWaits.get(runId)?.get(id));
+          const waitsOn = waits.includes(undefined) ? undefined : waits[0] ?? noPlace;
+          if (waitsOn !== undefined && !place) this.leavePlace(runId);
+          this.setRest(runId, waitsOn);
+          await Promise.race([...inFlight.values(), ...(place ? [place] : []), somethingNew]);
         } else if (!progressed && pendingSteps.size > 0) {
           const hasWaitingApproval =
             pendingApprovals.size > 0
@@ -2101,6 +2166,7 @@ export class WorkflowEngine {
       if (this.activeControllers.get(runId) === controller) {
         this.activeControllers.delete(runId);
       }
+      this.wakers.delete(runId);
       this.leavePlace(runId);
       if (opts?.signal) opts.signal.removeEventListener('abort', onExternalAbort);
       for (const cleanupParent of parentSignalCleanups) {
@@ -2174,21 +2240,119 @@ export class WorkflowEngine {
     };
     if (!this.disposed) {
       this.persistRunHeader(record, finalStatus === 'waiting_approval', maxConcurrency);
+      this.setRest(runId, finalStatus === 'waiting_approval' ? this.waitsForAnswer(def.name) : undefined);
       this.upsertInMemoryRun(record);
     }
     return record;
   }
 
+  private waitsForAnswer(workflowName: string): string {
+    return `Waits for your answer in the workflow "${workflowName}"`;
+  }
+
+  /** Settles when a run is over, however often it waits for an answer until then; with nothing when the engine stops. */
+  private untilOver(runId: string): Promise<WorkflowRunRecord | null> {
+    const run = this.getRunDetail(runId);
+    if (!run || isTerminalWorkflowRunStatus(run.status)) return Promise.resolve(run);
+    const end = this.ends.get(runId) ?? Promise.withResolvers<WorkflowRunRecord | null>();
+    this.ends.set(runId, end);
+    return end.promise;
+  }
+
+  private setAwaited(runId: string, isAwaited: boolean): void {
+    if (!this.disposed) this.db?.query('UPDATE mod_workflow_runs SET awaited = ? WHERE run_id = ?').run(isAwaited ? 1 : 0, runId);
+  }
+
+  /**
+   * For a step or session that goes on with what comes of a workflow: settles when the run is over. `signal` stops the run
+   * too, unless the caller is only interrupted: then the call stays open, as it does over a restart, and the caller gets
+   * the same run when it makes the call again.
+   */
+  async call(
+    workflowId: string,
+    runner: WorkflowStepRunner,
+    { signal, isInterrupted, ...opts }: WorkflowRunOptions & { readonly isInterrupted?: (() => boolean) | undefined } = {},
+  ): Promise<{ readonly run: WorkflowRunRecord; readonly isOpen: boolean; readonly wasOver: boolean }> {
+    const earlier = this.openCall(workflowId, opts);
+    const { runId } = earlier ?? this.start(workflowId, runner, opts);
+    this.setAwaited(runId, true);
+    const caller = this.callingStep(this.lookupRunLineageNode(runId)?.parentRunId, opts.callerSessionId);
+    this.calls.set(runId, caller);
+    this.lookAtCaller(caller);
+    const wasOver = earlier !== undefined && isTerminalWorkflowRunStatus(earlier.status);
+    if (earlier && !wasOver) this.report(earlier);
+    const interrupted = Promise.withResolvers<'interrupted'>();
+    const onAbort = (): void => {
+      if (isInterrupted?.()) interrupted.resolve('interrupted');
+      else this.cancelRun(runId);
+    };
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const ended = await Promise.race([this.untilOver(runId), interrupted.promise]);
+      const run = ended === 'interrupted' ? this.getRunDetail(runId) : ended;
+      if (!run) throw new Error('The workflows were switched off. The run goes on when they are switched on again.');
+      if (ended !== 'interrupted') this.setAwaited(runId, false);
+      return { run, isOpen: ended === 'interrupted', wasOver };
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      this.calls.delete(runId);
+      this.lookAtCaller(caller);
+    }
+  }
+
+  private callingStep(parentRunId: string | undefined, sessionId: string | undefined): CallingStep | undefined {
+    if (parentRunId === undefined) return undefined;
+    const frame = workflowCallStack.getStore();
+    const stepId = [...(this.stepSessions.get(parentRunId) ?? [])].find(([, worksIn]) => worksIn === sessionId)?.[0]
+      ?? (frame?.runId === parentRunId ? frame.stepId : undefined);
+    return stepId === undefined ? undefined : { runId: parentRunId, stepId };
+  }
+
+  /** The run of a call that was cut off, when the same step or session makes it again. */
+  private openCall(workflowId: string, { parentRunId, callerSessionId, inputs }: WorkflowRunOptions): WorkflowRunRecord | undefined {
+    const parent = parentRunId ?? (callerSessionId === undefined ? workflowCallStack.getStore()?.runId : undefined);
+    const caller = parent ?? callerSessionId;
+    if (caller === undefined || this.disposed) return undefined;
+    const wanted = inputsInOrder(inputs);
+    const found = this.db?.query<{ run_id: string; context_json: string }, [string, string]>(`
+      SELECT run_id, context_json FROM mod_workflow_runs INDEXED BY idx_workflow_runs_awaited
+      WHERE awaited = 1 AND workflow_id = ? AND ${parent === undefined ? 'caller_session_id' : 'parent_run_id'} = ? ORDER BY started_at, rowid
+    `).all(workflowId, caller)
+      .find((run) => !this.calls.has(run.run_id) && inputsInOrder(safeParseJsonValue(run.context_json, {})) === wanted);
+    const run = found && this.getRunDetail(found.run_id);
+    if (run?.status === 'waiting_approval') {
+      this.setRest(run.runId, this.waitsForAnswer(this.resolveRunDefinitionBestEffort(run.runId, workflowId)?.name ?? workflowId));
+    }
+    return run ?? undefined;
+  }
+
+  /** The calls that were cut off and not made again, of one session or of all. */
+  openCalls(sessionId?: string): readonly OpenWorkflowCall[] {
+    if (this.disposed) return [];
+    const found = this.db?.query<{ run_id: string; caller_session_id: string; status: string }, string[]>(`
+      SELECT run_id, caller_session_id, status FROM mod_workflow_runs
+      WHERE awaited = 1 AND caller_session_id ${sessionId === undefined ? 'IS NOT NULL' : '= ?'}
+    `).all(...(sessionId === undefined ? [] : [sessionId])) ?? [];
+    return found.filter((run) => !this.calls.has(run.run_id)).map((run) => ({
+      runId: run.run_id,
+      sessionId: run.caller_session_id,
+      isOver: isTerminalWorkflowRunStatus(run.status as WorkflowRunStatus),
+      forAgent: CALL_AGAIN,
+    }));
+  }
+
+  /** Nobody makes this call again: its run goes on for itself. */
+  forgetCall(runId: string): void {
+    this.setAwaited(runId, false);
+  }
+
+  /** Settles when the run is over or first waits for an answer. */
   async run(
     workflowId: string,
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
-    const carriedOver = this.takeCarriedOver(workflowId, opts);
-    if (carriedOver) {
-      const finished = await carriedOver;
-      if (finished) return finished;
-    }
     const prep = this.prepareRun(workflowId, opts);
     const execPromise = this.executeDag(
       prep.def,
@@ -2606,8 +2770,10 @@ export class WorkflowEngine {
         ).all().map((r) => r.run_id)
       : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId));
     if (this.db) {
-      onceAfterImport(this.db, 'workflows', () => {
+      const { db } = this;
+      onceAfterImport(db, 'workflows', () => {
         for (const runId of interrupted()) this.markInterruptedRunFailed(runId, AT_WORK_IN_BACKUP);
+        db.query('UPDATE mod_workflow_runs SET awaited = 0 WHERE awaited = 1').run();
       });
     }
     const interruptedIds = interrupted();
@@ -2629,39 +2795,7 @@ export class WorkflowEngine {
         return null;
       }
     };
-    const resuming = interruptedIds.map((runId) => {
-      const resumed = resumeOne(runId);
-      this.carriedOver.set(runId, resumed);
-      return resumed;
-    });
-    return (await Promise.all(resuming)).filter((r) => r !== null);
-  }
-
-  /**
-   * A run that was interrupted together with the step that called it: when that step goes on and calls it again,
-   * this is the run it gets back.
-   */
-  private takeCarriedOver(workflowId: string, opts: WorkflowRunOptions | undefined): Promise<WorkflowRunRecord | null> | undefined {
-    if (this.carriedOver.size === 0 || (!opts?.callerSessionId && !opts?.parentRunId)) return undefined;
-    const inputs = JSON.stringify(opts.inputs ?? {});
-    for (const [runId, resumed] of this.carriedOver) {
-      const run = this.getRunDetail(runId);
-      if (!run || run.workflowId !== workflowId || JSON.stringify(run.inputs ?? {}) !== inputs) continue;
-      if (opts.parentRunId ? run.parentRunId !== opts.parentRunId : run.callerSessionId !== opts.callerSessionId) continue;
-      this.carriedOver.delete(runId);
-      if (run.status === 'cancelled' || run.status === 'failed') return undefined;
-      // In a chat, asking again for a run that is over means a new one.
-      const calledByStep = opts.parentRunId !== undefined
-        || [...this.stepSessions.values()].some((sessions) => [...sessions.values()].includes(opts.callerSessionId!));
-      if (run.status === 'completed' && !calledByStep) return undefined;
-      // The place it waits for may be the one of the run that calls it.
-      if (opts.parentRunId !== undefined) this.letOn.get(runId)?.();
-      const stop = (): void => { this.cancelRun(runId); };
-      if (opts.signal?.aborted) stop();
-      opts.signal?.addEventListener('abort', stop, { once: true });
-      return resumed.finally(() => opts.signal?.removeEventListener('abort', stop));
-    }
-    return undefined;
+    return (await Promise.all(interruptedIds.map(resumeOne))).filter((r) => r !== null);
   }
 }
 
@@ -2681,7 +2815,14 @@ export interface WorkflowsModuleOptions {
   readonly onRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
   /** What can start a workflow besides the workflows themselves. */
   readonly starters?: (() => readonly WorkflowStarter[]) | undefined;
+  /** Whether the reply of a session is stopped only for a message or a pause, and goes on after it. */
+  readonly isInterrupted?: ((sessionId: string) => boolean) | undefined;
+  /** Waits for a workflow that the reply of a session called. The steps need the places that replies have. */
+  readonly whileOthersWork?: (<T>(sessionId: string, wait: () => Promise<T>) => Promise<T>) | undefined;
 }
+
+const CALL_AGAIN = 'The workflow goes on by itself, but you no longer wait for it. Call workflows_run again with the same workflow and inputs: that waits for this run and does not start another.';
+const WAS_OVER = 'This is the run you had called before. It has ended in the meantime. The next call starts a new one.';
 
 /** Runs the agent gets at a time. */
 const AGENT_RUNS = 20;
@@ -2958,7 +3099,7 @@ export function createWorkflowsModule(
       });
       ctx.registerTool?.({
         name: 'workflows_run',
-        description: 'Run a registered multi-step parallel DAG workflow by ID.',
+        description: 'Run a registered multi-step parallel DAG workflow by ID and wait until it is over, also while one of its steps waits for the user.',
         riskClass: 'exec',
         inputSchema: z.object({
           workflowId: z.string().min(1),
@@ -2984,19 +3125,22 @@ export function createWorkflowsModule(
               isError: true,
             };
           }
-          const run = await active.run(parsed.workflowId, defaultRunner, {
-            projectId: projectForRun(parsed.workflowId, parsed.projectId, toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined),
-            ...(toolCtx?.sessionId ? { callerSessionId: toolCtx.sessionId } : {}),
+          const sessionId = toolCtx?.sessionId;
+          const call = (): ReturnType<WorkflowEngine['call']> => active.call(parsed.workflowId, defaultRunner, {
+            projectId: projectForRun(parsed.workflowId, parsed.projectId, sessionId ? { sessionId } : undefined),
+            ...(sessionId ? { callerSessionId: sessionId, isInterrupted: () => options?.isInterrupted?.(sessionId) === true } : {}),
             ...(resolvedParentRunId ? { parentRunId: resolvedParentRunId } : {}),
             ...(callerSignal ? { signal: callerSignal } : {}),
             inputs: parsed.inputs,
             toolRunner: options?.toolRunner,
           });
+          const { run, isOpen, wasOver } = await (sessionId && options?.whileOthersWork ? options.whileOthersWork(sessionId, call) : call());
           assertActive();
+          if (isOpen) return { output: CALL_AGAIN, detail: run.runId };
           const why = failedStepsText(run);
           if (why && toolCtx?.sessionId) options?.onRunRead?.(toolCtx.sessionId, run.runId, why);
           return {
-            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${why ? `\n${why}` : ''}`,
+            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${wasOver ? `\n${WAS_OVER}` : ''}${why ? `\n${why}` : ''}`,
             detail: run.runId,
             isError: run.status === 'failed' || run.status === 'cancelled',
           };

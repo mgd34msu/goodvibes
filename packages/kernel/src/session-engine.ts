@@ -122,6 +122,9 @@ function writtenWith({ driverId, model, options }: SessionRecord): Pick<QueuedMe
 
 const OUTBOX_LINES: readonly OutboxLine[] = ['person', 'work', 'effect'];
 
+/** What a turn can wait for without working: an answer of the user, or work it started that has a place of its own. */
+type EffectWait = 'answer' | 'work';
+
 export interface TurnExecutionContext {
   readonly session: SessionRecord;
   readonly turnId: string;
@@ -344,8 +347,8 @@ export class SessionEngine {
   /** The rows whose chat says that they wait for a place. */
   private readonly saidToWait = new Set<number>();
   private readonly activeTurnEffectIds = new Map<string, number>();
-  private readonly approvalWaitingEffectIds = new Set<number>();
-  private readonly approvalWaitCountsByEffectId = new Map<number, number>();
+  /** Of the rows at work, those that only wait, with how many answers of the user and how much other work each waits for. */
+  private readonly waitingEffects = new Map<number, Readonly<Record<EffectWait, number>>>();
   private readonly interactiveOwnerSessions = new Set<string>();
   /** The sessions that show the failure of the decision model that lasts now. */
   private readonly modelFailureShown = new Set<string>();
@@ -454,7 +457,7 @@ export class SessionEngine {
     return {
       activeEffects: this.activeEffects.size,
       runningEffects: this.runningOf('work'),
-      waitingApprovalEffects: this.approvalWaitingEffectIds.size,
+      waitingApprovalEffects: [...this.waitingEffects.values()].filter(({ answer }) => answer > 0).length,
       maxConcurrentEffects: this.maxConcurrentEffects,
     };
   }
@@ -485,11 +488,11 @@ export class SessionEngine {
     return this.interactiveOwnerSessions.has(sessionId);
   }
 
-  /** How many of a line are at work, without those that wait for an approval. */
+  /** How many of a line are at work, without those that only wait. */
   private runningOf(line: OutboxLine): number {
     let running = 0;
     for (const [id, from] of this.activeEffects) {
-      if (from === line && !this.approvalWaitingEffectIds.has(id)) running += 1;
+      if (from === line && !this.waitingEffects.has(id)) running += 1;
     }
     return running;
   }
@@ -514,28 +517,35 @@ export class SessionEngine {
     if (row?.status === 'running') this.emitToolCall(sessionId, turnId, { ...row, status, finishedAt: Date.now() });
   }
 
-  private releaseConcurrencySlotForApprovalWait(sessionId: string, turnId: string): number | undefined {
+  /** A turn that only waits has no place among those at work, so that the others go on. */
+  private leavePlaceToWait(sessionId: string, turnId: string, wait: EffectWait): number | undefined {
     const effectId = this.activeTurnEffectIds.get(SessionEngine.turnKey(sessionId, turnId));
     if (effectId === undefined || !this.activeEffects.has(effectId)) return undefined;
-    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
-    this.approvalWaitCountsByEffectId.set(effectId, prev + 1);
-    if (prev === 0) {
-      this.approvalWaitingEffectIds.add(effectId);
-      if (!this.disposed && !this.sink.isClosed()) {
-        void this.drainOutbox();
-      }
-    }
+    const before = this.waitingEffects.get(effectId);
+    this.waitingEffects.set(effectId, { answer: 0, work: 0, ...before, [wait]: (before?.[wait] ?? 0) + 1 });
+    if (!before && !this.disposed && !this.sink.isClosed()) void this.drainOutbox();
     return effectId;
   }
 
-  private restoreConcurrencySlotAfterApprovalWait(effectId: number | undefined): void {
-    if (effectId === undefined) return;
-    const prev = this.approvalWaitCountsByEffectId.get(effectId) ?? 0;
-    if (prev <= 1) {
-      this.approvalWaitCountsByEffectId.delete(effectId);
-      this.approvalWaitingEffectIds.delete(effectId);
-    } else {
-      this.approvalWaitCountsByEffectId.set(effectId, prev - 1);
+  private takePlaceAfterWait(effectId: number | undefined, wait: EffectWait): void {
+    const before = effectId === undefined ? undefined : this.waitingEffects.get(effectId);
+    if (effectId === undefined || !before) return;
+    const left = { ...before, [wait]: before[wait] - 1 };
+    if (left.answer + left.work > 0) this.waitingEffects.set(effectId, left);
+    else this.waitingEffects.delete(effectId);
+  }
+
+  /**
+   * For what the running turn of a session started and now waits for, such as an agent or a workflow: that needs places of
+   * its own, and the turn has none until it is over.
+   */
+  async whileOthersWork<T>(sessionId: string, wait: () => Promise<T>): Promise<T> {
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    const effectId = turnId ? this.leavePlaceToWait(sessionId, turnId, 'work') : undefined;
+    try {
+      return await wait();
+    } finally {
+      this.takePlaceAfterWait(effectId, 'work');
     }
   }
 
@@ -555,8 +565,7 @@ export class SessionEngine {
     }
     this.activeAbortControllers.clear();
     this.activeTurnEffectIds.clear();
-    this.approvalWaitingEffectIds.clear();
-    this.approvalWaitCountsByEffectId.clear();
+    this.waitingEffects.clear();
     this.interactiveOwnerSessions.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
@@ -1079,6 +1088,12 @@ export class SessionEngine {
   isCutOffByPause(sessionId: string, turnId?: string): boolean {
     const turn = this.pausedTurns.get(sessionId);
     return turn !== undefined && (turnId === undefined || turn.turnId === turnId);
+  }
+
+  /** Whether what the running turn of a session does is only interrupted: for a message, or by a pause. */
+  isTurnInterrupted(sessionId: string): boolean {
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    return turnId ? this.steeredTurns.has(turnId) || this.pausedTurns.has(sessionId, turnId) : false;
   }
 
   /**
@@ -2215,12 +2230,10 @@ export class SessionEngine {
           return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        // Release this turn's outbox concurrency slot while suspended waiting for human approval
-        // so other sessions are never stalled behind turns awaiting owner input.
-        parkedEffectId = this.releaseConcurrencySlotForApprovalWait(approval.sessionId, approval.turnId);
+        parkedEffectId = this.leavePlaceToWait(approval.sessionId, approval.turnId, 'answer');
       });
     } finally {
-      this.restoreConcurrencySlotAfterApprovalWait(parkedEffectId);
+      this.takePlaceAfterWait(parkedEffectId, 'answer');
     }
   }
 
@@ -2589,8 +2602,7 @@ export class SessionEngine {
           void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
             this.activeEffects.delete(row.id);
             this.saidToWait.delete(row.id);
-            this.approvalWaitingEffectIds.delete(row.id);
-            this.approvalWaitCountsByEffectId.delete(row.id);
+            this.waitingEffects.delete(row.id);
             if (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
               void this.drainOutbox();
             }
@@ -2809,8 +2821,7 @@ export class SessionEngine {
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
       }
-      this.approvalWaitingEffectIds.delete(row.id);
-      this.approvalWaitCountsByEffectId.delete(row.id);
+      this.waitingEffects.delete(row.id);
       this.clearToolMetaForTurn(sessionId, turnId);
       if (this.activeAbortControllers.get(sessionId)?.controller === controller) this.activeAbortControllers.delete(sessionId);
       if (!controller.signal.aborted) {

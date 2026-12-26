@@ -326,7 +326,16 @@ export function createDaemonChannelBridge(deps: {
     }
     const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
     const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
-    void (async () => {
+    const push = (body: string): void => {
+      dispatchScopedPush({
+        title: `CI failed: ${repo}@${target.ref}`,
+        body: body.slice(0, 180),
+        requiredAnyScopes: ['admin', 'session:read'],
+      });
+    };
+    /** Ends the repair that has begun, so that the next failure can have one. */
+    let endRepair: (() => void) | undefined;
+    const handle = async (): Promise<void> => {
       const screenedSummary = await screenUntrustedContent(`ci-failure:${repo}`, rawSummary);
       if (live.daemonStopped || sink.isClosed()) return;
       const summary = screenedSummary.held
@@ -353,13 +362,7 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
       }
-      if (!isTold) {
-        dispatchScopedPush({
-          title: `CI failed: ${repo}@${target.ref}`,
-          body: summary.slice(0, 180),
-          requiredAnyScopes: ['admin', 'session:read'],
-        });
-      }
+      if (!isTold) push(summary);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
@@ -379,6 +382,7 @@ export function createDaemonChannelBridge(deps: {
         void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
       }
       const { repairPrompt, continuation } = contRes;
+      endRepair = () => { ciWatch.completeContinuation(continuation.id, 'failed'); };
       let isRefused = false;
       const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
         project,
@@ -428,7 +432,14 @@ export function createDaemonChannelBridge(deps: {
           try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
       }
-    })();
+    };
+    handle().catch((err: unknown) => {
+      if (live.daemonStopped || sink.isClosed()) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error(`[goodvibes-daemon] The failed CI run of ${repo}@${target.ref} could not be handled: ${reason}`);
+      push(`No agent repairs it: ${reason}`);
+      endRepair?.();
+    }).catch(() => {});
   };
 
   const screenOutsideMessage = async (msg: {

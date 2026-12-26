@@ -398,7 +398,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   void removeOldSessionFolders(allSessionIds, dataDir).catch(() => {});
   void removeOldWorkingCopies(dataDir, allSessionIds).catch(() => {});
   void removeGivenUpFiles(dataDir).catch(() => {});
-  void tidyAttachmentFiles(dataDir).catch(() => {});
+  void tidyAttachmentFiles(dataDir, () => sink.isClosed()).catch(() => {});
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
   const windowOf = (model: string | undefined): number | undefined => daemon.nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;

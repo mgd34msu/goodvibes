@@ -435,6 +435,7 @@ export class NativeAgentDriver implements AgentDriver {
       warmer.dispose();
     }
     this.activeWarmers.clear();
+    this.modelCatalog.dispose();
     void this.geminiCache.dispose().catch(() => {});
   }
 

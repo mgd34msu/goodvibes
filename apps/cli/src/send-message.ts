@@ -104,11 +104,11 @@ export function unansweredMessages(client: Sender, sessionId: string): readonly 
 }
 
 /** The messages without an answer that have turned up in their conversation since this was last asked. */
-export function arrivedMessages(client: Sender): readonly { readonly sessionId: string; readonly text: string }[] {
+export function arrivedMessages(client: Sender): readonly { readonly sessionId: string; readonly message: UnansweredMessage }[] {
   return [...outboxesOf(client).bySession].flatMap(([sessionId, outbox]) => {
     const arrived = outbox.unanswered.filter((message) => arrivedAs(client, sessionId, message) !== undefined);
     if (arrived.length > 0) outbox.unanswered = outbox.unanswered.filter((message) => !arrived.includes(message));
-    return arrived.map(({ text }) => ({ sessionId, text }));
+    return arrived.map((message) => ({ sessionId, message }));
   });
 }
 

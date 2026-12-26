@@ -162,6 +162,8 @@ export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
 export class KeybindingsManager {
   private readonly contexts = new Map<string, KeyContext>();
   private readonly overrides = new Map<string, readonly string[]>();
+  /** What `combosOf` has worked out. Emptied whenever a context or a binding changes. */
+  private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
 
   constructor(private readonly filePath?: string | undefined) {
@@ -186,6 +188,7 @@ export class KeybindingsManager {
 
   registerContext(context: KeyContext): void {
     this.contexts.set(context.id, context);
+    this.combos.clear();
   }
 
   load(): void {
@@ -196,6 +199,7 @@ export class KeybindingsManager {
       const parsed = JSON.parse(raw) as KeybindingsFileShape;
       if (parsed && parsed.version === 1 && parsed.overrides && typeof parsed.overrides === 'object') {
         this.overrides.clear();
+        this.combos.clear();
         for (const [k, v] of Object.entries(parsed.overrides)) {
           if (Array.isArray(v) && v.every((s) => typeof s === 'string')) {
             this.overrides.set(k, [...v]);
@@ -216,11 +220,13 @@ export class KeybindingsManager {
   setBinding(actionId: string, bindings: readonly string[]): void {
     const valid = bindings.filter((b) => parseKeyText(b) !== null);
     this.overrides.set(actionId, valid);
+    this.combos.clear();
     this.save();
   }
 
   resetBinding(actionId: string): void {
     this.overrides.delete(actionId);
+    this.combos.clear();
     this.save();
   }
 
@@ -275,16 +281,22 @@ export class KeybindingsManager {
     for (const ctx of ordered) {
       for (const action of ctx.actions) {
         if (action.scope && action.scope !== activeScope) continue;
-        const bindings = this.getBindings(action.id);
-        for (const raw of bindings) {
-          const parsed = parseKeyText(raw);
-          if (parsed && normalizeKeyCombo(parsed) === norm) {
-            return action.id;
-          }
-        }
+        if (this.combosOf(action.id).includes(norm)) return action.id;
       }
     }
     return null;
+  }
+
+  /** The bindings of an action as `normalizeKeyCombo` gives them. Every key is compared with all of them, up to three times. */
+  private combosOf(actionId: string): readonly string[] {
+    const known = this.combos.get(actionId);
+    if (known) return known;
+    const combos = this.getBindings(actionId).flatMap((raw) => {
+      const parsed = parseKeyText(raw);
+      return parsed ? [normalizeKeyCombo(parsed)] : [];
+    });
+    this.combos.set(actionId, combos);
+    return combos;
   }
 
   /** Whether a key is bound to `actionId`, leaving a pending leader chord as it is. */

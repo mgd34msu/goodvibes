@@ -176,6 +176,7 @@ import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
+import { forgetDrafts } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -430,6 +431,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     const sink = new EventSink(dbPath, { dataDir });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
+    sink.subscribe(({ event }) => {
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId);
+    });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash

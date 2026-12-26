@@ -188,6 +188,8 @@ interface CallingStep {
 
 const workflowCallStack = new AsyncLocalStorage<WorkflowExecutionFrame>();
 
+const withoutOutput = (run: WorkflowRunRecord): WorkflowRunRecord => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) });
+
 function isTerminalWorkflowRunStatus(status: string): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
@@ -1057,10 +1059,7 @@ export class WorkflowEngine {
       return rows.map((r) => withWaits(this.hydrateRunRow(r, withOutput)));
     }
     const filtered = (workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs).slice(offset, offset + limit);
-    return (withOutput
-      ? filtered
-      : filtered.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
-    ).map(withWaits);
+    return (withOutput ? filtered : filtered.map(withoutOutput)).map(withWaits);
   }
 
   private withWaits(run: WorkflowRunRecord): WorkflowRunRecord {
@@ -1069,22 +1068,23 @@ export class WorkflowEngine {
   }
 
   /** A run to show, with what it waits for. */
-  readRun(runId: string): WorkflowRunRecord | null {
-    const run = this.getRunDetail(runId);
+  readRun(runId: string, withOutput = true): WorkflowRunRecord | null {
+    const run = this.getRunDetail(runId, withOutput);
     return run && this.withWaits(run);
   }
 
-  getRunDetail(runId: string): WorkflowRunRecord | null {
+  /** `withOutput` false leaves out what the steps wrote, which can be long. */
+  getRunDetail(runId: string, withOutput = true): WorkflowRunRecord | null {
     if (this.disposed) return null;
     if (this.db) {
       const r = this.db.query<RawWorkflowRunRow, [string]>(
         `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs WHERE run_id = ?`,
       ).get(runId);
       if (!r) return null;
-      return this.withDeletedWorkflow(this.hydrateRunRow(r));
+      return this.withDeletedWorkflow(this.hydrateRunRow(r, withOutput));
     }
     const run = this.runs.find((r) => r.runId === runId);
-    return run ? this.withDeletedWorkflow(run) : null;
+    return run ? this.withDeletedWorkflow(withOutput ? run : withoutOutput(run)) : null;
   }
 
   /** The session that started a run, if one did. */
@@ -3099,9 +3099,13 @@ export function createWorkflowsModule(
         method: 'workflows.runDetail',
         riskClass: 'read',
         description: 'Inspect per-step attempts, timings, and outputs for a persisted workflow run',
-        inputSchema: z.object({ runId: z.string().min(1) }),
+        inputSchema: z.object({
+          runId: z.string().min(1),
+          /** False leaves out what the steps wrote, for one who only looks whether it is over. */
+          withOutput: z.boolean().optional(),
+        }),
         handler: async (p) => {
-          const detail = assertActive().readRun(p.runId);
+          const detail = assertActive().readRun(p.runId, p.withOutput);
           if (!detail) throw new Error(`Workflow run not found: ${p.runId}`);
           return detail;
         },

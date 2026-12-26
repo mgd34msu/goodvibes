@@ -343,6 +343,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         usage: [
           'goodvibes workflows [list|runs|delete <id> [--yes]]',
           'goodvibes workflows run <id> [--wait [--timeout <time>]]',
+          'goodvibes workflows [approve <run> <step> [<choice>]|reject <run> <step>|cancel <run>]',
           '  --wait       Stay until it has ended: 0 when it is done, 1 when it failed, 130 when it was stopped',
           '  --timeout    Wait no longer than this, and end with 124. The workflow goes on',
           LINES_OR_JSON,

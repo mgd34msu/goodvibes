@@ -115,6 +115,31 @@ describe('calendar dates', () => {
     await mod.dispose?.();
   });
 
+  test('a series changed from any of its dates moves as a whole by what this date moved, and one date moves alone', () => {
+    const store = new CalendarStore(new Database(':memory:'), { getTimeZone: () => 'America/New_York' });
+    // Mondays and Wednesdays at 9 in New York, from winter time into summer time.
+    store.upsert({
+      id: 's', title: 'Standup', startIso: '2027-03-08T14:00:00Z', endIso: '2027-03-08T14:30:00Z', timeZone: 'America/New_York', location: 'Room 1',
+      rrule: 'FREQ=WEEKLY;BYDAY=MO,WE;COUNT=5', exdates: ['2027-03-17T13:00:00Z'],
+    });
+    const shown = () => store.range('2027-03-01T00:00:00Z', '2027-04-01T00:00:00Z').map((ev) => ({ ...ev, when: ev.startIso.slice(5, 16) }));
+    const time = (iso: string) => ({ ms: Date.parse(iso), isDate: false });
+    const date = (iso: string) => ({ ms: Date.parse(`${iso}T00:00:00Z`), isDate: true });
+    expect(shown().map((ev) => ev.when)).toEqual(['03-08T14:00', '03-10T14:00', '03-15T13:00', '03-22T13:00']);
+
+    store.changeShownEvent(shown()[1]!.id, 'date', { title: 'Standup, moved', start: time('2027-03-11T14:00:00Z'), end: time('2027-03-11T14:30:00Z') });
+    store.changeShownEvent(shown()[2]!.id, 'series', { start: time('2027-03-16T14:00:00Z'), end: time('2027-03-16T15:00:00Z') });
+    expect(shown().map((ev) => ev.when)).toEqual(['03-09T15:00', '03-11T14:00', '03-16T14:00', '03-23T14:00']);
+    expect(shown().map((ev) => ev.title)).toEqual(['Standup', 'Standup, moved', 'Standup', 'Standup']);
+    expect(shown().every((ev) => ev.location === 'Room 1')).toBe(true);
+
+    // To whole days and back to a time.
+    store.changeShownEvent(shown()[3]!.id, 'series', { start: date('2027-03-24'), end: date('2027-03-24') });
+    expect(shown().map((ev) => `${ev.when} ${ev.allDay ?? false}`)).toEqual(['03-10T00:00 true', '03-11T14:00 false', '03-17T00:00 true', '03-24T00:00 true']);
+    store.changeShownEvent(shown()[2]!.id, 'series', { start: time('2027-03-17T12:00:00Z'), end: time('2027-03-17T13:00:00Z') });
+    expect(shown().map((ev) => ev.when)).toEqual(['03-10T13:00', '03-11T14:00', '03-17T12:00', '03-24T12:00']);
+  });
+
   test('a whole sync removes what its source no longer has, one that broke off removes nothing, and your own events always stay', async () => {
     const inDays = (n: number): Date => new Date(Date.now() + n * 86_400_000);
     let source: readonly string[] = ['Kept', 'Deleted'];

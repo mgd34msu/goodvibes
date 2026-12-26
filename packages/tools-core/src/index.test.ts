@@ -209,13 +209,12 @@ for await (const chunk of Bun.stdin.stream()) {
       const exposure = new ExposureTracker();
       const ctx = { sessionId: 's-r2', workspaceRoot: root, signal: new AbortController().signal, exposure };
 
-      // 1. read size cap (>10 MiB sparse text file) returns clean error without OOM
+      // 1. the end of a text file of 12 MB can be read
       const hugePath = join(root, 'huge.txt');
-      writeFileSync(hugePath, 'a', 'utf8');
-      truncateSync(hugePath, 11 * 1024 * 1024);
-      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt' }, ctx);
-      expect(hugeRes.ok).toBe(false);
-      expect(hugeRes.error).toMatch(/exceeds .* byte read limit/i);
+      writeFileSync(hugePath, `${'a line of text\n'.repeat(800_000)}the end`, 'utf8');
+      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_000 }, ctx);
+      expect(hugeRes.ok).toBe(true);
+      expect(hugeRes.output).toContain('800001: the end');
       rmSync(hugePath);
 
       // 2. edit & multi_edit return structured errors on missing files and directories (never raw ENOENT/EISDIR)

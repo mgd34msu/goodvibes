@@ -3,13 +3,14 @@
  * account there, and a conversation would go on with the wrong one.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AcpHostError, acpInitializeParams, AcpRequestError, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ProgramSignInNeededError, type DriverAuthFlowSnapshot } from '@goodvibes/driver-core';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import {
   isAntigravityAuthMethod,
@@ -355,7 +356,7 @@ export class AntigravityAuthFlowManager {
     } finally {
       signal.removeEventListener('abort', end);
       signIn.takeAnswer = undefined;
-      rmSync(cwd, { recursive: true, force: true });
+      removeTreeSync(cwd);
     }
   }
 
@@ -444,7 +445,7 @@ export class AntigravityAuthFlowManager {
     } finally {
       signal.removeEventListener('abort', end);
       if (program) await stopProgram(program);
-      rmSync(cwd, { recursive: true, force: true });
+      removeTreeSync(cwd);
     }
   }
 

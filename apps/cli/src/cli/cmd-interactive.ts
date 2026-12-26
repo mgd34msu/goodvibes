@@ -504,7 +504,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       content,
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     }, {
-      onWaiting: hooks.messageHooks.onWaiting,
+      ...hooks.messageHooks,
       onSent: (messageId) => hooks.onSend?.(content, messageId),
       onFailed: (err) => {
         // It goes with the message when that is sent again.

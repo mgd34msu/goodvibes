@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { holdsOnlyStarted } from '@goodvibes/contracts';
+import { fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
@@ -64,6 +64,7 @@ import {
   sessionFolderHere,
   shownBackgroundWork,
   shownElsewhere,
+  shownFilesOnTheWay,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -730,6 +731,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const nextMessage = offeredNextMessage(s);
   const backgroundWork = shownBackgroundWork(s);
   const elsewhere = shownElsewhere(s);
+  const files = shownFilesOnTheWay(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -818,7 +820,12 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
       fallbackActive: s.autonomyFallbackActive,
-      ...(isTurnRunning(s)
+      ...(files
+        ? {
+            throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,
+            throbberKey: { key: 'esc', does: 'stop' },
+          }
+        : isTurnRunning(s)
         ? {
             throbberText: describeRunning(s),
             throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, Date.now() - s.turnStartedAt) : 0,

@@ -358,6 +358,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         isReadOnlySession,
       ),
       extraRoBinds: session.attachmentsDir ? [session.attachmentsDir] : [],
+      extraRwBinds: session.workingCopiesDir ? [session.workingCopiesDir] : [],
       stateDir: this.options.stateDir,
       spawnContainedImpl: this.options.spawnContainedImpl,
     }));

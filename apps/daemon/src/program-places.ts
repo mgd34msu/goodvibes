@@ -23,7 +23,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS } from './archive-extract.ts';
 
 /** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
@@ -175,7 +175,7 @@ export function removeLeftovers(folder: string): void {
     const pid = Number((WORK_FOLDER.exec(file) ?? /^.+\.staged\.(\d+)\.[\da-f]{12}$/.exec(file))?.[1]);
     if (!pid || file === unfinished || (pid !== process.pid && isRunning(pid))) continue;
     putKeptBack(folder, file);
-    rmSync(join(folder, file), { recursive: true, force: true });
+    removeTreeSync(join(folder, file));
   }
 }
 
@@ -255,7 +255,7 @@ function takeBack(folder: string, { work }: Installation, names: readonly string
   try {
     rmSync(join(folder, NOTE_FILE), { force: true });
     putKeptBack(folder, work);
-    rmSync(join(folder, work), { recursive: true, force: true });
+    removeTreeSync(join(folder, work));
   } catch {
     // Everything is in its place
   }
@@ -351,6 +351,6 @@ export function finishInstallation(folder: string, service: string, isThisVersio
 }
 
 export function endInstallation(folder: string, { work }: Installation): void {
-  rmSync(join(folder, work), { recursive: true, force: true });
+  removeTreeSync(join(folder, work));
   rmSync(join(folder, NOTE_FILE), { force: true });
 }

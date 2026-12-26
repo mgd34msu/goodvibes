@@ -97,8 +97,10 @@ import { connectionTools } from './rpc-connections.ts';
 import {
   attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
+import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, workflowSources } from './workflow-sources.ts';
+import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -375,15 +377,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       daemon.pageContexts.forget(event.sessionId);
       void removeAttachmentFiles(dataDir, event.sessionId).then(() => removeUnheldFiles(dataDir)).catch(() => {});
       void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
+      void removeWorkingCopies(dataDir, event.sessionId).catch(() => {});
     } else if (event.type === 'session.created' && event.agent && event.session.parentSessionId) {
       shareSessionFolder(event.session.parentSessionId, event.session.id, dataDir);
     }
   });
-  void removeOldSessionFolders(
-    () => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id)),
-    dataDir,
-  ).catch(() => {});
+  const allSessionIds = (): ReadonlySet<string> => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id));
+  void removeOldSessionFolders(allSessionIds, dataDir).catch(() => {});
+  void removeOldWorkingCopies(dataDir, allSessionIds).catch(() => {});
+  void removeGivenUpFiles(dataDir).catch(() => {});
   void tidyAttachmentFiles(dataDir).catch(() => {});
+
+  /** How much a model of GoodVibes' own agent takes, in tokens. */
+  const windowOf = (model: string | undefined): number | undefined => daemon.nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
   const isAutonomousSession = (sid: string): boolean =>
     isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
@@ -1847,7 +1853,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId)) }
+            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel)) }
             : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
@@ -1944,6 +1950,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ? { readOnlyWorkspaceRoots: sessionWsCtx.readOnlyWorkspaceRoots }
                 : {}),
               ...(driver.id === 'native' ? {} : { attachmentsDir: attachmentFilesDir(dataDir, ctx.session.id) }),
+              workingCopiesDir: workingCopiesDir(dataDir, ctx.session.id),
               ...(attemptAcpAgentId ? { acpAgentId: attemptAcpAgentId } : {}),
               model: attemptDriverModel,
               permissionMode: attemptPermMode,
@@ -2353,7 +2360,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
-            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments });
+            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel));
             userRequest = message.content;
             attachments = message.attachments;
           }

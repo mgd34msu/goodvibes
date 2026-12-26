@@ -826,7 +826,9 @@ export function wrapContainedCommand(
         }
       };
 
-      const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>): void => {
+      const canWatch = (): boolean => detectMountHelper(bwrap)?.canWatch === true;
+      const isInProject = (folder: string): boolean => realCwd !== realHome && isPathAtOrInside(folder, realCwd);
+      const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>, isSensitive = false): void => {
         if (!isStrictlyInsideAnyRoot(targetPath, writableBoundRoots)) return;
         // If a non-symlink ancestor is already a sensitive directory cover (e.g. ~/.goodvibes covers ~/.goodvibes/v4)
         // or an existing nested read-only directory, that subtree is already protected; do not overlay inside it.
@@ -853,10 +855,11 @@ export function wrapContainedCommand(
         // Every folder on the way has to be a mount of its own, so that `mv <folder> <folder>.moved` fails. Where the
         // next step is missing or a link, the folder is replaced: a mount on that step would create it for real, or
         // would not be possible. That goes for the writable root (such as the home folder) too. So is the folder of a
-        // protected file: a new file that another program puts in its place would not be protected. Only in the folder
-        // of the command it isn't, because what is made there has to be there for everybody at once.
+        // protected file: a new file that another program puts in its place would not be protected. In the project, what is
+        // made has to be there for everybody at once, so it isn't where no helper can see to that, nor for a file that
+        // is only read-only for this one command.
         const canNotBeCovered = (st: ReturnType<typeof pathEntryLstat>): boolean =>
-          !st || st.isSymbolicLink() || (st.isFile() && (realCwd === realHome || !isPathAtOrInside(parentOfTarget, realCwd)));
+          !st || st.isSymbolicLink() || (st.isFile() && (!isInProject(parentOfTarget) || (isSensitive && canWatch())));
         let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
@@ -886,7 +889,7 @@ export function wrapContainedCommand(
         const needsCover = st !== null || spec.alwaysCoverDir || spec.alwaysCoverFile;
         if (!needsCover) continue;
 
-        registerOverlayAncestorsForTarget(spec.target, st);
+        registerOverlayAncestorsForTarget(spec.target, st, true);
 
         // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
         // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
@@ -899,7 +902,7 @@ export function wrapContainedCommand(
           ) {
             coveredSensitiveTargets.add(realTarget);
             const realSt = pathEntryLstat(realTarget);
-            registerOverlayAncestorsForTarget(realTarget, realSt);
+            registerOverlayAncestorsForTarget(realTarget, realSt, true);
           }
         } catch {
           // Ignore cyclic/unreadable symlink target during overlay discovery
@@ -971,7 +974,7 @@ export function wrapContainedCommand(
       const worktrees = boundGitFolders.length > 0 ? findWorktrees() : null;
       const areChecked = worktrees !== null && !mountHelper?.canWatch && !options.noOtherPrograms;
       const standIns = replacedFolders.length > 0 || mountHelper?.canWatch || areChecked
-        ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir }] : [])))
+        ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir, isInProject: isInProject(realDir) }] : [])))
         : null;
       for (const folder of foldersOnTheWay) {
         if (overlayDirs.has(folder)) continue;
@@ -999,7 +1002,7 @@ export function wrapContainedCommand(
           // Some file systems don't say in the list what an entry is.
           const childSt = child.isDirectory() || child.isFile() || child.isSymbolicLink() ? child : pathEntryLstat(childHostPath);
           if (!childSt) continue;
-          if (childSt.isDirectory() || childSt.isFile()) {
+          if (childSt.isDirectory() || childSt.isFile() || childSt.isSocket() || childSt.isFIFO()) {
             // `-try`: a temporary file of another program may be gone before the sandbox starts.
             overlayMounts.push({ kind: 'bind-try', source: childHostPath, path: childMountPath, folder: childSt.isDirectory() });
           } else if (childSt.isSymbolicLink()) {

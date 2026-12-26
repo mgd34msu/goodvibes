@@ -891,6 +891,8 @@ export async function diagnoseLaunchFailure(
       evaluatedBy: 'deterministic',
     };
   }
+  // What Chromium itself said stays, whatever the model takes it for.
+  const summary = firstChars(stderr.trim(), 240) || 'Unknown Chromium launch failure';
   if (judgmentPort) {
     try {
       const run = await withCallLimit(judgmentPort, CALL_LIMIT_MS, undefined, (signal) => browserLaunchCauseBattery.run(
@@ -898,16 +900,10 @@ export async function diagnoseLaunchFailure(
         { stderr: firstChars(stderr, 2_000) },
         { site: 'mod-browser.launch-cause', signal },
       ));
-      if (run.readings.cause.outcome === 'act') {
-        return {
-          cause: run.readings.cause.choice,
-          summary: `Classified launch failure: ${run.readings.cause.choice}`,
-          evaluatedBy: 'system-one',
-        };
-      }
+      if (run.readings.cause.outcome === 'act') return { cause: run.readings.cause.choice, summary, evaluatedBy: 'system-one' };
     } catch { /* fall through */ }
   }
-  return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary, evaluatedBy: 'deterministic' };
 }
 
 export async function diagnoseProvisionFailure(
@@ -927,6 +923,7 @@ export async function diagnoseProvisionFailure(
   if (/exec format|unsupported architecture/.test(lower)) {
     return { cause: 'unsupported_arch', summary: 'Binary architecture does not match this host.', evaluatedBy: 'deterministic' };
   }
+  const summary = firstChars(stderr.trim(), 240) || 'Unknown provisioning failure';
   if (judgmentPort) {
     try {
       const run = await withCallLimit(judgmentPort, CALL_LIMIT_MS, undefined, (signal) => browserProvisionFailureBattery.run(
@@ -934,12 +931,10 @@ export async function diagnoseProvisionFailure(
         { stderr: firstChars(stderr, 2_000) },
         { site: 'mod-browser.provision-failure', signal },
       ));
-      if (run.readings.cause.outcome === 'act') {
-        return { cause: run.readings.cause.choice, summary: `Classified provisioning failure: ${run.readings.cause.choice}`, evaluatedBy: 'system-one' };
-      }
+      if (run.readings.cause.outcome === 'act') return { cause: run.readings.cause.choice, summary, evaluatedBy: 'system-one' };
     } catch { /* fall through */ }
   }
-  return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary, evaluatedBy: 'deterministic' };
 }
 
 /**

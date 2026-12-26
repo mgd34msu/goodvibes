@@ -19,7 +19,11 @@ import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, acco
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
 import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
-import { discordHistory, MissedMessages, slackHistory, slackMessageId } from './missed-messages.ts';
+import { HeardChannels } from './heard.ts';
+import {
+  discordHistory, discordMessageId, discordTime, MissedMessages, ntfyMessageId, seenOnNtfy, slackHistory, slackMessageId,
+  type OwnMessages, type SeenOnNtfy,
+} from './missed-messages.ts';
 import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -54,7 +58,7 @@ export interface ChannelProfile {
   readonly listenerActive?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
   readonly missingSecrets?: readonly string[] | undefined;
-  /** Why what was written while nothing listened can't be fetched; only in the list of channels. */
+  /** Why what was written while nothing listened can't be fetched, or what of it was left out; only in the list of channels. */
   readonly missedProblem?: string | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
   readonly quarantineNonOwner?: boolean | undefined;
@@ -102,15 +106,17 @@ interface ChannelInboundPort {
   readonly isPaymentReplyAwaited?: (() => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly sharing?: MessageSharing | undefined;
+  /** Tells the user in the session of the channel about messages that were left out. False when it has none yet. */
+  readonly onMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
 }
 
-/** The second in which the last message of a topic was written, by the clock of ntfy, and the messages of that second. */
-const HeardSchema = z.object({ time: z.number(), ids: z.array(z.string()) });
-type Heard = z.infer<typeof HeardSchema>;
-/** For Slack and Discord: where the last message stands, and whether Slack brings more than what mentions its app. */
-const PositionSchema = z.string().regex(/^\d+(?:\.\d+)?$/).optional();
-const ReachedSchema = z.object({ position: PositionSchema, hearsAll: z.boolean().optional(), repliesMissingFrom: PositionSchema });
-type Reached = z.infer<typeof ReachedSchema>;
+interface SendOptions {
+  readonly skipDlq?: boolean | undefined;
+  readonly throwOnUndelivered?: boolean | undefined;
+  /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
+  readonly onceId?: string | undefined;
+}
+
 type NtfyIntake = Pick<ConstructorParameters<typeof NtfySubscriber>[0], 'since' | 'onOpen' | 'onMessage'>;
 
 const MAX_RETAINED_CHANNEL_MESSAGES = 5_000;
@@ -363,6 +369,7 @@ export class ChannelManager implements MessageTaker {
   readonly dlq: ChannelDeadLetterStore;
   readonly dedup: InboundMessageDedup;
   private readonly waiting: WaitingMessages;
+  private readonly heard: HeardChannels;
   readonly health: ChannelHealthWatcher;
   readonly haChat: HomeAssistantChatRuntime;
 
@@ -376,6 +383,8 @@ export class ChannelManager implements MessageTaker {
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
   /** What was written on Slack and Discord while nothing listened, by the channel. */
   private readonly missed = new Map<string, MissedMessages>();
+  /** What is being sent right now. */
+  private readonly sending = new Set<Promise<void>>();
   private readonly slackStartGen = new Map<string, number>();
   private readonly discordStartGen = new Map<string, number>();
   private readonly ntfyStartGen = new Map<string, number>();
@@ -440,6 +449,7 @@ export class ChannelManager implements MessageTaker {
     this.dlq = new ChannelDeadLetterStore(this.db);
     this.dedup = new InboundMessageDedup(this.db);
     this.waiting = new WaitingMessages(this.db);
+    this.heard = new HeardChannels(this.db);
     this.health = new ChannelHealthWatcher(this.db);
     this.haChat = new HomeAssistantChatRuntime({
       onTurn: this.options?.onHomeAssistantTurn,
@@ -676,7 +686,7 @@ export class ChannelManager implements MessageTaker {
       this.stopSlackSocketMode(id, { persistStopped: false });
       this.stopDiscordGateway(id, { persistStopped: false });
       this.stopNtfySubscriber(id, { persistStopped: false });
-      this.keepHeard(id, undefined);
+      this.heard.forget(id);
       this.stopTelegramPolling(id, { persistStopped: false });
     }
     const secretStore = this.options?.secretStore;
@@ -843,7 +853,7 @@ export class ChannelManager implements MessageTaker {
       .all()
       .map((r) => {
         const missingSecrets = r.enabled === 1 ? this.missingSecrets(r.kind, r.target) : [];
-        const missedProblem = this.missed.get(r.id)?.problem;
+        const missedProblem = [this.missed.get(r.id)?.problem, this.heard.leftOutText(r.id)].filter((text) => text !== undefined).join(' ');
         return {
           ...this.toProfile(r, maskChannelTarget(r.target)),
           ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
@@ -938,6 +948,7 @@ export class ChannelManager implements MessageTaker {
     }
     // Only now, so that it is not lost when GoodVibes ends in the middle.
     this.noteTaken(message);
+    this.tellLeftOut(profile.id);
     return true;
   }
 
@@ -951,12 +962,12 @@ export class ChannelManager implements MessageTaker {
       }
       case 'discord': {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
-        return !token || markInDiscord(this.callService, token, profile.target, id.replace(/^discord_/, ''), me);
+        return !token || markInDiscord(this.callService, token, profile.target, id.slice(discordMessageId('').length), me);
       }
       case 'ntfy': {
         if (!writtenAt) return true;
         const token = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
-        return markOnNtfy(this.callService, token, profile.target, { id: id.replace(/^ntfy_/, ''), since: writtenAt }, me);
+        return markOnNtfy(this.callService, token, profile.target, { id: id.slice(ntfyMessageId('').length), since: writtenAt }, me);
       }
       // Telegram gave it to this machine alone (see `telegram-turn.ts`), and WhatsApp knows only one address to send to.
       default: return true;
@@ -1036,10 +1047,7 @@ export class ChannelManager implements MessageTaker {
     const { slackChannel, event, ...rest } = message;
     const place = `slack:${slackChannel}`;
     const id = channelId ?? this.channelAt(place)?.id;
-    if (id !== undefined && event === 'message') {
-      const reached = this.reached(id);
-      if (!reached.hearsAll) this.keepReached(id, { ...reached, hearsAll: true });
-    }
+    if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.heard.keep(id, { hearsAll: true });
     const pass = (): Promise<ChannelInboundMessage | boolean> => this.pass({ ...rest, place }, id);
     const missed = id === undefined ? undefined : this.missed.get(id);
     return await (missed ? missed.live(rest.writtenAt, pass) : pass()) !== false;
@@ -1050,17 +1058,30 @@ export class ChannelManager implements MessageTaker {
     this.endMissed(id);
     const channel = target.trim();
     const isSlack = kind === 'slack';
-    const from = { call: this.callService, channel, token: () => this.lookupSecretAsync(isSlack ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN') };
+    const place = `${kind}:${channel}`;
+    const from = {
+      call: this.callService,
+      channel,
+      token: () => this.lookupSecretAsync(isSlack ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN'),
+      own: this.ownMessages(place),
+    };
+    const { heard } = this;
     const missed = new MissedMessages({
-      // Whatever is written in a direct message is for the app.
-      history: isSlack ? slackHistory({ ...from, hearsAll: () => channel.startsWith('D') || this.reached(id).hearsAll === true }) : discordHistory(from),
-      heard: () => this.reached(id).position,
-      keep: (position) => this.keepReached(id, { ...this.reached(id), position }),
-      repliesMissing: () => this.reached(id).repliesMissingFrom,
-      keepRepliesMissing: (repliesMissingFrom) => this.keepReached(id, { ...this.reached(id), repliesMissingFrom }),
-      take: (message, position) => this.pass({
-        ...message, place: `${kind}:${channel}`, sessionId, ...(isSlack ? { writtenAt: position } : {}),
-      }, id),
+      history: isSlack
+        // Whatever is written in a direct message is for the app.
+        ? slackHistory({ ...from, hearsAll: () => channel.startsWith('D') || heard.of(id).hearsAll === true })
+        : discordHistory({ ...from, ownId: () => this.discordGateways.get(id)?.userId }),
+      heard: () => heard.of(id).position,
+      keep: (position) => heard.keep(id, { position }),
+      seenUpTo: () => heard.of(id).seenUpTo,
+      keepSeenUpTo: (seenUpTo) => heard.keep(id, { seenUpTo }),
+      listenedUntil: () => heard.of(id).listenedUntil,
+      keepListenedUntil: (listenedUntil) => heard.keep(id, { listenedUntil }),
+      repliesMissing: () => heard.of(id).repliesMissing,
+      keepRepliesMissing: (repliesMissing) => heard.keep(id, { repliesMissing }),
+      take: (message, position) => this.pass({ ...message, place, sessionId, ...(isSlack ? { writtenAt: position } : {}) }, id),
+      leaveOut: (message, position) => this.leaveOut({ ...message, place }, id, isSlack ? Number(position) * 1000 : discordTime(position)),
+      onCaughtUp: () => this.tellLeftOut(id),
       onChanged: () => this.onChanged?.(),
     });
     this.missed.set(id, missed);
@@ -1072,12 +1093,40 @@ export class ChannelManager implements MessageTaker {
     this.missed.delete(id);
   }
 
-  private reached(id: string): Reached {
-    return ReachedSchema.safeParse(this.heardJson(id)).data ?? {};
+  /** Which messages of GoodVibes in a chat are from this installation, or from another machine that has the chat too. */
+  private ownMessages(place: string): OwnMessages {
+    return {
+      isFromHere: async (id) => {
+        if (this.isTaken({ place, id })) return true;
+        // It may be there already while the service has not answered yet.
+        await Promise.all(this.sending);
+        return this.isTaken({ place, id });
+      },
+      isFromLinked: async (id) => await this.options?.sharing?.isKnown({ place, id }) === true,
+    };
   }
 
-  private keepReached(id: string, reached: Reached): void {
-    this.db.query('UPDATE mod_channel_profiles SET heard_json = ? WHERE id = ?').run(JSON.stringify(reached), id);
+  /**
+   * Another run of GoodVibes has seen this message, and may have done what it says long ago. So it is not done here once
+   * more, and the user is told.
+   */
+  private async leaveOut(message: ArrivedMessage, channelId: string, writtenAt: number): Promise<void> {
+    // The user's account is still to be added here.
+    if (accountCodeIn(message.content) !== undefined) return void await this.pass(message, channelId);
+    if (this.isTaken(message) || !this.accepts(message)) return;
+    const isAnswered = await this.options?.sharing?.isKnown(message) === true;
+    this.db.transaction(() => {
+      this.noteTaken(message);
+      if (!isAnswered) this.heard.leaveOut(channelId, writtenAt);
+    })();
+  }
+
+  /** What was left out is told in the session of the channel. Until there is one, it stands in the list of the channels. */
+  private tellLeftOut(channelId: string): void {
+    const text = this.heard.leftOutText(channelId);
+    if (text === undefined || this.disposed) return;
+    if (this.options?.onMessagesLeftOut?.(channelId, text)) this.heard.keep(channelId, { leftOut: undefined });
+    this.onChanged?.();
   }
 
   private isTelegramSenderAllowed(profile: ChannelProfile, senderId: string, isGroup: boolean): boolean {
@@ -1126,7 +1175,10 @@ export class ChannelManager implements MessageTaker {
   /** It stays among the waiting ones until its session has it; the rejection says that GoodVibes ends before that. */
   private handOver(waitingId: number, record: ChannelInboundMessage): void {
     const { onInboundMessage } = this.options ?? {};
-    void (async () => onInboundMessage?.(record))().then(() => { this.waiting.remove(waitingId); }).catch(() => {});
+    void (async () => onInboundMessage?.(record))().then(() => {
+      this.waiting.remove(waitingId);
+      this.tellLeftOut(record.channelId);
+    }).catch(() => {});
   }
 
   /**
@@ -2042,11 +2094,11 @@ export class ChannelManager implements MessageTaker {
   }
 
   stopSlackSocketMode(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    this.endMissed(channelId);
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
-      this.keepHeard(channelId, undefined);
+      this.heard.forget(channelId);
     }
-    this.endMissed(channelId);
     this.bumpStartGen(this.slackStartGen, channelId);
     const existing = this.slackSockets.get(channelId);
     if (!existing) return false;
@@ -2100,7 +2152,7 @@ export class ChannelManager implements MessageTaker {
         if (msg.channelId !== profile.target) return;
         missed.live(msg.id, () => this.pass({
           place: `discord:${msg.channelId}`,
-          id: `discord_${msg.id}`,
+          id: discordMessageId(msg.id),
           sender: `discord:${msg.authorId}`,
           content: msg.content,
           sessionId: sessionId || undefined,
@@ -2133,11 +2185,11 @@ export class ChannelManager implements MessageTaker {
   }
 
   stopDiscordGateway(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    this.endMissed(channelId);
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
-      this.keepHeard(channelId, undefined);
+      this.heard.forget(channelId);
     }
-    this.endMissed(channelId);
     this.bumpStartGen(this.discordStartGen, channelId);
     const existing = this.discordGateways.get(channelId);
     if (!existing) return false;
@@ -2211,50 +2263,51 @@ export class ChannelManager implements MessageTaker {
    * Takes the messages of a topic in their order and each once, and keeps how far it has got, so that ntfy can send
    * what was written while GoodVibes was off.
    */
-  private ntfyIntake(channelId: string, isListening: () => boolean, take: (ev: NtfyInboundEvent) => Promise<unknown>): NtfyIntake {
+  private ntfyIntake(channelId: string, { isListening, seenSince, take, leaveOut }: {
+    readonly isListening: () => boolean;
+    /** What another run of GoodVibes has done with what was written since then. */
+    readonly seenSince: (time: number) => Promise<SeenOnNtfy>;
+    readonly take: (ev: NtfyInboundEvent) => Promise<unknown>;
+    readonly leaveOut: (ev: NtfyInboundEvent) => Promise<unknown>;
+  }): NtfyIntake {
+    const { heard } = this;
     const arrived = new Set<string>();
     let inOrder: Promise<unknown> = Promise.resolve();
     let isBehind = false;
+    /** What was written between these times comes now, but was missed. */
+    let missed: { readonly from: number; readonly to: number; seen?: Promise<SeenOnNtfy> } | undefined;
+    const settle = async (ev: NtfyInboundEvent): Promise<unknown> => {
+      if (!missed || ev.timeMs > missed.to * 1000) return take(ev);
+      missed.seen ??= seenSince(missed.from);
+      const { seen, marked } = await missed.seen;
+      if (marked.has(ev.id)) return undefined;
+      return seen.has(ev.id) ? leaveOut(ev) : take(ev);
+    };
     return {
-      since: () => this.heardFrom(channelId)?.time,
+      since: () => heard.of(channelId).time,
       onOpen: (time) => {
-        if (!this.heardFrom(channelId)) this.keepHeard(channelId, { time, ids: [] });
+        const from = heard.of(channelId).time;
+        if (from === undefined) heard.keep(channelId, { time, ids: [] });
+        missed = from === undefined ? undefined : { from, to: time };
       },
       onMessage: (ev) => {
         const time = Math.floor(ev.timeMs / 1000);
-        const before = this.heardFrom(channelId);
+        const before = heard.of(channelId);
         // ntfy sends the messages of the last second again.
-        if (arrived.has(ev.id) || (before?.time === time && before.ids.includes(ev.id))) return;
+        if (arrived.has(ev.id) || (before.time === time && before.ids?.includes(ev.id))) return;
         arrived.add(ev.id);
-        inOrder = inOrder.then(() => take(ev)).then(() => true, isDroppedInbound).then((isSettled) => {
+        inOrder = inOrder.then(() => settle(ev)).then(() => true, isDroppedInbound).then((isSettled) => {
           arrived.delete(ev.id);
           // What could not be taken before GoodVibes ended is fetched again at the next start, and what follows it too.
           isBehind ||= !isSettled || this.disposed;
           if (isBehind || !isListening()) return;
-          const heard = this.heardFrom(channelId);
-          if (!heard || heard.time < time) this.keepHeard(channelId, { time, ids: [ev.id] });
-          else if (heard.time === time) this.keepHeard(channelId, { time, ids: [...heard.ids, ev.id] });
+          const last = heard.of(channelId);
+          if (last.time === undefined || last.time < time) heard.keep(channelId, { time, ids: [ev.id] });
+          else if (last.time === time) heard.keep(channelId, { time, ids: [...last.ids ?? [], ev.id] });
+          if (arrived.size === 0) this.tellLeftOut(channelId);
         });
       },
     };
-  }
-
-  private heardFrom(channelId: string): Heard | undefined {
-    return HeardSchema.safeParse(this.heardJson(channelId)).data;
-  }
-
-  private heardJson(channelId: string): unknown {
-    const json = this.db.query<{ heard_json: string | null }, [string]>('SELECT heard_json FROM mod_channel_profiles WHERE id = ?').get(channelId)?.heard_json;
-    try {
-      return json ? JSON.parse(json) : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** `undefined` when the channel is no longer listened to, or is another one: then it begins with what is new. */
-  private keepHeard(channelId: string, heard: Heard | undefined): void {
-    this.db.query('UPDATE mod_channel_profiles SET heard_json = ? WHERE id = ?').run(heard ? JSON.stringify(heard) : null, channelId);
   }
 
   async startNtfySubscriber(channelId: string, sessionId?: string): Promise<void> {
@@ -2268,21 +2321,29 @@ export class ChannelManager implements MessageTaker {
       ? await this.resolvePinnedNtfyAccessTokenAsync(profile.target)
       : this.resolvePinnedNtfyAccessTokenSync(profile.target);
     if (this.disposed || this.ntfyStartGen.get(channelId) !== gen) return;
-    const isListening = (): boolean => this.ntfySubscribers.get(channelId) === sub;
+    const place = `ntfy:${profile.target}`;
+    const arrivedMessage = (ev: NtfyInboundEvent): ArrivedMessage => ({
+      place,
+      id: ntfyMessageId(ev.id),
+      sender: ev.title ?? ev.topic,
+      content: ev.message,
+      writtenAt: String(Math.floor(ev.timeMs / 1000)),
+      sessionId: sessionId || undefined,
+    });
     const sub: NtfySubscriber = new NtfySubscriber({
       topicUrl: profile.target,
       ...(accessToken ? { accessToken } : {}),
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
       onRefused: () => { this.refused(this.ntfySubscribers, channelId, sub); },
-      ...this.ntfyIntake(channelId, isListening, (ev) => this.pass({
-        place: `ntfy:${profile.target}`,
-        id: `ntfy_${ev.id}`,
-        sender: ev.title ?? ev.topic,
-        content: ev.message,
-        writtenAt: String(Math.floor(ev.timeMs / 1000)),
-        sessionId: sessionId || undefined,
-      }, channelId)),
+      ...this.ntfyIntake(channelId, {
+        isListening: () => this.ntfySubscribers.get(channelId) === sub,
+        seenSince: (since) => seenOnNtfy({
+          call: this.callService, token: accessToken, topicUrl: profile.target, since, own: this.ownMessages(place), signal: sub.stopping,
+        }),
+        take: (ev) => this.pass(arrivedMessage(ev), channelId),
+        leaveOut: (ev) => this.leaveOut(arrivedMessage(ev), channelId, ev.timeMs),
+      }),
     });
     // Register BEFORE awaiting sub.start() so stopNtfySubscriber()/dispose() can immediately abort a stalled openStream().
     this.ntfySubscribers.set(channelId, sub);
@@ -2313,7 +2374,7 @@ export class ChannelManager implements MessageTaker {
   stopNtfySubscriber(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
-      this.keepHeard(channelId, undefined);
+      this.heard.forget(channelId);
     }
     this.bumpStartGen(this.ntfyStartGen, channelId);
     const existing = this.ntfySubscribers.get(channelId);
@@ -2364,16 +2425,21 @@ export class ChannelManager implements MessageTaker {
     return resp;
   }
 
-  async send(
-    channelId: string,
-    text: string,
-    opts?: {
-      readonly skipDlq?: boolean | undefined;
-      readonly throwOnUndelivered?: boolean | undefined;
-      /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
-      readonly onceId?: string | undefined;
-    },
-  ): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
+  send(channelId: string, text: string, opts?: SendOptions): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
+    const sent = this.sendText(channelId, text, opts);
+    const settled = sent.then(() => {}, () => {}).then(() => { this.sending.delete(settled); });
+    this.sending.add(settled);
+    return sent;
+  }
+
+  /** Later, a message of GoodVibes that is not known here is one of another run of it. */
+  private noteSent({ id: channelId, kind, target }: ChannelProfile, messageId: string): void {
+    // When GoodVibes is ending, no channel is listened to any more.
+    if (this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
+    else this.noteTaken({ place: `${kind}:${target.trim()}`, id: messageId });
+  }
+
+  private async sendText(channelId: string, text: string, opts?: SendOptions): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -2481,8 +2547,9 @@ export class ChannelManager implements MessageTaker {
         } else {
           const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
           const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
-            ? (rawData as { ok?: unknown; error?: unknown })
+            ? (rawData as { ok?: unknown; error?: unknown; ts?: unknown })
             : {};
+          if (data.ok === true && typeof data.ts === 'string') this.noteSent(profile, slackMessageId(profile.target.trim(), { ts: data.ts })!);
           deliveryResult = recordOk(data.ok === true, refusalSaid(service, typeof data.error === 'string' ? data.error : undefined));
         }
       } else if (profile.kind === 'discord' && !isUrl) {
@@ -2499,7 +2566,13 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify({ content: text, ...(opts?.onceId ? { nonce: opts.onceId, enforce_nonce: true } : {}) }),
           true,
         );
-        deliveryResult = await record(resp);
+        if (resp.ok) {
+          const said = await readBoundedJsonStrict(resp, 1024 * 1024, 'Discord').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
+          if (typeof said?.id === 'string') this.noteSent(profile, discordMessageId(said.id));
+          deliveryResult = recordOk(true);
+        } else {
+          deliveryResult = await record(resp);
+        }
       } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
@@ -2529,6 +2602,7 @@ export class ChannelManager implements MessageTaker {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
+        if (res.id !== undefined) this.noteSent(profile, ntfyMessageId(res.id));
         deliveryResult = recordOk(res.delivered, res.error);
       } else if (profile.kind === 'homeassistant') {
         const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;

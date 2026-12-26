@@ -1,20 +1,32 @@
 /**
  * Slack and Discord bring a message only to whoever is connected when it is written. What was written while nothing was
  * is asked for here each time a connection begins, and comes before what is new, in its order and once.
+ *
+ * With an older state of GoodVibes put back, as from a backup, this can be what another run of it was at work on long
+ * ago. That one has written in the channel too, with the same account. What was written before its last message is left
+ * out, and the user is told.
  */
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
 import { MAX_LIST_PAGE_BYTES, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
-import type { ServiceCall } from './answer-marks.ts';
+import { isMarkedInDiscord, isMarkedInSlack, isSignature, markedOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { discordMessageOf } from './discord-gateway.ts';
 import { isDroppedInbound } from './own-accounts.ts';
 import { refusalOf, refusalSaid } from './refusals.ts';
+import { MAX_NTFY_LINE_BUFFER_CHARS, NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export interface WrittenMessage {
   /** Where it stands in its channel, as the service counts. */
   readonly position: string;
-  /** Missing for one that is not for GoodVibes, as what a bot wrote. */
+  /** Missing for one that is not for GoodVibes, as what a bot wrote, or that is marked as answered. */
   readonly message?: { readonly id: string; readonly sender: string; readonly content: string } | undefined;
+}
+
+interface Missed {
+  /** The oldest first. */
+  readonly written: readonly WrittenMessage[];
+  /** Where the last message of another run of GoodVibes stands. It has seen everything before that. */
+  readonly seenUpTo?: string | undefined;
 }
 
 /** How long something is asked for. */
@@ -28,10 +40,32 @@ interface Asking {
 export interface ChannelHistory {
   /** Where the channel ends now. */
   end(asking: Asking): Promise<string>;
-  /** What was written after `position`, the oldest first. */
-  since(position: string, asking: Asking): AsyncIterable<WrittenMessage>;
+  /** What was written after `position`. */
+  since(position: string, asking: Asking): Promise<Missed>;
   /** The replies after `position` to any message of the channel, however old. All of the channel is read for them. */
   replies?(position: string, asking: Asking): AsyncIterable<WrittenMessage>;
+}
+
+/** Which messages with the account of GoodVibes are known, by their number. */
+export interface OwnMessages {
+  isFromHere(id: string): Promise<boolean>;
+  /** From another machine of the user's that has the same chat. */
+  isFromLinked(id: string): Promise<boolean>;
+}
+
+/** The last of these messages that another run of GoodVibes wrote. */
+async function lastOfAnotherRun<M>(
+  oldestFirst: readonly M[],
+  own: OwnMessages,
+  /** Undefined for one that GoodVibes can't have written. */
+  idOf: (message: M) => string | undefined,
+  isWithOwnAccount: (message: M) => boolean | Promise<boolean>,
+): Promise<M | undefined> {
+  for (const message of oldestFirst.toReversed()) {
+    const id = idOf(message);
+    if (id !== undefined && !await own.isFromHere(id) && await isWithOwnAccount(message) && !await own.isFromLinked(id)) return message;
+  }
+  return undefined;
 }
 
 /** The service shows nothing of what was written before, and asking once more changes nothing. */
@@ -98,12 +132,29 @@ export interface MissedMessagesOptions {
   /** Up to where the channel was heard, also before a restart. */
   readonly heard: () => string | undefined;
   readonly keep: (position: string) => void;
-  /** From where on replies in old threads may be missing still, also before a restart. */
-  readonly repliesMissing: () => string | undefined;
-  readonly keepRepliesMissing: (position: string | undefined) => void;
+  /** Up to where another run of GoodVibes has seen the channel. */
+  readonly seenUpTo: () => string | undefined;
+  readonly keepSeenUpTo: (position: string) => void;
+  /** Until when there was a connection before the last end of GoodVibes, unless that came without warning. */
+  readonly listenedUntil: () => number | undefined;
+  readonly keepListenedUntil: (time: number) => void;
+  /** The replies in old threads that may be missing still, also from before a restart. */
+  readonly repliesMissing: () => RepliesMissing | undefined;
+  readonly keepRepliesMissing: (missing: RepliesMissing | undefined) => void;
   readonly take: (message: NonNullable<WrittenMessage['message']>, position: string) => Promise<unknown>;
+  /** Another run of GoodVibes has seen this one. */
+  readonly leaveOut: (message: NonNullable<WrittenMessage['message']>, position: string) => Promise<unknown>;
+  /** Everything that was missed has been passed on or left out. */
+  readonly onCaughtUp: () => void;
   /** What is in the way of what was missed has changed. */
   readonly onChanged: () => void;
+}
+
+export interface RepliesMissing {
+  /** The position from which on they are missing. */
+  readonly from: string;
+  /** From when on the whole channel is to be read for them. */
+  readonly lookAt: number;
 }
 
 export class MissedMessages {
@@ -121,19 +172,20 @@ export class MissedMessages {
   private retry: ReturnType<typeof setTimeout> | undefined;
   /** When there was a sign of life last, while the connection is gone. */
   private goneSince: number | undefined;
-  /** The whole channel is to be read for replies as soon as the rest has arrived. */
-  private isReadingDue = true;
-  /** When replies in old threads began to be missing, after the last time the whole channel was read. */
-  private missingSince: number | undefined;
-  private reading: { missingFrom?: string } | undefined;
+  /** The connection was gone for longer, so the whole channel is read for replies as soon as the rest has arrived. */
+  private wasAway = false;
+  /** The whole channel is being read for replies, and those that are missing since it began. */
+  private reading: { missing?: RepliesMissing } | undefined;
 
-  constructor(private readonly options: MissedMessagesOptions) {}
+  constructor(private readonly options: MissedMessagesOptions) {
+    this.goneSince = options.listenedUntil() ?? 0;
+  }
 
   /** The connection has begun, maybe again. */
   begin(): void {
     if (this.over.signal.aborted) return;
     clearTimeout(this.retry);
-    if (this.goneSince !== undefined && Date.now() - this.goneSince > SHORT_AWAY_MS) this.isReadingDue = true;
+    if (this.goneSince !== undefined && Date.now() - this.goneSince > SHORT_AWAY_MS) this.wasAway = true;
     this.goneSince = undefined;
     this.isComplete = false;
     this.round.abort();
@@ -162,6 +214,8 @@ export class MissedMessages {
   }
 
   stop(): void {
+    if (this.over.signal.aborted) return;
+    this.options.keepListenedUntil(this.goneSince ?? Date.now());
     this.over.abort();
     this.round.abort();
     clearTimeout(this.retry);
@@ -192,15 +246,19 @@ export class MissedMessages {
         this.heardUpTo(await history.end(asking));
       } else {
         this.repliesMissingFrom(from);
-        for await (const written of history.since(from, asking)) {
+        const { written, seenUpTo } = await history.since(from, asking);
+        if (asking.signal.aborted) return;
+        if (seenUpTo !== undefined && isLater(seenUpTo, this.options.seenUpTo())) this.options.keepSeenUpTo(seenUpTo);
+        for (const each of written) {
           if (asking.signal.aborted) return;
-          await this.take(written);
-          this.heardUpTo(written.position);
+          await this.take(each);
+          this.heardUpTo(each.position);
         }
       }
       if (asking.signal.aborted) return;
       this.attempt = 0;
       this.isComplete = true;
+      this.options.onCaughtUp();
       this.tell(undefined);
       void this.readForReplies();
     } catch (err) {
@@ -212,8 +270,10 @@ export class MissedMessages {
 
   private async take({ message, position }: WrittenMessage): Promise<void> {
     if (!message) return;
+    const { seenUpTo, take, leaveOut } = this.options;
+    const seen = seenUpTo();
     try {
-      await this.options.take(message, position);
+      await (seen === undefined || isLater(position, seen) ? take : leaveOut)(message, position);
     } catch (err) {
       if (!isDroppedInbound(err)) throw err;
     }
@@ -222,35 +282,36 @@ export class MissedMessages {
   private repliesMissingFrom(position: string): void {
     const { history, repliesMissing, keepRepliesMissing } = this.options;
     if (!history.replies) return;
+    const lookAt = Date.now() + (this.wasAway ? 0 : REPLIES_EVERY_MS);
+    this.wasAway = false;
+    const and = (missing: RepliesMissing | undefined): RepliesMissing => (missing
+      ? { from: missing.from, lookAt: Math.min(missing.lookAt, lookAt) }
+      : { from: position, lookAt });
     // It may be past them already.
-    if (this.reading) this.reading.missingFrom ??= position;
-    this.missingSince ??= Date.now();
-    if (repliesMissing() === undefined) keepRepliesMissing(position);
+    if (this.reading) this.reading.missing = and(this.reading.missing);
+    keepRepliesMissing(and(repliesMissing()));
   }
 
   /**
    * Services list an old message with new replies where the message stands, so the whole channel has to be read for
-   * them. That goes on beside everything else, also while the connection comes and goes. When the connection was only
-   * gone for a moment, as Slack does it every few hours, once a day is enough.
+   * them. That goes on beside everything else, also while the connection comes and goes. When GoodVibes or the connection
+   * was only gone for a moment, as Slack ends one every few hours, once a day is enough.
    */
   private async readForReplies(): Promise<void> {
     const { history, repliesMissing, keepRepliesMissing } = this.options;
     const { signal } = this.over;
-    const from = repliesMissing();
-    if (!history.replies || from === undefined || this.reading) return;
-    if (!this.isReadingDue && Date.now() - (this.missingSince ?? 0) < REPLIES_EVERY_MS) return;
-    const reading: { missingFrom?: string } = {};
+    const missing = repliesMissing();
+    if (!history.replies || missing === undefined || this.reading || Date.now() < missing.lookAt) return;
+    const reading: { missing?: RepliesMissing } = {};
     this.reading = reading;
-    this.isReadingDue = false;
     try {
-      for await (const reply of history.replies(from, { signal, pause: (ms) => pause(ms, signal) })) await this.take(reply);
+      for await (const reply of history.replies(missing.from, { signal, pause: (ms) => pause(ms, signal) })) await this.take(reply);
       if (signal.aborted) return;
-      this.missingSince = reading.missingFrom === undefined ? undefined : Date.now();
-      keepRepliesMissing(reading.missingFrom);
+      keepRepliesMissing(reading.missing);
+      this.options.onCaughtUp();
     } catch (err) {
       if (signal.aborted) return;
       // They stay missing, and are looked for when the connection begins the next time.
-      this.isReadingDue = true;
       if (err instanceof HistoryHiddenError) this.tell(err.message);
     } finally {
       this.reading = undefined;
@@ -304,12 +365,14 @@ const SlackMessageSchema = z.object({
   bot_id: z.string().optional(),
   client_msg_id: z.string().optional(),
   latest_reply: z.string().optional(),
+  reactions: z.array(z.object({ name: z.string(), users: z.array(z.string()).optional() })).optional(),
 });
 type SlackMessage = z.infer<typeof SlackMessageSchema>;
 const SlackPageSchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
   user_id: z.string().optional(),
+  bot_id: z.string().optional(),
   messages: z.array(z.unknown()).optional(),
   has_more: z.boolean().optional(),
   response_metadata: z.object({ next_cursor: z.string().optional() }).optional(),
@@ -321,10 +384,11 @@ export function slackMessageId(channel: string, { clientMsgId, ts }: { readonly 
   return ts ? `slack_ts_${channel}_${ts}` : undefined;
 }
 
-export function slackHistory({ call, token, channel, hearsAll }: {
+export function slackHistory({ call, token, channel, own, hearsAll }: {
   readonly call: ServiceCall;
   readonly token: () => Promise<string | undefined>;
   readonly channel: string;
+  readonly own: OwnMessages;
   /** Whether Slack brings everything that is written there, and not only what mentions the app. */
   readonly hearsAll: () => boolean;
 }): ChannelHistory {
@@ -375,32 +439,49 @@ export function slackHistory({ call, token, channel, hearsAll }: {
     }
     return found;
   };
-  let appId: string | undefined;
-  async function* inOrder(messages: Iterable<SlackMessage>, asking: Asking): AsyncGenerator<WrittenMessage> {
-    const sorted = [...messages].sort((a, b) => (isLater(a.ts, b.ts) ? 1 : -1));
-    if (!hearsAll() && sorted.some(isWrittenByPerson)) appId ??= (await ask('auth.test', {}, asking)).user_id ?? '';
-    const mention = hearsAll() ? '' : `<@${appId}`;
-    for (const m of sorted) {
-      const id = slackMessageId(channel, { clientMsgId: m.client_msg_id, ts: m.ts });
-      yield { position: m.ts, message: id && isWrittenByPerson(m) && m.text.includes(mention) ? { id, sender: m.user, content: m.text } : undefined };
-    }
-  }
+  let account: { readonly user_id?: string | undefined; readonly bot_id?: string | undefined } | undefined;
+  const ownAccount = async (asking: Asking): Promise<{ readonly userId: string; readonly botId: string }> => {
+    account ??= await ask('auth.test', {}, asking);
+    return { userId: account.user_id ?? '', botId: account.bot_id ?? '' };
+  };
+  const inOrder = (messages: Iterable<SlackMessage>): SlackMessage[] => [...messages].sort((a, b) => (isLater(a.ts, b.ts) ? 1 : -1));
+  const isForGoodVibes = async (m: SlackMessage, asking: Asking): Promise<boolean> => {
+    if (!hearsAll() && !m.text?.includes(`<@${(await ownAccount(asking)).userId}`)) return false;
+    return !m.reactions?.length || !isMarkedInSlack(m.reactions, (await ownAccount(asking)).userId);
+  };
+  const written = async (m: SlackMessage, asking: Asking): Promise<WrittenMessage> => {
+    const id = slackMessageId(channel, { clientMsgId: m.client_msg_id, ts: m.ts });
+    const isMessage = id !== undefined && isWrittenByPerson(m) && await isForGoodVibes(m, asking);
+    return { position: m.ts, message: isMessage ? { id, sender: m.user, content: m.text } : undefined };
+  };
   return {
     end: async (asking) => slackMessages((await ask('conversations.history', { channel, limit: '1' }, asking)).messages)[0]?.ts ?? '0',
-    async *since(position, asking) {
-      const written = new Map<string, SlackMessage>();
+    async since(position, asking) {
+      const found = new Map<string, SlackMessage>();
       // Slack lists the newest first, whichever way it is asked, so all pages are needed before the first message goes on.
-      for await (const page of pages('conversations.history', { oldest: position }, asking)) for (const m of page) written.set(m.ts, m);
+      for await (const page of pages('conversations.history', { oldest: position }, asking)) for (const m of page) found.set(m.ts, m);
       // A thread is only listed by its first message, which may be from before.
       const before = position === '0' ? [] : slackMessages(
         (await ask('conversations.history', { channel, limit: String(SLACK_THREADS_BEFORE), latest: position, inclusive: 'true' }, asking)).messages,
       );
-      for (const m of await repliesTo([...before, ...written.values()], position, asking)) written.set(m.ts, m);
-      yield* inOrder(written.values(), asking);
+      for (const m of await repliesTo([...before, ...found.values()], position, asking)) found.set(m.ts, m);
+      const messages = inOrder(found.values());
+      const last = await lastOfAnotherRun(
+        messages,
+        own,
+        (m) => (m.bot_id && !isSignature(m.text ?? '') ? slackMessageId(channel, { ts: m.ts }) : undefined),
+        async (m) => {
+          const { userId, botId } = await ownAccount(asking);
+          return m.user === userId || m.bot_id === botId;
+        },
+      );
+      const missed: WrittenMessage[] = [];
+      for (const m of messages) missed.push(await written(m, asking));
+      return { written: missed, seenUpTo: last?.ts };
     },
     async *replies(position, asking) {
       for await (const page of pages('conversations.history', {}, asking)) {
-        yield* inOrder(await repliesTo(page, position, asking), asking);
+        for (const m of inOrder(await repliesTo(page, position, asking))) yield await written(m, asking);
         await asking.pause(SLACK_READING_PACE_MS);
       }
     },
@@ -421,10 +502,21 @@ const DISCORD_PAGE = 100;
 const DiscordChannelSchema = z.object({ last_message_id: z.string().nullish() });
 const DISCORD_HIDES = 'What is written while GoodVibes is off can\'t be fetched: the Discord bot needs the permission "Read Message History" in this channel.';
 
-export function discordHistory({ call, token, channel }: {
+/** Discord counts from the beginning of 2015. */
+const DISCORD_EPOCH = 1_420_070_400_000;
+
+export const discordMessageId = (id: string): string => `discord_${id}`;
+
+/** When a message was written, from its number. */
+export const discordTime = (id: string): number => Number(BigInt(id) >> 22n) + DISCORD_EPOCH;
+
+export function discordHistory({ call, token, channel, own, ownId }: {
   readonly call: ServiceCall;
   readonly token: () => Promise<string | undefined>;
   readonly channel: string;
+  readonly own: OwnMessages;
+  /** The number of the bot, once there was a connection. */
+  readonly ownId: () => string | undefined;
 }): ChannelHistory {
   const ask = (path: string, asking: Asking): Promise<unknown> => answered(async () => {
     const resp = await call('GET', `https://discord.com/api/v10/channels/${channel}${path}`, {
@@ -450,7 +542,9 @@ export function discordHistory({ call, token, channel }: {
   };
   return {
     end,
-    async *since(position, asking) {
+    async since(position, asking) {
+      const written: WrittenMessage[] = [];
+      const byOwnAccount: string[] = [];
       // With the last one that was heard, so that an empty list says something.
       let after = BigInt(position) > 0n ? BigInt(position) - 1n : 0n;
       for (let isFirst = true; ; isFirst = false) {
@@ -460,13 +554,91 @@ export function discordHistory({ call, token, channel }: {
         for (const raw of inOrder) {
           if (!isLater(raw.id, position)) continue;
           const m = discordMessageOf({ channel_id: channel, ...raw });
-          const isForGoodVibes = m !== undefined && !m.isBot && !m.isSystem;
-          yield { position: raw.id, message: isForGoodVibes ? { id: `discord_${m.id}`, sender: `discord:${m.authorId}`, content: m.content } : undefined };
+          if (m?.isBot && m.authorId === ownId() && !isSignature(m.content)) byOwnAccount.push(raw.id);
+          const isForGoodVibes = m !== undefined && !m.isBot && !m.isSystem && !isMarkedInDiscord(raw);
+          written.push({
+            position: raw.id,
+            message: isForGoodVibes ? { id: discordMessageId(m.id), sender: `discord:${m.authorId}`, content: m.content } : undefined,
+          });
         }
         const last = inOrder.at(-1);
-        if (!last || page.length < DISCORD_PAGE) return;
+        if (!last || page.length < DISCORD_PAGE) break;
         after = BigInt(last.id);
       }
+      return { written, seenUpTo: await lastOfAnotherRun(byOwnAccount, own, discordMessageId, () => true) };
     },
   };
+}
+
+// --- ntfy ---
+
+const NtfyLineSchema = z.object({ id: z.string(), event: z.literal('message'), tags: z.array(z.string()).optional() });
+
+export const ntfyMessageId = (id: string): string => `ntfy_${id}`;
+
+export interface SeenOnNtfy {
+  /** Those that another run of GoodVibes has seen. */
+  readonly seen: ReadonlySet<string>;
+  /** Those that are marked as answered. */
+  readonly marked: ReadonlySet<string>;
+}
+
+/**
+ * What another run of GoodVibes has done with the messages that ntfy has kept since then. The stream brings them one by
+ * one and doesn't say which is the last one, so they are asked for once more.
+ */
+export async function seenOnNtfy({ call, token, topicUrl, since, own, signal }: {
+  readonly call: ServiceCall;
+  readonly token: string | undefined;
+  readonly topicUrl: string;
+  readonly since: number;
+  readonly own: OwnMessages;
+  readonly signal: AbortSignal;
+}): Promise<SeenOnNtfy> {
+  const kept = await answered(async () => {
+    const resp = await call('GET', `${topicUrl.replace(/\/$/, '')}/json?poll=1&since=${since}`, {
+      ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}), signal,
+    });
+    if (!resp.ok) throw await refused('ntfy', resp);
+    const ids: string[] = [];
+    const byGoodVibes: string[] = [];
+    const marked = new Set<string>();
+    for await (const line of linesOf(resp)) {
+      const message = NtfyLineSchema.safeParse(parsed(line)).data;
+      if (!message) continue;
+      ids.push(message.id);
+      const about = markedOnNtfy(message.tags ?? []);
+      if (about !== undefined) marked.add(about);
+      else if (message.tags?.includes(NTFY_SELF_TAG)) byGoodVibes.push(message.id);
+    }
+    return { ids, byGoodVibes, marked };
+  }, { signal, pause: (ms) => pause(ms, signal) }).catch((err: unknown) => {
+    if (signal.aborted) throw err;
+    // It shows nothing of what it has kept.
+    return undefined;
+  });
+  if (!kept) return { seen: new Set(), marked: new Set() };
+  const { ids, byGoodVibes, marked } = kept;
+  const last = await lastOfAnotherRun(byGoodVibes, own, ntfyMessageId, () => true);
+  return { seen: new Set(last === undefined ? [] : ids.slice(0, ids.indexOf(last))), marked };
+}
+
+async function* linesOf(resp: Response): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  let rest = '';
+  for await (const piece of resp.body ?? []) {
+    const lines = (rest + decoder.decode(piece, { stream: true })).split('\n');
+    rest = lines.pop() ?? '';
+    if (rest.length > MAX_NTFY_LINE_BUFFER_CHARS) throw new HistoryRefusedError('ntfy sent a line that is too long');
+    yield* lines;
+  }
+  yield rest;
+}
+
+function parsed(line: string): unknown {
+  try {
+    return JSON.parse(line) as unknown;
+  } catch {
+    return undefined;
+  }
 }

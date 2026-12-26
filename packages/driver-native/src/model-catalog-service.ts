@@ -148,6 +148,8 @@ export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
 export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_MODELS_TTL_MS = 60 * 60 * 1000;
+/** So long a provider still has to name its models once one after it has: usually one takes less than a second. */
+const YIELDS_AFTER_MS = 2_000;
 
 /** Map upstream `models.dev` provider slugs to GoodVibes built-in provider IDs. */
 const MODELS_DEV_PROVIDER_MAP: ReadonlyMap<string, string> = new Map<string, string>(Object.entries({
@@ -663,6 +665,8 @@ export class ModelCatalogService {
   private readonly providerRefreshSeq = new Map<string, number>();
   private readonly providerLastCommittedSeq = new Map<string, number>();
   private readonly inFlightProviders = new Map<string, Promise<void>>();
+  /** Providers that did not name their models in time for `automaticModel`: they are not waited for again until they do. */
+  private readonly silentOnes = new Set<string>();
   /** Subscriptions whose service has no model list; they show what `models.dev` has for exactly that plan. */
   private readonly withoutList = new Set<string>();
   /** Why `models.dev` could not be read the last time. */
@@ -813,28 +817,79 @@ export class ModelCatalogService {
   /**
    * A model for a session that has none: of the first provider the user is signed in to, else of a server that
    * runs on this machine. A session keeps the one it has (`current`) while its provider is there.
+   *
+   * Those of which no model is known yet are asked side by side. One that is silent is waited for only while
+   * none after it has a model, and `YIELDS_AFTER_MS` longer, so that the same ones give the same model again.
    */
-  async automaticModel(current?: string): Promise<string | undefined> {
+  async automaticModel(current?: string, stop?: AbortSignal): Promise<string | undefined> {
     this.hydrateFromDisk();
-    const providers = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
+    const all = await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
+    const providers = all
       .filter((p) => p.configured)
       // Being signed in to a cloud on this machine doesn't mean that it has models to offer.
       .sort((a, b) => Number(CLOUD_PROVIDERS.has(a.id)) - Number(CLOUD_PROVIDERS.has(b.id)));
     if (current && providers.some((p) => current.toLowerCase().startsWith(`${p.id.toLowerCase()}/`))) return current;
-    for (const provider of providers) {
+    /** Out of its built-in names and its saved list. */
+    const modelOf = (provider: ProviderWithStatus): string | undefined => {
       const preferred = provider.id === 'openai' ? ['openai/gpt-4.1', ...provider.defaultModels] : provider.defaultModels;
-      if (preferred.length === 0 && !this.savedList(provider)?.models.length) {
-        await this.refresh({ providerId: provider.id, includeModelsDev: false }).catch(() => undefined);
-      }
       const listed = (this.savedList(provider)?.models ?? []).map((m) => qualifyModel(provider.id.toLowerCase(), m));
-      const model = preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
-      if (model) return model;
+      return preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
+    };
+    const modelHere = (): string | undefined => {
+      for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+        const model = this.loadProviderCacheFromDisk(id)?.models[0];
+        if (model) return qualifyModel(id.toLowerCase(), model);
+      }
+      return undefined;
+    };
+    /** The first that has a model, and those before it. */
+    const look = (): { readonly model: string | undefined; readonly before: readonly ProviderWithStatus[] } => {
+      const at = providers.findIndex((p) => modelOf(p) !== undefined);
+      return at < 0 ? { model: modelHere(), before: providers } : { model: modelOf(providers[at]!), before: providers.slice(0, at) };
+    };
+
+    const asked = new Map<ProviderWithStatus, Promise<void>>();
+    for (const provider of look().before) {
+      asked.set(provider, this.executeRefresh({ providerId: provider.id, includeModelsDev: false, providers: all })
+        .then(() => {
+          if (modelOf(provider) !== undefined) this.silentOnes.delete(provider.id);
+        }, () => undefined)
+        .finally(() => asked.delete(provider)));
     }
-    for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
-      const model = this.loadProviderCacheFromDisk(id)?.models[0];
-      if (model) return qualifyModel(id.toLowerCase(), model);
+    let next = Promise.withResolvers<void>();
+    const goOn = (): void => next.resolve();
+    let patience: ReturnType<typeof setTimeout> | undefined;
+    stop?.addEventListener('abort', goOn, { once: true });
+    try {
+      for (;;) {
+        const { model, before } = look();
+        const awaited = before.filter((p) => asked.has(p) && (model === undefined || !this.silentOnes.has(p.id)));
+        if (awaited.length === 0 || stop?.aborted) return model;
+        if (model !== undefined) {
+          patience ??= setTimeout(() => {
+            patience = undefined;
+            for (const { id } of asked.keys()) this.silentOnes.add(id);
+            goOn();
+          }, YIELDS_AFTER_MS);
+        }
+        next = Promise.withResolvers();
+        await Promise.race([next.promise, ...awaited.map((p) => asked.get(p))]);
+      }
+    } finally {
+      clearTimeout(patience);
+      stop?.removeEventListener('abort', goOn);
     }
-    return undefined;
+  }
+
+  /** Why `automaticModel` found none although providers are set up. */
+  async whyNoModel(): Promise<string | undefined> {
+    const reasons = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
+      .filter((p) => p.configured)
+      .map(({ id, displayName }) => {
+        const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
+        return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+      });
+    return reasons.length > 0 ? `No model was found to answer with. ${reasons.join(' ')}` : undefined;
   }
 
   /** What the downloaded list says about how much a model can read and answer. */
@@ -1326,13 +1381,14 @@ export class ModelCatalogService {
     readonly force?: boolean | undefined;
     readonly providerId?: string | undefined;
     readonly includeModelsDev?: boolean | undefined;
+    /** The providers, for who has just listed them. */
+    readonly providers?: readonly ProviderWithStatus[] | undefined;
   } = {}): Promise<ModelCatalogRefreshResult> {
     this.hydrateFromDisk();
     const force = Boolean(opts.force);
     const includeModelsDev = opts.includeModelsDev !== false;
-    const providers = this.options.listProvidersAsync
-      ? await this.options.listProvidersAsync()
-      : this.options.listProviders();
+    const providers = opts.providers
+      ?? await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
     const targetFilter = opts.providerId?.trim().toLowerCase();
 
     const targets = targetFilter

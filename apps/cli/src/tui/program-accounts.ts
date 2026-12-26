@@ -12,8 +12,10 @@ import {
   lastProgramModels,
   loadProgramAccount,
   loadProgramAccounts,
+  loadProgramSetups,
   loadPublicAgents,
   resetProgramAccount,
+  setupJobLine,
   signOutOfProgram,
 } from '@goodvibes/client-runtime';
 import {
@@ -38,6 +40,8 @@ import {
   type ProgramAccountStatus,
   type ProgramModels,
   type ProgramRef,
+  type ProgramSetup,
+  type ProgramSetupJob,
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
@@ -76,6 +80,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly statuses: Map<string, ProgramAccountStatus>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
+  /** What is being installed. */
+  readonly installs: Map<string, ProgramSetupJob>;
   agents?: readonly PublicAgent[] | undefined;
   /** The program that is selected as soon as the list is there. */
   wanted?: string | undefined;
@@ -87,6 +93,9 @@ type View = PagesView<AccountsVisit>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'openWorkspaceModal'>;
 
 const keyOf = ({ driverId, acpAgentId }: ProgramRef): string => programKey(driverId, acpAgentId);
+
+/** GoodVibes runs the installers of these. */
+const canBeInstalled = ({ driverId }: ProgramRef): boolean => driverId === 'claude-code' || driverId === 'antigravity';
 
 /** What the service has sent since is newer than the answer. */
 function accountsNow(tui: TuiSessionState, { answer }: ProgramAccountsScreen): readonly ProgramAccountSettings[] {
@@ -155,6 +164,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       if (this.accounts.find((account) => sameProgram(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
         void this.readLimits(page.account).catch(() => {});
+        if (canBeInstalled(page.account)) void this.readInstall(page.account).catch(() => {});
       }
     } else if (page.at === 'models') {
       this.load(this.readModels(page.account));
@@ -200,14 +210,36 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     });
   }
 
-  install(account: ProgramAccountSettings): void {
-    this.attempt(async () => {
-      const begun = await beginProgramSetup(this.call, 'install', account.driverId);
-      await followProgramSetup(this.call, begun, ({ job }) => this.say(
-        job?.status === 'done' ? doneNotice(job.message) : job?.status === 'failed' ? failedNotice(job.message) : job?.message,
-      ), this.isOver);
-      await this.readStatus(account);
-    });
+  install(account: ProgramRef): void {
+    this.attempt(async () => this.followInstall(account, await beginProgramSetup(this.call, 'install', account.driverId)));
+  }
+
+  stopInstall({ driverId }: ProgramRef): void {
+    this.attempt(() => this.call('drivers.cancelInstall', { driverId }));
+  }
+
+  /** Shows an installation until it has ended, wherever it was begun. */
+  private async followInstall(account: ProgramRef, begun: ProgramSetup): Promise<void> {
+    const { installs } = this.screen;
+    const key = keyOf(account);
+    if (installs.has(key) || begun.job === undefined) return;
+    try {
+      const ended = await followProgramSetup(this.call, begun, ({ job }) => {
+        if (job?.status !== 'running') return;
+        installs.set(key, job);
+        this.renderNow();
+      }, this.isOver);
+      const { status, message } = ended?.job ?? {};
+      this.say(message && (status === 'done' ? doneNotice(message) : status === 'failed' ? failedNotice(message) : message));
+    } finally {
+      installs.delete(key);
+    }
+    if (!this.isOver()) await this.readStatus(account);
+  }
+
+  private async readInstall(account: ProgramRef): Promise<void> {
+    const [setup] = await loadProgramSetups(this.call, account.driverId);
+    if (setup?.job?.status === 'running' && !this.isOver()) await this.followInstall(account, setup);
   }
 
   signIn(account: ProgramAccountSettings): void {
@@ -304,12 +336,16 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
         ...(account.problem ? [{ text: account.problem, isWarning: true }] : []),
       ]
     : [{ text: 'This program is off. No conversation can use it.' }];
-  const canInstall = status?.state === 'not-installed' && !account.fields['path'] && (account.driverId === 'claude-code' || account.driverId === 'antigravity');
+  const install = account.isOn ? screen.installs.get(key) : undefined;
+  const canInstall = account.isOn && !install && status?.state === 'not-installed' && !account.fields['path'] && canBeInstalled(account);
   return {
     title: account.name,
-    lines,
+    lines: install ? [...lines, { text: setupJobLine(install) }] : lines,
     rows: [
-      ...(account.isOn && canInstall ? [{ id: 'install', label: 'Install it', decides: true, run: (visit: AccountsVisit) => visit.install(account) }] : []),
+      ...(canInstall ? [{ id: 'install', label: 'Install it', decides: true, run: (visit: AccountsVisit) => visit.install(account) }] : []),
+      ...(install?.canCancel
+        ? [{ id: 'stop-install', label: `Stop the ${install.kind === 'install' ? 'installation' : 'update'}`, decides: true, run: (visit: AccountsVisit) => visit.stopInstall(account) }]
+        : []),
       ...(account.isOn && status && status.methods.length > 0
         ? [{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
         : []),
@@ -705,6 +741,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     selectedIndex: 0,
     statuses: new Map(),
     limits: new Map(),
+    installs: new Map(),
     models: new Map(),
     search: '',
     wanted,

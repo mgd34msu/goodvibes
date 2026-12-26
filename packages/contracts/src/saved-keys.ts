@@ -41,6 +41,14 @@ function nameOf(key: string): string {
  */
 export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
 
+/** What a store of keys knows beside them: for each the server it is sent to, or the program it is given to. */
+export interface KeyPlaces {
+  /** Undefined for a key that was saved without it, as GoodVibes up to 4.4 did. */
+  savedFor?(key: string): string | undefined;
+  /** For the start: a key that was saved without it is for the place it has now. */
+  noteFor?(places: Readonly<Record<string, string | undefined>>): void;
+}
+
 export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
 
 export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;

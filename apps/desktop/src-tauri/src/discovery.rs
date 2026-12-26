@@ -293,12 +293,41 @@ pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
     #[cfg(not(unix))]
     let pid = claimed_pid.filter(|pid| is_daemon_pid_alive(*pid))?;
     let claim = claim.filter(|_| claimed_pid == Some(pid));
+    if claim.is_none() {
+        // Only a service that waits for room has the folder without being able to write that down.
+        if let Some(why) = why_no_room(data_dir) {
+            return Some(HomeHolder {
+                pid,
+                service: Some("waiting".to_string()),
+                why: Some(format!(
+                    "GoodVibes waits for room on the disk, as {why}. As soon as there is room, it starts by itself."
+                )),
+            });
+        }
+    }
     let said = |what: &str| claim.as_ref().and_then(|c| c[what].as_str().map(str::to_string));
     Some(HomeHolder {
         pid,
         service: said("service"),
         why: said("why"),
     })
+}
+
+/// Why the disk with the data takes nothing more, within a sentence. It is tried, as a disk that
+/// takes no more files can still have a lot of space.
+pub(crate) fn why_no_room(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(format!(".room.goodvibes.tmp.{}.{:012x}", std::process::id(), 0));
+    let tried = fs::File::create(&path).and_then(|mut file| file.write_all(&[0; 4096]));
+    let _ = fs::remove_file(&path);
+    match tried.err()?.kind() {
+        std::io::ErrorKind::QuotaExceeded => {
+            Some(format!("your share of the disk with {} is used up", data_dir.display()))
+        }
+        std::io::ErrorKind::StorageFull => {
+            Some(format!("the disk with {} is full", data_dir.display()))
+        }
+        _ => None,
+    }
 }
 
 /// The process that is writing to a SQLite database, 0 when the system does not name it.

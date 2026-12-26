@@ -1282,6 +1282,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+        whenStarted: deps.whenStarted,
         ...(deps.onEmailTriageNotice ? {
           onTriageNotice: (notice) => {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});

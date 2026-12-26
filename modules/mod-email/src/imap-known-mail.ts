@@ -9,7 +9,15 @@ import {
   parseListedMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
-import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
+import {
+  mailDate,
+  NO_SIGN_IN,
+  parseHeaderBlock,
+  readSectionPiece,
+  refusedByServer,
+  shownHeaders,
+  type ImapMailbox,
+} from './imap.ts';
 import { decodeFile, joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { MAX_TEXT_BYTES } from './mail-text.ts';
@@ -90,8 +98,8 @@ async function signIn(mailbox: ImapMailbox): Promise<Connection> {
     },
   };
   try {
-    const { isOk } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
-    if (!isOk) throw new Error('IMAP LOGIN failed');
+    const { isOk, status } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
+    if (!isOk) throw new Error(refusedByServer(NO_SIGN_IN, status));
     return connection;
   } catch (err) {
     connection.end();

@@ -7,6 +7,7 @@ import {
   mcpServerSignInLine,
   mcpServerStateLabel,
   toolCountText,
+  type McpServerSignIn,
   type McpServerStanding,
 } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -88,7 +89,7 @@ function startOutcome(id: string, server: ListedMcpServer | undefined): { readon
 }
 
 /** How a server that wants a key or a sign-in gets it. */
-export function accessHints(name: string, { needsKey, needsSignIn }: McpServerStanding): readonly string[] {
+export function accessHints(name: string, { needsKey, needsSignIn }: McpServerSignIn): readonly string[] {
   return [
     ...(needsKey ? [`  Give it a key: goodvibes mcp change ${name} --key`] : []),
     ...(needsSignIn ? [`  Sign in:       goodvibes mcp oauth ${name}`] : []),

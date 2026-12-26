@@ -469,9 +469,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
-        id: z.string().min(1).max(300),
-        value: z.union([z.string().max(300), z.boolean(), z.null()]),
-      })).max(32).optional(),
+        id: z.string().min(1),
+        value: z.union([z.string(), z.boolean(), z.null()]),
+      })).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),

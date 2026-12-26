@@ -1,7 +1,10 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { X } from 'lucide-react';
 import type { ModelOptionsView, OptionGroup } from '@goodvibes/client-runtime';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+
+/** A longer list of choices can be searched. */
+const ROWS_AT_A_GLANCE = 12;
 
 /** The options of a conversation's model: beside the button that opens them, and on a phone a sheet from below. */
 export function ModelOptionsMenu(props: {
@@ -68,11 +71,27 @@ function ChoiceGroup({ group, onChoose }: {
   readonly group: OptionGroup;
   readonly onChoose: (id: string, value: string | null) => void;
 }) {
+  const [search, setSearch] = useState('');
+  const wanted = search.trim().toLowerCase();
+  const rows = group.rows.filter(({ label, value, detail }) => (
+    [label, value, detail].some((words) => words?.toLowerCase().includes(wanted))
+  ));
   return (
     <fieldset className="gv-option-group" disabled={group.blocked !== undefined}>
       <legend className="gv-section-label">{group.name}</legend>
       {(group.blocked ?? group.detail) && <p className="gv-muted gv-options-note">{group.blocked ?? group.detail}</p>}
-      {group.rows.map((row) => (
+      {group.rows.length > ROWS_AT_A_GLANCE && (
+        <input
+          type="search"
+          className="gv-input gv-option-search"
+          aria-label={`Search ${group.name}`}
+          placeholder={`Search ${group.rows.length} choices`}
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+      )}
+      {rows.length === 0 && <p className="gv-muted gv-options-note" role="status">Nothing matches.</p>}
+      {rows.map((row) => (
         <label key={row.value ?? ''} className={`gv-option-row ${row.blocked ? 'blocked' : ''}`}>
           <input
             type="radio"

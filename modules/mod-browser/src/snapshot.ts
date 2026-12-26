@@ -669,7 +669,8 @@ export const collectPageScript = (maxChars: number): string => `(() => {
   const texts = [pageTexts.filter(Boolean).join('\\n\\n'), ...frameTexts.filter(Boolean)];
   let room = MAX_CHARS;
   const fitting = texts.map((text) => {
-    const part = text.slice(0, room);
+    // Without the first half of an emoji at its end.
+    const part = text.length > room ? text.slice(0, room).replace(/[\\uD800-\\uDBFF]$/, '') : text;
     room -= part.length;
     return part;
   });

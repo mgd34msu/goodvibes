@@ -1,7 +1,7 @@
 /** What can be done with the open chat as a whole, and the rooms. */
-import { useState } from 'react';
 import { ArrowRightLeft, GitBranch, Layers, Link2, Users } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ChatBranches } from './ChatBranches.tsx';
@@ -29,7 +29,7 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
   readonly onNotify: Notify;
 }) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
-  const [tab, setTab] = useState<(typeof TABS)[number][0]>('chat');
+  const [tab, setTab] = usePlaceState<(typeof TABS)[number][0]>('chat.tools', 'chat');
   const isConnected = state.connection === 'connected';
   const session = state.sessions.find(({ id }) => id === activeSessionId);
   const all = { client, call: callWithStepUp, isConnected, onNotify };

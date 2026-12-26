@@ -29,8 +29,10 @@ export interface ChatScroll {
   readonly isAtEnd: () => boolean;
   readonly onScroll: () => void;
   readonly onClick: () => void;
-  /** Goes to a message, and in it to the place where `text` stands. */
-  readonly goTo: (id: string, text: string) => void;
+  /** Goes to a message, and in it to the place where `text` stands. With `top` it stands that far below the upper edge. */
+  readonly goTo: (id: string, text: string, top?: number) => void;
+  /** The topmost message in sight, for `goTo`. None at the end of the chat. */
+  readonly place: () => { readonly id: string; readonly top: number } | undefined;
 }
 
 function isInSight(row: HTMLElement | null | undefined, box: DOMRect): boolean {
@@ -114,7 +116,7 @@ export function useChatScroll(params: {
   const seenWidthRef = useRef(0);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const gapRef = useRef(0);
-  const wantedRef = useRef<{ readonly id: string; readonly text?: string } | null>(null);
+  const wantedRef = useRef<{ readonly id: string; readonly text?: string; readonly top?: number | undefined } | null>(null);
   const placeRef = useRef<{ readonly id: string; readonly top: number } | null>(null);
   const frameRef = useRef<number | null>(null);
   const shownRef = useRef<{ readonly sessionId: string | undefined; readonly messages: readonly MessageRecord[]; readonly thinking: unknown; readonly drawn: MessageWindow }>(
@@ -180,7 +182,7 @@ export function useChatScroll(params: {
       wantedRef.current = null;
       const view = box.getBoundingClientRect();
       const place = (wanted.text ? placeOfText(row, wanted.text) : undefined) ?? row.getBoundingClientRect();
-      const above = wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0;
+      const above = wanted.top ?? (wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0);
       box.scrollTop += place.top - view.top - above;
     }
     if (standsRef.current === 'away' && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
@@ -274,13 +276,20 @@ export function useChatScroll(params: {
     onClick: () => {
       if (contentRef.current) clickedRef.current = { height: contentRef.current.offsetHeight, at: performance.now(), hasOpened: false };
     },
-    goTo: (id, text) => {
+    place: () => {
+      const box = boxRef.current;
+      if (!box || standsRef.current === 'end') return undefined;
+      const id = messages[firstInSight(messages, box, rowsRef.current)]?.id;
+      const row = id === undefined ? undefined : rowsRef.current[id];
+      return id === undefined || !row ? undefined : { id, top: row.getBoundingClientRect().top - box.getBoundingClientRect().top };
+    },
+    goTo: (id, text, top) => {
       const at = messages.findIndex((m) => m.id === id);
       if (at < 0) return;
       const start = Math.max(0, at - ROWS_AHEAD);
       draw(at >= drawn.start && at < drawn.end ? drawn : { start, end: Math.min(messages.length, start + DRAWN_ROWS) });
       standsRef.current = 'away';
-      wantedRef.current = { id, text };
+      wantedRef.current = { id, text, top };
       settle();
     },
   };

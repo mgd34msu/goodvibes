@@ -469,9 +469,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
-        id: z.string().min(1).max(300),
-        value: z.union([z.string().max(300), z.boolean(), z.null()]),
-      })).max(32).optional(),
+        id: z.string().min(1),
+        value: z.union([z.string(), z.boolean(), z.null()]),
+      })).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
@@ -2132,10 +2132,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
         );
       }
-      const find = async (): Promise<PlaceOfComputer> => {
-        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL');
+      const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
+        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });
         if (!live.peerLinksStore) throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
-        return live.peerLinksStore.placeOf({ linkId: resolvedLinkId });
+        return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };
 
       /** What there is in the worktree of the session that nothing else has, when it stayed here. */
@@ -2175,7 +2175,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         await evictCachedDriver(p.sessionId);
       };
 
-      const { url } = await find();
+      const { url } = await find(call?.signal);
       let leftHere: Awaited<ReturnType<typeof workLeftHere>>;
       const { waits, moved } = moves.move({
         sessionId: p.sessionId,

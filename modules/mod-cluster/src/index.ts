@@ -312,7 +312,7 @@ export class ClusterCoordinator {
           : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
         if (!isPrivateTarget) {
           throw new Error(
-            `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
+            `The key of "${node.label}" is not sent to ${resolved.url.host} without encryption. Use an address with https://.`,
           );
         }
       }
@@ -714,7 +714,7 @@ export class ClusterService {
       throw new Error('ClusterService is disposed');
     }
     if (this.group.isMemberRevoked(peer.peerId)) {
-      throw new Error(`Refusing outbound mesh connection to revoked cluster member "${peer.peerId}"`);
+      throw new Error('That machine was removed from the group. Let it in again first.');
     }
     const mesh = this.ensureWsMesh();
     await mesh.connectPeer(peer, { localNodeId: this.group.nodeId });
@@ -995,7 +995,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           requiredCapabilities: z.array(z.string()).optional(),
           bearerToken: z.string().trim().min(1),
         }).strict(),
-        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call.signal }),
+        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'cluster.registerNode',

@@ -195,7 +195,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       };
     }
     if (!existing) {
-      return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.',parsed.output, out, errOut) };
+      return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
@@ -316,11 +316,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       try {
         const sObj = JSON.parse(schemaText) as unknown;
         if (!sObj || typeof sObj !== 'object' || Array.isArray(sObj)) {
-          return { kind: 'exit', exitCode: emitUsageError('--schema takes a JSON schema, or a file with one.',parsed.output, out, errOut) };
+          return { kind: 'exit', exitCode: emitUsageError('--schema takes a JSON schema, or a file with one.', parsed.output, out, errOut) };
         }
         parsedSchemaObj = sObj as Record<string, unknown>;
       } catch {
-        return { kind: 'exit', exitCode: emitUsageError('What --schema was given is no JSON.',parsed.output, out, errOut) };
+        return { kind: 'exit', exitCode: emitUsageError('What --schema was given is no JSON.', parsed.output, out, errOut) };
       }
       resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
     }

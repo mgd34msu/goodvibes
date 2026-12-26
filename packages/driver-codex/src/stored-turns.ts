@@ -1,9 +1,7 @@
 /** What was said and done in a turn of Codex, in the form GoodVibes keeps its own replies in. */
-import { readFile, stat } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
-import type { AttachmentRecord } from '@goodvibes/contracts';
-import { readDataUrl, storedAttachment, type StoredMessages } from '@goodvibes/driver-core';
-import { hasRoom, type Pace } from '@goodvibes/sandbox';
+import { basename } from 'node:path';
+import { readDataUrl, storedAttachment, storedFile, type SentFile, type StoredMessages } from '@goodvibes/driver-core';
+import type { Pace } from '@goodvibes/sandbox';
 import { REPORT_BEGINNING } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { records, time } from './thread-turns.ts';
@@ -63,7 +61,7 @@ async function putRequest(said: StoredMessages, item: Fields, at: number | undef
   const parts = records(item['content']);
   const text = parts.flatMap((part) => (part['type'] === 'text' ? words(part['text']) ?? [] : [])).join('\n');
   if (text.startsWith(REPORT_BEGINNING)) return;
-  const attached: AttachmentRecord[] = [];
+  const attached: SentFile[] = [];
   for (const [i, part] of parts.entries()) {
     const picture = await pictureIn(part, `${String(item['id'])}-${i}`);
     if (picture) attached.push(picture);
@@ -71,24 +69,12 @@ async function putRequest(said: StoredMessages, item: Fields, at: number | undef
   said.user(asTyped(text), at, attached, nativeId);
 }
 
-const PICTURE_TYPES: Readonly<Record<string, string>> = {
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
-};
-
 /** A picture the user sent. One that was only a file is there as long as the file is. */
-async function pictureIn(part: Fields, id: string): Promise<AttachmentRecord | undefined> {
+async function pictureIn(part: Fields, id: string): Promise<SentFile | undefined> {
   if (part['type'] === 'image') {
-    const read = readDataUrl(String(part['url'] ?? ''));
-    return read && storedAttachment(id, 'picture', read.mimeType, read.dataBase64);
+    const { mimeType, dataBase64 } = readDataUrl(String(part['url'] ?? '')) ?? { mimeType: '', dataBase64: '' };
+    return storedAttachment(id, 'picture', mimeType, dataBase64);
   }
   const path = part['type'] === 'localImage' ? words(part['path']) : undefined;
-  const type = path ? PICTURE_TYPES[extname(path).toLowerCase()] : undefined;
-  if (!path || !type) return undefined;
-  try {
-    // Twice: the file and its text for the conversation.
-    if (!hasRoom((await stat(path)).size * 2)) return undefined;
-    return storedAttachment(id, basename(path), type, (await readFile(path)).toString('base64'));
-  } catch {
-    return undefined;
-  }
+  return path === undefined ? undefined : storedFile(id, basename(path), Bun.file(path.toLowerCase()).type, path);
 }

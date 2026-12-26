@@ -14,8 +14,8 @@ import {
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
-import { GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
-import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles } from './git-identity.ts';
+import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
+import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
@@ -84,6 +84,8 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /** What is worth telling about what the command has said, such as an error that comes from what is closed to it. */
+  readonly explain?: ((said: string) => readonly string[]) | undefined;
   /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
   readonly keepFor?: ((pid: number) => void) | undefined;
   /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
@@ -1401,7 +1403,8 @@ export function wrapContainedCommand(
         options.resourceLimits,
       );
     }
-    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
+    const shownFolders = [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around];
+    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders, false) ?? undefined;
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     const gitSettingsFile = forGit?.settings ?? (gitIdentity ? join(gitIdentity, '0') : '/dev/null');
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
@@ -1419,13 +1422,17 @@ export function wrapContainedCommand(
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
+    // Nothing can stand in the place of a closed file here. So what holds nothing that a command isn't told anyway stays open for
+    // reading, and a Git that is started without the variables finds other settings by a script.
+    const needsSettings = !hasHelper && !options.noOtherPrograms && realHome !== '';
+    const openSettings = needsSettings ? openGitSettings(rawHome, shownFolders, [...shownFolders, ...ownFolders]) : new Set<string>();
+    const closedSettings = needsSettings ? [...closedGitSettings(rawHome)].filter((file) => existsSync(file) && !openSettings.has(file)) : [];
     const ownGit = hasHelper ? undefined : gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
-    })), gitSettingsFile, isAlone);
-    // Nothing can stand in the place of a closed file here, so a Git that is started without the variables finds others by a script.
-    const script = hasHelper || ownGit || options.noOtherPrograms || realHome === '' ? null : gitThatFindsSettings(rawHome, gitSettingsFile, join(realCwd, '.git'));
+    })), gitSettingsFile, openSettings, isAlone);
+    const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings);
     const firstGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
     const gitCommand = firstGit && forGit ? { ...firstGit, env: { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } } : firstGit;
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
@@ -1444,6 +1451,7 @@ export function wrapContainedCommand(
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
       ...(ownGit ? { pushes: ownGit.pushes } : {}),
+      ...(closedSettings.length > 0 ? { explain: (said: string) => explainClosedSettings(closedSettings, said) } : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
@@ -1474,6 +1482,7 @@ export function wrapContainedCommand(
         programFolders,
         ownProgram,
         settingsFolders: [gitIdentity, options.settingsFolder],
+        openSettings,
         forGit,
         gitCommand,
         ownFolders,
@@ -1538,6 +1547,7 @@ export function wrapContainedCommand(
         gitIdentity,
         settingsCover: settingsCover === null ? undefined : { file: settingsCover, places: closedGitSettings(realHome) },
         settingsFolder: options.settingsFolder,
+        openSettings,
         forGit,
         noOtherPrograms: options.noOtherPrograms,
       });

@@ -4,6 +4,7 @@ import { Smartphone } from 'lucide-react';
 import {
   aboutRemovingDevice, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -37,7 +38,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
   readonly onNotify: Notify;
 }) {
   const { devices, isOnlyOwn, reading, load } = list;
-  const [naming, setNaming] = useState<{ readonly id: string; readonly name: string }>();
+  const [naming, setNaming] = usePlaceState<{ readonly id: string; readonly name: string } | undefined>('typed.devices.naming', undefined);
   const [removing, setRemoving] = useState<PairedDevice>();
   const { act, isBusy } = useAct(client, onNotify, () => {
     setNaming(undefined);

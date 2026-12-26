@@ -1,7 +1,9 @@
 /** The conversations a program keeps itself: how a driver lists them, reads one and deletes one. */
+import { readFile, stat } from 'node:fs/promises';
 import {
   boundToolOutput,
   describeToolOutput,
+  fileSizeText,
   firstChars,
   titleFrom,
   type AttachmentRecord,
@@ -11,6 +13,7 @@ import {
   type ToolActivitySummary,
   type ToolOutput,
 } from '@goodvibes/contracts';
+import { hasRoom } from '@goodvibes/sandbox';
 import type { AddedMessages, AddedMessagesQuestion, KnownPosition } from './added-messages.ts';
 
 export interface StoredConversationPage {
@@ -120,12 +123,15 @@ export class StoredMessages {
 
   constructor(private readonly maxChars = MAX_KEPT_CHARS) {}
 
-  user(sent: string, at: number | undefined, attachments: readonly AttachmentRecord[] = [], nativeId?: string): void {
-    const content = asWritten(sent);
+  user(sent: string, at: number | undefined, files: readonly SentFile[] = [], nativeId?: string): void {
+    const written = asWritten(sent);
+    const attachments = files.flatMap((file) => ('lost' in file ? [] : [file]));
+    const lost = files.flatMap((file) => ('lost' in file ? [`[${file.name}: ${file.lost}]`] : []));
+    const content = lost.length === 0 ? written : [written.trim(), ...lost].filter(Boolean).join('\n');
     if (!content.trim() && attachments.length === 0) return;
     const message = this.begin('user', at, attachments, nativeId);
     message.content = content;
-    this.firstRequest ||= titleFrom(content);
+    this.firstRequest ||= titleFrom(written);
     this.grow(message, content.length + attachments.reduce((sum, a) => sum + (a.dataBase64?.length ?? 0), 0));
   }
 
@@ -346,12 +352,32 @@ function asWritten(message: string): string {
   return words;
 }
 
+/** A file the user sent that cannot be shown any more, and why, in a few words. */
+export interface LostFile {
+  readonly name: string;
+  readonly lost: string;
+}
+
+export type SentFile = AttachmentRecord | LostFile;
+
 /** A picture or a file the user sent, from the form programs store it in. */
-export function storedAttachment(id: string, name: string, mimeType: string, dataBase64: string): AttachmentRecord | undefined {
+export function storedAttachment(id: string, name: string, mimeType: string, dataBase64: string): SentFile {
   const padding = dataBase64.endsWith('==') ? 2 : dataBase64.endsWith('=') ? 1 : 0;
   const sizeBytes = Math.floor((dataBase64.length * 3) / 4) - padding;
-  if (!mimeType || sizeBytes <= 0) return undefined;
-  return { id: id.slice(0, 256), name: name.slice(0, 512), mimeType: mimeType.slice(0, 256), sizeBytes, dataBase64 };
+  if (!mimeType || sizeBytes <= 0) return { name, lost: 'not kept by the program' };
+  return { id: id.slice(0, 256), name: firstChars(name, 512), mimeType: mimeType.slice(0, 256), sizeBytes, dataBase64 };
+}
+
+/** One of which the program keeps only where it is. */
+export async function storedFile(id: string, name: string, mimeType: string, path: string): Promise<SentFile> {
+  try {
+    const { size } = await stat(path);
+    // Twice: the file and its text for the conversation.
+    if (!hasRoom(size * 2)) return { name, lost: `too large for the free memory (${fileSizeText(size)})` };
+    return storedAttachment(id, name, mimeType, (await readFile(path)).toString('base64'));
+  } catch (err) {
+    return { name, lost: (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'no longer on this computer' : 'could not be read' };
+  }
 }
 
 /** The type and the content of a `data:` address. */

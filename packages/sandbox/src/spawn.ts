@@ -215,7 +215,10 @@ export interface ContainedRunResult {
   readonly sandboxBackend?: SandboxBackend | undefined;
   readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
   readonly containmentWarning?: string | undefined;
-  /** What to know about files the command newly made in the home folder, such as a name that was already taken. */
+  /**
+   * What to know about files the command newly made in the home folder, such as a name that was already taken, and about errors
+   * that come from what is closed to it.
+   */
   readonly newFileNotes?: readonly string[] | undefined;
   /** With `pushesOf`, what every Git of the command has pushed, a moment later. */
   readonly pushes?: Promise<readonly GitPush[]> | undefined;
@@ -424,7 +427,7 @@ export async function runContained(
       readOutput(proc.stderr, options.onErrorOutput),
       proc.exited,
     ]);
-    const newFileNotes = release?.() ?? [];
+    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(`${stdoutRes.text}\n${stderrRes.text}`) ?? [])];
     const pushes = hearPushes?.();
     hearPushes = undefined;
     return {

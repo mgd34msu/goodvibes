@@ -184,7 +184,7 @@ function putPlan(said: StoredMessages, callId: string, steps: unknown, at: numbe
 }
 
 function putUser(said: StoredMessages, id: string, { text, files }: ReturnType<typeof writtenIn>, createdAt: number | undefined): void {
-  const attached = files.flatMap(({ name, mimeType, dataBase64 }) => storedAttachment(crypto.randomUUID(), name, mimeType, dataBase64) ?? []);
+  const attached = files.map(({ name, mimeType, dataBase64 }) => storedAttachment(crypto.randomUUID(), name, mimeType, dataBase64));
   said.user(text, createdAt, attached, id);
 }
 

@@ -56,7 +56,6 @@ import {
   PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
-import { checkForPwaUpdate } from '../lib/pwa.ts';
 import {
   forgetRelayPairing,
   keepRelayPairing,
@@ -742,9 +741,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const wasConnectedRef = useRef(false);
   useEffect(() => {
     noteServiceAway(!signedOut && wasConnectedRef.current && connection !== 'connected');
-    if (connection !== 'connected') return;
-    if (wasConnectedRef.current) void checkForPwaUpdate().catch(() => {});
-    wasConnectedRef.current = true;
+    if (connection === 'connected') wasConnectedRef.current = true;
   }, [connection, signedOut]);
 
   /** The service on screen has another key or address now. Connects with them and leaves every screen as it is. */

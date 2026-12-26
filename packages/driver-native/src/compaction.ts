@@ -1296,13 +1296,23 @@ export interface StructuredCompactionOptions {
 const FAILED_TOOL_RESULT_RE =
   /^(?:Error:|Tool execution denied\b|Tool execution cancelled\b|Tool approval error:|Invalid (?:JSON )?arguments\b|Unknown tool:)/;
 
+/** The files a conversation was about, and how many more a summary had no room for that nothing else names. */
+interface TrackedFiles {
+  readonly modified: readonly string[];
+  readonly read: readonly string[];
+  readonly moreModified: number;
+  readonly moreRead: number;
+}
+
 export function extractCumulativeTrackedFiles(
   messages: readonly CompactableMessage[],
   seedModified: readonly string[] = [],
   seedRead: readonly string[] = [],
-): { readonly modified: readonly string[]; readonly read: readonly string[] } {
-  const modified = new Set<string>(seedModified);
-  const read = new Set<string>(seedRead);
+): TrackedFiles {
+  const modified = new Set<string>();
+  const read = new Set<string>();
+  let moreModified = 0;
+  let moreRead = 0;
   const failedCallIds = new Set<string>();
   for (const m of messages) {
     if (m.role === 'tool' && m.toolCallId && (m.isError === true || FAILED_TOOL_RESULT_RE.test(m.content))) {
@@ -1318,14 +1328,8 @@ export function extractCumulativeTrackedFiles(
         const afterHeader = summary.slice(trackedHeaderIdx + '## Tracked Files'.length);
         const nextHeadingIdx = afterHeader.indexOf('\n## ');
         const sectionBody = nextHeadingIdx === -1 ? afterHeader : afterHeader.slice(0, nextHeadingIdx);
-        const modMatch = /^Modified:\s*(.+)$/m.exec(sectionBody);
-        if (modMatch?.[1]) {
-          for (const p of modMatch[1].split(',').map((s) => s.trim()).filter(Boolean)) modified.add(p);
-        }
-        const readMatch = /^Read:\s*(.+)$/m.exec(sectionBody);
-        if (readMatch?.[1]) {
-          for (const p of readMatch[1].split(',').map((s) => s.trim()).filter(Boolean)) read.add(p);
-        }
+        moreModified = addListedFiles(modified, /^Modified:\s*(.+)$/m.exec(sectionBody)?.[1]);
+        moreRead = addListedFiles(read, /^Read:\s*(.+)$/m.exec(sectionBody)?.[1]);
       }
     }
     if (m.role === 'assistant' && m.toolCalls) {
@@ -1353,8 +1357,56 @@ export function extractCumulativeTrackedFiles(
       }
     }
   }
-  for (const p of modified) read.delete(p);
-  return { modified: [...modified], read: [...read] };
+  const allModified = new Set([...seedModified, ...modified]);
+  return {
+    modified: [...allModified],
+    read: [...new Set([...seedRead, ...read])].filter((path) => !allModified.has(path)),
+    // Since the last start all of them are known, also those the summary left out.
+    moreModified: Math.max(0, moreModified - seedModified.filter((path) => !modified.has(path)).length),
+    moreRead: Math.max(0, moreRead - seedRead.filter((path) => !read.has(path)).length),
+  };
+}
+
+const MORE_FILES_RE = /(?:^| and )(\d+) more$/;
+/** A name in quotes, or one that ends at the next comma. */
+const LISTED_FILE_RE = /\s*"(?:[^"\\]|\\.)*"(?=,|$)|[^,]+/g;
+
+/** Reads a line of the `## Tracked Files` section; answers how many more files it says there are. */
+function addListedFiles(files: Set<string>, line: string | undefined): number {
+  const listed = line?.trim() ?? '';
+  for (const part of listed.replace(MORE_FILES_RE, '').match(LISTED_FILE_RE) ?? []) {
+    const path = unquotedFile(part.trim());
+    if (path) files.add(path);
+  }
+  return Number(MORE_FILES_RE.exec(listed)?.[1] ?? 0);
+}
+
+/** In quotes when it could not be told from the rest of the line otherwise. */
+const listedFile = (path: string): string => (/[,"\r\n]/.test(path) || MORE_FILES_RE.test(path) ? JSON.stringify(path) : path);
+
+function unquotedFile(listed: string): string {
+  if (!listed.startsWith('"')) return listed;
+  try {
+    return String(JSON.parse(listed));
+  } catch {
+    return listed;
+  }
+}
+
+/** The last of these files, as many as fit, and how many more there are. */
+function listFiles(paths: readonly string[], moreThanThese: number, maxChars: number): string {
+  const shown: string[] = [];
+  let room = maxChars;
+  for (const path of paths.map(listedFile).reverse()) {
+    const chars = path.length + 2;
+    // One that never has room doesn't keep the others out
+    if (chars > maxChars) continue;
+    room -= chars;
+    if (room < 0) break;
+    shown.unshift(path);
+  }
+  const more = paths.length - shown.length + moreThanThese;
+  return [shown.join(', '), more > 0 ? `${more} more` : ''].filter(Boolean).join(' and ');
 }
 
 const COMPACTION_BRIDGE_RESERVE_TOKENS = 24;
@@ -1462,26 +1514,13 @@ function formatBoundedTrackedFilesSection(
     options.trackedReadFiles,
   );
   const maxTrackedFilesChars = Math.max(200, Math.min(2_400, Math.floor(bodyBudgetCharsCap * 0.25)));
-  const fitPaths = (paths: readonly string[], budget: number): string[] => {
-    const out: string[] = [];
-    let used = 0;
-    for (const p of paths.slice(0, 60)) {
-      const addLen = out.length === 0 ? p.length : p.length + 2;
-      if (out.length > 0 && used + addLen > budget) break;
-      out.push(out.length === 0 && p.length > budget ? clipHeadTail(p, budget) : p);
-      used += addLen;
-    }
-    return out;
-  };
-  const modBudget = cumulative.read.length > 0 ? Math.max(100, Math.floor(maxTrackedFilesChars / 2)) : maxTrackedFilesChars;
-  const modFiles = fitPaths(cumulative.modified, modBudget);
-  const readBudget = Math.max(100, maxTrackedFilesChars - modFiles.join(', ').length);
-  const readFiles = fitPaths(cumulative.read, readBudget);
-  if (modFiles.length === 0 && readFiles.length === 0) return undefined;
+  const { modified, read, moreModified, moreRead } = cumulative;
   const fileLines: string[] = [];
-  if (modFiles.length > 0) fileLines.push(`Modified: ${modFiles.join(', ')}`);
-  if (readFiles.length > 0) fileLines.push(`Read: ${readFiles.join(', ')}`);
-  return `## Tracked Files\n${fileLines.join('\n')}`;
+  // What was changed counts more than what was only read, which gets the room that is left.
+  const modifiedLine = modified.length + moreModified > 0 ? `Modified: ${listFiles(modified, moreModified, maxTrackedFilesChars)}` : '';
+  if (modifiedLine) fileLines.push(modifiedLine);
+  if (read.length + moreRead > 0) fileLines.push(`Read: ${listFiles(read, moreRead, Math.max(100, maxTrackedFilesChars - modifiedLine.length))}`);
+  return fileLines.length === 0 ? undefined : `## Tracked Files\n${fileLines.join('\n')}`;
 }
 
 export async function compactStructured(

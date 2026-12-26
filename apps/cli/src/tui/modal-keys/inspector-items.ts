@@ -16,7 +16,7 @@ const NEW_SCHEDULE: ResourceInspectorItem = {
   id: 'new',
   isNew: true,
   label: 'New schedule…',
-  detailLines: ['Runs what you write once at a date and time, on days of the week, every so many minutes, hours or days, or by a cron line.'],
+  detailLines: ['Runs what you write once at a date and time, on days of the week, every so often, or by a cron line.'],
 };
 
 const NEW_HOOK: ResourceInspectorItem = {

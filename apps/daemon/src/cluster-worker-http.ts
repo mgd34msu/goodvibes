@@ -39,7 +39,7 @@ export async function postToWorker(request: {
         : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
       if (!isPrivateTarget) {
         throw new Error(
-          `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
+          `The key of "${node.label}" is not sent to ${resolved.url.host} without encryption. Use an address with https://.`,
         );
       }
     }

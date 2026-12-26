@@ -25,6 +25,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
+import { OutboxList } from './OutboxList.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -48,17 +49,6 @@ interface ContractTaskRow {
 }
 
 type AttemptRow = ContractAttemptView;
-
-interface UnknownOutboxRowView {
-  readonly id: number;
-  readonly eventSeq: number;
-  readonly kind: string;
-  readonly sessionId?: string | undefined;
-  readonly replayClass: string;
-  readonly attempts: number;
-  readonly maxAttempts: number;
-  readonly lastError?: string | undefined;
-}
 
 export function WorkView(props: {
   readonly client: GoodVibesClient | null;
@@ -93,8 +83,6 @@ export function WorkView(props: {
   const [newTaskDep, setNewTaskDep] = useState('');
   const [bestOfCount, setBestOfCount] = useState<number>(2);
   const [bestOfDrivers, setBestOfDrivers] = useState<readonly DriverId[]>(['native', 'native', 'native', 'native']);
-  const [unknownOutboxRows, setUnknownOutboxRows] = useState<UnknownOutboxRowView[]>([]);
-  const [resolvingOutboxId, setResolvingOutboxId] = useState<number | null>(null);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -148,7 +136,6 @@ export function WorkView(props: {
   const listedContractsRef = useRef<{ readonly client: GoodVibesClient; readonly newestChange: number } | undefined>(undefined);
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
-  const outboxGenRef = useRef(0);
   const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -172,7 +159,6 @@ export function WorkView(props: {
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
-      outboxGenRef.current += 1;
     };
   }, []);
 
@@ -182,7 +168,6 @@ export function WorkView(props: {
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
-      outboxGenRef.current += 1;
       inFlightApprovalIdsRef.current.clear();
       creatingContractRef.current = false;
       setCreatingContract(false);
@@ -202,8 +187,6 @@ export function WorkView(props: {
       setHasAllAttempts(true);
       setNewTaskDep('');
       setNewTaskTitle('');
-      setUnknownOutboxRows([]);
-      setResolvingOutboxId(null);
     }
   }, [client]);
 
@@ -300,53 +283,6 @@ export function WorkView(props: {
       if (isWanted()) notifyRpcErr(err);
     }
   };
-
-  const loadUnknownOutbox = async (): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'approvals') return;
-    const reqHostGen = hostGenRef.current;
-    const reqGen = ++outboxGenRef.current;
-    try {
-      const res = await reqClient.call<{ rows?: UnknownOutboxRowView[] }>('outbox.listUnknown', { limit: 50 });
-      if (reqGen !== outboxGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'approvals') return;
-      setUnknownOutboxRows(Array.isArray(res?.rows) ? res.rows : []);
-    } catch {
-      // Gracefully ignore when caller lacks admin scope or RPC is unavailable
-      if (reqGen === outboxGenRef.current && isCurrentHost(reqClient, reqHostGen)) {
-        setUnknownOutboxRows([]);
-      }
-    }
-  };
-
-  const resolveUnknownOutbox = async (id: number, resolution: 'requeue' | 'abandon'): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || resolvingOutboxId !== null) return;
-    const reqHostGen = hostGenRef.current;
-    setResolvingOutboxId(id);
-    try {
-      await callWithStepUp('outbox.resolveUnknown', { id, resolution });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(
-        resolution === 'requeue'
-          ? `Re-queued interrupted outbox item #${id}`
-          : `Abandoned interrupted outbox item #${id}`,
-        'info',
-      );
-      await loadUnknownOutbox();
-    } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    } finally {
-      if (isCurrentHost(reqClient, reqHostGen)) setResolvingOutboxId(null);
-    }
-  };
-
-  useEffect(() => {
-    if (state.connection !== 'connected') return undefined;
-    if (subTab === 'approvals') void loadUnknownOutbox();
-    return () => {
-      outboxGenRef.current += 1;
-    };
-  }, [subTab, state.connection, client]);
 
   // Loaded again whenever a contract changes: an attempt begins, is paused or ends, a round is used, one is added.
   useEffect(() => {
@@ -839,47 +775,14 @@ export function WorkView(props: {
               );
             })
           )}
-          <div className="gv-card" data-testid="outbox-recovery-panel">
-            <div className="gv-row-between">
-              <strong>Interrupted Side-Effect Recovery ({unknownOutboxRows.length})</strong>
-              <button type="button" className="gv-btn" onClick={() => void loadUnknownOutbox()}>Refresh</button>
-            </div>
-            {unknownOutboxRows.length === 0 ? (
-              <div className="gv-muted" style={{ fontSize: 12 }}>
-                No uncertain interrupted side effects awaiting admin recovery.
-              </div>
-            ) : (
-              unknownOutboxRows.map((row) => (
-                <div key={row.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <strong>#{row.id}</strong> <code>{row.kind}</code>
-                    {row.sessionId && <span className="gv-muted"> · session <code>{row.sessionId}</code></span>}
-                    <div className="gv-muted" style={{ fontSize: 11 }}>
-                      attempts {row.attempts}/{row.maxAttempts}{row.lastError ? ` · ${row.lastError}` : ''}
-                    </div>
-                  </div>
-                  <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={resolvingOutboxId !== null}
-                      onClick={() => void resolveUnknownOutbox(row.id, 'requeue')}
-                    >
-                      Requeue
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-danger"
-                      disabled={resolvingOutboxId !== null}
-                      onClick={() => void resolveUnknownOutbox(row.id, 'abandon')}
-                    >
-                      Abandon
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          <OutboxList
+            list="cut-off"
+            client={client}
+            call={callWithStepUp}
+            isConnected={state.connection === 'connected'}
+            nameOfChat={(id) => state.sessions.find((s) => s.id === id)?.title}
+            onNotify={onNotify}
+          />
         </div>
       )}
 

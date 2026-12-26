@@ -9,6 +9,7 @@
  * `packages/`, `modules/`, or `apps/`. Add new declarations alongside the real
  * code that reads or stores them.
  */
+import { createHash } from 'node:crypto';
 
 export type CredentialScopeClass = 'daemon-needed' | 'surface-local';
 
@@ -261,6 +262,17 @@ export function isBlockedInternalSecretRefKey(key: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * What the name of a key ends with that is for one server only: `<name>:<serverKeyPart(address)>`. Under another address
+ * it isn't found, so it isn't sent there, and it is found again when the address is changed back.
+ */
+export function serverKeyPart(address: string): string {
+  const { protocol, hostname, port } = new URL(address);
+  const part = `${hostname.replace(/[[\]]/g, '')}:${port || (protocol === 'https:' ? '443' : '80')}`;
+  // The name of a stored key has at most 128 characters, and not every one a server may have.
+  return /^[A-Za-z0-9._:-]{1,43}$/.test(part) ? part : createHash('sha256').update(part).digest('hex').slice(0, 43);
 }
 
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {

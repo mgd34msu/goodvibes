@@ -69,6 +69,20 @@ export function runBackendSyncProbe(
   return syncProbeRunner(cmd, options);
 }
 
+/** Starts a program that does something once GoodVibes has ended, however that happens: its input ends then. */
+export type AfterEndStarter = (cmd: readonly string[]) => void;
+
+let afterEndStarter: AfterEndStarter | undefined;
+
+export function setAfterEndStarter(start: AfterEndStarter): void {
+  afterEndStarter = start;
+}
+
+export function startForAfterEnd(cmd: readonly string[]): void {
+  if (!afterEndStarter) throw new Error('Nothing can be started yet; import via @goodvibes/sandbox');
+  afterEndStarter(cmd);
+}
+
 let cachedBwrapPath: string | null | undefined;
 let cachedBwrapNetIsolated: boolean | undefined;
 let cachedSeatbeltPath: string | null | undefined;

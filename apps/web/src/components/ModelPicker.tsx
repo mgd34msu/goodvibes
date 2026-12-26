@@ -3,6 +3,7 @@ import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucid
 import { rankModels, rankProviders, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 
 export const PINNED_MODELS_STORAGE_KEY = 'gv_pinned_models';
@@ -184,12 +185,20 @@ export function ModelPicker(props: {
       }
       setCatalogByProvider(grouped);
     };
-    void Promise.all([
-      reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {}).catch(() => ({ providers: [] })),
-      reqClient.call<CatalogAnswer>('models.catalog', {}).catch(() => null),
-    ]).then(([provRes, catRes]) => {
+    const read = () => Promise.all([
+      reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', { waitForPlugins: false }).catch(() => null),
+      reqClient.call<CatalogAnswer>('models.catalog', { waitForPlugins: false }).catch(() => null),
+    ]);
+    const unsub = onPluginChanged(reqClient, () => {
+      void read().then(([provRes, catRes]) => {
+        if (cancelled || activeClientRef.current !== reqClient) return;
+        if (provRes?.providers) setProviders(provRes.providers);
+        if (catRes) applyCatalog(catRes);
+      });
+    });
+    void read().then(([provRes, catRes]) => {
       if (cancelled || activeClientRef.current !== reqClient) return;
-      const list = provRes.providers ?? [];
+      const list = provRes?.providers ?? [];
       setProviders(list);
       if (catRes) applyCatalog(catRes);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
@@ -224,6 +233,7 @@ export function ModelPicker(props: {
     });
     return () => {
       cancelled = true;
+      unsub();
       discoverGenRef.current += 1;
       setDiscovering(false);
     };

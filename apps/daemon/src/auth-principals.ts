@@ -438,6 +438,8 @@ export interface WsData {
   transport?: RequestTransportKind | undefined;
   isRelayed?: boolean | undefined;
   compactWire?: boolean | undefined;
+  /** The client asked for large files to be left out of messages (`files=later`). It loads them by itself. */
+  loadsFilesLater?: boolean | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;

@@ -193,8 +193,8 @@ export function extractErrorCodeFromBody(body: string): string | undefined {
   return undefined;
 }
 
-/** How a connection failed when trying again may help. A broken one is not among them: then the kernel starts the reply over. */
-const WORTH_ANOTHER_TRY: ReadonlySet<string> = new Set(['ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND']);
+/** How a connection failed when trying again may help. */
+const WORTH_ANOTHER_TRY: ReadonlySet<string> = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND']);
 
 export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure {
   const message = err instanceof Error ? err.message : String(err);
@@ -341,7 +341,11 @@ export async function withRetry<T>(
       return await operation(attempt);
     } catch (err) {
       lastError = err;
-      if (attempt >= maxRetries) throw err;
+      if (attempt >= maxRetries) {
+        // The kernel would otherwise start the whole reply over, and with it every one of these tries.
+        if (attempt > 0 && err instanceof NoAnswerError) Object.assign(err, { retryable: false });
+        throw err;
+      }
       if (options.signal?.aborted) throw err;
       if (options.canRetry && !options.canRetry()) throw err;
 

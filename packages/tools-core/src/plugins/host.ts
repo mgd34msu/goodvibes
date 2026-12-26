@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
@@ -22,7 +23,10 @@ import {
   unregisterActiveSynchronously,
   type PluginHostLifecycleContext,
 } from './host-lifecycle.ts';
+import { listInstalledBundles, validateBundleManifest, type InstalledBundleReceipt } from './bundles.ts';
+import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
+import { UNLOADED } from './not-running.ts';
 import type {
   ActivePluginRecord,
   PluginCommandInvokeContext,
@@ -51,7 +55,14 @@ import {
   mapBundleStatusToPluginStatus,
   normalizeAllowedPluginsSet,
 } from './status-mappers.ts';
-import type { PluginTrustTier } from './trust.ts';
+import {
+  MAX_MANIFEST_BYTES,
+  PluginTrustStore,
+  readRegularFileNoFollow,
+  resolveCapabilityManifest,
+  type PluginCapability,
+  type PluginTrustTier,
+} from './trust.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
 export class PluginRuntimeHost {
@@ -75,6 +86,10 @@ export class PluginRuntimeHost {
 
   private readonly activePlugins = new Map<string, ActivePluginRecord>();
   private readonly statuses = new Map<string, PluginRuntimeStatus>();
+  /** Of the plugins that a start loads. */
+  private readonly capabilitiesToCome = new Map<string, readonly PluginCapability[]>();
+  private readonly unwanted = new Set<string>();
+  private readonly beingLoaded = new Map<string, AbortController>();
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
@@ -135,6 +150,8 @@ export class PluginRuntimeHost {
       bundleLoader: this.bundleLoader,
       activePlugins: this.activePlugins,
       statuses: this.statuses,
+      unwanted: this.unwanted,
+      beingLoaded: this.beingLoaded,
       hostEventListeners: this.hostEventListeners,
       pluginEventWindows: this.pluginEventWindows,
       activeEventReservationsByPlugin: this.activeEventReservationsByPlugin,
@@ -257,10 +274,66 @@ export class PluginRuntimeHost {
   }
 
   /**
+   * Activates the skill, hook and policy packs, which run no code of their own, and lists the plugins as being
+   * loaded, which `loadAll` does.
+   */
+  async loadPacks(): Promise<void> {
+    await this.bundleLoader.reload();
+    const trust = new PluginTrustStore(this.trustStorePath);
+    for (const receipt of listInstalledBundles(this.ecosystemDir)) {
+      if (receipt.kind !== 'plugin' || this.statuses.has(receipt.id)) continue;
+      const trustTier = trust.getTrust(receipt.id, 'plugin')?.tier ?? 'untrusted';
+      this.capabilitiesToCome.set(receipt.id, this.capabilitiesOf(receipt, trustTier));
+      this.statuses.set(
+        receipt.id,
+        buildInactivePluginStatus({
+          id: receipt.id,
+          displayName: receipt.name,
+          version: receipt.version,
+          trustTier,
+          state: 'loading',
+        }),
+      );
+    }
+  }
+
+  /** What its manifest asks for and its tier allows. Nothing if that can't be read: such a plugin is turned away. */
+  private capabilitiesOf({ installDir }: InstalledBundleReceipt, tier: PluginTrustTier): readonly PluginCapability[] {
+    try {
+      const dir = resolveConfinedInstallDir(this.ecosystemDir, installDir);
+      if (!dir) return [];
+      const file = readRegularFileNoFollow(join(dir, 'goodvibes-bundle.json'), MAX_MANIFEST_BYTES);
+      const read = validateBundleManifest(JSON.parse(file.toString('utf8')));
+      return read.ok ? resolveCapabilityManifest(read.manifest.capabilities.runtime, tier).granted : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Whether one of the plugins that are still being loaded can have one of these capabilities. */
+  isLoadingAnyWith(capabilities: readonly PluginCapability[]): boolean {
+    return [...this.capabilitiesToCome].some(([id, own]) =>
+      this.statuses.get(id)?.state === 'loading' && own.some((capability) => capabilities.includes(capability)));
+  }
+
+  /**
    * Load all eligible installed plugin and non-plugin bundles.
    */
   async loadAll(): Promise<readonly PluginRuntimeStatus[]> {
     return this.reload();
+  }
+
+  /** Unloads at once what has not come up yet, one plugin or all, instead of after everything that is being loaded. */
+  endLoad(pluginId?: string): readonly string[] {
+    const id = pluginId?.startsWith('plugin:') ? pluginId.slice('plugin:'.length) : pluginId;
+    const ended = [...this.statuses.values()].filter((status) => status.state === 'loading' && (id === undefined || status.id === id));
+    for (const status of ended) {
+      this.unwanted.add(status.id);
+      this.statuses.set(status.id, { ...status, state: 'disabled', reason: UNLOADED });
+      this.beingLoaded.get(status.id)?.abort();
+      this.callbacks.onPluginUnloaded?.(status.id);
+    }
+    return ended.map((status) => status.id);
   }
 
   /**
@@ -526,6 +599,7 @@ export class PluginRuntimeHost {
       this.hotReloadWatcher.close();
       this.hotReloadWatcher = null;
     }
+    for (const load of this.beingLoaded.values()) load.abort();
     for (const [pluginId, active] of [...this.activePlugins.entries()]) {
       unregisterActiveSynchronously(this.internalCtx, active);
       try {

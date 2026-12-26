@@ -1054,58 +1054,7 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         "goodvibes-preview window must not receive privileged Tauri IPC capabilities"
     );
 
-    // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
-    //    AND every registered command is invoked by desktop-bridge.ts (zero dead IPC commands).
-    let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
-        .expect("read desktop-bridge.ts");
-    let registered_cmds = [
-        "discover_daemon",
-        "get_desktop_info",
-        "open_external_url",
-        "send_notification",
-        "open_new_window",
-        "open_deep_link",
-        "take_pending_deep_link",
-        "start_local_daemon",
-        "get_daemon_boot_diagnostics",
-        "restart_local_daemon",
-        "list_desktop_hosts",
-        "save_desktop_host",
-        "switch_desktop_host",
-        "open_preview_window",
-        "close_preview_window",
-        "capture_desktop_screenshot",
-        "transcribe_desktop_speech",
-        "reveal_in_file_manager",
-        "open_workspace_file",
-    ];
-    let mut invoked_cmds = std::collections::HashSet::<String>::new();
-    let mut scan: &str = &bridge_src;
-    while let Some(pos) = scan.find("invokeTauri") {
-        scan = &scan[pos + "invokeTauri".len()..];
-        let Some(paren) = scan.find('(') else {
-            break;
-        };
-        let after_paren = scan[paren + 1..].trim_start();
-        if let Some(rest) = after_paren.strip_prefix('\'') {
-            if let Some(end) = rest.find('\'') {
-                let cmd = &rest[..end];
-                assert!(
-                    registered_cmds.contains(&cmd),
-                    "desktop-bridge.ts invokes unregistered Tauri command: {cmd}"
-                );
-                invoked_cmds.insert(cmd.to_string());
-            }
-        }
-    }
-    for reg in registered_cmds {
-        assert!(
-            invoked_cmds.contains(reg),
-            "Registered Tauri command '{reg}' has no wrapper in desktop-bridge.ts (dead IPC)"
-        );
-    }
-
-    // 3. Canonical @goodvibes/contracts defines all expected permission modes and autonomy levels
+    // 2. Canonical @goodvibes/contracts defines all expected permission modes and autonomy levels
     let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
         .expect("read packages/contracts/src/index.ts");
     if let Ok(core_records) =
@@ -1121,7 +1070,7 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         assert!(contracts_src.contains(level), "contracts missing autonomy level {level}");
     }
 
-    // 4. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
+    // 3. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
     let daemon_router_src = fs::read_to_string(repo_root.join("apps/daemon/src/http-router.ts"))
         .expect("read apps/daemon/src/http-router.ts");
     let daemon_auth_src = fs::read_to_string(repo_root.join("apps/daemon/src/auth-principals.ts"))

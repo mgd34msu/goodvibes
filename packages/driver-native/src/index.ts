@@ -2074,8 +2074,12 @@ export class NativeAgentDriver implements AgentDriver {
                       }
                       const redactedErr = new Error(safePrimaryMsg);
                       redactedErr.name = effectivePrimaryErr.name;
-                      // The address in its sentence may be one kept as a secret.
-                      throw effectivePrimaryErr instanceof NoAnswerError ? Object.assign(redactedErr, { code: effectivePrimaryErr.code }) : redactedErr;
+                      if (effectivePrimaryErr instanceof NoAnswerError) {
+                        // The address in its sentence may be one kept as a secret.
+                        const { code } = effectivePrimaryErr;
+                        Object.assign(redactedErr, { code }, 'retryable' in effectivePrimaryErr ? { retryable: effectivePrimaryErr.retryable } : {});
+                      }
+                      throw redactedErr;
                     }
                   }
                   throw effectivePrimaryErr;

@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
-import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
+import { fetchGmailMail, GMAIL_PROFILE, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
 import { addressHeader, parseRecipients, replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
 import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
@@ -102,6 +102,11 @@ function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to
   const header = (people: readonly GraphPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
   const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
   return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
+}
+
+/** Whether something of a text is missing that another try can bring. */
+function isIncomplete({ missing }: WrittenText): boolean {
+  return missing !== undefined && missing !== 'too-long';
 }
 
 /** When a mail came in, in milliseconds; 0 when Graph does not say. */
@@ -1158,7 +1163,7 @@ export class EmailAccountRegistry {
       // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
       if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
         try {
-          const profResp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+          const profResp = await request(GMAIL_PROFILE);
           if (profResp.ok) {
             const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
             if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
@@ -1279,8 +1284,7 @@ export class EmailAccountRegistry {
     const body = await this.readGraphBody({ id: outlookId }, token, signal);
     if (body.retry) throw new Error('Outlook did not send the mail');
     const { text, attachments } = await outlookContent(body, files);
-    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
-    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
+    return { ...(text && !isIncomplete(body) ? { text } : {}), isIncomplete: isIncomplete(body), attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
   }
 
   /**
@@ -1338,7 +1342,7 @@ export class EmailAccountRegistry {
         body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
         received: files ? attachments : 'not known',
-        isIncomplete: body.retry,
+        isIncomplete: isIncomplete(body),
       });
       return true;
     };

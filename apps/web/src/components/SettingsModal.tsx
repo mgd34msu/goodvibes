@@ -20,6 +20,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { validateOAuthAuthorizationUrl } from '../lib/oauth-url.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
+import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -358,9 +359,13 @@ export function SettingsModal(props: {
     void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => {
       if (!cancelled) setModules(r.modules);
     }).catch(() => {});
-    void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
-      if (!cancelled) setProviders(r.providers);
-    }).catch(() => {});
+    const readProviders = (): void => {
+      void client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false }).then((r) => {
+        if (!cancelled) setProviders(r.providers);
+      }).catch(() => {});
+    };
+    readProviders();
+    const unsubPlugins = onPluginChanged(client, readProviders);
     void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => {
       if (!cancelled) setRules(r.rules);
     }).catch(() => {});
@@ -431,6 +436,7 @@ export function SettingsModal(props: {
     void refreshUsage();
     return () => {
       cancelled = true;
+      unsubPlugins();
       usageReqGenRef.current += 1;
     };
   }, [open, client, state.connection, activeSessionId]);
@@ -795,7 +801,7 @@ export function SettingsModal(props: {
                     try {
                       await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setProviders(refreshed.providers);
                       onNotify('Signed out of OpenAI Codex subscription.', 'info');
@@ -864,7 +870,7 @@ export function SettingsModal(props: {
                       activeCodexFlowRef.current = null;
                       setCodexSubFlow(null);
                       setCodexSubCode('');
-                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setProviders(refreshed.providers);
                       onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
@@ -921,7 +927,7 @@ export function SettingsModal(props: {
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             if (poll.status === 'authorized') {
                               setCopilotFlow(null);
-                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                               if (!isCurrentHost(reqClient, reqHostGen)) return;
                               setProviders(refreshed.providers);
                               onNotify('GitHub Copilot authenticated and saved securely!', 'success');
@@ -942,7 +948,7 @@ export function SettingsModal(props: {
                     onNotify={onNotify}
                     onChanged={() => {
                       const reqHostGen = hostGenRef.current;
-                      void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
+                      void client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false }).then((r) => {
                         if (isCurrentHost(client, reqHostGen)) setProviders(r.providers);
                       }).catch(() => {});
                     }}
@@ -998,7 +1004,7 @@ export function SettingsModal(props: {
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setEditingKeyEnv(null);
                                 setEditingKeyValue('');
-                                const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                                const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setProviders(refreshed.providers ?? []);
                                 onNotify(`Stored encrypted key ${p.apiKeyEnv}`, 'success');

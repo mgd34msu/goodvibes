@@ -126,7 +126,7 @@ export {
   type TurnExecutionContext,
   type TurnExecutor,
 } from './session-engine.ts';
-export { KernelWsHub, ModuleRegistry, type KernelWsHubMetrics, type WsConnectionAdapter } from './module-registry.ts';
+export { KernelWsHub, ModuleRegistry, WS_FRAME_TOO_LARGE, type KernelWsHubMetrics, type WsConnectionAdapter } from './module-registry.ts';
 export {
   buildDeltaAckEnvelope,
   ClientLiveDeltaTracker,
@@ -148,6 +148,7 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
+export { rowsWithWord, searchedWords, type IndexedTexts } from './word-index.ts';
 export {
   encodeWebSocketMessage,
   sweepStaleWebSocketOutboxes,

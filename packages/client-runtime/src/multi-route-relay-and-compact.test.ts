@@ -1509,6 +1509,7 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
       httpBaseUrl: 'http://127.0.0.1:4602',
       transport: 'sse',
       compact: true,
+      showsFiles: true,
       reconnect: false,
       fetchImpl: (async (input: string | URL | Request) => {
         seenSseUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);

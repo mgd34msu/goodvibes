@@ -88,9 +88,21 @@ const V1 = `
   CREATE TABLE usage_own_prices (model TEXT PRIMARY KEY, price TEXT NOT NULL) WITHOUT ROWID;
 `;
 
-const MIGRATIONS: readonly SchemaMigrationSpec[] = [
+export const USAGE_HISTORY_MIGRATIONS_NAMESPACE = 'usage-history';
+export const USAGE_HISTORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   { version: 1, name: 'usage_history_v1', checksumSource: V1, up: (db) => { db.exec(V1); } },
 ];
+
+/** Opens the database, made anew or brought up to date. */
+export function openUsageDatabase(path: string): Database {
+  const db = new Database(path, { create: true });
+  if (path !== ':memory:') chmodSync(path, 0o600);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA synchronous = NORMAL');
+  db.exec('PRAGMA busy_timeout = 5000');
+  runSchemaMigrations(db, USAGE_HISTORY_MIGRATIONS_NAMESPACE, USAGE_HISTORY_MIGRATIONS);
+  return db;
+}
 
 /** `unknownForm`: it can be opened, but what it holds is not laid out in a way GoodVibes knows. */
 export type FileProblem = 'unreadable' | 'unknownForm';
@@ -193,12 +205,7 @@ export class UsageStore {
   private readonly models = new Set<number>();
 
   constructor(path: string) {
-    this.db = new Database(path, { create: true });
-    if (path !== ':memory:') chmodSync(path, 0o600);
-    this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA synchronous = NORMAL');
-    this.db.exec('PRAGMA busy_timeout = 5000');
-    runSchemaMigrations(this.db, 'usage-history', MIGRATIONS);
+    this.db = openUsageDatabase(path);
   }
 
   close(): void {

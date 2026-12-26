@@ -46,7 +46,7 @@ export interface DaemonCleanupRefs {
   calibrationWatcher: FSWatcher | null;
   server: ReturnType<typeof Bun.serve<WsData>> | null;
   mcpClients: Map<string, McpClientEntry> | null;
-  disposeMcpReconnectTimers: (() => void) | null;
+  disposeMcpReconnectTimers: (() => Promise<void>) | null;
   universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler> | null;
   drivers: DriverRegistry | null;
   auth: DaemonAuthManager | null;
@@ -121,7 +121,7 @@ export function createDaemonStopper(deps: {
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
   readonly mcpClients: Map<string, McpClientEntry>;
-  readonly disposeMcpReconnectTimers: () => void;
+  readonly disposeMcpReconnectTimers: () => Promise<void>;
   readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
   readonly codeIndexStores: Map<string, CodeIndexStore>;
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
@@ -289,16 +289,16 @@ export function createDaemonStopper(deps: {
         try { d.dispose?.(); } catch { /* ignore */ }
       }
       await runBoundedPhase([remainsEnded()]);
-      try { disposeMcpReconnectTimers(); } catch { /* ignore */ }
       const mcpClientEntries = [...mcpClients.values()];
       mcpClients.clear();
-      await runBoundedPhase(
-        mcpClientEntries.map((entry) =>
+      await runBoundedPhase([
+        disposeMcpReconnectTimers(),
+        ...mcpClientEntries.map((entry) =>
           Promise.resolve()
             .then(() => entry.client.stop())
             .catch(() => {}),
         ),
-      );
+      ]);
       for (const sched of [...codeIndexSchedulers.values()]) {
         try { sched.dispose(); } catch { /* ignore */ }
       }

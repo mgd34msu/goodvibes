@@ -114,12 +114,14 @@ export function createPurchaseHost(deps: {
         // Which call sent which of several orders can't be told any more.
         const text = orders.filter((order) => order.sessionId === sessionId).map(({ forAgent }) => forAgent).join('\n');
         const { turnId, tools = [] } = sink.listMessages(sessionId).findLast(({ role }) => role === 'assistant') ?? {};
-        for (const { callId } of turnId === undefined ? [] : tools.filter(isCutOffOrder)) {
-          sink.commit([{
-            sessionId,
-            event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
-          }]);
-          changeFailedResult(sink, { sessionId, turnId }, callId, text);
+        if (turnId !== undefined) {
+          for (const { callId } of tools.filter(isCutOffOrder)) {
+            sink.commit([{
+              sessionId,
+              event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
+            }]);
+            changeFailedResult(sink, { sessionId, turnId }, callId, text);
+          }
         }
         deps.cutOffWork.addResult(sessionId, text);
       }

@@ -345,22 +345,35 @@ async function readResourceInspector(
     case 'knowledge': {
       const list = await readWholeList(async (offset) => {
         const res = await callAutoEnableRpc<{
-          nodes: Array<{ id: string; title: string; revision: number; body?: string }>;
+          nodes: Array<{
+            id: string; title: string; body: string; revision: number; updatedAt: number; writtenBy?: string; sourceUri?: string;
+            // Missing from a service of 4.4.0
+            links?: ReadonlyArray<{ title: string; relation: string; direction: 'outgoing' | 'incoming' }>;
+            aliases?: readonly string[];
+          }>;
           total: number;
-        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset });
+        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset, withConnections: true });
         return { items: res.nodes, total: res.total };
       }).catch(otherwise([]));
       return {
-        title: 'Knowledge Graph',
-        emptyMessage: 'No knowledge nodes yet. Use /knowledge save <title> :: <body>.',
+        title: 'Knowledge',
+        emptyMessage: 'No entries yet. Use /knowledge save <title> :: <text>.',
         deleteHint: 'delete',
         items: list.map((n) => ({
           id: n.id,
           label: n.title,
           desc: n.id,
-          right: `rev ${n.revision}`,
+          right: `version ${n.revision}`,
           status: 'ok' as const,
-          detailLines: [...(n.body ? [n.body, ''] : []), `Revision: ${n.revision}`, `ID: ${n.id}`, 'Press Ctrl+D to delete this node.'],
+          detailLines: [
+            ...(n.body ? [n.body, ''] : []),
+            ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
+            ...(n.links ?? []).map((link) => (link.direction === 'outgoing' ? `${link.relation} → ${link.title}` : `← ${link.relation} ${link.title}`)),
+            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
+            ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
+            `ID: ${n.id}`,
+            'Press Ctrl+D to delete this entry.',
+          ],
         })),
       };
     }

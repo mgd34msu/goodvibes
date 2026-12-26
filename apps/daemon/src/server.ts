@@ -830,7 +830,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       dataDir,
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
+    const provenance = createSessionProvenanceTracker({
+      sink,
+      live,
+      isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId),
+      hasOtherParty: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other',
+    });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -1736,6 +1741,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isSurfaceLeader,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      worksByItself: provenance.worksByItself,
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,

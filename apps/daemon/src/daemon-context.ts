@@ -647,6 +647,7 @@ export interface DaemonContext {
   readonly isSurfaceLeader: (surface: string) => boolean;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly worksByItself: (sessionId: string) => boolean;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;

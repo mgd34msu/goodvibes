@@ -56,6 +56,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./recorder-failure": {
+      "types": "./src/recorder-failure.ts",
+      "default": "./src/recorder-failure.ts"
+    },
     "./recordings": {
       "types": "./src/recordings.ts",
       "default": "./src/recordings.ts"
@@ -103,6 +107,10 @@
     "./version": {
       "types": "./src/version.ts",
       "default": "./src/version.ts"
+    },
+    "./wav": {
+      "types": "./src/wav.ts",
+      "default": "./src/wav.ts"
     }
   },
   "dependencies": {

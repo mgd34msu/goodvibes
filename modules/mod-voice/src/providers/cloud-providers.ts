@@ -5,8 +5,9 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { wavHeader } from '../capture/noise-suppression.ts';
+import { wavHeader } from '@goodvibes/contracts/wav';
 import { readSound, readSoundInJson, readTranscript, refusal, type SpokenSound } from './answers.ts';
+import { oggOpus, readWebmOpus } from './opus.ts';
 
 export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -83,6 +84,46 @@ export function googleSttEncodingForMimeType(rawMime?: string): string | undefin
     default:
       return undefined;
   }
+}
+
+/*
+ * What the services read, by their own documentation, against what GoodVibes records. Browsers make WebM with Opus.
+ * The microphones of the service and of the desktop app give WAV with 16,000 Hz, and so does a browser that makes
+ * neither WebM nor Ogg. Recordings in MP4 are from before GoodVibes 4.5.
+ *
+ * OpenAI:        WebM, Ogg, WAV, MP4 and others (developers.openai.com/api/docs/guides/speech-to-text)
+ * Deepgram:      WebM, Ogg, WAV, MP4 and others (developers.deepgram.com/docs/supported-audio-formats)
+ * Google Cloud:  WebM, Ogg, WAV, and no MP4 (docs.cloud.google.com/speech-to-text/docs/reference/rest/v1/RecognitionConfig)
+ * Azure Speech:  Ogg and WAV only (learn.microsoft.com/azure/ai-services/speech-service/rest-speech-to-text-short)
+ */
+
+const FORMATS: Readonly<Record<string, string>> = { 'audio.webm': 'WebM', 'audio.ogg': 'Ogg', 'audio.m4a': 'MP4', 'audio.mp3': 'MP3', 'audio.flac': 'FLAC', 'audio.wav': 'WAV' };
+
+const unreadable = (who: string, mimeType: string | undefined): Error =>
+  new Error(`${who} can't read ${FORMATS[audioFilenameForMimeType(mimeType)]} recordings. OpenAI and Deepgram can: set one of them up, and this one can be written down.`);
+
+/** Whether Google Cloud and Azure can't read it, and all the others can. */
+export const isMp4 = (mimeType: string | undefined): boolean => audioFilenameForMimeType(mimeType) === 'audio.m4a';
+
+/** Google has to be told the rate that stands in the file, unless it is WAV. */
+const GOOGLE_RATES: readonly (number | undefined)[] = [8_000, 12_000, 16_000, 24_000, 48_000];
+
+function opusRate(sound: Buffer, encoding: string | undefined): number | undefined {
+  const rate = encoding === 'WEBM_OPUS' ? readWebmOpus(sound)?.sampleRate
+    : encoding === 'OGG_OPUS' && sound.toString('latin1', 28, 36) === 'OpusHead' ? sound.readUInt32LE(40) : undefined;
+  return GOOGLE_RATES.includes(rate) ? rate : undefined;
+}
+
+/** The sound as Azure reads it, under the only two names it knows. */
+function forAzure(sound: Buffer<ArrayBuffer>, mimeType: string): { readonly body: Uint8Array<ArrayBuffer>; readonly contentType: string } {
+  const format = audioFilenameForMimeType(mimeType);
+  if (format === 'audio.wav') return { body: sound, contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000' };
+  const contentType = 'audio/ogg; codecs=opus';
+  if (format === 'audio.ogg') return { body: sound, contentType };
+  if (format !== 'audio.webm') throw unreadable(AZURE, mimeType);
+  const opus = readWebmOpus(sound);
+  if (!opus) throw new Error('No sound was found in the recording');
+  return { body: oggOpus(opus), contentType };
 }
 
 /** Google's own names for some of the languages. */
@@ -370,7 +411,9 @@ export async function transcribeGoogleCloud(params: {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud STT API key');
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT');
   const safeMimeType = params.mimeType !== undefined ? sanitizeVoiceAudioMimeType(params.mimeType) : undefined;
+  if (isMp4(safeMimeType)) throw unreadable(GOOGLE, safeMimeType);
   const encoding = googleSttEncodingForMimeType(safeMimeType);
+  const sampleRateHertz = opusRate(Buffer.from(cleanB64, 'base64'), encoding);
   const text = await askService(GOOGLE, apiKey, params, {
     url: 'https://speech.googleapis.com/v1/speech:recognize',
     headers: {
@@ -381,6 +424,7 @@ export async function transcribeGoogleCloud(params: {
       config: {
         languageCode: GOOGLE_LANGUAGES[params.languageCode ?? ''] ?? params.languageCode ?? 'en-US',
         ...(encoding ? { encoding } : {}),
+        ...(sampleRateHertz !== undefined ? { sampleRateHertz } : {}),
       },
       audio: { content: cleanB64 },
     }),
@@ -444,14 +488,15 @@ export async function transcribeAzureSpeech(params: {
   const lang = encodeURIComponent(params.language ?? 'en-US');
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT');
-  const audioBytes = Buffer.from(cleanB64, 'base64');
+  const { body, contentType } = forAzure(Buffer.from(cleanB64, 'base64'), safeMimeType);
   const text = await askService(AZURE, apiKey, params, {
     url: `https://${region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${lang}`,
     headers: {
       'ocp-apim-subscription-key': apiKey,
-      'content-type': safeMimeType,
+      'content-type': contentType,
+      accept: 'application/json',
     },
-    body: audioBytes,
+    body,
     isListening: true,
   }, (resp) => readTranscript(AZURE, resp, ({ RecognitionStatus, DisplayText }: AzureAnswer) => {
     // It says so in an answer that counts as a success

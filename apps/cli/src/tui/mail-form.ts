@@ -5,7 +5,7 @@
 import {
   deleteDraft, mailSenders, saveDraft, senderOfAccount, sendMail, type GoodVibesClient, type MailAccounts, type MailHandedIn, type MailSender, type UnsentMail,
 } from '@goodvibes/client-runtime';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 

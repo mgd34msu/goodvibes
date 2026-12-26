@@ -2109,7 +2109,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     safePrompt();
     if (input.onOpen) {
       let isUsed = Boolean(parsed.prompt?.trim());
-      (options.stdin ?? process.stdin).once('data', () => { isUsed = true; });
+      const typed: NodeJS.ReadableStream = options.stdin ?? process.stdin;
+      typed.once('data', () => { isUsed = true; });
       input.onOpen({
         // The terminal itself has the line of `--accessible` until it is sent, so nobody knows here whether there is one.
         isUsed: () => isUsed || inlineAccessible || rlClosed,

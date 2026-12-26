@@ -100,6 +100,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
@@ -157,7 +158,8 @@ export {
   type LoopbackPeerOwnerOptions,
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
-export { isHeldByUser, markWhatIsStarted } from './connection-holder.ts';
+export { markWhatIsStarted } from './connection-holder.ts';
+export { isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';

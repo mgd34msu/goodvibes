@@ -273,7 +273,7 @@ function parseProcNetTcpTable(
   return records;
 }
 
-function readProcFileSafe(path: string): string | null {
+export function readProcFileSafe(path: string): string | null {
   try {
     return readFileSync(path, 'utf8');
   } catch {
@@ -484,7 +484,8 @@ export function darwinProcess(pid: number): { readonly name: string; readonly pa
   };
 }
 
-function queryNativeDarwinLoopbackSockets(currentUid: number): readonly LoopbackTcpSocketRecord[] | null {
+/** All connections on this computer that programs of this user hold. */
+export function queryNativeDarwinLoopbackSockets(currentUid: number): readonly LoopbackTcpSocketRecord[] | null {
   const lib = loadDarwinLibProc();
   if (!lib) return null;
 

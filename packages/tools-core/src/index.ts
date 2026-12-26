@@ -2154,7 +2154,7 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${firstChars(r.description ?? r.markdown ?? '', 400)}`);
         return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 

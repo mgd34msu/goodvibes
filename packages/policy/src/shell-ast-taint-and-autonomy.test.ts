@@ -6434,6 +6434,11 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         'cat ~/Library/Safari/History.db',
         'cat ~/.config/chromium/Default/Login\\ Data',
         'cat ~/.mozilla/firefox/profiles.ini',
+        'cat ~/.config/mozilla/firefox/profiles.ini',
+        'cat ~/.config/vivaldi/Default/Cookies',
+        'cat ~/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default/Cookies',
+        'cat ~/snap/chromium/common/chromium/Default/Cookies',
+        'cat ~/Library/Application\\ Support/Microsoft\\ Edge\\ Beta/Default/Cookies',
       ];
       for (const cmd of sensitiveTargets) {
         const dec = await sensGate.evaluate({
@@ -6448,7 +6453,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         expect(dec.action, `sensitive path command must require ask: ${cmd}`).toBe('ask');
       }
       // Non-vacuous benign controls: ordinary project paths (including chromium.ts) are not false positives
-      for (const benignCmd of ['cat README.md', 'cat src/chromium.ts']) {
+      for (const benignCmd of ['cat README.md', 'cat src/chromium.ts', 'cat snap/chromium/snapcraft.yaml']) {
         const dec = await sensGate.evaluate({
           sessionId: 's-r11-sens',
           workspaceRoot: ws,

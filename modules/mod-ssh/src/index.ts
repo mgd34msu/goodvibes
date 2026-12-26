@@ -4,7 +4,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
 import type { SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
@@ -670,7 +670,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           if (action === 'list') return `Listing commands ${on}`;
           if (action === 'output') return `Reading the output of a command ${on}`;
           if (action === 'stop') return `Stopping a command ${on}`;
-          return `Running ${on}: ${command.replace(/\s+/g, ' ').trim().slice(0, 120)}`;
+          return `Running ${on}: ${firstChars(command.replace(/\s+/g, ' ').trim(), 120)}`;
         },
         execute: async (input, toolCtx) => {
           const { action, hostId, command, id } = input as {

@@ -4,7 +4,7 @@ import * as tls from 'node:tls';
 import { firstPart, unrefTimer } from '@goodvibes/contracts';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { SILENCE_MS } from '@goodvibes/sandbox';
-import type { Sent } from './outgoing.ts';
+import { LAST_ANSWER_MS, type Sent } from './outgoing.ts';
 import { refusalSaid, serviceName, type Refusal } from './refusals.ts';
 
 export interface IrcSending {
@@ -72,6 +72,8 @@ export function sayOnIrc(sending: IrcSending, tlsOpts?: { readonly ca?: string |
     let isOver = false;
     let next: ReturnType<typeof setTimeout> | undefined;
     let silence: ReturnType<typeof setTimeout> | undefined;
+    /** Once it is stopped, the server gets so long to say which lines it has. */
+    let last: ReturnType<typeof setTimeout> | undefined;
     const isStopped = (): boolean => refusal !== undefined || stops.some((stop) => stop?.aborted);
 
     const finish = (how: Omit<IrcSent, 'taken'> = {}): void => {
@@ -79,6 +81,7 @@ export function sayOnIrc(sending: IrcSending, tlsOpts?: { readonly ca?: string |
       isOver = true;
       clearTimeout(next);
       clearTimeout(silence);
+      clearTimeout(last);
       for (const stop of stops) stop?.removeEventListener('abort', onStop);
       socket.end('QUIT :done\r\n');
       resolve({ taken, ...how });
@@ -125,6 +128,11 @@ export function sayOnIrc(sending: IrcSending, tlsOpts?: { readonly ca?: string |
     const onStop = (): void => {
       if (joinedAt === undefined) finish({ noAnswer: 'It was stopped.' });
       else goOn();
+      if (isOver) return;
+      last ??= setTimeout(() => {
+        breakOff(`${IRC} did not answer any more.`);
+        socket.destroy();
+      }, LAST_ANSWER_MS);
     };
     const refuse = (words: string): void => {
       refusal ??= refusalSaid(IRC, words);

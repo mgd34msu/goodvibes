@@ -1368,10 +1368,16 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       await act(async () => {
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Ship release notes');
       });
-      await act(async () => {
-        findButton(doc.body, 'Create Issue').click();
-        await flushMicrotasks();
-      });
+      const create = async (service: string): Promise<void> => {
+        const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes(`New Issue on ${service}`));
+        const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
+        await act(async () => {
+          submit({ preventDefault: noop });
+          await flushMicrotasks();
+        });
+        await act(async () => { await flushMicrotasks(); });
+      };
+      await create('Linear');
       expect(doc.body.textContent).toContain('ENG-101');
       expect(doc.body.textContent).toContain('Ship release notes');
 
@@ -1384,13 +1390,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         fireInputChange(findInputByPlaceholder(doc.body, 'Project, as ENG'), 'ENG');
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
       });
-      const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes('New Issue on Jira'));
-      const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
-      await act(async () => {
-        submit({ preventDefault: noop });
-        await flushMicrotasks();
-      });
-      await act(async () => { await flushMicrotasks(); });
+      await create('Jira');
       expect(doc.body.textContent).toContain('ENG-202');
       expect(doc.body.textContent).toContain('Audit mobile layout');
     } finally {

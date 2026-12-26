@@ -267,7 +267,7 @@ export const staysBehind = (daemon: Pick<DaemonContext, 'dataDir'>): readonly st
 export async function describeHandoffFolders(
   daemon: DaemonContext,
   sessions: readonly SessionRecord[],
-  opts: { readonly includeGit: boolean; readonly cleanText: (text: string) => string },
+  opts: { readonly includeGit: boolean },
 ): Promise<DescribedFolders> {
   const c = containment(daemon);
   const allProjects = daemon.sink.listProjects();
@@ -334,7 +334,7 @@ export async function describeHandoffFolders(
         checkpoints.push({
           place: { ...(holding ?? place), ...(inWorktree !== undefined ? { inWorktree } : {}) },
           commitSha: cp.commitSha,
-          label: opts.cleanText(cp.label),
+          label: cp.label,
           ...(cp.turnId ? { turnId: cp.turnId } : {}),
           ...(cp.groupId ? { groupId: cp.groupId } : {}),
           createdAt: cp.createdAt,

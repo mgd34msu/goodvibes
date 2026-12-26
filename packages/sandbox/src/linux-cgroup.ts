@@ -45,6 +45,9 @@ function readTextFileSafe(path: string): string | null {
   }
 }
 
+/** Shows whether systemd starts something in a group of its own. */
+export const scopeTry = (systemdRunPath: string): string[] => [systemdRunPath, '--user', '--scope', '--quiet', '--', 'true'];
+
 /**
  * Probe Linux cgroup v2 + `systemd-run --user --scope` availability using the sandbox's
  * injected sync probe runner (or a custom test probe). Result is cached for live host calls.
@@ -111,10 +114,7 @@ export function detectLinuxCgroupAvailability(
   }
 
   try {
-    const probe = probeRunner(
-      [systemdRunPath, '--user', '--scope', '--quiet', '--', 'true'],
-      { stdout: 'ignore', stderr: 'ignore' },
-    );
+    const probe = probeRunner(scopeTry(systemdRunPath), { stdout: 'ignore', stderr: 'ignore' });
     if (probe.exitCode === 0) {
       const cap: LinuxCgroupCapability = {
         available: true,

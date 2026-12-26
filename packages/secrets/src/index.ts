@@ -201,12 +201,15 @@ export interface EncryptedSecretEntryV2 {
   readonly ciphertext: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  readonly isFor?: string | undefined;
 }
 
 interface StoredSecretEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  /** See `savedFor`. Versions up to 4.4 write none, and drop it from all entries when they change one. */
+  readonly isFor?: string | undefined;
 }
 
 /** Under their names. `undefined` stands for one that isn't there. */
@@ -1898,6 +1901,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
               value: decryptedValue,
               scope: v.scope,
               updatedAt: v.updatedAt,
+              ...(typeof v.isFor === 'string' ? { isFor: v.isFor } : {}),
             };
           } else if (typeof v.value === 'string') {
             // Backward-compatible legacy v1 un-AAD entry
@@ -1940,6 +1944,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         ciphertext: sealed.ciphertext,
         scope: entry.scope,
         updatedAt: entry.updatedAt,
+        ...(entry.isFor === undefined ? {} : { isFor: entry.isFor }),
       };
     }
 
@@ -2051,18 +2056,44 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
    * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
-   * back what stood there, for when something that belongs to them could not be saved.
+   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each: see
+   * `savedFor`.
    */
-  setAll(changes: SecretChanges): () => void {
+  setAll(changes: SecretChanges, isFor?: string): () => void {
     const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
     if (given.length === 0) return () => {};
-    const { before } = this.change(given, 'daemon-needed');
+    const { before } = this.change(given, 'daemon-needed', isFor);
     return () => {
       this.withWriteLock(() => {
         this.syncFromDiskIfChanged(true);
         this.putAll(before);
       });
     };
+  }
+
+  /**
+   * Adds what these secrets are for, by name, where it is missing: GoodVibes up to 4.4 saved them without it. They stay
+   * as they are otherwise. All in one write, and none when nothing is missing.
+   */
+  noteFor(places: Readonly<Record<string, string | undefined>>): void {
+    const wanted = Object.entries(places).map(([keyRaw, isFor]) => [validateSecretKey(keyRaw), isFor] as const);
+    const missing = (): StoredSecretEntries => {
+      const entries = new Map<string, StoredSecretEntry>();
+      for (const [key, isFor] of wanted) {
+        if (isFor === undefined) continue;
+        for (const name of [key, this.formerNames.get(key), this.standIns.get(key)?.from]) {
+          const entry = name !== undefined && Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          if (name !== undefined && entry && entry.isFor === undefined) entries.set(name, { ...entry, isFor });
+        }
+      }
+      return entries;
+    };
+    this.syncFromDiskIfChanged();
+    if (missing().size === 0) return;
+    this.withWriteLock(() => {
+      this.syncFromDiskIfChanged(true);
+      this.putAll(missing());
+    });
   }
 
   /** Writes these entries at once and returns what stood there before. */
@@ -2090,6 +2121,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private change(
     changes: ReadonlyArray<readonly [key: string, value: string | null]>,
     requestedScope?: CredentialScopeClass,
+    isFor?: string,
   ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
     const wanted = changes.map(([keyRaw, value]) => {
       const key = validateSecretKey(keyRaw);
@@ -2107,7 +2139,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
           // What was stored under a former name goes along; nothing is added there.
           if (!previous && (value === null || name !== key)) continue;
-          after.set(name, value === null ? undefined : { value, scope: name !== key && previous ? previous.scope : scope, updatedAt });
+          after.set(name, value === null ? undefined : {
+            value,
+            scope: name !== key && previous ? previous.scope : scope,
+            updatedAt,
+            ...(isFor === undefined ? {} : { isFor }),
+          });
         }
       }
       const before = this.putAll(after);
@@ -2154,6 +2191,17 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
     return this.entryOf(key)?.value;
+  }
+
+  /**
+   * What this one was saved for: the server it is sent to, or the program it is given to. That is kept elsewhere too,
+   * and what is there can be older when the service ended between the two writes. Whoever sends the secret compares them
+   * first. Nothing for one that was saved without it.
+   */
+  savedFor(keyRaw: string): string | undefined {
+    const key = validateSecretKey(keyRaw);
+    this.syncFromDiskIfChanged();
+    return this.entryOf(key)?.isFor;
   }
 
   has(keyRaw: string): boolean {

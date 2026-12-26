@@ -1,11 +1,14 @@
 /* Files are written under another name until they are whole. Who is ended by force meanwhile, or has no power any more, leaves that one behind. */
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { processStartedAt } from './process-start.ts';
 
-/** What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be. */
-export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+/**
+ * What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be,
+ * and so that no other program can have called it that.
+ */
+export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.goodvibes.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
 
 /** The number of the process that gave a file this unfinished name. */
 export function writerOf(name: string): number | undefined {
@@ -56,6 +59,33 @@ export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' =
     } catch {
       // The next start tries again.
     }
+  }
+}
+
+const OWN_NAME = /\.goodvibes\.tmp\.(\d+)\.[0-9a-f]{12}$/;
+
+export const hasUnfinishedName = (path: string): boolean => OWN_NAME.test(path);
+
+function isInRepository(path: string): boolean {
+  const folder = dirname(path);
+  return folder !== path && (existsSync(join(folder, '.git')) || isInRepository(folder));
+}
+
+/**
+ * For whoever comes across a file of a project anyway: deletes it if an earlier run of GoodVibes was writing it when that
+ * was ended, and says so. After a power cut nothing else may tell of it. In a repository only for the one who knows that
+ * it was not committed (`isUntracked`).
+ */
+export function removeIfUnfinished(path: string, isUntracked = false): boolean {
+  const pid = OWN_NAME.exec(path)?.[1];
+  if (pid === undefined || (!isUntracked && isInRepository(path))) return false;
+  try {
+    // In a shared folder, another computer may be writing it now.
+    if (lstatSync(path).ctimeMs >= performance.timeOrigin || isMakerRunning(Number(pid), path)) return false;
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
   }
 }
 

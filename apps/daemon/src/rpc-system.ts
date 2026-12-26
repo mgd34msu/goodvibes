@@ -34,7 +34,7 @@ import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE, removeIfUnfinished } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -362,7 +362,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           if (st.isSymbolicLink()) continue;
           if (st.isDirectory()) {
             walk(full, depth + 1);
-          } else if (st.isFile()) {
+          } else if (st.isFile() && !removeIfUnfinished(full)) {
             const relPath = relative(root, full).replace(/\\/g, '/');
             if (!q || relPath.toLowerCase().includes(q)) {
               out.push(relPath);

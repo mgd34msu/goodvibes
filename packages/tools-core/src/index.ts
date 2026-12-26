@@ -29,6 +29,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
+  removeIfUnfinished,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
@@ -881,7 +882,8 @@ export function createBuiltinCoreTools(options?: {
   const namesInFolder = async (realPath: string): Promise<string[]> => {
     const folder = openFolder(realPath);
     try {
-      return (await folder.entries()).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
+      return (await folder.entries()).filter((entry) => !removeIfUnfinished(join(realPath, entry.name)))
+        .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
     } finally {
       folder.close();
     }
@@ -1680,6 +1682,7 @@ export function createBuiltinCoreTools(options?: {
             } catch {
               continue;
             }
+            if (removeIfUnfinished(full)) continue;
             if (matches.length >= limit) {
               truncated = true;
               break;

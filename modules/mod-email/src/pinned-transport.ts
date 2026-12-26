@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { readCharacters, unrefTimer } from '@goodvibes/contracts';
+import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import {
   assertSafePublicHttpsUrl,
   Pace,
@@ -72,6 +73,24 @@ export function buildContainedUrl(baseOriginAndPrefix: string, rawSegment: strin
   return parsed.toString();
 }
 
+/** Why no connection to a mail server came about, in words. An error without a code of its own stays as it is. */
+export function noConnection(err: unknown, host: string, port: number): unknown {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  if (typeof code !== 'string') return err;
+  // Where nobody speaks TLS, Bun finds fault with an empty certificate.
+  const hasNone = err instanceof Error && 'cert' in err && typeof err.cert === 'object' && err.cert !== null && Object.keys(err.cert).length === 0;
+  const origin = `${host}:${port}`;
+  return new Error(hasNone || code.startsWith('ERR_SSL_')
+    ? `${origin} offers no encrypted connection. Encrypted, IMAP mostly uses port 993 and SMTP port 465 or 587.`
+    : whyNoAnswer(code, { origin, hostname: host, protocol: '' }, false), { cause: err });
+}
+
+/** The mail server sent nothing and took nothing for so long. */
+export function mailServerSilent(ms: number): Error {
+  const minutes = ms / 60_000;
+  return new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`);
+}
+
 export async function connectPinnedMailSocket(params: {
   readonly host: string;
   readonly port: number;
@@ -127,7 +146,7 @@ export async function connectPinnedMailSocket(params: {
         const timer = setTimeout(() => {
           cleanup();
           sock.destroy();
-          reject(new Error(`${params.label} connect timed out`));
+          reject(mailServerSilent(SILENCE_MS));
         }, index < params.addresses.length - 1 ? 12_000 : SILENCE_MS);
         unrefTimer(timer);
         if (params.signal) {
@@ -153,7 +172,7 @@ export async function connectPinnedMailSocket(params: {
       if (params.signal?.aborted) break;
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(`${params.label} connect failed for "${params.host}"`);
+  throw noConnection(lastErr, params.host, params.port);
 }
 
 export interface MailRequestInit {
@@ -412,8 +431,7 @@ export function createLineSocketReader(
       if (idx !== -1) waiters.splice(idx, 1);
       closed = true;
       try { sock.destroy(); } catch { /* ignore */ }
-      const minutes = silenceMs / 60_000;
-      reject(new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`));
+      reject(mailServerSilent(silenceMs));
     }, silenceMs);
     unrefTimer(timer);
     waiters.push(waiter);
@@ -422,7 +440,7 @@ export function createLineSocketReader(
   const waitMore = async (): Promise<void> => {
     if (aborted) throw new Error('Mail operation aborted');
     if (overflowed) throw new Error('Mail server response exceeded buffer limit');
-    if (closed) throw new Error('Mail socket closed unexpectedly');
+    if (closed) throw new Error('The mail server ended the connection');
     if (paused) {
       paused = false;
       sock.resume();

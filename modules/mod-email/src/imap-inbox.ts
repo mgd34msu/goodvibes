@@ -278,7 +278,7 @@ function unsentMail(inbox: Inbox, user: string, { uid, arrivedAt }: Wanted['each
     ...(arrivedAt !== undefined ? { receivedAt: arrivedAt, arrivedAt } : {}),
     fromAddr: 'unknown@imap',
     toAddr: user,
-    subject: isIncomplete ? '(no subject)' : '(oversized message skipped)',
+    subject: isIncomplete ? '(no subject)' : '(mail that could not be read)',
     body,
     isIncomplete,
   };
@@ -306,7 +306,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         const inbox = await open();
         connection = { inbox, reader: new MailReader(inbox, mailbox) };
         if (first.uidValidity !== undefined && inbox.uidValidity !== undefined && first.uidValidity !== inbox.uidValidity) {
-          throw new Error(`IMAP UIDVALIDITY rotated during fallback reconnect (${first.uidValidity} -> ${inbox.uidValidity})`);
+          throw new Error('The mail server gave the mails of the inbox other numbers meanwhile. The next sync reads them again');
         }
       }
       try {
@@ -329,7 +329,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         if (signal?.aborted || !isImapBufferLimitError(err)) throw err;
         beyondLimits += 1;
         if (mail.uid !== undefined) {
-          messages.push(unsentMail(first, user, mail, '[Skipped: IMAP message exceeded sync buffer safety limit]', false));
+          messages.push(unsentMail(first, user, mail, '[This mail could not be read: what the mail server says about its headers and parts is too large.]', false));
         } else if (messages.length === 0 && beyondLimits >= 2) {
           break;
         }

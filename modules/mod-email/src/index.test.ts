@@ -480,7 +480,7 @@ describe('mod-email', () => {
           });
         },
       }),
-    ).rejects.toThrow(/UIDVALIDITY rotated/i);
+    ).rejects.toThrow('gave the mails of the inbox other numbers meanwhile');
   });
 
   test('multi-account background polling does not starve account #3 when accounts #1 and #2 hang/fail', async () => {

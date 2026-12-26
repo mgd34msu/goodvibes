@@ -270,6 +270,10 @@ function describeAccount(account: EmailAccountRecord): string {
   return `${account.label} (${account.emailAddress})`;
 }
 
+const signInMissing = (account: EmailAccountRecord): Error => (
+  new Error(`The mail server, the user name or the password of ${describeAccount(account)} is missing. Connect this mailbox again.`)
+);
+
 const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
 
 /** So many mailboxes are asked together, and the next when one has answered. One that does not answer leaves room for the others. */
@@ -1356,7 +1360,7 @@ export class EmailService {
       }
       const creds = await this.accounts.readCredentialsAsync(targetAccountId);
       if (!account.imapHost || !creds?.username || !creds.password) {
-        throw new Error(`IMAP credentials incomplete for account "${targetAccountId}"`);
+        throw signInMissing(account);
       }
       host = account.imapHost;
       port = account.imapPort ?? 993;
@@ -1706,7 +1710,7 @@ export class EmailService {
     };
     if (account.provider !== 'imap-smtp') return { ...common, kind: account.provider === 'gmail-oauth' ? 'gmail' : 'outlook' };
     const source = await this.imapMailboxOf(account.id);
-    if (!source) throw new Error(`IMAP credentials incomplete for account "${account.id}"`);
+    if (!source) throw signInMissing(account);
     return { ...common, kind: 'imap', source };
   }
 
@@ -2557,7 +2561,7 @@ export class EmailService {
         } else {
           const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
           if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
-            throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+            throw signInMissing(targetAccount);
           }
           result = await sendOverSmtp(targetAccount.smtpHost, targetAccount.smtpPort ?? 587, creds.username, creds.password);
         }

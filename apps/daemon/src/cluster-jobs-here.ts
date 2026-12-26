@@ -46,6 +46,8 @@ interface JobHere {
   readonly sessionIds: Set<string>;
   /** The cards and secret requests of the job that wait here for an answer. */
   readonly openQuestions: Set<string>;
+  /** What the machine that sent it last heard: whether it waits for the user here. */
+  saidToAsk: boolean;
   readonly detach: Array<() => void>;
   /** The session of an agent; a workflow step has none that can be paused. */
   agentSessionId?: string | undefined;
@@ -239,6 +241,7 @@ export class JobsHere {
       abort: new AbortController(),
       sessionIds: new Set(),
       openQuestions: new Set(),
+      saidToAsk: false,
       detach: [],
       written: new Map(),
       sentText: '',
@@ -575,12 +578,19 @@ export class JobsHere {
         : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
       const answered = event.type === 'approval.resolved' ? event.approval.id
         : event.type === 'secret_prompt.resolved' ? event.promptId : undefined;
-      const wasWaiting = job.openQuestions.size > 0;
       if (asked && this.isOfJob(job, asked.sessionId)) job.openQuestions.add(asked.id);
       else if (answered) job.openQuestions.delete(answered);
-      // The machine that sent the job hears at once; the next heartbeat repeats it.
-      if (wasWaiting !== job.openQuestions.size > 0) this.beat(job);
+      else return;
+      tell();
     }));
+    // The machine that sent the job hears at once; the next heartbeat repeats it.
+    const tell = (): void => { if (this.isAsking(job) !== job.saidToAsk) this.beat(job); };
+    job.detach.push(this.daemon.sessionWaits.onChange(tell));
+  }
+
+  /** Whether something of the job waits for an answer here, a workflow it has called too. */
+  private isAsking(job: JobHere): boolean {
+    return job.openQuestions.size > 0 || [...job.sessionIds].some((id) => this.daemon.sessionWaits.of(id)?.isForUser);
   }
 
   /** Whether the job works in this session, or in one that started it. */
@@ -676,13 +686,14 @@ export class JobsHere {
     if (job.isOver) return;
     const { frame } = job;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
+    job.saidToAsk = this.isAsking(job);
     const isSent = this.send(frame.ownerNodeId, {
       kind: 'job.heartbeat',
       jobId: frame.jobId,
       workerNodeId: frame.workerNodeId,
       fencingEpoch: frame.fencingEpoch,
       leaseTtlMs: frame.leaseTtlMs,
-      ...(job.openQuestions.size > 0 ? { waitingForUser: true as const } : {}),
+      ...(job.saidToAsk ? { waitingForUser: true as const } : {}),
       ...(this.isPaused(job) ? { paused: true as const } : {}),
       ...(job.followed !== undefined ? { followed: job.followed } : {}),
       sentAt: this.daemon.clockNow(),

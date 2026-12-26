@@ -27,6 +27,7 @@ import {
 import { ExposureTracker } from '@goodvibes/policy';
 import { createDaemonClusterBridges, type ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { startDaemon } from './server.ts';
+import { SessionWaits } from './session-waits.ts';
 import {
   createApprovalAwareStepTimeout,
   createPausableStepTimeout,
@@ -143,6 +144,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       const unattended: string[] = [];
       const daemonPort: ClusterBridgeDaemonPort = {
         sink: daemon.sink,
+        sessionWaits: new SessionWaits(daemon.sink),
         engine: daemon.engine,
         policy: daemon.engine.policy,
         exposure: workerExposure,
@@ -336,6 +338,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
 
     const daemonPort: ClusterBridgeDaemonPort = {
       sink: daemon.sink,
+      sessionWaits: new SessionWaits(daemon.sink),
       engine: daemon.engine,
       policy: daemon.engine.policy,
       exposure: new ExposureTracker(),
@@ -598,6 +601,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       fallbackProj: { id: string; name: string; path: string; createdAt: number; updatedAt: number },
     ): ClusterBridgeDaemonPort => ({
       sink: d.sink,
+      sessionWaits: new SessionWaits(d.sink),
       engine: d.engine,
       policy: d.engine.policy,
       exposure: new ExposureTracker(),
@@ -1006,7 +1010,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
 
       let timedOut = 0;
       const watcher = createApprovalAwareStepTimeout({
-        sink: daemon.sink,
+        waits: new SessionWaits(daemon.sink),
         sessionId: sess.id,
         timeoutMs: 1_000,
         clock: fakeClock,

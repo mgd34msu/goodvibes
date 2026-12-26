@@ -1,18 +1,10 @@
 /** The workflows agents have called: a call is over when the run is, also when a restart comes in between. */
-import type { WorkflowRunView } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
 
 /** The tool GoodVibes' own agent calls them with. */
 const RUN_WORKFLOW = 'workflows_run';
-
-/** Whether nothing of a run is at work: it waits for an answer of the user, for a free place or for another machine. */
-export function onlyWaits({ status, steps }: WorkflowRunView): boolean {
-  if (status === 'waiting_approval') return true;
-  return status === 'running' && steps.some((step) => step.waitsOn !== undefined)
-    && steps.every((step) => step.status !== 'running' || step.waitsOn !== undefined);
-}
 
 export class WorkflowCalls {
   constructor(

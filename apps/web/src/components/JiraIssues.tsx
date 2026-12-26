@@ -10,6 +10,7 @@ import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { SignInForm } from './SignInForm.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
@@ -87,7 +88,8 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const project = typed['project'] ?? (projects.length === 1 ? projects[0] ?? '' : '');
   const title = typed['title'] ?? '';
   const isReady = project.trim() !== '' && title.trim() !== '';
-  const isSigningIn = isSignInOpen ?? issues.reading?.code === 'SIGN_IN_NEEDED';
+  const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
+  const isSigningIn = isSignInOpen ?? isSignInNeeded;
   const create = (): void => {
     if (!client || !isReady) return;
     const isOut = takenOut({ title });
@@ -121,7 +123,9 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           <button type="submit" className="gv-btn">Search</button>
         </form>
         <strong>{jql === MINE ? 'Your Open Issues' : 'Issues Found'}{forgeListCount(issues)}</strong>
-        <ForgeListRows list={issues} noun="issues" none={jql === MINE ? 'No open issue is assigned to you.' : 'No issue fits.'}>
+        {/* What helps without a sign-in is the form for it, which is open then. */}
+        {issues.reading && <ReadingLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
+        <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MINE ? 'No open issue is assigned to you.' : 'No issue fits.'}>
           {({ key, summary, status, url }) => (
             <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
               <span style={{ overflowWrap: 'anywhere' }}><strong>{key}</strong> {summary}</span>

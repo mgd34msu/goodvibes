@@ -4,13 +4,13 @@
  */
 import { useId, useState, type ReactNode } from 'react';
 import {
-  branchFor, FORGE_VERDICTS, FORGES, type Forge, type ForgeCheck, type ForgeItem, type GoodVibesClient, type NewPullRequest, type ProgramRpcCall,
-  type Review,
+  branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeItem, type GoodVibesClient, type NewPullRequest,
+  type ProgramRpcCall, type Review,
 } from '@goodvibes/client-runtime';
 import type { ForgeId, ProjectRemotes } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/kept-form.ts';
-import { useReadingByItself, type Reading, type WhyRead } from '../lib/readings.ts';
+import { useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { askingInTurn, type Asker } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -67,6 +67,11 @@ const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.s
 /** This server has nothing of the kind, as a Bitbucket of one's own has no issues, or an older GoodVibes can't read it. */
 const isMissingThere = (reading: Reading | undefined): boolean => reading?.code === 'NOT_ON_THIS_SERVER' || reading?.isOff === true;
 
+const isTrouble = (reading: Reading | undefined): reading is Reading => reading !== undefined && reading.code !== 'BRANCH_NOT_THERE';
+
+/** It could not be read yet, and why is said above all the lists. */
+const isStillOut = ({ isLoaded, reading }: Pick<ForgeList<unknown>, 'isLoaded' | 'reading'>): boolean => !isLoaded && isTrouble(reading);
+
 /** "Pull requests, issues and checks" */
 function together(labels: readonly string[]): string {
   const [first = '', ...rest] = labels;
@@ -79,7 +84,7 @@ function troublesOf(parts: readonly Part[]): ReadonlyArray<{ readonly reading: R
   const troubles = new Map<string, { readonly reading: Reading; readonly parts: Part[] }>();
   for (const part of parts) {
     const { reading } = part;
-    if (!reading || reading.code === 'BRANCH_NOT_THERE') continue;
+    if (!isTrouble(reading)) continue;
     const said = reading.problem ?? reading.waits ?? '';
     const same = troubles.get(said);
     if (same) same.parts.push(part);
@@ -165,18 +170,30 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
     if (isShown) load(parts, why);
   }, [nameOf(''), branch ?? '', isShown, useReturns()].join(' '));
 
+  const [isModuleOff, setModuleOff] = useState(false);
+  const { read } = useReadings(client);
+  // That server is asked for nothing yet, so the lists don't tell whether the module is on.
+  useReadingByItself(client, isConnected && isElsewhere, undefined, () => {
+    void read<{ readonly modules: ReadonlyArray<{ readonly id: string; readonly enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
+      setModuleOff(modules.find(({ id }) => id === forge.moduleId)?.enabled === false);
+    });
+  });
+
   const troubles = isShown ? troublesOf(parts) : [];
   const needsSignIn = isElsewhere || troubles.some(({ reading }) => reading.code === 'SIGN_IN_NEEDED');
   const isSigningIn = isSignInOpen ?? needsSignIn;
   const [pullRequests] = lists;
 
-  if (all.every(({ reading }) => reading?.isOff)) {
+  if (isElsewhere ? isModuleOff : all.every(({ reading }) => reading?.isOff)) {
     return (
       <SwitchedOff
         client={client}
         call={(method, params, options) => client?.call(method, params, options) ?? Promise.resolve()}
         moduleId={forge.moduleId}
-        onOn={() => load(all, { isByPerson: true, isChanged: true })}
+        onOn={() => {
+          setModuleOff(false);
+          if (isShown) load(all, { isByPerson: true, isChanged: true });
+        }}
         onError={tellError}
       >
         {heading ?? forge.name} is switched off.
@@ -186,6 +203,15 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const endTyping = (): void => {
     setHeld(undefined);
     if (written.trim() === '' || written.trim() === firstName) type(() => ({ repository: undefined }));
+  };
+  /** What needs a sign-in to be sent opens the fields for it, also where all can be read without one. */
+  const sending = async <T,>(work: Promise<T>): Promise<T> => {
+    try {
+      return await work;
+    } catch (err) {
+      if (isRefused(err, 'SIGN_IN_NEEDED')) setSignInOpen(true);
+      throw err;
+    }
   };
   const beginReview = ({ id }: ForgeItem): void => {
     setReviewBegun(true);
@@ -217,7 +243,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
         <div className="gv-muted">
           {repository
             ? `A repository on ${forge.name} is written as ${forge.example}.`
-            : `${cwd && cwd !== '.' ? `This project has no repository on ${forge.name}. ` : ''}Type one as ${forge.example} to see it here.`}
+            : `${cwd && cwd !== '.' ? `GoodVibes found no repository of this project on ${forge.name}. ` : ''}Type one as ${forge.example}, or enter the address of your own server under "Sign-in".`}
         </div>
       )}
       {isElsewhere && (
@@ -226,15 +252,25 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
         </div>
       )}
       {troubles.map(({ reading, parts: wanted }) => (
-        <ReadingLine key={wanted.map(({ label }) => label).join()} reading={reading} what={together(wanted.map(({ label }) => label))} onLoad={() => load(wanted, { isByPerson: true })} />
+        <ReadingLine
+          key={wanted.map(({ label }) => label).join()}
+          reading={reading}
+          what={together(wanted.map(({ label }) => label))}
+          // What helps then is the sign-in, which is open below. After it they are read again.
+          onLoad={reading.code === 'SIGN_IN_NEEDED' ? undefined : () => load(wanted, { isByPerson: true })}
+        />
       ))}
-      {isShown && readChecks && !isMissingThere(checks.reading) && <Checks list={checks} branch={branch} />}
+      {isShown && readChecks && !isMissingThere(checks.reading) && !isStillOut(checks) && <Checks list={checks} branch={branch} />}
       {isShown && lists.map(({ label, list, reading }, i) => !isMissingThere(reading) && (
         <div key={label} className="gv-dest-stack" style={{ gap: 6 }}>
-          <strong>{label}{forgeListCount(list)}</strong>
-          <ForgeListRows list={{ ...list, reading: undefined }} noun={lower(label)}>
-            {(item) => <ItemRow item={item} onReview={sendReview && i === 0 ? () => beginReview(item) : undefined} />}
-          </ForgeListRows>
+          {!isStillOut(list) && (
+            <>
+              <strong>{label}{forgeListCount(list)}</strong>
+              <ForgeListRows list={{ ...list, reading: undefined }} noun={lower(label)}>
+                {(item) => <ItemRow item={item} onReview={sendReview && i === 0 ? () => beginReview(item) : undefined} />}
+              </ForgeListRows>
+            </>
+          )}
           {i === 0 && sendReview && typed['reviewed'] && typed['reviewedAt'] === repository && (
             <ReviewForm
               name={`${hostId}:${formName}:review`}
@@ -242,7 +278,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
               isBegun={isReviewBegun}
               typed={typed}
               type={type}
-              onSend={client ? (review) => sendReview(callOf(client), repository, review) : undefined}
+              onSend={client ? (review) => sending(sendReview(callOf(client), repository, review)) : undefined}
               forge={forge}
               onNotify={onNotify}
             />
@@ -258,7 +294,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
           into={at?.mainBranch ?? 'main'}
           forge={forge}
           onSend={client ? async (pullRequest) => {
-            const created = await forge.createPullRequest(callOf(client), repository, pullRequest);
+            const created = await sending(forge.createPullRequest(callOf(client), repository, pullRequest));
             void pullRequests?.load({ isChanged: true });
             return created;
           } : undefined}

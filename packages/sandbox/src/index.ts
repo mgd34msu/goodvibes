@@ -18,6 +18,7 @@ export {
   readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  TooLargeError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,

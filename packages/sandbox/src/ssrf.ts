@@ -428,6 +428,9 @@ export async function readBoundedTextStream(resp: Response, maxBytes: number): P
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
+/** A body is larger than its reader takes. */
+export class TooLargeError extends Error {}
+
 /** The pieces of a body. When much of it is there already, the thread is free in between. */
 async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
   if (!resp.body) return;
@@ -442,7 +445,7 @@ async function* boundedPieces(resp: Response, maxBytes: number, label: string): 
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`${label} exceeded ${maxBytes} byte limit`);
+        throw new TooLargeError(`${label} exceeded ${maxBytes} byte limit`);
       }
       yield value;
       if (pace.isDue()) await pace.rest();

@@ -79,8 +79,6 @@ import {
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const START_TIMEOUT_MS = 15_000;
-const REWIND_TIMEOUT_MS = 30_000;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
@@ -223,7 +221,6 @@ export async function createOpenCodeV2Session(
       ...(isReadOnly ? { agent: 'plan' } : {}),
       ...(reference ? { model: reference } : {}),
     },
-    signal: AbortSignal.timeout(START_TIMEOUT_MS),
   }));
   const id = words(created['id']);
   if (!id) throw new Error('OpenCode began a conversation, but did not say its id.');
@@ -820,19 +817,18 @@ class OpenCodeV2Conversation implements DriverSession {
     const first = this.rewindPoints[index];
     // The first turn can hold the history before it as text, which must stay.
     if (!first || index === 0) return false;
-    const signal = AbortSignal.timeout(REWIND_TIMEOUT_MS);
     const refused = 'OpenCode did not go back';
     try {
       // Without `files: false` OpenCode would also undo what was changed in the folder.
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/stage'), refused, { body: { messageID: first.nativeId, files: false }, signal });
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/commit'), refused, { signal });
+      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/stage'), refused, { body: { messageID: first.nativeId, files: false } });
+      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/commit'), refused);
     } catch {
       await tell(this.server, 'DELETE', sessionPath(this.ownId, '/revert'), refused).catch(() => {});
       return false;
     }
     this.rewindPoints.length = index;
     this.completedTurns = first.completedBefore;
-    const newest = await readNewestMessage(this.server, this.ownId, signal).catch(() => undefined);
+    const newest = await readNewestMessage(this.server, this.ownId, this.input.serverExited).catch(() => undefined);
     if (newest) this.goOnFrom(newest);
     return true;
   }

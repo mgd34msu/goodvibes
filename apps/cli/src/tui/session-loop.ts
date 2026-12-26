@@ -95,7 +95,7 @@ import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -211,6 +211,7 @@ import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
+import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openForgeScreen } from './forge-screen.ts';
@@ -1108,6 +1109,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'proposals',
     'remote',
     'linked',
+    'chat-handover',
     'tailscale',
     'measurements',
     'speech',
@@ -1252,14 +1254,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'sessions') {
-      const sessions = sessionEntries(tui.client.getState());
-      const query = opts?.initialQuery ?? '';
       const list: SessionsModal = {
         kind: 'sessions',
-        sessions,
-        query,
-        selectedIndex: query ? 0 : Math.max(0, sessions.findIndex((s) => s.id === tui.activeSessionId)),
+        sessions: sessionEntries(tui.client.getState()),
+        query: opts?.initialQuery ?? '',
+        selectedIndex: 0,
       };
+      list.selectedIndex = firstRow(list, tui.activeSessionId);
       tui.activeWorkspaceModal = list;
       searchMessages(tui, actions, list);
       renderNow();
@@ -1314,6 +1315,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
     if (kind === 'remote') { openRemoteScreen(tui, actions); return; }
     if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
+    if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
@@ -2572,6 +2574,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
+      { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
@@ -2609,6 +2612,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:autonomy') { await openWorkspaceModal('autonomy'); return; }
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
+    if (picked.id === '__modal:chat-handover') { await openWorkspaceModal('chat-handover'); return; }
     if (picked.id === '__modal:import') { await openWorkspaceModal('import'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }

@@ -56,7 +56,7 @@ The folder you start in becomes a project. In a folder below a project you alrea
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
 | `/mcp` | **MCP Servers** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
 | `/modules` | **Modules** | Search all 37 modules and turn them on and off |
-| `/sessions` (`/ls`) | **Chats** | Search by title, model, branch and what was written (each chat shows how many of its messages match; `/search <words>` opens the list with these words), see the branches and messages of a chat, open another one, begin a new one (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
+| `/sessions` (`/ls`) | **Chats** | Search by title, model, branch and what was written (each chat shows how many of its messages match; `/search <words>` opens the list with these words), see the branches and messages of a chat, open another one, begin a new one (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`). The first row opens **Move or Save a Chat** |
 | `/theme` (`/themes`) | **Themes** | Choose the colors, seen while you choose: 14 themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) and `auto`, which takes the colors of your terminal |
 | `/effort` | **Reasoning Effort** | How long the model thinks: `none`, `low`, `medium`, `high` or `max`. It stays set. With another agent program, the levels its model has, kept for this conversation and as the last choice for that model |
 | `/cluster` | **Your Machines** | Make a [group of your machines](web-desktop-and-remote.md#multi-machine-cluster-mesh--power-management), let another one in, see how each is linked, connect or disconnect it, say whether it takes work, and take it out |
@@ -67,6 +67,7 @@ The folder you start in becomes a project. In a folder below a project you alrea
 
 The menu also opens **Purchases**, which shows [what the agent buys](autonomy-and-permissions.md#purchases) and lets you confirm, decline or cancel it, and:
 
+- **Move or Save a Chat**: [Move a chat](web-desktop-and-remote.md#moving-and-saving-a-chat) to another computer, save it as a file in your Downloads folder, or take one in from a file. You see how far it is, and can stop it. It goes on when you close the page.
 - **Pull Requests and Issues**: Those of the open project, with the checks of its branch, at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
 - **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, and take one or give it back.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.

@@ -76,7 +76,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
 
 ### Moving and Saving a Chat
 
-**Beside a Chat (`Ctrl+J`, then Chat), Move** moves the open chat to a [linked computer](#remote-access-e2ee-noise-nk-relay--tunnels) or to one whose address and token you enter. The chat goes on there, and here it can only be read.
+**Beside a Chat (`Ctrl+J`, then Chat), Move** moves the open chat to a [linked computer](#remote-access-e2ee-noise-nk-relay--tunnels) or to one whose address and token you enter. The chat goes on there, and here it can only be read. In the terminal app, **Move or Save a Chat** in the menu (`Ctrl+K`) or at the top of the list of chats does the same, for the open chat or another one you choose.
 
 - **What goes along**: all branches of the chat with their notes, the agents it has started and theirs, attached files of any size, what the model was given, messages that wait, and what you left out for the model. **With its branch and the changed files** also takes the commits and changes of its folders and its checkpoints. They come into a new worktree there, so that nothing in the project's own folder changes. The project has to be open there; if it isn't, you are told before anything is sent.
 - **While it moves**: it begins as soon as nothing runs in the chat. The large part goes while you can go on working in the chat, and only what changed since then holds it up at the end. You see how much has gone. **Keep it here** stops it at any time.

@@ -24,8 +24,8 @@ import { insertMention, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
+  chooseListRow,
   getSettingsTopics,
-  goToListedChat,
   handleHostsModalHit,
   handleWorkspaceModalKey,
   showSelectedChange,
@@ -50,7 +50,7 @@ import {
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { shownContextUse } from './context-use.ts';
-import { searchMessages, shownSessions } from './found-chats.ts';
+import { firstRow, listRows, searchMessages } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -504,10 +504,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
-            const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
+            const target = Number.isFinite(idx) ? listRows(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
-                goToListedChat(tui, actions, target);
+                chooseListRow(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.renderNow();
@@ -1022,7 +1022,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
-        if (wm.kind === 'sessions') searchMessages(tui, actions, wm);
+        if (wm.kind === 'sessions') {
+          wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+          searchMessages(tui, actions, wm);
+        }
         actions.renderNow();
       } else if (wm.kind === 'setup') {
         const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';

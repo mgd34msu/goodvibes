@@ -254,6 +254,7 @@ export type WorkspaceModalKind =
   | 'proposals'
   | 'remote'
   | 'linked'
+  | 'chat-handover'
   | 'tailscale'
   | 'measurements'
   | 'usage'

@@ -14,7 +14,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -141,7 +141,7 @@ export async function redeemShareToken(
   },
 ): Promise<ShareRedeemOutcome> {
   const fetcher = opts?.fetchImpl ?? fetch;
-  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : '';
+  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : getAppBasePath();
   const url = `${base}/api/share/redeem`;
   let resp: Response;
   try {

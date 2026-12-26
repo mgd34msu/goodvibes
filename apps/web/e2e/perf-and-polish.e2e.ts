@@ -150,7 +150,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       expect(rootInertAfterClose).toBe(false);
 
       // 3. xterm key passthrough: Ctrl+B and Ctrl+K inside .gv-xterm-host MUST NOT toggle sidebar or open palette
-      // Close mobile drawer if open so Developer Cockpit toggle is unobstructed
+      // Close the drawer of a phone, which would cover the button
       if (isPhone) {
         const backdrop = page.locator('button.gv-mobile-backdrop');
         if (await backdrop.isVisible()) {
@@ -159,7 +159,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         }
       }
 
-      await page.getByRole('button', { name: 'Toggle Developer Cockpit' }).click();
+      await page.getByRole('button', { name: 'Side panel', exact: true }).click();
       const inspector = page.locator('aside.gv-inspector');
       await expect(inspector).toBeVisible();
 
@@ -187,7 +187,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await expect(inspector.locator('[data-testid="session-ops-panel"]')).toBeVisible({ timeout: 10_000 });
 
       // Close inspector and verify Ctrl+K works normally outside xterm
-      await inspector.getByRole('button', { name: 'Close inspector' }).click();
+      await inspector.getByRole('button', { name: 'Close the side panel' }).click();
       await expect(inspector).toHaveCount(0);
       await page.locator('.gv-chat-root').click();
       await page.keyboard.press('Control+k');

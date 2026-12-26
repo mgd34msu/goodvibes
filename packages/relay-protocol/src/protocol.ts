@@ -364,6 +364,8 @@ export function encodeRelayPairingPayloadCore(
   return `${RELAY_PAIRING_PREFIX}${base64UrlEncode(bytes)}`;
 }
 
+const CODE_NOT_WHOLE = 'This relay code is not whole or was changed. Copy it again from the other computer.';
+
 /** Decode and strictly validate a `gvrelay1.<base64url>` pairing payload. */
 export function decodeRelayPairingPayloadCore(
   encoded: string,
@@ -371,12 +373,16 @@ export function decodeRelayPairingPayloadCore(
 ): RelayPairingPayload {
   const trimmed = encoded.trim();
   if (!trimmed.startsWith(RELAY_PAIRING_PREFIX)) {
-    throw new Error('Invalid relay pairing prefix (expected gvrelay1.)');
+    throw new Error(`A relay code begins with ${RELAY_PAIRING_PREFIX}`);
   }
-  const jsonBytes = base64UrlDecode(trimmed.slice(RELAY_PAIRING_PREFIX.length));
-  const rawParsed: unknown = JSON.parse(textDecoder.decode(jsonBytes));
+  let rawParsed: unknown;
+  try {
+    rawParsed = JSON.parse(textDecoder.decode(base64UrlDecode(trimmed.slice(RELAY_PAIRING_PREFIX.length))));
+  } catch (err) {
+    throw new Error(CODE_NOT_WHOLE, { cause: err });
+  }
   if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
-    throw new Error('Malformed relay pairing payload');
+    throw new Error(CODE_NOT_WHOLE);
   }
   const parsed = rawParsed as Partial<RelayPairingPayload>;
   if (
@@ -387,13 +393,14 @@ export function decodeRelayPairingPayloadCore(
     || typeof parsed.c !== 'string'
     || !parsed.c.trim()
   ) {
-    throw new Error('Malformed relay pairing payload');
+    throw new Error(CODE_NOT_WHOLE);
   }
   const validate = options?.validateUrl ?? ((u: string) => validateRelayUrlSyntax(u, { allowInsecureWs: options?.allowInsecureWs }));
   validate(parsed.u);
   const rawPub = base64UrlDecode(parsed.k);
+  // Somebody else's key in it would send this device to somebody else's computer.
   if (deriveRendezvousId(rawPub) !== parsed.r) {
-    throw new Error('Relay pairing payload public key does not match rendezvousId');
+    throw new Error(CODE_NOT_WHOLE);
   }
   return {
     p: 1,

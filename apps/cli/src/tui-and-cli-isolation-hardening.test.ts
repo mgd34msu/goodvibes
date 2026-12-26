@@ -24,6 +24,7 @@ import { placeDisplayText, renderMermaidBlock } from './tui/mermaid.ts';
 import { OscPaletteFilter, probeTerminalPalette, sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
 import { renderMarkdownAnsi } from './tui/renderer.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
+import { CHANGES_OVER_SSH, MODULE_SWITCH_OVER_SSH } from './tui/setting-switches.ts';
 import { MAX_HIGHLIGHT_INPUT_CHARS, SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { stripAnsi } from './tui/width.ts';
@@ -399,8 +400,8 @@ describe('CLI & TUI surface hardening and isolation', () => {
     expect(rpcCalls.some((c) => c.method.startsWith('git.'))).toBe(false);
     expect(rpcCalls.some((c) => c.method.startsWith('mcp.'))).toBe(false);
     expect(rpcCalls.some((c) => c.method === 'modal:changes' || c.method === 'modal:mcp')).toBe(false);
-    expect(out).toContain('Refused /modules enable');
-    expect(out).toContain('Refused /diff');
+    expect(out).toContain(MODULE_SWITCH_OVER_SSH);
+    expect(out).toContain(CHANGES_OVER_SSH);
 
     await slashMap.get('undo')!.run([], sshCtx);
     await slashMap.get('retry')!.run(['retry prompt'], sshCtx);
@@ -473,7 +474,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
       stderr: (s: string) => { errText += s; },
     });
     expect(exitCode).toBe(2);
-    expect(errText).toMatch(/Refused -c "modules\.enabled"/);
+    expect(errText).toContain('none can be switched on with --ssh');
   });
 
   test('MED-2: narrow approval bar wraps actions onto 2 rows at cols=50 and disables visibleApprovalId when clipped at cols=20', () => {

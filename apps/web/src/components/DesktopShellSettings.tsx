@@ -21,15 +21,16 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
     setDaemonBusy(true);
     const res = await runLocalDaemon(command);
     setDaemonBusy(false);
-    onNotify(res?.message || 'The local daemon could not be started', res?.ok ? 'success' : 'error');
+    if (res?.ok) onNotify('The service runs on this computer.', 'success');
+    else onNotify(`The service could not be started${res?.message ? `: ${res.message}` : '.'}`, 'error');
   };
 
   return (
     <div className="gv-dest-stack" data-testid="desktop-shell-settings">
       <div className="gv-card">
         <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <strong>Tauri Desktop Shell Diagnostics &amp; Controls</strong>
-          <div className="gv-row" style={{ gap: 6 }}>
+          <strong>Desktop App</strong>
+          <div className="gv-row-wrap" style={{ gap: 6 }}>
             <button
               type="button"
               className="gv-btn"
@@ -43,7 +44,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
               disabled={daemonBusy}
               onClick={() => void runDaemon('start_local_daemon')}
             >
-              <Play size={12} /> Start Daemon
+              <Play size={12} /> Start the Service
             </button>
             <button
               type="button"
@@ -51,13 +52,13 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
               disabled={daemonBusy}
               onClick={() => void runDaemon('restart_local_daemon')}
             >
-              <RefreshCw size={12} /> Restart Daemon
+              <RefreshCw size={12} /> Restart the Service
             </button>
           </div>
         </div>
         {desktopInfo && (
-          <div className="gv-muted" style={{ fontSize: 12 }}>
-            Version {desktopInfo.version} · Platform: {desktopInfo.platform} · State: <code>{desktopInfo.stateDir}</code>
+          <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+            Version {desktopInfo.version} for {desktopInfo.platform}. Its data is in <code>{desktopInfo.stateDir}</code>.
           </div>
         )}
       </div>
@@ -65,15 +66,15 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
       <DesktopHostsCard onNotify={onNotify} />
 
       <div className="gv-card">
-        <strong>Desktop Deep-Link &amp; Quick Route Jump</strong>
+        <strong>Links Into the App</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Jump to an allowlisted <code>goodvibes://</code> route or open a destination in a separate desktop window.
+          An address that begins with <code>goodvibes://</code> opens this app at that place, also from other programs.
         </div>
         <div className="gv-row-wrap" style={{ gap: 6 }}>
           <input
             className="gv-input gv-mono"
             style={{ flex: 1, minWidth: 220 }}
-            aria-label="Desktop deep-link URL"
+            aria-label="Link into the app"
             placeholder="goodvibes://chat"
             value={deepLinkUrl}
             onChange={(e) => setDeepLinkUrl(e.target.value)}
@@ -83,15 +84,12 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
             className="gv-btn gv-btn-accent"
             disabled={!deepLinkUrl.trim()}
             onClick={async () => {
-              const routed = await openDeepLink(deepLinkUrl.trim());
-              if (routed) {
-                onNotify(`Navigated via deep link to ${routed}`, 'success');
-              } else {
-                onNotify('Invalid or unsupported goodvibes:// deep-link route', 'error');
+              if (!await openDeepLink(deepLinkUrl.trim())) {
+                onNotify('This is no link the app can open. The ones below show what they look like.', 'error');
               }
             }}
           >
-            <ExternalLink size={12} /> Open Deep Link
+            <ExternalLink size={12} /> Open It
           </button>
         </div>
         <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -121,7 +119,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
                 void openDeepLink(uri);
               }}
             >
-              Current Session
+              This Chat
             </button>
           )}
         </div>

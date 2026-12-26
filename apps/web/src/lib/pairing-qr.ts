@@ -39,7 +39,7 @@ function sanitizeQrDaemonUrl(rawUrl: string | undefined): SanitizedQrDaemonUrl {
     return {
       ok: false,
       rejectedDaemonUrl: rawUrl,
-      error: `Refusing unsafe daemon URL "${rawUrl}" in pairing QR code.`,
+      error: `This code leads to "${rawUrl}", which is not the address of a GoodVibes.`,
     };
   }
 
@@ -55,7 +55,7 @@ function sanitizeQrDaemonUrl(rawUrl: string | undefined): SanitizedQrDaemonUrl {
     return {
       ok: false,
       rejectedDaemonUrl: rawUrl,
-      error: `Refusing plaintext remote daemon URL "${rawUrl}" in pairing QR code. Use HTTPS/Tailscale or Relay.`,
+      error: `This code leads to ${rawUrl}, which is not encrypted. Make the code at an address with https://, such as that of Tailscale, or for the relay.`,
     };
   }
   const basePath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '').replace(/\/ws$/, '');

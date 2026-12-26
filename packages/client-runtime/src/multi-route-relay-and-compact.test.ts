@@ -706,8 +706,8 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
 
     // Tampered rid fails verification
     const tampered = `${CLIENT_RELAY_PAIRING_PREFIX}${relayBase64UrlEncode(enc.encode(JSON.stringify({ ...payload, r: 'rid_wrong' })))}`;
-    await expect(parseRelayPairingPayload(tampered)).rejects.toThrow(/does not match rendezvousId/);
-    await expect(parseRelayPairingPayload('invalid.abc')).rejects.toThrow(/Invalid relay pairing prefix/);
+    await expect(parseRelayPairingPayload(tampered)).rejects.toThrow(/was changed/);
+    await expect(parseRelayPairingPayload('invalid.abc')).rejects.toThrow(/begins with gvrelay1/);
   });
 
   test('completes E2EE Noise-NK handshake, supports fragmented payloads, and fails over GoodVibesClient from dead loopback to relay', async () => {

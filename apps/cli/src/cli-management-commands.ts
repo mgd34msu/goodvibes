@@ -959,14 +959,14 @@ export async function handleDaemonManagementCommand(input: {
       } catch { /* ignore unreadable ~/.ssh/config */ }
     }
     const [devices, tailscale, cluster] = await Promise.all([
-      client.call<{ devices: unknown[] }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
+      client.call<{ devices: ReadonlyArray<{ readonly revokedAt?: number }> }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
       discoverTailscale(client),
       client.call<{ nodes: Array<{ id: string; name: string; status: string }> }>('cluster.listNodes', {}).catch(() => ({ nodes: [] })),
     ]);
     const report = {
       daemonUrl: httpBase,
       wsUrl,
-      pairedDevices: devices.devices.length,
+      pairedDevices: devices.devices.filter(({ revokedAt }) => revokedAt === undefined).length,
       sshConfigHosts,
       tailscale: tailscale?.report ?? null,
       clusterNodes: cluster.nodes.length,
@@ -974,12 +974,12 @@ export async function handleDaemonManagementCommand(input: {
     out(parsed.output === 'json'
       ? `${JSON.stringify(report, null, 2)}\n`
       : [
-          `Daemon URL:   ${sanitizeDisplayText(httpBase)}`,
-          `WebSocket:    ${sanitizeDisplayText(wsUrl)}`,
-          `Paired:       ${report.pairedDevices} device(s)`,
-          `SSH Config:   ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : '(none)'}`,
-          `Tailscale:    ${sanitizeDisplayText(tailscale?.words ?? 'module disabled')}`,
-          `Cluster:      ${report.clusterNodes} node(s)`,
+          `Address:         ${sanitizeDisplayText(httpBase)}`,
+          `For apps:        ${sanitizeDisplayText(wsUrl)}`,
+          `Paired devices:  ${report.pairedDevices}`,
+          `SSH hosts:       ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : 'none in ~/.ssh/config'}`,
+          `Tailscale:       ${sanitizeDisplayText(tailscale?.words ?? 'switched off')}`,
+          `Group:           ${report.clusterNodes === 0 ? 'no other machines' : report.clusterNodes === 1 ? '1 machine' : `${report.clusterNodes} machines`}`,
           '',
         ].join('\n'));
     return 0;

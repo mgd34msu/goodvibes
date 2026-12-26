@@ -48,7 +48,7 @@ export function validateClientRelayUrl(
     if (options?.allowInsecureWs || isLoopbackRelayHost(parsed.hostname)) {
       return parsed;
     }
-    throw new Error(`Non-loopback relay URL must use wss:// (got ${parsed.protocol})`);
+    throw new Error('The address of a relay on another computer has to begin with wss://');
   }
   return parsed;
 }

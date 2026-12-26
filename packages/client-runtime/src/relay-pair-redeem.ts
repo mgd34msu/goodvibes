@@ -63,6 +63,8 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   return out;
 }
 
+const NOT_UNDERSTOOD = 'This GoodVibes doesn\'t understand what the other computer answered. The two may have different versions.';
+
 /**
  * Redeem a one-time daemon pairing code over an authenticated E2EE Noise-NK relay tunnel
  * (`POST /api/pair/redeem`) so a cold device with only a `gvrelay1.*` payload and pairing
@@ -73,7 +75,7 @@ export async function redeemPairingCodeOverRelay(
 ): Promise<RelayedPairingRedeemResult> {
   const cleanPairCode = opts.pairCode.trim();
   if (!cleanPairCode) {
-    throw new Error('Pairing code is required for relayed pairing redemption');
+    throw new Error('A pairing code is required.');
   }
   const cleanDeviceName = opts.deviceName.trim() || 'GoodVibes Client';
   const cleanPrincipalId = (opts.principalId?.trim() || `client-${Date.now().toString(36)}`).slice(0, 120);
@@ -84,7 +86,7 @@ export async function redeemPairingCodeOverRelay(
   validateClientRelayUrl(parsedPairing.relayUrl, { allowInsecureWs: opts.allowInsecureWs });
   const cleanRelayCode = parsedPairing.relayCode.trim();
   if (!cleanRelayCode) {
-    throw new Error('Relay pairing payload is missing a relay code');
+    throw new Error('This relay code is not whole. Copy it again from the other computer.');
   }
 
   if (opts.signal?.aborted) {
@@ -94,6 +96,7 @@ export async function redeemPairingCodeOverRelay(
   const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
     ? Math.floor(opts.timeoutMs)
     : DEFAULT_RELAY_PAIR_REDEEM_TIMEOUT_MS;
+  const notAnswered = `The other computer did not answer within ${Math.ceil(timeoutMs / 1000)} seconds. GoodVibes has to run there and use the same relay.`;
 
   const abortCtrl = new AbortController();
   let tunnel: RelayTunnelConnection | null = null;
@@ -107,7 +110,7 @@ export async function redeemPairingCodeOverRelay(
 
   const timer = setTimeout(() => {
     timedOut = true;
-    abortCtrl.abort(new Error(`Relayed pairing redemption timed out after ${timeoutMs}ms`));
+    abortCtrl.abort(new Error(notAnswered));
     tunnel?.close('pairing-timeout');
   }, timeoutMs);
 
@@ -131,11 +134,7 @@ export async function redeemPairingCodeOverRelay(
     );
 
     if (abortCtrl.signal.aborted) {
-      throw new Error(
-        timedOut
-          ? `Relayed pairing redemption timed out after ${timeoutMs}ms`
-          : 'Relayed pairing redemption aborted',
-      );
+      throw new Error(timedOut ? notAnswered : 'Relayed pairing redemption aborted');
     }
 
     const headers: Record<string, string> = {
@@ -169,7 +168,7 @@ export async function redeemPairingCodeOverRelay(
         parsedJson = JSON.parse(rawText);
       } catch {
         if (resp.status >= 200 && resp.status < 300) {
-          throw new Error('Relayed pairing response contained malformed JSON');
+          throw new Error(NOT_UNDERSTOOD);
         }
       }
     }
@@ -179,18 +178,18 @@ export async function redeemPairingCodeOverRelay(
       const detail = readTrimmedString(bodyRecord?.['message'])
         ?? readTrimmedString(bodyRecord?.['error'])
         ?? readTrimmedString(bodyRecord?.['code'])
-        ?? `HTTP ${resp.status}`;
-      throw new Error(`Relayed pairing failed (HTTP ${resp.status}): ${detail}`);
+        ?? `The other computer answered with the error ${resp.status}.`;
+      throw new Error(detail);
     }
 
     if (!bodyRecord) {
-      throw new Error('Relayed pairing response is missing a JSON object payload');
+      throw new Error(NOT_UNDERSTOOD);
     }
     if (bodyRecord['ok'] === false) {
       const detail = readTrimmedString(bodyRecord['message'])
         ?? readTrimmedString(bodyRecord['error'])
-        ?? 'Pairing redemption rejected';
-      throw new Error(`Relayed pairing failed: ${detail}`);
+        ?? 'The other computer refused the pairing code.';
+      throw new Error(detail);
     }
 
     const deviceRecord = isJsonRecord(bodyRecord['device']) ? bodyRecord['device'] : null;
@@ -198,19 +197,19 @@ export async function redeemPairingCodeOverRelay(
       ?? readTrimmedString(bodyRecord['token'])
       ?? readTrimmedString(bodyRecord['deviceToken']);
     if (!token) {
-      throw new Error('Relayed pairing response is missing minted bearer token');
+      throw new Error(NOT_UNDERSTOOD);
     }
 
     const deviceId = readTrimmedString(bodyRecord['deviceId'])
       ?? readTrimmedString(deviceRecord?.['id']);
     if (!deviceId) {
-      throw new Error('Relayed pairing response is missing paired deviceId');
+      throw new Error(NOT_UNDERSTOOD);
     }
 
     const scopes = readStringArray(bodyRecord['scopes'])
       ?? readStringArray(deviceRecord?.['scopes']);
     if (!scopes) {
-      throw new Error('Relayed pairing response is missing valid scopes array');
+      throw new Error(NOT_UNDERSTOOD);
     }
 
     const offers = readStringArray(bodyRecord['offers']) ?? [];
@@ -236,7 +235,7 @@ export async function redeemPairingCodeOverRelay(
     return result;
   } catch (err) {
     if (timedOut) {
-      throw new Error(`Relayed pairing redemption timed out after ${timeoutMs}ms`);
+      throw new Error(notAnswered);
     }
     throw err;
   } finally {

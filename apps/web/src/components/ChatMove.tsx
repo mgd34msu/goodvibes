@@ -8,6 +8,7 @@ import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 interface LinkedComputer {
   readonly id: string;
@@ -93,7 +94,7 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
         <div className="gv-muted" style={SMALL}>GoodVibes has to run there. The chat goes on there, and here it can only be read.</div>
         {!readings['links']?.isOff && <ReadingLine reading={readings['links']} what="Your linked computers" onLoad={() => void loadLinks({ isByPerson: true })} />}
         {(readings['links']?.isOff || isRead(readings['links'])) && links.length === 0 && (
-          <div className="gv-muted" style={SMALL}>No computer is linked. You can link one under Places, Infra &amp; Mesh, Peer Links, or give its address here.</div>
+          <div className="gv-muted" style={SMALL}>No computer is linked. You can link one in Places, under Machines, Linked Computers, or give its address here.</div>
         )}
         {links.length > 0 && (
           <Field label="Where to">
@@ -109,7 +110,7 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
           </Field>
         )}
         <Field label="Token of that computer" help={chosen ? 'Only when none is stored here yet.' : undefined}>
-          <input {...AS_TYPED} className="gv-input" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+          <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={token} onText={setToken} />
         </Field>
         <label className="gv-check-label">
           <input type="checkbox" checked={withFiles} onChange={(event) => setWithFiles(event.target.checked)} />

@@ -13,6 +13,7 @@ import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
 import type { LineTerminal } from './program-login.ts';
+import { PROGRAM_OVER_SSH } from './tui/setting-switches.ts';
 import { expandAtFileMentions } from './tui-helpers.ts';
 
 function makeTempDir(prefix: string): string {
@@ -91,7 +92,7 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
       ['set', 'drivers.providers', '{"anthropic":"claude-code"}'],
       makeSlashCtx({ client: mockClient, sshActive: true, write: (s) => { slashOut += s; } }),
     );
-    expect(slashOut).toMatch(/Refused setting "drivers\.providers" while --ssh is active/);
+    expect(slashOut).toBe(`${PROGRAM_OVER_SSH}\n`);
     expect(calls.length).toBe(0);
 
     // 3. Ephemeral --ssh daemon strips persisted drivers.default & drivers.providers and disables non-native drivers

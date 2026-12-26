@@ -34,6 +34,7 @@ import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
 import type { doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
+import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
@@ -580,7 +581,7 @@ async function readResourceInspector(
       if (tui.deps.sshActive) {
         return {
           title: 'Git Worktrees',
-          emptyMessage: 'The worktrees of this computer cannot be used while GoodVibes works over --ssh.',
+          emptyMessage: WORKTREES_OVER_SSH,
           items: [],
         };
       }

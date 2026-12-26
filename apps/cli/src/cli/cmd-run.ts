@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   firstChars,
@@ -328,7 +328,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        `Session "${session.id}" resolved to non-native driver "${session.driverId}" while --ssh is active. Refusing to fall back to local CLI tools.`,
+        `--ssh works only with GoodVibes' own agent. This chat (${session.id}) is with ${nameOfProgram(session.driverId)}, which would work on this computer.`,
         parsed.output,
         out,
         errOut,

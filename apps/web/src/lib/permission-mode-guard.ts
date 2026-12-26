@@ -1,5 +1,8 @@
 import type { PermissionMode } from '@goodvibes/contracts';
 
+/** What the confirmation says before YOLO! is switched on, wherever that is done. */
+export const YOLO_MESSAGE = 'The agent then runs everything except purchases without asking you. What may never run is still refused, and commands stay in their sandbox, but your own deny rules no longer count. When you don\'t answer about a purchase in time, the agent buys within your limits.';
+
 export type PermissionModeChangeDecision = 'apply' | 'confirm-yolo';
 
 /**

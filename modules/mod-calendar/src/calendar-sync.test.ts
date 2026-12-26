@@ -22,6 +22,7 @@ import {
   putCaldavEvent,
   reportCaldavEvents,
   utcToZonedWallClock,
+  type CaldavResource,
   type CalendarSecretStorePort,
 } from './index.ts';
 
@@ -372,6 +373,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     // P2-3 & P3-1: invalid ISO throws clean Error (not RangeError); metadata SSRF blocked even with injected fetchImpl
     await expect(reportCaldavEvents(
       { baseUrl: 'https://dav.acme.test/cal/', username: 'u', password: 'p', fetchImpl: fakeFetch },
+      () => {},
       { fromIso: 'not-a-date', toIso: '2026-05-05T00:00:00Z' },
     )).rejects.toThrow(/Invalid CalDAV fromIso/i);
     await expect(deleteCaldavEvent(
@@ -1256,12 +1258,13 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>`;
-    const { resources } = await reportCaldavEvents({
+    const resources: CaldavResource[] = [];
+    await reportCaldavEvents({
       baseUrl: 'https://cal.example.test/cal/',
       username: 'u',
       password: 'p',
       fetchImpl: (async () => new Response(caldavXml, { status: 207 })) as unknown as typeof fetch,
-    });
+    }, (events) => { resources.push(...events); });
     expect(resources.length).toBe(2);
     expect(resources[0]?.icsData).toContain('SUMMARY:R&amp;D Sync');
     expect(resources[0]?.icsData).not.toContain('<![CDATA[');
@@ -1667,6 +1670,8 @@ END:VCALENDAR</c:calendar-data>
       'DTEND:20260910T110000Z',
       'SUMMARY:Quarterly Planning',
       'X-CUSTOM-ROOM:Conf-B',
+      'ATTACH;VALUE=BINARY;ENCODING=BASE64:dGhlIHBsYW5z',
+      ' IG9mIHRoZSBxdWFydGVy',
       'ATTENDEE;CN="Boss";PARTSTAT=ACCEPTED:mailto:boss@acme.test',
       'ATTENDEE;CN="Me";PARTSTAT=NEEDS-ACTION:mailto:me@acme.test',
       'BEGIN:VALARM',
@@ -1723,8 +1728,9 @@ END:VCALENDAR</c:calendar-data>
       const updated = await store.rsvpWithSync(ev.id, 'me@acme.test', 'ACCEPTED');
       expect(updated.etag).toBe('"v2"');
       expect(getCount).toBe(1);
-      // Preserves VALARM, SEQUENCE, X-CUSTOM-ROOM, and other attendees from remote GET!
+      // Preserves VALARM, SEQUENCE, X-CUSTOM-ROOM, attached files, and other attendees from remote GET!
       expect(putBodyReceived).toContain('BEGIN:VALARM');
+      expect(putBodyReceived).toContain('\r\nATTACH;VALUE=BINARY;ENCODING=BASE64:dGhlIHBsYW5z\r\n IG9mIHRoZSBxdWFydGVy\r\n');
       expect(putBodyReceived).toContain('TRIGGER:-PT15M');
       expect(putBodyReceived).toContain('SEQUENCE:4');
       expect(putBodyReceived).toContain('X-CUSTOM-ROOM:Conf-B');
@@ -1738,7 +1744,7 @@ END:VCALENDAR</c:calendar-data>
           username: 'me',
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        }),
+        }, () => {}),
       ).rejects.toThrow(/Blocked outbound node:https request/);
 
       // Finding 8: Cleartext http:// CalDAV to public internet hosts or DNS resolving to public IPs is refused before any dial
@@ -1748,7 +1754,7 @@ END:VCALENDAR</c:calendar-data>
           username: 'me',
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        }),
+        }, () => {}),
       ).rejects.toThrow(/cleartext http:\/\//i);
       await expect(
         reportCaldavEvents({
@@ -1756,7 +1762,7 @@ END:VCALENDAR</c:calendar-data>
           username: 'me',
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        }),
+        }, () => {}),
       ).rejects.toThrow(/cleartext http:\/\//i);
       expect(() =>
         store.accounts.registerAccount({
@@ -2798,7 +2804,7 @@ END:VCALENDAR</c:calendar-data>
         fetchImpl: fakeFetch,
       };
       for (const op of [
-        () => reportCaldavEvents(cfg),
+        () => reportCaldavEvents(cfg, () => {}),
         () => putCaldavEvent(cfg, 'https://dav.example.test/dav/ev.ics', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR'),
         () => deleteCaldavEvent(cfg, 'https://dav.example.test/dav/ev.ics'),
       ]) {

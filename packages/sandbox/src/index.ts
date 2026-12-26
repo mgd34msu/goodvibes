@@ -12,6 +12,7 @@ export {
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
+  boundedPieces,
   readBoundedBytesStrict,
   readBoundedJsonStrict,
   readBoundedTextStream,

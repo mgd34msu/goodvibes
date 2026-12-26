@@ -358,6 +358,8 @@ export async function handleDoctorCommand(input: {
     return 0;
   }
 
+  // Now, with the look at where it runs: the check of a large database takes a while.
+  const holder = discovery ? null : homeHolder(dataDir);
   const containmentCaps = detectContainmentCapabilities();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
@@ -476,7 +478,6 @@ export async function handleDoctorCommand(input: {
     const acpPresetSummary = acpPresets
       .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
       .join(', ');
-    const holder = discovery ? null : homeHolder(dataDir);
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,

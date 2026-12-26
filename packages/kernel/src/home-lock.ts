@@ -242,7 +242,9 @@ export function homeHolder(dataDir: string): HomeOwnerClaim | null {
   let db: Database | undefined;
   try {
     db = new Database(lockPath, { readwrite: true });
-    db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; ROLLBACK;');
+    db.exec('PRAGMA busy_timeout = 0;');
+    // By itself: of several statements in one string, Bun only reports the error of the last.
+    db.exec('BEGIN IMMEDIATE;');
     return null;
   } catch (err) {
     // For anything else, whoever claims it says what is wrong.

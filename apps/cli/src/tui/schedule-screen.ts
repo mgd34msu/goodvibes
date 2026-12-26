@@ -180,7 +180,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         lines: [{ text: 'The history of its runs is deleted with it.' }],
         rows: [
           { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
-          { id: 'delete', label: 'Delete', isDanger: true, run: () => this.remove(schedule) },
+          { id: 'delete', label: 'Delete', isDanger: true, decides: true, run: () => this.remove(schedule) },
         ],
       };
     }

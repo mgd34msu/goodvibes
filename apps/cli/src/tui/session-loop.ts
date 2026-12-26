@@ -77,7 +77,7 @@ import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
+import { endLeftSearch, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -114,7 +114,6 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
   type ProviderModalEntry,
-  type SessionModalEntry,
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
@@ -1202,20 +1201,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'sessions') {
-      const st = tui.client.getState();
-      const sessions: SessionModalEntry[] = st.sessions.map((s) => ({
-        id: s.id,
-        title: s.title,
-        driverId: s.driverId,
-        model: s.model,
-        status: s.status,
-        branchName: s.branchName,
-        // Known once it was loaded
-        messageCount: st.loadedSessions?.[s.id]
-          ? (st.olderMessagesBySession?.[s.id] ?? 0) + (st.messagesBySession[s.id] ?? []).length
-          : undefined,
-        updatedAt: s.updatedAt,
-      }));
+      const sessions = sessionEntries(tui.client.getState());
       const query = opts?.initialQuery ?? '';
       const list: SessionsModal = {
         kind: 'sessions',
@@ -3050,6 +3036,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
@@ -3063,8 +3050,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
-    frameScheduler.batch(() => {
-      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    // What came from the service last must stand on the screen before a key or a click counts for it.
+    if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    tui.rowsOnScreen.byPerson(() => {
+      frameScheduler.batch(() => {
+        for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+      });
     });
   };
 

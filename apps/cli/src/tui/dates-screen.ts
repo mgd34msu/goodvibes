@@ -299,7 +299,7 @@ class DatesScreen extends PagesScreen<Page> {
     return {
       title: `Delete ${title}?`,
       lines: line ? [{ text: line }] : [],
-      rows: [{ id: 'keep', label: 'Keep it', run: () => this.back() }, { id: 'delete', label: 'Delete', isDanger: true, run }],
+      rows: [{ id: 'keep', label: 'Keep it', run: () => this.back() }, { id: 'delete', label: 'Delete', isDanger: true, decides: true, run }],
     };
   }
 

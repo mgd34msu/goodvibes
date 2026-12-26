@@ -176,7 +176,6 @@ const MAX_ACTIVE_PTY_PER_PRINCIPAL = 4;
 const MAX_ACTIVE_PTY_PER_SESSION = 4;
 const MAX_EXITED_PTY_SNAPSHOTS = 32;
 const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
-export const MAX_PTY_WRITE_BYTES = 64 * 1024;
 const DRAIN_AFTER_EXIT_TIMEOUT_MS = 2_000;
 const KILL_GRACE_MS = 1_500;
 const KILL_HARD_WAIT_MS = 3_000;
@@ -980,10 +979,6 @@ export class PtyManager {
     this.assertPtyAccess(entry.info, caller, 'write');
     if (!entry.info.running || entry.exited || entry.killed) {
       throw new Error(`PTY session not active: ${ptyId}`);
-    }
-    const byteLen = Buffer.byteLength(data, 'utf8');
-    if (byteLen > MAX_PTY_WRITE_BYTES) {
-      throw new Error(`PTY write payload exceeds maximum size (${byteLen} > ${MAX_PTY_WRITE_BYTES} bytes)`);
     }
     if (entry.terminal) {
       try {

@@ -7,6 +7,7 @@ import type { UsageCalls, UsageMessage, UsageReply } from './usage-worker-entry.
 export type { UsageEntry } from './entry.ts';
 export type { HistoryQuestion, NotedEntry, StoredHistory } from './engine.ts';
 export type { ProgramFolders } from './reading.ts';
+export { openUsageDatabase, USAGE_HISTORY_MIGRATIONS, USAGE_HISTORY_MIGRATIONS_NAMESPACE } from './store.ts';
 
 const BUNDLED_WORKER = '/$bunfs/root/packages/usage-history/src/usage-worker-entry.js';
 

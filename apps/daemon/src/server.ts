@@ -152,7 +152,8 @@ import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
-import { KeptDatabases } from './kept-database.ts';
+import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
+import { mainDatabase, otherDatabases } from './known-databases.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -360,7 +361,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         }
       }
       // A trial start may be undone, so it leaves them alone.
-      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
+      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -408,6 +409,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       copySession: (fromSessionId, toSessionId) => sink.copySessionExposure(fromSessionId, toSessionId),
       deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
     });
+    if (keptDatabases) {
+      for (const database of otherDatabases(dataDir)) {
+        try {
+          const done = makeReadable(database, bootRollback.laterVersion());
+          if (done) console.warn(`[goodvibes-daemon] ${database.path} is from a later version. ${whatIsKept([done], DAEMON_VERSION)}`);
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] ${database.path} could not be made ready: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
     const decisionsDbPath = join(dataDir, 'decisions.db');
     const decisionLog = new SqliteDecisionLog(decisionsDbPath);
     chmodPrivateFile(decisionsDbPath);

@@ -481,6 +481,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly exactFiles?: boolean | undefined;
   /** The submodules that Git can go into, where that depends on more than its arguments. Without it, it's all where they allow any. */
   readonly submodules?: readonly string[] | undefined;
+  /** Where other repositories store their commits and files, when Git is to find those as well. */
+  readonly objects?: readonly string[] | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
   /** Told once Git runs. */
@@ -610,9 +612,11 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
   const allowGitIndex = options?.env?.['GIT_INDEX_FILE'] !== undefined
     ? (['GIT_INDEX_FILE'] as const)
     : undefined;
-  const allowedGitEnvKeys: readonly string[] = allowGitIndex
-    ? ['GIT_ASKPASS', 'GIT_INDEX_FILE']
-    : ['GIT_ASKPASS'];
+  const allowedGitEnvKeys: readonly string[] = [
+    'GIT_ASKPASS',
+    ...(allowGitIndex ?? []),
+    ...(options?.objects ? ['GIT_ALTERNATE_OBJECT_DIRECTORIES'] : []),
+  ];
   const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, options?.env, [], allowGitIndex);
   const gitEnv = buildHardenedGitEnv(
     sanitizedEnv,
@@ -620,6 +624,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
   );
   // `/etc/gitattributes` could change files as well, and nothing in the project would tell.
   if (options?.exactFiles) gitEnv['GIT_ATTR_NOSYSTEM'] = '1';
+  if (options?.objects) gitEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = options.objects.join(':');
   const flags = hookRun?.flags ?? (options?.exactFiles ? OWN_INDEX_FLAGS : []);
   return withPreparedGit(safeCwd, [...flags, ...args], gitEnv, {
     contained: isGitContained(options),

@@ -15,6 +15,7 @@ import {
   Pace,
   planGitFilters,
   readStreamBounded,
+  removeIfUnfinished,
   removeTreeSync,
   runContained,
   runGitAlsoOutsideSparse,
@@ -809,6 +810,7 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     const indexStatus = entry[0]!;
     const worktreeStatus = entry[1]!;
     const name = entry.slice(3 + folder.length);
+    if (indexStatus === '?' && removeIfUnfinished(join(cwd, nameText(name)), true)) continue;
     let oldPath: string | undefined;
     if (/[RC]/.test(indexStatus + worktreeStatus)) {
       i += 1;

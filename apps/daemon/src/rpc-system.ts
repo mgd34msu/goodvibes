@@ -1466,7 +1466,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         if (p.value === true) {
           if (!live.remoteAccessService) {
-            throw new Error('Refused enabling remote.requireStepUpForMutations while mod-remote-access is disabled.');
+            throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
           }
           const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
           if (!admission.admitted) {

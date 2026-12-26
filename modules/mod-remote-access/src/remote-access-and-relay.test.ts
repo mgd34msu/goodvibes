@@ -554,7 +554,7 @@ describe('mod-remote-access', () => {
         rpId: 'goodvibes.example.test',
         label: 'MacBook TouchID',
         viaRelay: true,
-      })).toThrow(/forbidden|direct local connection/i);
+      })).toThrow(/can't be added over a relay/);
 
       const regChallenge = svc.stepUp.mintRegistrationChallenge({
         principalId: 'owner',
@@ -1632,7 +1632,7 @@ describe('mod-remote-access', () => {
         credentialId: 'cred-unique-1',
         publicKeyCoseBase64Url: cose,
         label: 'Duplicate Key',
-      })).toThrow(/already registered/i);
+      })).toThrow('GoodVibes has this passkey already.');
 
       svc.stepUp.registerCredential({
         credentialId: 'cred-revoked-1',
@@ -1644,7 +1644,7 @@ describe('mod-remote-access', () => {
         credentialId: 'cred-revoked-1',
         publicKeyCoseBase64Url: cose,
         label: 'Resurrected Key',
-      })).toThrow(/revoked/i);
+      })).toThrow(/was removed from GoodVibes/);
 
       const signAssertion = (challenge: string, signCount: number): string => {
         const clientDataBytes = new TextEncoder().encode(JSON.stringify({
@@ -2325,7 +2325,7 @@ describe('mod-remote-access', () => {
           deviceName: 'AtomicPhone',
           principalId: 'owner',
           passkey: { credentialId: 'existing-cred', publicKeyCoseBase64Url: validCose },
-        })).toThrow(/already registered/i);
+        })).toThrow('GoodVibes has this passkey already.');
         expect(svc.listDevices().length).toBe(0);
 
         // Because rollback preserved the unconsumed pairing code, retrying with a fresh credentialId SUCCEEDS!
@@ -2832,7 +2832,7 @@ describe('mod-remote-access', () => {
           principalId: redeemedWithoutOffer.device.id,
           rpId: 'goodvibes.example.test',
           label: 'Denied',
-        })).rejects.toThrow(/valid passkey registration offer/i);
+        })).rejects.toThrow(/can't add a passkey now/);
         await expect(rpcs.get('stepup.credentials.register')!.handler({
           credentialId: 'denied-cred',
           publicKeyCoseBase64Url: cose1,
@@ -2883,7 +2883,7 @@ describe('mod-remote-access', () => {
           principalId: redeemedWithOffer.device.id,
           rpId: 'goodvibes.example.test',
           label: 'Second Denied',
-        })).rejects.toThrow(/valid passkey registration offer/i);
+        })).rejects.toThrow(/can't add a passkey now/);
 
         // [P1-3] relay.reachability.status NEVER echoes caller-supplied status
         currentCaller = { kind: 'owner' };

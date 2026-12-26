@@ -885,10 +885,10 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     // Input cleared immediately while step-up modal is open
     expect(pwInput.value).toBe('');
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
 
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     expect(resolvedStatuses).toEqual(['submitted']);
@@ -914,9 +914,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       root.render(<McpAppFrame client={mcpClient} page={{ server: 'srv', uri: 'ui://srv/app' }} sessionId="sess_1" />);
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     const stepUpFrame = rootEl.querySelector('iframe')!;
@@ -945,9 +945,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickElement(rootEl.querySelector('[data-plugin-verify="p1"]')!);
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     expect(plugClient.calls.filter((c) => c.method === 'plugins.verify')).toHaveLength(2);
@@ -970,9 +970,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(rootEl, 'Take it');
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     expect(rootEl.textContent).toContain('No proposals at the moment.');
@@ -1119,7 +1119,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       expect(rootEl.querySelector('iframe')).not.toBeNull();
       await leaveFramePage(plugFrame);
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+      expect(rootEl.textContent).toContain('The page tried to go to another address, so it is closed.');
     } finally {
       globalThis.fetch = prevFetch;
     }
@@ -1502,10 +1502,10 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     // Leaving the page triggers teardown and renders alert banner
     await leaveFramePage(previewFrame);
     expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('Blocked unexpected relayed preview iframe navigation');
+    expect(rootEl.textContent).toContain('The page tried to go to another address.');
 
     // Reload button bumps previewNonce and remounts hardened preview
-    const reloadBtn = rootEl.querySelector('button[title="Reload preview"]')!;
+    const reloadBtn = rootEl.querySelector('button[title="Load the page again"]')!;
     expect(reloadBtn).not.toBeNull();
     await act(async () => {
       clickElement(reloadBtn);
@@ -1614,11 +1614,11 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     // 1. queue.edit -> 428 -> StepUpVerificationModal -> retried with assertion
     await act(async () => {
-      const queuedTray = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+      const queuedTray = rootEl.querySelector('section[aria-label="Messages waiting to be sent"]')!;
       clickBtnByText(queuedTray, 'Edit');
       await flushMicrotasks();
     });
-    const queuedTrayAfterEdit = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+    const queuedTrayAfterEdit = rootEl.querySelector('section[aria-label="Messages waiting to be sent"]')!;
     const queueInput = queuedTrayAfterEdit.querySelector('input')!;
     await act(async () => {
       changeInput(queueInput, 'Updated follow-up prompt');
@@ -1628,9 +1628,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(queuedTrayAfterEdit, 'Save');
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     const queueEditCalls = rawClient.calls.filter((c) => c.method === 'queue.edit');
@@ -1644,13 +1644,13 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     // 2. queue.delete -> 428 -> StepUpVerificationModal -> retried with assertion
     await act(async () => {
-      const queuedTray = rootEl.querySelector('section[aria-label="Queued follow-up messages"]')!;
+      const queuedTray = rootEl.querySelector('section[aria-label="Messages waiting to be sent"]')!;
       clickBtnByText(queuedTray, 'Remove');
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     const queueDeleteCalls = rawClient.calls.filter((c) => c.method === 'queue.delete');
@@ -1666,15 +1666,15 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(rootEl, 'Retry');
       await flushMicrotasks();
     });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     // Now turn.send also triggers 428 step-up
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
     await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
+      clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
     const rewindCalls = rawClient.calls.filter((c) => c.method === 'session.rewind');
@@ -1757,9 +1757,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         timerFn();
         await flushMicrotasks();
       });
-      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
       await act(async () => {
-        clickBtnByText(win.document.body, 'Verify with Passkey');
+        clickBtnByText(win.document.body, 'Use Passkey');
         await flushMicrotasks();
       });
       const resizeCalls = rawClient.calls.filter((c) => c.method === 'pty.resize');
@@ -1772,9 +1772,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         clickBtnByText(rootEl, 'Ctrl+C');
         await flushMicrotasks();
       });
-      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
       await act(async () => {
-        clickBtnByText(win.document.body, 'Verify with Passkey');
+        clickBtnByText(win.document.body, 'Use Passkey');
         await flushMicrotasks();
       });
 
@@ -1784,9 +1784,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         capturedOnData!('ls\n');
         await flushMicrotasks();
       });
-      expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
+      expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
       await act(async () => {
-        clickBtnByText(win.document.body, 'Verify with Passkey');
+        clickBtnByText(win.document.body, 'Use Passkey');
         await flushMicrotasks();
       });
 

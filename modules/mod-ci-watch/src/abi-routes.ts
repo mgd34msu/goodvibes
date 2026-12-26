@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { ModuleContext } from '@goodvibes/contracts';
-import type { CiCheckRun, CiWatchService, CiWatchTarget, CiWebhookPipeline, PipelineOrigin } from './index.ts';
+import type { RunOfCheck } from '@goodvibes/sandbox';
+import type { CiCheckRun, CiFailureReport, CiWatchService, CiWatchTarget, CiWebhookPipeline, PipelineOrigin, ReportedFailure } from './index.ts';
 
 export const MOD_CI_WATCH_OWNED_TABLES = [
   'mod_ci_watch_targets',
@@ -57,6 +58,23 @@ export function mapGitLabStatusToCiCheck(status: string, mayFail = false): { rea
   return { status: 'in_progress', conclusion: null };
 }
 
+/** Seconds, because GitLab and Forgejo give more digits in some answers than in others. */
+function secondsOf(time: unknown): number | undefined {
+  const at = typeof time === 'string' ? Math.floor(Date.parse(time) / 1000) : Number.NaN;
+  return Number.isNaN(at) ? undefined : at;
+}
+
+/** A pipeline that is started again keeps its number and gets a new end. */
+export function runOfGitLabPipeline(id: number, endedAt: unknown): RunOfCheck {
+  return { id: `gitlab-pipeline-${id}`, attempt: secondsOf(endedAt) };
+}
+
+/** Every new result of a check is a commit status of its own, with its time. Its number is another one in events than in lists. */
+export function runOfForgejoStatus(context: string, createdAt: unknown): RunOfCheck | undefined {
+  const at = secondsOf(createdAt);
+  return at === undefined ? undefined : { id: `status ${context}`, attempt: at };
+}
+
 /** The pipeline that a pipeline or job event of GitLab is about. */
 function gitLabPipelineOf(payload: Record<string, unknown>, project: string): CiWebhookPipeline | undefined {
   const numberIn = (from: Record<string, unknown> | undefined, field: string): number | undefined => {
@@ -78,6 +96,38 @@ function gitLabPipelineOf(payload: Record<string, unknown>, project: string): Ci
     id: top,
     ...(top !== id ? { isChild: true } : {}),
     ...(mergeRequest !== undefined ? { mergeRequest } : {}),
+  };
+}
+
+/** What a pipeline or job event of GitLab says about the run. */
+function gitLabRunOf(payload: Record<string, unknown>, pipeline: CiWebhookPipeline | undefined): Pick<CiCheckRun, 'run' | 'commit' | 'detailsUrl'> {
+  const attributes = isRecord(payload['object_attributes']) ? payload['object_attributes'] : undefined;
+  const address = attributes?.['url'];
+  const number = attributes ? attributes['id'] : payload['pipeline_id'];
+  if (typeof number !== 'number') return typeof address === 'string' ? { detailsUrl: address } : {};
+  const project = isRecord(payload['project']) ? payload['project']['web_url'] : undefined;
+  const detailsUrl = typeof address === 'string' ? address : typeof project === 'string' ? `${project}/-/pipelines/${number}` : undefined;
+  const run = runOfGitLabPipeline(number, attributes?.['finished_at']);
+  const { build_name: name, build_id: id, build_finished_at: finishedAt } = payload;
+  // For a merge request it may be the result of merging, which is no commit of the branch.
+  const isOfRequest = pipeline?.mergeRequest !== undefined || /^refs\/merge-requests\//.test(String(payload['ref']));
+  const commit = isOfRequest ? undefined : attributes?.['sha'] ?? payload['sha'];
+  return {
+    run: typeof name === 'string' && typeof id === 'number' ? { ...run, job: { name, id, endedAt: secondsOf(finishedAt) } } : run,
+    ...(typeof commit === 'string' ? { commit } : {}),
+    ...(detailsUrl !== undefined ? { detailsUrl } : {}),
+  };
+}
+
+function gitLabFailedJobOf(payload: Record<string, unknown>, pipeline: CiWebhookPipeline | undefined): ReportedFailure['job'] {
+  const { build_name: name, build_status: status, retries_count: retries, build_failure_reason: reason, sha } = payload;
+  if (typeof name !== 'string' || status !== 'failed') return undefined;
+  return {
+    name,
+    retries: typeof retries === 'number' ? retries : 0,
+    ...(typeof reason === 'string' ? { reason } : {}),
+    // A pipeline that another one has started has a configuration of its own.
+    ...(typeof sha === 'string' && !pipeline?.isChild ? { commit: sha } : {}),
   };
 }
 
@@ -135,20 +185,22 @@ export function registerCiWatchAbiHandlers(
     const target = payload['target'] as CiWatchTarget | undefined;
     const checks = Array.isArray(payload['checks']) ? (payload['checks'] as readonly CiCheckRun[]) : undefined;
     const from = payload['from'] as PipelineOrigin | undefined;
-    if (target && opts.onFailure && !(from && await isHistory(target, from))) {
-      await opts.onFailure(target, checks);
-    }
+    if (!target || !opts.onFailure) return;
+    const failure = from ? await confirm({ target, checks: checks ?? [] }, from) : { target, checks };
+    if (failure) await opts.onFailure(failure.target, failure.checks);
   }, { replayClass: 'replay_safe' });
 
-  const isHistory = async (failed: CiWatchTarget, from: PipelineOrigin): Promise<boolean> => {
+  /** What has failed by now, see `CiWatchService.confirmFailure`. */
+  const confirm = async (told: CiFailureReport, from: PipelineOrigin): Promise<CiFailureReport | undefined> => {
     const svc = opts.getActiveService();
-    if (!svc || !await svc.isPipelineReplaced(failed.id, from)) return false;
-    const latest = svc.get(failed.id);
-    if (latest && opts.isActive()) publishCiWatchFleetEvent(ctx, latest);
-    return true;
+    if (!svc) return told;
+    const failure = await svc.confirmFailure(told, from);
+    const latest = svc.get(told.target.id);
+    if (failure !== told && latest && opts.isActive()) publishCiWatchFleetEvent(ctx, latest);
+    return failure;
   };
 
-  /** With `from`, the failure of a GitLab pipeline that a newer one has replaced starts nothing. */
+  /** With `from`, the failure of a GitLab pipeline that no longer decides on what is watched starts nothing. */
   const dispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[], from?: PipelineOrigin): void => {
     if (!opts.isActive()) return;
     if (ctx.enqueueOutbox && opts.onFailure) {
@@ -163,8 +215,8 @@ export function registerCiWatchAbiHandlers(
       opts.directDispatchFailure(target, checks);
       return;
     }
-    void isHistory(target, from).then((history) => {
-      if (!history) opts.directDispatchFailure(target, checks);
+    void confirm({ target, checks }, from).then((failure) => {
+      if (failure) opts.directDispatchFailure(failure.target, failure.checks);
     });
   };
 
@@ -247,11 +299,12 @@ export function registerCiWatchAbiHandlers(
             checkName = screenedName.text;
           }
         }
-        const pipelineIsOver = payload['object_kind'] === 'pipeline' && mapped.status === 'completed';
+        const isPipelineEvent = payload['object_kind'] === 'pipeline';
+        const pipelineIsOver = isPipelineEvent && mapped.status === 'completed';
         const pipeline = gitLabPipelineOf(payload, pathWithNs);
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
-          ingested = svc.ingestWebhookCheckEvent({
+          ingested = svc.ingestWebhookCheckEvent(await svc.weighFailures({
             forge: 'gitlab',
             owner,
             repo,
@@ -261,10 +314,10 @@ export function registerCiWatchAbiHandlers(
               name: checkName,
               status: mapped.status,
               conclusion: mapped.conclusion,
-              ...(typeof objAttrs?.['url'] === 'string' ? { detailsUrl: objAttrs['url'] } : {}),
+              ...gitLabRunOf(payload, pipeline),
               ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
             }],
-          });
+          }, { job: gitLabFailedJobOf(payload, pipeline) }));
         } catch (err) {
           if (opts.isValidationError(err)) {
             return {
@@ -382,6 +435,7 @@ export function registerCiWatchAbiHandlers(
             checkName = screenedName.text;
           }
         }
+        const commit = typeof payload['sha'] === 'string' && payload['sha'].trim() ? payload['sha'].trim() : undefined;
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
           ingested = svc.ingestWebhookCheckEvent(await svc.weighFailures({
@@ -389,10 +443,13 @@ export function registerCiWatchAbiHandlers(
             owner,
             repo,
             ref,
+            ...(commit !== undefined ? { commit } : {}),
             checks: [{
               name: checkName,
               status: mapped.status,
               conclusion: mapped.conclusion,
+              run: runOfForgejoStatus(rawCheckName, payload['created_at']),
+              ...(commit !== undefined ? { commit } : {}),
               ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
               ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
             }],

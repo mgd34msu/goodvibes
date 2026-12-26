@@ -19,7 +19,8 @@ import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
-import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
+import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -979,32 +980,40 @@ export function createDefaultOptInCatalog(deps: {
         formatFailingCheckSummary,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
+        runOfForgejoStatus,
+        runOfGitLabPipeline,
       } = await import('@goodvibes/mod-ci-watch');
       if (deps.optInRuntimes) {
         deps.optInRuntimes.ciWatch = { formatFailingCheckSummary };
       }
       const githubForge = deps.githubForge ?? new GitHubForgeService({ secretResolver: deps.secretResolver });
-      const multiForgeFetcher: ForgeCheckFetcher = async (target, newestOf) => {
+      let gitlabForge: GitLabForgeService | undefined;
+      const gitlabService = async (): Promise<GitLabForgeService> => {
+        const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
+        gitlabForge ??= new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+        return gitlabForge;
+      };
+      const multiForgeFetcher: ForgeCheckFetcher = async (target) => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
           return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true, verdict: true });
         }
         if (target.forge === 'gitlab') {
-          const { GitLabForgeService, mergeRequestOfRef } = await import('@goodvibes/forge-gitlab');
-          const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
-          const project = `${target.owner}/${target.repo}`;
+          const { mergeRequestOfRef } = await import('@goodvibes/forge-gitlab');
           const { ref } = target;
-          const mergeRequest = newestOf ? newestOf.mergeRequest : mergeRequestOfRef(ref) ?? target.prNumber;
-          const newest = newestOf && await gitlab.newestPipeline(project, mergeRequest === undefined ? { ref } : { mergeRequest });
-          const pipelines = newestOf ? (newest ? [newest] : []) : await gitlab.decidingPipelines(project, { ref, mergeRequest });
+          const mergeRequest = mergeRequestOfRef(ref) ?? target.prNumber;
+          const pipelines = await (await gitlabService()).decidingPipelines(`${target.owner}/${target.repo}`, { ref, mergeRequest });
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
               name: `gitlab-pipeline-${pl.id}`,
               status: mapped.status,
               conclusion: mapped.conclusion,
+              run: runOfGitLabPipeline(pl.id, pl.failedAt),
+              commit: pl.commit,
               ...(pl.webUrl ? { detailsUrl: pl.webUrl } : {}),
               ...(pl.mergeRequest !== undefined ? { mergeRequest: pl.mergeRequest } : {}),
+              ...(pl.startedBy !== undefined ? { startedBy: pl.startedBy } : {}),
             };
           });
         }
@@ -1018,6 +1027,8 @@ export function createDefaultOptInCatalog(deps: {
               name: c.context || 'forgejo-status',
               status: mapped.status,
               conclusion: mapped.conclusion,
+              run: runOfForgejoStatus(c.context, c.createdAt),
+              commit: c.commit,
               ...(c.targetUrl ? { detailsUrl: c.targetUrl } : {}),
               ...(c.description ? { jobLogExcerpt: c.description } : {}),
             };
@@ -1034,11 +1045,26 @@ export function createDefaultOptInCatalog(deps: {
         const { ForgejoService } = await import('@goodvibes/forge-forgejo');
         return new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
       };
-      const meaningOfFailure = async ({ forge, owner, repo, check, suiteId }: ReportedFailure): Promise<FailedJobMeans> => {
-        if (forge === 'github') return suiteId === undefined ? 'failure' : githubForge.meaningOfFailedJob(owner, repo, suiteId);
-        if (forge !== 'forgejo') return 'failure';
+      const meaningOfFailure = async ({ forge, owner, repo, check, suiteId, endedAt, job }: ReportedFailure): Promise<FailureVerdict> => {
+        if (forge === 'github' && suiteId !== undefined) {
+          await warmExternalSecrets();
+          const { means, runOf } = await githubForge.judgeFailedJob(owner, repo, suiteId);
+          return { means, run: runOf(check.run, endedAt) };
+        }
+        if (forge === 'gitlab' && job) {
+          if (job.commit === undefined) return { means: 'open' };
+          await warmExternalSecrets();
+          return { means: await (await gitlabService()).meaningOfFailedJob(`${owner}/${repo}`, job.commit, job) };
+        }
+        if (forge !== 'forgejo') return { means: 'failure' };
         await warmExternalSecrets();
-        return (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl);
+        return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
+      };
+      const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiWatchTarget): Promise<string | undefined> => {
+        // GitLab names the commit with the pipelines that decide.
+        if (forge === 'gitlab') return undefined;
+        await warmExternalSecrets();
+        return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
       return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
@@ -1047,6 +1073,7 @@ export function createDefaultOptInCatalog(deps: {
           {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
+            newestCommit,
             sessions: deps.ciRepairSessions,
           },
         ),

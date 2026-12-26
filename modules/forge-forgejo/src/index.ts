@@ -32,6 +32,9 @@ export interface ForgejoCommitCheck {
   readonly status: string;
   readonly description: string;
   readonly targetUrl?: string | undefined;
+  readonly createdAt?: string | undefined;
+  /** The commit it is about. */
+  readonly commit?: string | undefined;
 }
 
 export interface ForgejoIssue {
@@ -304,9 +307,11 @@ export class ForgejoService {
     const r = assertSlug(repo, 'repo');
     const safeRef = assertRef(ref);
     const statuses: Record<string, unknown>[] = [];
+    let commit: string | undefined;
     // Forgejo hands them out in pages of 30 or, asked for more, 50.
     for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
       const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`);
+      if (isRecord(data) && typeof data['sha'] === 'string') commit = data['sha'];
       const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
       const known = new Set(statuses.map((s) => s['context']));
       const added = batch.filter((s) => !known.has(s['context']));
@@ -318,7 +323,27 @@ export class ForgejoService {
       status: String(s['status'] ?? ''),
       description: String(s['description'] ?? ''),
       ...(typeof s['target_url'] === 'string' && s['target_url'] ? { targetUrl: s['target_url'] } : {}),
+      ...(typeof s['created_at'] === 'string' ? { createdAt: s['created_at'] } : {}),
+      ...(commit !== undefined ? { commit } : {}),
     }));
+  }
+
+  /** The commit that a branch is at, or a pull request. */
+  async newestCommit(owner: string, repo: string, ref: string, prNumber?: number): Promise<string | undefined> {
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    const read = async (path: string): Promise<Record<string, unknown> | undefined> => {
+      try {
+        const found = await this.request<unknown>(`${repository}/${path}`);
+        return isRecord(found) ? found : undefined;
+      } catch (err) {
+        if (isNotReadable(err)) return undefined;
+        throw err;
+      }
+    };
+    const head = prNumber === undefined ? undefined : (await read(`pulls/${prNumber}`))?.['head'];
+    if (isRecord(head) && typeof head['sha'] === 'string') return head['sha'];
+    const commit = (await read(`branches/${assertRef(ref)}`))?.['commit'];
+    return isRecord(commit) && typeof commit['id'] === 'string' ? commit['id'] : undefined;
   }
 
   /**

@@ -11,7 +11,7 @@ import {
   type StartedFrom,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
+import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
 import {
@@ -27,11 +27,14 @@ import {
   MOD_CI_WATCH_OWNED_TABLES,
   publishCiWatchFleetEvent,
   registerCiWatchAbiHandlers,
+  runOfForgejoStatus,
+  runOfGitLabPipeline,
   verifyForgejoWebhookSignature,
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
+import { failedJobsOf, noteFailures, parseFailedRuns, type FailedRun } from './told-failures.ts';
 
 export * from './auto-watch.ts';
 export * from './known-failures.ts';
@@ -40,6 +43,8 @@ export {
   mapForgejoStatusToCiCheck,
   mapGitLabStatusToCiCheck,
   MOD_CI_WATCH_OWNED_TABLES,
+  runOfForgejoStatus,
+  runOfGitLabPipeline,
   verifyForgejoWebhookSignature,
   type CiUntrustedContentScreener,
 };
@@ -50,6 +55,8 @@ export interface CiCheckRun extends GitHubCheckRun {
   readonly jobLogExcerpt?: string | undefined;
   /** The merge request that a GitLab pipeline runs for. Without it, it is one of the branch. */
   readonly mergeRequest?: number | undefined;
+  /** The number of the first GitLab pipeline, for one that it or one of those has started. */
+  readonly startedBy?: number | undefined;
 }
 
 export interface CiWatchTarget {
@@ -74,20 +81,18 @@ export interface CiWatchTarget {
   readonly updatedAt: number;
 }
 
-/**
- * What checks the latest commit of a watched ref. With `newestOf` it is only the newest GitLab pipeline, of whatever
- * commit: that of the watched ref, or of a merge request.
- */
-export type ForgeCheckFetcher = (
-  target: CiWatchTarget,
-  newestOf?: { readonly mergeRequest?: number | undefined },
-) => Promise<readonly CiCheckRun[]>;
+/** What checks the latest commit of a watched ref. */
+export type ForgeCheckFetcher = (target: CiWatchTarget) => Promise<readonly CiCheckRun[]>;
 
 export interface CiWebhookCheckEvent {
   readonly forge: CiForgeKind;
   readonly owner: string;
   readonly repo: string;
+  /** A branch, or the commit itself where the event names no branch. */
   readonly ref: string;
+  readonly commit?: string | undefined;
+  /** The watches it is about, when `weighFailures` has found them. */
+  readonly watches?: readonly string[] | undefined;
   readonly checks: readonly CiCheckRun[];
   readonly prNumber?: number | undefined;
   readonly projectId?: string | undefined;
@@ -125,6 +130,16 @@ export interface PipelineOrigin {
   readonly pipeline: CiWebhookPipeline;
 }
 
+export interface CiFailureReport {
+  readonly target: CiWatchTarget;
+  readonly checks: readonly CiCheckRun[];
+}
+
+export interface CiCheckResult extends CiFailureReport {
+  /** It fails, and this failure was not known yet. */
+  readonly newlyFailing: boolean;
+}
+
 export class CiWatchValidationError extends Error {
   readonly code = 'INVALID_CI_WATCH_INPUT';
   readonly statusCode = 400;
@@ -148,12 +163,23 @@ export interface ReportedFailure {
   readonly check: CiCheckRun;
   /** The check suite of GitHub Actions it belongs to. */
   readonly suiteId?: number | undefined;
+  readonly endedAt?: string | undefined;
+  /** The job of a GitLab pipeline that failed, with the commit whose configuration it goes by, when that is known. */
+  readonly job?: { readonly name: string; readonly retries: number; readonly reason?: string | undefined; readonly commit?: string | undefined } | undefined;
+}
+
+export interface FailureVerdict {
+  readonly means: FailedJobMeans;
+  /** The run it belongs to, when the forge knows more of it than the event. */
+  readonly run?: RunOfCheck | undefined;
 }
 
 export interface CiWatchServiceOptions {
   readonly forgeCheckFetcher?: ForgeCheckFetcher | undefined;
   /** Asks the forge whether a failed job was allowed to fail. */
-  readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailedJobMeans>) | undefined;
+  readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailureVerdict>) | undefined;
+  /** Asks the forge which commit a watched ref is at. */
+  readonly newestCommit?: ((target: CiWatchTarget) => Promise<string | undefined>) | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly sessions?: CiRepairSessions | undefined;
 }
@@ -350,17 +376,17 @@ const GITLAB_PIPELINE_CHECK_NAME_RE = /^gitlab-pipeline-(\d+)$/;
 /**
  * When a GitLab check fetcher returns historical pipelines (`gitlab-pipeline-<id>`), reduce to only the latest one
  * (highest numeric ID) of the branch and of each merge request, so older failed pipelines never permanently poison an
- * already-green branch into `'failing'`.
+ * already-green branch into `'failing'`. The pipelines that such a one has started stay with it.
  */
 export function selectLatestGitLabPipelineChecks(checks: readonly CiCheckRun[]): CiCheckRun[] {
-  const newest = new Map<number | undefined, { readonly id: number; readonly check: CiCheckRun }>();
+  const newest = new Map<number | undefined, number>();
   for (const check of checks) {
-    const id = pipelineNumber(check.name);
+    const id = check.startedBy ?? pipelineNumber(check.name);
     // Contains non-pipeline job checks; preserve the full snapshot untouched.
     if (id === undefined) return [...checks];
-    if (id > (newest.get(check.mergeRequest)?.id ?? -1)) newest.set(check.mergeRequest, { id, check });
+    newest.set(check.mergeRequest, Math.max(id, newest.get(check.mergeRequest) ?? 0));
   }
-  return [...newest.values()].map(({ check }) => check);
+  return checks.filter((check) => newest.get(check.mergeRequest) === (check.startedBy ?? pipelineNumber(check.name)));
 }
 
 /** The number of the pipeline a check stands for, if it stands for a whole one. */
@@ -433,6 +459,9 @@ function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
       ...(boundedUrl !== undefined ? { detailsUrl: stripUntrustedLogControls(boundedUrl).slice(0, MAX_CHECK_URL_CHARS) } : {}),
       ...(boundedLog !== undefined ? { jobLogExcerpt: stripUntrustedLogControls(boundedLog).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
       ...(c.mergeRequest !== undefined ? { mergeRequest: c.mergeRequest } : {}),
+      ...(c.startedBy !== undefined ? { startedBy: c.startedBy } : {}),
+      ...(c.run ? { run: c.run } : {}),
+      ...(c.commit !== undefined ? { commit: c.commit } : {}),
     };
   });
 }
@@ -459,6 +488,7 @@ interface TargetDbRow {
   readonly failure_waits: number;
   readonly updated_at: number;
   readonly newest_pipelines_json: string | null;
+  readonly failed_runs_json: string | null;
 }
 
 interface ContinuationDbRow {
@@ -489,6 +519,12 @@ export class CiWatchService {
   private readonly policyRevokedAtByTarget = new Map<string, number>();
   /** Per watch the newest GitLab pipeline of the branch and of each merge request, as far as known. */
   private readonly newestPipelines = new Map<string, ReadonlyMap<string, number>>();
+  /** Per watch the runs whose failure is known, the oldest first. */
+  private readonly failedRuns = new Map<string, readonly FailedRun[]>();
+  /** Per watch the commit its branch was at when the forge was asked last. */
+  private readonly newestCommits = new Map<string, string>();
+  /** Per watch the commit that the last checks were of. */
+  private readonly checkedCommits = new Map<string, string>();
   private nextTargetRowOrder = 1;
   private disposed = false;
   private stateGeneration = 0;
@@ -511,6 +547,19 @@ export class CiWatchService {
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
+  private readonly keptPerWatch: ReadonlyArray<{ delete(id: string): boolean; clear(): void }> = [
+    this.targetMutationRevs,
+    this.stillRunning,
+    this.targetCheckSeqs,
+    this.targetAppliedCheckSeqs,
+    this.targetRowOrders,
+    this.policyRevokedAtByTarget,
+    this.newestPipelines,
+    this.failedRuns,
+    this.newestCommits,
+    this.checkedCommits,
+    this.countedElsewhere,
+  ];
   /** The watches whose forge is being asked after a repair. */
   private readonly lookedAfter = new Set<string>();
 
@@ -567,14 +616,7 @@ export class CiWatchService {
     for (let i = MAX_RETAINED_RETIRED_TARGETS; i < retired.length; i += 1) {
       const removedId = retired[i]!.id;
       this.targets.delete(removedId);
-      this.targetRowOrders.delete(removedId);
-      this.targetMutationRevs.delete(removedId);
-      this.stillRunning.delete(removedId);
-      this.targetCheckSeqs.delete(removedId);
-      this.targetAppliedCheckSeqs.delete(removedId);
-      this.policyRevokedAtByTarget.delete(removedId);
-      this.newestPipelines.delete(removedId);
-      this.countedElsewhere.delete(removedId);
+      for (const kept of this.keptPerWatch) kept.delete(removedId);
     }
   }
 
@@ -603,6 +645,7 @@ export class CiWatchService {
         this.policyRevokedAtByTarget.set(r.id, r.policy_revoked_at);
       }
       this.newestPipelines.set(r.id, parseNewestPipelines(r.newest_pipelines_json));
+      this.failedRuns.set(r.id, parseFailedRuns(r.failed_runs_json));
       this.targets.set(r.id, {
         id: r.id,
         forge: parseForgeKind(r.forge),
@@ -659,10 +702,11 @@ export class CiWatchService {
   private persist(target: CiWatchTarget): void {
     this.bumpTargetRowOrder(target.id);
     const newestPipelines = this.newestPipelines.get(target.id);
+    const failedRuns = this.failedRuns.get(target.id);
     this.db?.query(`
       INSERT OR REPLACE INTO mod_ci_watch_targets
-      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       target.id,
       target.forge,
@@ -684,6 +728,7 @@ export class CiWatchService {
       target.failureWaits ? 1 : 0,
       target.updatedAt,
       newestPipelines?.size ? JSON.stringify(Object.fromEntries(newestPipelines)) : null,
+      failedRuns?.length ? JSON.stringify(failedRuns) : null,
     );
     if (target.retiredAt !== undefined) {
       this.pruneRetiredTargets();
@@ -918,14 +963,7 @@ export class CiWatchService {
   remove(id: string): boolean {
     if (this.disposed) return false;
     const delMem = this.targets.delete(id);
-    this.targetMutationRevs.delete(id);
-    this.stillRunning.delete(id);
-    this.targetCheckSeqs.delete(id);
-    this.targetAppliedCheckSeqs.delete(id);
-    this.targetRowOrders.delete(id);
-    this.policyRevokedAtByTarget.delete(id);
-    this.newestPipelines.delete(id);
-    this.countedElsewhere.delete(id);
+    for (const kept of this.keptPerWatch) kept.delete(id);
     for (const [cid, cont] of [...this.continuations.entries()]) {
       if (cont.watchId === id) this.continuations.delete(cid);
     }
@@ -938,14 +976,7 @@ export class CiWatchService {
     this.stateGeneration += 1;
     this.targets.clear();
     this.continuations.clear();
-    this.targetMutationRevs.clear();
-    this.stillRunning.clear();
-    this.targetCheckSeqs.clear();
-    this.targetAppliedCheckSeqs.clear();
-    this.targetRowOrders.clear();
-    this.policyRevokedAtByTarget.clear();
-    this.newestPipelines.clear();
-    this.countedElsewhere.clear();
+    for (const kept of this.keptPerWatch) kept.clear();
   }
 
   dispose(): void {
@@ -955,7 +986,21 @@ export class CiWatchService {
 
   /** What failed at a watch, as the user's other machines see it too. */
   failureOf(target: CiWatchTarget, checks: readonly CiCheckRun[]): CiFailure {
-    const runs = checks.filter(isFailingCheck).flatMap((c) => (c.detailsUrl ? [runAddress(c.detailsUrl)] : []));
+    const known = this.failedRuns.get(target.id) ?? [];
+    const runs = checks.filter(isFailingCheck).flatMap(({ detailsUrl, run }) => {
+      if (!detailsUrl) return [];
+      const address = runAddress(detailsUrl);
+      if (target.forge !== 'gitlab') {
+        // The first try goes by the address alone, as with an event that does not count the tries.
+        return [run?.attempt === undefined || run.attempt === 1 || run.attempt === detailsUrl ? address : `${address}#${run.attempt}`];
+      }
+      // GitLab does not count the tries. Machines may have seen different ones before, so the end of this one counts too.
+      const pipeline = known.find(({ id }) => id === run?.id);
+      return [
+        pipeline?.again === undefined ? address : `${address}#${pipeline.again}`,
+        ...(pipeline?.attempt === undefined ? [] : [`${address}#end-${pipeline.attempt}`]),
+      ];
+    });
     return { forge: target.forge, repo: `${target.owner}/${target.repo}`, ref: target.ref, runs: [...new Set(runs)] };
   }
 
@@ -1206,11 +1251,7 @@ export class CiWatchService {
       /** What the pipeline is one of, see `pipelinesOf`. */
       readonly group?: string | undefined;
     },
-  ): {
-    readonly target: CiWatchTarget;
-    readonly prevStatus: CiWatchTarget['lastStatus'];
-    readonly checks: CiCheckRun[];
-  } {
+  ): CiCheckResult {
     const latest = this.targets.get(id);
     if (!latest) throw new Error(`Unknown CI watch target: ${id}`);
     const isCompleteSnapshot = options?.complete ?? true;
@@ -1219,20 +1260,31 @@ export class CiWatchService {
       : rawChecks;
     const checks = sanitizeCheckRuns(scopedRawChecks);
     if (latest.retiredAt !== undefined) {
-      return { target: latest, prevStatus: latest.lastStatus, checks };
+      return { target: latest, newlyFailing: false, checks };
     }
     const taken = options?.pipeline
       ? [this.takeNewerPipeline(id, options.group ?? pipelinesOf(latest.ref), options.pipeline)]
-      : checks.filter((check) => latest.forge === 'gitlab' && pipelineNumber(check.name) !== undefined)
+      : checks.filter((check) => latest.forge === 'gitlab' && check.startedBy === undefined && pipelineNumber(check.name) !== undefined)
         .map((check) => this.takeNewerPipeline(id, pipelinesOf('', check.mergeRequest), newestPipelineOf([check])));
-    const isHistory = (name: string): boolean => taken.some((replaces) => replaces(name));
+    const known = this.failedRuns.get(id) ?? [];
+    // The pipelines of GitLab are told apart by their numbers, elsewhere the next commit makes history of what was known
+    const commit = latest.forge === 'gitlab' ? undefined : checks.find((check) => check.commit !== undefined)?.commit;
+    const commitBefore = this.checkedCommits.get(id) ?? known.at(-1)?.commit;
+    const isNextCommit = commit !== undefined && commitBefore !== undefined && commit !== commitBefore;
+    if (commit !== undefined) this.checkedCommits.set(id, commit);
+    const isHistory = (name: string): boolean => isNextCommit || taken.some((replaces) => replaces(name));
     const stillFailing = latest.failingChecks.filter((name) => !isHistory(name));
     // The same check failing again in a newer pipeline is a new failure
-    const prevStatus = latest.failingChecks.length > 0 && stillFailing.length === 0 ? 'pending' : latest.lastStatus;
-    const eventFailing = checks.filter(isFailingCheck).map((c) => c.name);
+    const wasFailing = latest.lastStatus === 'failing' && !(latest.failingChecks.length > 0 && stillFailing.length === 0);
+    const failed = checks.filter(isFailingCheck);
+    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing);
+    if (failed.length > 0) this.failedRuns.set(id, runs);
+    const eventFailing = failed.map((c) => c.name);
     let failing: string[];
     if (isCompleteSnapshot) {
-      failing = [...new Set(eventFailing)].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      // GitLab tells of a pipeline as a whole; a job of it that has failed does not run again by itself.
+      const failedJobs = checks.flatMap(({ status, run }) => (run && status !== 'completed' ? failedJobsOf(known, run.id) : []));
+      failing = [...new Set([...eventFailing, ...stillFailing.filter((name) => failedJobs.includes(name))])].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
       this.stillRunning.delete(id);
     } else {
       const passedInEvent = new Set(checks.filter(isPassedCheck).map((c) => c.name));
@@ -1255,12 +1307,12 @@ export class CiWatchService {
         ? 'passing'
         : 'pending';
     const jobLogExcerpt = lastStatus === 'failing'
-      ? (extractFailingJobLogExcerpt(checks) ?? latest.lastJobLogExcerpt)
+      ? (extractFailingJobLogExcerpt(checks) ?? (stillFailing.length > 0 ? latest.lastJobLogExcerpt : undefined))
       : undefined;
     const now = Date.now();
     const shouldRetire = lastStatus === 'passing' && latest.autoRetire;
     const { lastJobLogExcerpt: _droppedExcerpt, failureWaits, ...baseTarget } = latest;
-    const waits = lastStatus === 'failing' && (failureWaits === true || (prevStatus !== 'failing' && this.repairAtWork(id) !== undefined));
+    const waits = lastStatus === 'failing' && (failureWaits === true || (newlyFailing && this.repairAtWork(id) !== undefined));
     const updated: CiWatchTarget = {
       ...baseTarget,
       lastStatus,
@@ -1281,7 +1333,7 @@ export class CiWatchService {
         }
       }
     }
-    return { target: updated, prevStatus, checks };
+    return { target: updated, newlyFailing, checks };
   }
 
   hasOnFailureCallback(): boolean {
@@ -1299,6 +1351,7 @@ export class CiWatchService {
       throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
     }
     return [...this.targets.values()].filter((candidate) => {
+      if (event.watches && !event.watches.includes(candidate.id)) return false;
       if (candidate.retiredAt !== undefined || candidate.forge !== forge) return false;
       if (candidate.owner !== safeOwner || candidate.repo !== safeRepo) return false;
       const refMatches = candidate.ref === safeRef
@@ -1311,19 +1364,38 @@ export class CiWatchService {
   }
 
   /**
-   * The event with its failed jobs as they count: one that is allowed to fail is reported as failed all the same.
-   * The forge is asked about that only for a watched ref; where it can't be asked, a failure is a failure.
+   * The event as it counts: a job that is allowed to fail or will be started again is reported as failed all the same,
+   * and an older commit than the newest one of the branch says nothing about it. The forge is asked about that only for
+   * a watched ref; where it can't be asked, a failure is a failure.
    */
-  async weighFailures(event: CiWebhookCheckEvent, suiteId?: number): Promise<CiWebhookCheckEvent> {
+  async weighFailures(event: CiWebhookCheckEvent, more?: Pick<ReportedFailure, 'suiteId' | 'endedAt' | 'job'>): Promise<CiWebhookCheckEvent> {
+    const watches = this.watchesOf(event);
+    if (watches.length === 0) return event;
     const ask = this.options?.meaningOfFailure;
-    if (!ask || !event.checks.some(isFailingCheck) || this.watchesOf(event).length === 0) return event;
-    const { forge, owner, repo } = event;
+    const { forge, owner, repo, commit } = event;
     const checks = await Promise.all(event.checks.map(async (check) => {
-      if (!isFailingCheck(check)) return check;
-      const means = await ask({ forge, owner, repo, check, suiteId }).catch(() => 'failure' as const);
-      return asItCounts(check, means);
+      if (!ask || !isFailingCheck(check)) return check;
+      const { means, run }: FailureVerdict = await ask({ forge, owner, repo, check, ...more }).catch(() => ({ means: 'failure' as const }));
+      return asItCounts(run ? { ...check, run } : check, means);
     }));
-    return { ...event, checks };
+    if (commit === undefined) return { ...event, checks };
+    const concerned = await Promise.all(watches.map(async (watch) => (await this.isOfNewestCommit(watch, commit, checks) ? [watch.id] : [])));
+    return { ...event, checks, watches: concerned.flat() };
+  }
+
+  /**
+   * Whether checks of this commit say something about what is watched: they may come late, or from a branch of the same
+   * name in a fork. The forge is asked for the first ones of a commit, and before a failure counts as a new one.
+   */
+  private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
+    const ask = this.options?.newestCommit;
+    if (!ask || commit === target.ref) return true;
+    const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
+    if (!isNew && this.newestCommits.get(target.id) === commit) return true;
+    const newest = await ask(target).catch(() => undefined);
+    if (newest === undefined) return true;
+    if (!this.disposed && this.targets.has(target.id)) this.newestCommits.set(target.id, newest);
+    return newest === commit;
   }
 
   /**
@@ -1354,11 +1426,7 @@ export class CiWatchService {
       const applied = this.applyCheckResults(candidate.id, event.checks, { complete: event.complete === true, pipeline, group });
       normalizedChecks = applied.checks;
       matched.push(applied.target);
-      if (
-        applied.target.retiredAt === undefined
-        && applied.target.lastStatus === 'failing'
-        && applied.prevStatus !== 'failing'
-      ) {
+      if (applied.newlyFailing) {
         newlyFailing.push(applied.target);
         invokeOnFailure(this.options?.onFailure, applied.target, applied.checks, () => !this.disposed);
       }
@@ -1399,32 +1467,24 @@ export class CiWatchService {
   }
 
   /**
-   * Whether a newer pipeline has taken the place of one that failed. The events of the newer one may still be on their
-   * way, so GitLab is asked; where it can't be asked, what the webhooks have told so far decides.
+   * What has failed now, after an event about the failure of a GitLab pipeline. A newer commit or pipeline may have
+   * taken its place by then, with the events still on their way, so GitLab is asked; where it can't be asked, what the
+   * webhooks have told so far decides. Undefined when nothing new has failed.
    */
-  async isPipelineReplaced(id: string, { ref, pipeline }: PipelineOrigin): Promise<boolean> {
-    const group = pipelinesOf(ref, pipeline.mergeRequest);
-    const target = this.targets.get(id);
-    const fetcher = this.options?.forgeCheckFetcher;
-    if (target && fetcher && !this.isOlderThanNewest(id, group, pipeline)) {
-      const gen = this.stateGeneration;
-      const asked = group === BRANCH_PIPELINES ? {} : { mergeRequest: Number(group.slice(1)) };
-      const newest = await fetcher(target, asked).then(newestPipelineOf, () => undefined);
-      if (this.disposed || gen !== this.stateGeneration || !this.targets.has(id)) return false;
-      if (newest && newest.id > pipeline.id && !this.isOlderThanNewest(id, group, newest)) {
-        this.bumpTargetMutationRev(id);
-        this.applyCheckResults(id, [], { complete: false, pipeline: newest, group });
-      }
-    }
-    return this.isOlderThanNewest(id, group, pipeline);
+  async confirmFailure(told: CiFailureReport, { ref, pipeline }: PipelineOrigin): Promise<CiFailureReport | undefined> {
+    const { id } = told.target;
+    const run = told.checks[0]?.run;
+    const asTold = (): CiFailureReport | undefined => (this.isOlderThanNewest(id, pipelinesOf(ref, pipeline.mergeRequest), pipeline) ? undefined : told);
+    if (!asTold() || !this.targets.has(id) || !this.options?.forgeCheckFetcher) return asTold();
+    const seen = await this.check(id).catch(() => undefined);
+    if (!seen) return asTold();
+    const now = seen.checks.find(({ name }) => name === (run?.id ?? `gitlab-pipeline-${pipeline.id}`));
+    // While the pipeline still runs, a job of it that has failed counts already.
+    if (now && (run && !run.job ? isFailingCheck(now) : !isPassedCheck(now))) return told;
+    return seen.newlyFailing ? { target: seen.target, checks: seen.checks } : undefined;
   }
 
-  async check(id: string): Promise<{
-    target: CiWatchTarget;
-    checks: CiCheckRun[];
-    prevStatus: CiWatchTarget['lastStatus'];
-    newlyFailing: boolean;
-  }> {
+  async check(id: string): Promise<CiCheckResult> {
     if (this.disposed) throw new Error('CiWatchService is disposed');
     const existing = this.targets.get(id);
     if (!existing) throw new Error(`Unknown CI watch target: ${id}`);
@@ -1454,24 +1514,15 @@ export class CiWatchService {
       return {
         target: latest,
         checks: sanitizeCheckRuns(scopedRaw),
-        prevStatus: latest.lastStatus,
         newlyFailing: false,
       };
     }
     this.targetAppliedCheckSeqs.set(id, myCheckSeq);
     const applied = this.applyCheckResults(id, rawChecks, { complete: true });
-    const newlyFailing = applied.target.retiredAt === undefined
-      && applied.target.lastStatus === 'failing'
-      && applied.prevStatus !== 'failing';
-    if (newlyFailing) {
+    if (applied.newlyFailing) {
       invokeOnFailure(this.options?.onFailure, applied.target, applied.checks, () => !this.disposed);
     }
-    return {
-      target: applied.target,
-      checks: applied.checks,
-      prevStatus: applied.prevStatus,
-      newlyFailing,
-    };
+    return applied;
   }
 }
 

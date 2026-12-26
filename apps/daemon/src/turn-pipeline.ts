@@ -67,8 +67,8 @@ import {
 } from '@goodvibes/sandbox';
 import {
   createWorktree,
+  findGitRepoRoot,
   removeManagedWorktree,
-  resolveGitRepoRoot,
 } from '@goodvibes/vcs-git';
 import {
   intersectAutonomyLevels,
@@ -571,8 +571,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         && !effectiveWorktreePath
         && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
       if (wantsWorktree) {
-        const resolvedRepoRoot = await resolveGitRepoRoot(project.path, {
+        let whyNoWorktree = `"${project.path}" is not inside a git repository.`;
+        const resolvedRepoRoot = await findGitRepoRoot(project.path, {
           requireOsContainment: () => policy.requiresOsContainment(),
+        }).catch((err: unknown) => {
+          whyNoWorktree = err instanceof Error ? err.message : String(err);
+          return null;
         });
         if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
@@ -609,7 +613,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
           }
         } else if (req.worktree === true) {
-          worktreeWarning = `Worktree isolation was requested, but "${project.path}" is not inside a git repository; subagent is sharing the workspace folder.`;
+          worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
         }
       }
 

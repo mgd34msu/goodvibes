@@ -139,6 +139,11 @@ export interface DaemonOptions {
   /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
   readonly now?: (() => number) | undefined;
   /**
+   * In tests that are the service and its browser in one process: every connection of this account signs in as if it came
+   * from the user's browser.
+   */
+  readonly ownRequestsAreUsers?: boolean | undefined;
+  /**
    * Allow loopback `ws://` / `wss://` relay URLs for local in-process testing.
    * Defaults to `false` in production (strict SSRF public-only relay enforcement).
    */
@@ -519,6 +524,7 @@ export interface DaemonContext {
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
+  readonly pty: PtyManager;
   readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */

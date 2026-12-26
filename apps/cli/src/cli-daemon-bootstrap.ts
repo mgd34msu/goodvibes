@@ -35,7 +35,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 
 export interface DiscoveryFile {
@@ -848,6 +848,7 @@ export async function handleDaemonOrWebCommand(input: {
       ...standaloneDaemonOptions?.autoUpdate,
     };
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
+    if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
       running = await startDaemonFn({
         host: parsed.hostname ?? '127.0.0.1',
@@ -1435,6 +1436,7 @@ export async function bootstrapDaemonConnection(input: {
   let ephemeralStandaloneDir: string | null = null;
   let wsUrl: string;
   let token: string;
+  if ((sshTarget || standalone) && process.stdout.isTTY) keepLauncher();
 
   if (sshTarget) {
     // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
@@ -1525,6 +1527,7 @@ export async function bootstrapDaemonConnection(input: {
           service = await untilStartedAnswers(effectiveDataDir, () => start(detachedCmd, spawnEnv), input.say, input.detachedPollIntervalMs);
         }
       }
+      if (!service && process.stdout.isTTY) keepLauncher();
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({

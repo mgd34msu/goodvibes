@@ -19,6 +19,7 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
+import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
@@ -461,6 +462,25 @@ export function runInteractiveTtyCommand(
   return proc.exitCode ?? 1;
 }
 
+let launcher: Bun.Subprocess<'pipe', 'ignore', 'ignore'> | undefined;
+
+/**
+ * For a program of the user that is about to run the service in its own process. From then on what this process starts carries
+ * the service's mark (see `markWhatIsStarted`), and a browser that carries it doesn't sign in to the web app by itself. So
+ * a shell started before is kept, and starts what the user opens.
+ */
+export function keepLauncher(): void {
+  if (process.platform !== 'linux' || launcher) return;
+  launcher = Bun.spawn(['/bin/sh', '-c', 'while IFS= read -r line; do (eval "$line") </dev/null >/dev/null 2>&1 & done'], {
+    cwd: '/',
+    env: buildSanitizedEnv(process.env),
+    stdin: 'pipe',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  });
+  launcher.unref();
+}
+
 /**
  * Launch a detached owner-initiated desktop helper (such as `xdg-open` / `open` for `--open`)
  * with ignored stdio and `unref()` so it never blocks or gets killed after a short timeout.
@@ -470,6 +490,12 @@ export function launchDetachedCommand(
   options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
 ): void {
   if (cmd.length === 0 || !cmd[0]?.trim()) return;
+  const line = `cd ${quote(options?.cwd ?? process.cwd())} && exec ${cmd.map(quote).join(' ')}`;
+  if (launcher?.exitCode === null && !options?.env && !line.includes('\n')) {
+    void launcher.stdin.write(`${line}\n`);
+    void launcher.stdin.flush();
+    return;
+  }
   const proc = Bun.spawn([...cmd], {
     cwd: options?.cwd ?? process.cwd(),
     env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),

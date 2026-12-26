@@ -35,7 +35,7 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
     />
   );
   const connect = (): Promise<boolean> => run((c) => connectMailbox(c, draft), async () => {
-    setDraft(EMPTY_MAIL_ACCOUNT);
+    setDraft((now) => (now === draft ? EMPTY_MAIL_ACCOUNT : now));
     await onChanged();
     onNotify(`Connected ${draft.label.trim()}`, 'success');
   });
@@ -110,7 +110,7 @@ function MailsYouWaitFor({ awaited, run, onChanged, onNotify }: SetupProps & { r
   const fill = (part: Partial<AwaitedMailDraft>): void => setDraft((before) => ({ ...before, ...part }));
   const problem = awaitedMailProblem(draft);
   const add = (): Promise<boolean> => run((c) => waitForMail(c, draft), async () => {
-    setDraft({ ...NEW_AWAITED_MAIL, hours: draft.hours });
+    setDraft((now) => (now === draft ? { ...NEW_AWAITED_MAIL, hours: draft.hours } : now));
     await onChanged();
     onNotify('GoodVibes waits for this mail now', 'success');
   });

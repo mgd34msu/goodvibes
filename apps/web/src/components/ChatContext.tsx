@@ -4,6 +4,7 @@ import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { branchesOf, messagesAsOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
@@ -113,6 +114,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
   const messages = tree ? branchesOf(tree).shown.filter(({ role }) => role !== 'system') : [];
   const target = messages.some(({ id }) => id === chosen) ? chosen : '';
   const add = async (): Promise<void> => {
+    const emptied = emptiedSince();
     const isAdded = await act(async () => {
       const { edits: now, isInSummary } = await call('session.contextEdit', {
         sessionId,
@@ -127,9 +129,9 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
       return operation === 'omit' ? 'The model no longer gets this message.' : 'The model gets your text in place of this message.';
     });
     if (!isAdded) return;
-    setChosen('');
-    setReplacement((now) => (now === replacement ? '' : now));
-    setReason((now) => (now === reason ? '' : now));
+    setChosen((now) => (now === target ? '' : now));
+    setReplacement(emptied(replacement));
+    setReason(emptied(reason));
   };
   const takeBack = ({ editId, targetMessageId }: Edit): Promise<boolean> => act(async () => {
     const { edits: now, isInSummary } = await call('session.contextEdit', { sessionId, action: 'remove', editId }) as Edited;

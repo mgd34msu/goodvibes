@@ -514,7 +514,7 @@ describe('Plugin trust, bundle verification, activation, and runtime host harden
         entry: 'index.js',
         trustTier: 'limited',
         declaredCapabilities: ['register.command'],
-        timeoutMs: 60,
+        timeoutMs: 2_000,
         memoryBytes: 32 * 1024 * 1024,
         host: {
           onQuarantined: (reason: string) => quarantinedReasons.push(reason),

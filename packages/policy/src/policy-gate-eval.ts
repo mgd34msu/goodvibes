@@ -68,7 +68,8 @@ export interface PolicyGateEvalContext {
   readonly jev: JevEvaluator | undefined;
   /** The decision model that is set did not answer the last time it was asked. */
   readonly modelFailing: boolean;
-  readonly setModelFailing: (failing: boolean) => void;
+  /** Why it did not answer; nothing when it did. */
+  readonly setModelFailing: (reason: string | undefined) => void;
   readonly semanticAllowCache: Map<string, SemanticAllowCacheEntry>;
   readonly matchMemory: (
     req: PolicyRequest,
@@ -716,6 +717,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
   const productReach = reachesProductPastGate({
+    sessionId: req.sessionId,
     toolName: req.toolName,
     workspaceRoot: req.workspaceRoot,
     command: plainReq.command,
@@ -1031,7 +1033,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     const didNotAnswer = (modelUnavailableReason: string, reason: string): PolicyDecision => {
       // A cancelled request says nothing about the model.
       if (!req.signal?.aborted) {
-        if (modelUnavailableReason !== 'unconfigured') ctx.setModelFailing(true);
+        if (modelUnavailableReason !== 'unconfigured') ctx.setModelFailing(modelUnavailableReason);
         if (canRunLikeMax) return runsLikeMax(modelUnavailableReason);
       }
       return { action: 'ask', reason, decidedBy: 'jev', hardBoundary: true, modelUnavailableReason };
@@ -1055,7 +1057,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       if (res.notAsked) {
         if (canRunLikeMax && ctx.modelFailing) return runsLikeMax('not-answering');
       } else {
-        ctx.setModelFailing(false);
+        ctx.setModelFailing(undefined);
       }
       if (noticed && !decidesAlone) return noticed.rule;
       const decision: PolicyDecision = res.verdict === 'ask'

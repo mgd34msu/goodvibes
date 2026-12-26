@@ -37,6 +37,7 @@ import {
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
+import { hookTimeout } from './validators.ts';
 
 export { PLUGIN_HOOK_STAGES, type PluginHookStage };
 
@@ -523,6 +524,8 @@ export interface ActivatedHookPackEntry {
   readonly prompt?: string | undefined;
   readonly match?: Readonly<Record<string, unknown>> | undefined;
   readonly command?: string | undefined;
+  /** When its command is ended. Without it, the command runs to its end. */
+  readonly timeoutMs?: number | undefined;
   readonly raw: Readonly<Record<string, unknown>>;
 }
 
@@ -992,6 +995,7 @@ export function parseHookPackBundleFromDir(
       ...(prompt !== undefined ? { prompt } : {}),
       ...(match !== undefined ? { match } : {}),
       ...(command !== undefined ? { command } : {}),
+      ...hookTimeout(rec['timeoutMs']),
       raw: rec,
     });
   }

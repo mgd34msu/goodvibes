@@ -50,6 +50,7 @@ import {
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
   SESSION_CEILING_SETTING_PREFIX,
+  toPrincipalIdempotencyScope,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -238,6 +239,29 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     })) as T;
+
+  ctx.registerRpc({
+    method: 'calls.follow',
+    riskClass: 'read',
+    description: 'Tell a client what became of a call of its own: still under way, done with its answer, or unknown',
+    inputSchema: z.object({
+      callId: z.string().min(1).max(256),
+      method: z.string().min(1).max(256),
+      waitMs: z.number().int().min(0).max(30_000).optional(),
+    }),
+    handler: ({ callId, method, waitMs = 0 }) =>
+      registry.followCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId, method, waitMs),
+  });
+
+  ctx.registerRpc({
+    method: 'calls.stop',
+    riskClass: 'read',
+    description: 'Stop a call of the same client that is under way, where its method can be stopped',
+    inputSchema: z.object({ callId: z.string().min(1).max(256) }),
+    handler: ({ callId }) => ({
+      stopped: registry.stopCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId),
+    }),
+  });
 
   ctx.registerRpc({
     method: 'shell.snapshot',
@@ -607,7 +631,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
-    const failing = policy.isModelFailing();
+    const failure = policy.whyModelFails();
+    const failing = failure !== undefined;
+    const why = failure === undefined ? 'No decision model is set'
+      : failure === 'no-credential' ? "There is no key for the decision model's server"
+        : failure === 'key-refused' ? "The decision model's server refuses its key"
+          : 'The decision model does not answer';
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
     // An organisation's limit below Max keeps these levels from running things unasked.
@@ -622,7 +651,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       fallbackActive: withoutModel && failing,
       ...(withoutModel
         ? {
-            fallbackReason: `${failing ? 'The decision model does not answer' : 'No decision model is set'}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
+            fallbackReason: `${why}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
           }
         : {}),
     };

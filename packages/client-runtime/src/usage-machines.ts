@@ -2,8 +2,6 @@
 import type { ProgramRpcCall } from './program-models.ts';
 import { GoodVibesRpcError } from './rpc-error.ts';
 
-export const USAGE_TIMEOUT_MS = 60_000;
-
 export interface UsageClient {
   readonly call: ProgramRpcCall;
 }

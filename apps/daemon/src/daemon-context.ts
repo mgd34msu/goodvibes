@@ -75,6 +75,7 @@ import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollbac
 import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
+import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -94,6 +95,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -361,6 +363,8 @@ export interface McpConnectConfig {
   readonly savesBeforeSignIn?: boolean | undefined;
   /** The caller holds the lock of the server, and goes on only when it is up. */
   readonly waitsUnderLock?: boolean | undefined;
+  /** Ends the start of its new connection. One that runs goes on as it was. */
+  readonly stop?: AbortSignal | undefined;
 }
 
 export type McpNotKept = 'headers' | 'variables' | 'sign-in';
@@ -426,6 +430,8 @@ export interface DaemonLiveServices {
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   readonly optInRuntimes: DaemonOptInRuntimes;
+  /** Called with the name of each secret that is stored or deleted. */
+  readonly secretListeners: Set<(key: string) => void>;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;
@@ -508,7 +514,10 @@ export interface DaemonContext {
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
+  readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
+  /** What the pages of MCP tools want the agent to know. */
+  readonly pageContexts: PageContexts;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;
@@ -639,8 +648,11 @@ export interface DaemonContext {
   }) => Promise<boolean>;
   /** Saves a server and has it started. One that runs goes on until it works with its new settings, and stays as it is if it doesn't. */
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
-  /** Settles once a server that is being started is up or wants a sign-in or a key, and throws when it could not be started. */
-  whenMcpServerIsUp: (id: string) => Promise<McpConnectResult>;
+  /**
+   * Settles once a server that is being started is up or wants a sign-in or a key, and throws when it could not be started.
+   * `stop` ends the start.
+   */
+  whenMcpServerIsUp: (id: string, stop?: AbortSignal) => Promise<McpConnectResult>;
   /** Settles once a server that ended is up again, or can't be started. */
   whenMcpServerRunsAgain: (id: string, signal?: AbortSignal) => Promise<void>;
   /**
@@ -650,7 +662,7 @@ export interface DaemonContext {
   reconnectMcpServer: (
     id: string,
     why?: 'change' | 'reconnect',
-    options?: { readonly waitsForStart?: boolean | undefined },
+    options?: { readonly waitsForStart?: boolean | undefined; readonly stop?: AbortSignal | undefined },
   ) => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
   signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;

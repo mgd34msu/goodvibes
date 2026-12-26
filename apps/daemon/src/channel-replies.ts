@@ -2,6 +2,7 @@
  * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
  * session later by itself. What the user writes in the app is answered in the app.
  */
+import { createHash } from 'node:crypto';
 import type { MessageRecord, SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
@@ -34,17 +35,20 @@ const PLUGIN = 'plugin:';
 const MESSAGE_CHARS = 3_800;
 const DISCORD_MESSAGE_CHARS = 2_000;
 
-function inMessages(text: string, limit: number): readonly string[] {
-  const parts: string[] = [];
-  let rest = text;
-  while (rest.length > limit) {
-    const room = rest.slice(0, limit);
-    const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > limit / 2)
-      ?? (/[\uD800-\uDBFF]$/.test(room) ? limit - 1 : limit);
-    parts.push(rest.slice(0, end).trimEnd());
-    rest = rest.slice(end).replace(/^(?:\n+| )/, '');
-  }
-  return [...parts, rest];
+/** What of a text goes into one message, and what is left for the next ones. */
+function split(text: string, limit: number): readonly [part: string, rest: string] {
+  if (text.length <= limit) return [text, ''];
+  const room = text.slice(0, limit);
+  const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > limit / 2)
+    ?? (/[\uD800-\uDBFF]$/.test(room) ? limit - 1 : limit);
+  return [text.slice(0, end).trimEnd(), text.slice(end).replace(/^(?:\n+| )/, '')];
+}
+
+interface WaitingText extends Chat {
+  readonly id: number;
+  readonly text: string;
+  readonly sessionId: string;
+  readonly turnId: string;
 }
 
 export class ChannelReplies {
@@ -54,6 +58,7 @@ export class ChannelReplies {
   private arriving: { readonly sessionId: string; readonly chat: Chat } | undefined;
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
+  private hasStarted = false;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -68,6 +73,71 @@ export class ChannelReplies {
       const chat = this.chatOf(sessionId, LATER);
       if (chat) this.say(chat, text, sessionId, turnId);
     });
+  }
+
+  /** The channels are there now. First goes what GoodVibes had no time to send before it ended. */
+  start(): void {
+    this.hasStarted = true;
+    const asked = this.sink.db.query<Chat & { readonly sessionId: string; readonly messageId: string }, []>(
+      "SELECT session_id AS sessionId, message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
+    ).all();
+    for (const { sessionId, messageId, ...chat } of asked) {
+      const turnId = this.sink.getMessage(messageId)?.turnId;
+      const reply = turnId && this.cutOffIn(sessionId, turnId)?.reply;
+      // It was finished, and GoodVibes ended before the chat's turn came.
+      if (!reply || reply.deliveryState !== 'sent') continue;
+      this.sink.db.transaction(() => {
+        this.forget(sessionId, messageId);
+        this.say(chat, reply.content, sessionId, turnId);
+      })();
+    }
+    this.sendWaiting();
+  }
+
+  /** The channels are there, at the start or turned on again: what waits for them is sent. */
+  sendWaiting(): void {
+    if (!this.hasStarted) return;
+    this.keepTextsOfBackup();
+    const waiting = this.sink.db.query<{ channelId: string }, []>('SELECT DISTINCT channel_id AS channelId FROM daemon_channel_texts WHERE from_backup = 0').all();
+    for (const { channelId } of waiting) this.sendTexts(channelId);
+  }
+
+  /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
+  private keepTextsOfBackup(): void {
+    const { channelManager } = this.live;
+    const texts = this.sink.db.query<WaitingText, []>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
+      FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
+    `).all();
+    for (const { id, channelId, sessionId, text } of texts) {
+      const isPlugin = channelId.startsWith(PLUGIN);
+      if (!isPlugin && !channelManager) continue;
+      this.sink.db.transaction(() => {
+        if (!isPlugin) {
+          const limit = this.limitOf(channelId);
+          for (let [part, rest] = split(text, limit); part; [part, rest] = split(rest, limit)) {
+            channelManager?.keepUndelivered(channelId, part, 'It was still to be sent when the backup was made, and may have arrived since.');
+          }
+        } else if (this.sink.getSession(sessionId)) {
+          this.engine.addNote({
+            sessionId,
+            id: `backup_text_${id}`,
+            text: `This was still to be sent to ${channelId.slice(PLUGIN.length)} when the backup was made. It may have arrived since, so it was not sent again:\n\n${text}`,
+            tone: 'plain',
+          });
+        }
+        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+      })();
+    }
+  }
+
+  private limitOf(channelId: string): number {
+    return this.live.channelManager?.getProfile(channelId)?.kind === 'discord' ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS;
+  }
+
+  /** When nothing is on its way any more. What still waits is sent after the next start. */
+  async allSent(): Promise<void> {
+    await Promise.all(this.sending.values());
   }
 
   /** What `send` sends to the session is answered in this chat, also when it has to wait there. */
@@ -100,6 +170,11 @@ export class ChannelReplies {
   /** Whether what is said in this session by itself is said in a chat. */
   isInChat(sessionId: string): boolean {
     return this.chatOf(sessionId, LATER) !== undefined;
+  }
+
+  /** What GoodVibes has to say in this channel by itself. */
+  tell(channelId: string, text: string): void {
+    this.say({ channelId, sender: '' }, text, '', '');
   }
 
   /** A message from this chat reaches no session: the chat is told why. */
@@ -142,31 +217,37 @@ export class ChannelReplies {
       case 'turn.started':
         this.begin(event);
         return;
-      case 'turn.completed': {
-        const turn = this.end(event);
-        if (turn) this.say(turn.chat, event.content, event.sessionId, event.turnId);
+      case 'turn.completed':
+      case 'turn.failed':
+      case 'turn.cancelled':
+        // In one step: a reply is expected until its text waits to be sent.
+        this.sink.db.transaction(() => this.sayEnd(event))();
         return;
-      }
-      case 'turn.failed': {
-        const turn = this.end(event);
-        const reason = event.error.trim();
-        const notice = reason ? `[GoodVibes] Turn failed: ${reason.slice(0, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.';
-        if (turn) this.say(turn.chat, notice, event.sessionId, event.turnId);
-        return;
-      }
-      case 'turn.cancelled': {
-        // A reply that is paused is said once it has gone on, also after a restart.
-        if (event.isPaused) return;
-        const turn = this.end(event) ?? this.endPaused(event);
-        if (turn?.messageId === undefined) return;
-        const instruction = instructionAfter(this.sink, event);
-        if (instruction) this.expect(event.sessionId, instruction.id, turn.chat);
-        else this.say(turn.chat, '[GoodVibes] Request was cancelled before completion.', event.sessionId, event.turnId);
-        return;
-      }
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
     }
+  }
+
+  private sayEnd(event: Extract<SessionEvent, { type: 'turn.completed' | 'turn.failed' | 'turn.cancelled' }>): void {
+    const { sessionId, turnId } = event;
+    if (event.type === 'turn.cancelled') {
+      // A reply that is paused is said once it has gone on, also after a restart.
+      if (event.isPaused) return;
+      const turn = this.end(event) ?? this.endPaused(event);
+      if (turn?.messageId === undefined) return;
+      const instruction = instructionAfter(this.sink, event);
+      if (instruction) this.expect(sessionId, instruction.id, turn.chat);
+      else this.say(turn.chat, '[GoodVibes] Request was cancelled before completion.', sessionId, turnId);
+      return;
+    }
+    const turn = this.end(event);
+    if (!turn) return;
+    if (event.type === 'turn.completed') {
+      this.say(turn.chat, event.content, sessionId, turnId);
+      return;
+    }
+    const reason = event.error.trim();
+    this.say(turn.chat, reason ? `[GoodVibes] Turn failed: ${reason.slice(0, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.', sessionId, turnId);
   }
 
   private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
@@ -226,30 +307,63 @@ export class ChannelReplies {
     this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?').run(sessionId, messageId);
   }
 
-  private say(chat: Chat, text: string, sessionId: string, turnId: string): void {
+  private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {
     const said = text.trim();
-    if (!said || this.live.daemonStopped || this.sink.isClosed()) return;
-    const { channelId } = chat;
-    const sent = (this.sending.get(channelId) ?? Promise.resolve()).then(() => this.send(chat, said, sessionId, turnId));
-    this.sending.set(channelId, sent);
-    void sent.then(() => {
-      if (this.sending.get(channelId) === sent) this.sending.delete(channelId);
-    });
+    if (!said || this.sink.isClosed()) return;
+    this.sink.db.query('INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text) VALUES (?, ?, ?, ?, ?)')
+      .run(channelId, sender, sessionId, turnId, said);
+    this.sendTexts(channelId);
   }
 
-  /** What a channel does not take is kept there among the messages that were not delivered. */
-  private async send({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): Promise<void> {
+  private sendTexts(channelId: string): void {
+    if (!this.hasStarted || this.sending.has(channelId)) return;
+    this.sending.set(channelId, Promise.resolve().then(() => this.sendAll(channelId)));
+  }
+
+  private async sendAll(channelId: string): Promise<void> {
+    try {
+      for (let text = this.nextText(channelId); text; text = this.nextText(channelId)) {
+        const [part, rest] = split(text.text, this.limitOf(channelId));
+        const isDone = await this.send(text, part);
+        if (!isDone || this.sink.isClosed()) return;
+        if (rest) this.sink.db.query('UPDATE daemon_channel_texts SET text = ? WHERE id = ?').run(rest, text.id);
+        else this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(text.id);
+      }
+    } finally {
+      this.sending.delete(channelId);
+    }
+  }
+
+  private nextText(channelId: string): WaitingText | undefined {
+    if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
+    return this.sink.db.query<WaitingText, [string]>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
+      FROM daemon_channel_texts WHERE channel_id = ? AND from_backup = 0 ORDER BY id LIMIT 1
+    `).get(channelId) ?? undefined;
+  }
+
+  /**
+   * What a channel does not take is kept there among the messages that were not delivered. False when GoodVibes ended
+   * before it was sent.
+   */
+  private async send({ id, text, channelId, sender, sessionId, turnId }: WaitingText, part: string): Promise<boolean> {
     const plugin = channelId.startsWith(PLUGIN) ? channelId.slice(PLUGIN.length).trim() : undefined;
     // Only with the plugin's name in front is it certain which channel is meant.
-    if (plugin !== undefined && !/^[^:]+:./.test(plugin)) return;
-    const isDiscord = this.live.channelManager?.getProfile(channelId)?.kind === 'discord';
-    for (const part of inMessages(text, isDiscord ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS)) {
-      try {
-        if (plugin !== undefined) await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
-        else await this.live.channelManager?.send(channelId, part);
-      } catch {
-        // The rest of the text may still arrive.
-      }
+    if (plugin !== undefined && !/^[^:]+:./.test(plugin)) return true;
+    if (plugin === undefined) {
+      const { channelManager } = this.live;
+      if (!channelManager) return false;
+      // GoodVibes may end between the service taking it and the note of that here.
+      const onceId = `gvt${createHash('sha256').update(JSON.stringify([id, sessionId, turnId, text])).digest('hex').slice(0, 20)}`;
+      const sent = await channelManager.send(channelId, part, { onceId }).catch(() => undefined);
+      // The rest of the text may still arrive.
+      return sent?.delivered === true || !channelManager.isOver;
+    }
+    try {
+      await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
+      return true;
+    } catch {
+      return !this.live.daemonStopped;
     }
   }
 }

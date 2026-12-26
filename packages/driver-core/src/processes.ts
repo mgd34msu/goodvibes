@@ -104,6 +104,26 @@ export async function readProcesses(): Promise<SeenProcess[]> {
   return all.filter(({ pid }) => pid !== process.pid);
 }
 
+/** The processor time a process has used so far, in milliseconds; undefined when that cannot be read. */
+export async function processorTime(pid: number): Promise<number | undefined> {
+  if (process.platform === 'linux') {
+    const stat = await readText(`/proc/${pid}/stat`);
+    // From the third field on, as above: `utime` and `stime` are the 14th and 15th.
+    const fields = stat?.slice(stat.lastIndexOf(')') + 2).split(' ') ?? [];
+    const ticks = Number(fields[11]) + Number(fields[12]);
+    return Number.isFinite(ticks) ? ticks * TICK_MS : undefined;
+  }
+  if (process.platform !== 'darwin') return undefined;
+  const { stdout } = await runContained(
+    ['/bin/ps', '-o', 'time=', '-p', String(pid)],
+    { cwd: resolveSafeProbeCwd(homedir()), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
+  );
+  // Minutes and seconds, `123:45.67`; the hours stand apart in some versions.
+  const parts = stdout.trim().split(':').map(Number);
+  const seconds = parts.reduce((sum, part) => sum * 60 + part, 0);
+  return stdout.trim() && Number.isFinite(seconds) ? seconds * 1_000 : undefined;
+}
+
 /** Those that still run, and are not others that got their numbers. */
 export async function stillRunning(processes: readonly SeenProcess[]): Promise<SeenProcess[]> {
   const now = await lookAt(processes.map(({ pid }) => pid));

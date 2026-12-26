@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { GoodVibesClient, MultiRouteSelector, type ClientRoute } from './index.ts';
-import { wrapWebSocketAsRelaySocket } from './relay-client.ts';
+import { wrapWebSocketAsRelaySocket } from './relay-tunnel.ts';
 
 type WsListener = (ev: unknown) => void;
 

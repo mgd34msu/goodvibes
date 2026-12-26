@@ -1,4 +1,4 @@
-import type { ProgramServerRef, ToolOutputInfo } from '@goodvibes/contracts';
+import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
@@ -114,7 +114,8 @@ export type BeadStatus = 'running' | 'ok' | 'warn' | 'error' | 'cancelled' | 'bg
 export interface RowFacts {
   readonly result?: readonly ResultPart[] | undefined;
   readonly tools?: number | undefined;
-  readonly costUsd?: number | undefined;
+  readonly costUsd?: Cost['costUsd'];
+  readonly costIs?: Cost['costIs'];
   /** Without `elapsedMs` it is still going on, and the time counts from here. */
   readonly startedAt?: number | undefined;
   readonly elapsedMs?: number | undefined;
@@ -803,7 +804,8 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       left = [{ text: ev.label, fg: tokens.text }];
     }
 
-    const { startedAt, elapsedMs, tools, costUsd } = facts;
+    const { startedAt, elapsedMs, tools } = facts;
+    const cost = facts.costUsd ? costText(facts, formatCost) : undefined;
     const factColor = isRunning ? laneColor : tokens.textMuted;
     const result = resultParts(facts.result ?? (isRunning ? [{ text: 'running', tone: 'live' }] : []), tokens, laneColor);
     const row: TreeRowText = {
@@ -811,7 +813,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       result,
       enter,
       ...(tools ? { tools: { text: String(tools), fg: tokens.textMuted } } : {}),
-      ...(costUsd ? { cost: { text: formatCost(costUsd), fg: tokens.textMuted } } : {}),
+      ...(cost ? { cost: { text: cost, fg: tokens.textMuted } } : {}),
     };
     const draw = (now: number): Line => {
       const prefix = [...buildGutterCells(gRow, look, isFocused, beadStatus, now), ...indentCells(level * LEVEL_INDENT)];
@@ -1197,6 +1199,11 @@ export class WorkTreeFoldStore {
       ...(typeof draft === 'string' ? { draft } : {}),
       unanswered: readUnanswered(unanswered),
     };
+  }
+
+  /** The sessions something is kept of beside their folds. */
+  sessionIds(): string[] {
+    return Object.keys(this.read().views ?? {});
   }
 
   /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */

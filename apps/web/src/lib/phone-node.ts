@@ -137,7 +137,6 @@ export const PHONE_NODE_EXECUTED_KEY = 'gv_phone_node_executed';
 export const PHONE_NODE_GRANTS_KEY = 'gv_phone_node_grants';
 
 const MAX_EXECUTED_MARKERS = 200;
-const MAX_ACTIVITY_ENTRIES = 50;
 const DEFAULT_CAPTURE_MAX_WIDTH = 1280;
 const DEFAULT_CAPTURE_MAX_HEIGHT = 1280;
 const DEFAULT_CAPTURE_MAX_BYTES = 512 * 1024; // 512 KiB
@@ -926,9 +925,6 @@ export class PhoneNodeExecutor {
 
   private recordActivity(entry: PhoneNodeActivity): void {
     this.activity.unshift(entry);
-    if (this.activity.length > MAX_ACTIVITY_ENTRIES) {
-      this.activity.length = MAX_ACTIVITY_ENTRIES;
-    }
     this.notifyListeners();
   }
 

@@ -1,5 +1,7 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { stopWaitingLabel, waitingLine, waitingWork } from '@goodvibes/client-runtime';
+import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 
 export interface ToastItem {
   readonly id: string;
@@ -7,21 +9,51 @@ export interface ToastItem {
   readonly tone: 'info' | 'success' | 'error';
 }
 
+/** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
+function WaitingCalls({ store }: { readonly store: ClientStore }) {
+  const calls = useClientStore(store, (s) => (s.connection === 'connected' ? s.waitingCalls : undefined));
+  const [hidden, setHidden] = useState<readonly string[]>([]);
+  const [now, setNow] = useState(Date.now);
+  const isRunning = calls !== undefined;
+  useEffect(() => {
+    if (!isRunning) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [isRunning]);
+  return waitingWork(calls?.filter(({ callId }) => !hidden.includes(callId))).map((work) => (
+    <div key={work.name} className="gv-toast info" role="group" aria-label={work.name || 'Still working'}>
+      <span>{waitingLine(work, 'connected', now)}</span>
+      <span className="gv-row">
+        <button type="button" className="gv-btn" onClick={() => { for (const id of work.callIds) store.getClient()?.stopCall(id); }}>
+          {stopWaitingLabel(work)}
+        </button>
+        <button type="button" className="gv-icon-btn" aria-label="Hide" title="Hide. The work goes on." onClick={() => setHidden([...hidden, ...work.callIds])}>
+          <X size={13} />
+        </button>
+      </span>
+    </div>
+  ));
+}
+
 export function ToastStack(props: {
   readonly toasts: readonly ToastItem[];
   readonly onDismiss: (id: string) => void;
 }) {
-  if (props.toasts.length === 0) return null;
+  const store = useActiveClientStore();
   return (
-    <div className="gv-toast-stack" role="status" aria-live="polite">
-      {props.toasts.map((t) => (
-        <div key={t.id} className={`gv-toast ${t.tone}`}>
-          <span>{t.message}</span>
-          <button type="button" className="gv-icon-btn" aria-label="Dismiss notification" onClick={() => props.onDismiss(t.id)}>
-            <X size={13} />
-          </button>
-        </div>
-      ))}
+    <div className="gv-toast-stack">
+      {store && <WaitingCalls store={store} />}
+      <div role="status" aria-live="polite">
+        {props.toasts.map((t) => (
+          <div key={t.id} className={`gv-toast ${t.tone}`}>
+            <span>{t.message}</span>
+            <button type="button" className="gv-icon-btn" aria-label="Dismiss notification" onClick={() => props.onDismiss(t.id)}>
+              <X size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

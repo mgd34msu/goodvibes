@@ -8,6 +8,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
+  type HookRunWatcher,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -56,7 +57,7 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
-import { mailPictureToShow, removeShownMailFiles, shownMailFile } from './attachment-files.ts';
+import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -542,6 +543,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
+  readonly onHookRun?: HookRunWatcher | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -588,7 +590,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
-  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
+  readonly onChannelInbound?: ((msg: { readonly id?: string | undefined; readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
+  readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -606,6 +609,11 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onOccasionsChanged?: (() => void) | undefined;
+  /** Resolves when the start is over. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
+  readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -760,9 +768,9 @@ export function createDefaultOptInCatalog(deps: {
         registerRpc: (reg) => {
           ctx.registerRpc({
             ...reg,
-            handler: async (input) => {
+            handler: async (input, call) => {
               await warmExternalSecrets();
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },
@@ -1108,6 +1116,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
+        getTimeZone: deps.getTimeZone,
         onRunRead: deps.onWorkflowRunRead,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
@@ -1232,6 +1241,7 @@ export function createDefaultOptInCatalog(deps: {
           requireOsContainment: deps.requireOsContainment,
           commandFolder: deps.commandFolder,
           onWarning: deps.onHookWarning,
+          onRun: deps.onHookRun,
         },
       ));
     }),
@@ -1241,12 +1251,17 @@ export function createDefaultOptInCatalog(deps: {
       const { officeTextIn } = await import('@goodvibes/documents/text-file');
       const { answerAboutPdf } = await import('@goodvibes/documents/pdf');
       const { dataDir } = deps;
-      if (dataDir) await removeShownMailFiles(dataDir);
+      if (dataDir) await removeMailFiles(dataDir);
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
         ...(dataDir ? {
-          pdfAnswer: async (attachmentId, fetchFile, question) => answerAboutPdf(await shownMailFile(dataDir, attachmentId, fetchFile), question),
+          pdfAnswer: (attachmentId, fetchFile, question) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question)),
           pictureAnswer: (attachmentId, fetchFile, page) => mailPictureToShow(dataDir, attachmentId, fetchFile, page),
+          onFilesGone: (attachmentIds) => {
+            void removeMailFiles(dataDir, attachmentIds).catch((err: unknown) => {
+              console.error(`[goodvibes-daemon] Files of deleted mails could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          },
         } : {}),
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
@@ -1282,6 +1297,9 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
+        onChanged: deps.onCalendarChanged,
+        whenStarted: deps.whenStarted,
+        onSecretChanged: deps.onSecretChanged,
       }));
     }),
     entry('mod-voice', async () => {
@@ -1365,6 +1383,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
+        onChanged: deps.onOccasionsChanged,
         ...(deps.onOccasionDue ? {
           tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
           onDue: deps.onOccasionDue,
@@ -1381,6 +1400,7 @@ export function createDefaultOptInCatalog(deps: {
         warmSecrets: warmExternalSecrets,
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
+        onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         sharing: deps.messageSharing,
         onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };
@@ -1589,8 +1609,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'peers.revokeLink') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = (await reg.handler(input)) as { readonly revoked: boolean };
+                  handler: async (input, call) => {
+                    const res = (await reg.handler(input, call)) as { readonly revoked: boolean };
                     const p = input as { readonly linkId?: string | undefined };
                     if (res.revoked && p.linkId && deps.secretPort) {
                       for (const key of peerOutboundTokenCandidateKeys({ id: p.linkId })) {
@@ -1695,8 +1715,8 @@ export function createDefaultOptInCatalog(deps: {
             registerRpc: (reg) => {
               ctx.registerRpc({
                 ...reg,
-                handler: async (input) => {
-                  const res = await reg.handler(input);
+                handler: async (input, call) => {
+                  const res = await reg.handler(input, call);
                   if (
                     reg.method.startsWith('cluster.config.')
                     || reg.method.startsWith('cluster.authority.')
@@ -1767,8 +1787,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     try { deps.onDevicePaired?.(); } catch { /* ignore */ }
                     return res;
                   },
@@ -1778,8 +1798,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'pairing.companion.revoke' || reg.method === 'pairing.companion.rotate') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     const rec = input && typeof input === 'object' ? (input as { readonly id?: unknown }) : undefined;
                     if (typeof rec?.id === 'string' && rec.id.trim()) {
                       try { deps.onDeviceRevoked?.(`companion:${rec.id.trim()}`, 'device'); } catch { /* ignore */ }

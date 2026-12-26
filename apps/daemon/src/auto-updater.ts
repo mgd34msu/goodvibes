@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
+  freeSpaceIn,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  removeTreeSync,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -124,7 +126,6 @@ export interface DaemonAutoUpdaterOptions {
   readonly firstCheckDelayMs?: number | undefined;
   readonly busyRetryMs?: number | undefined;
   readonly failureQuietWindowMs?: number | undefined;
-  readonly handoverStopDeadlineMs?: number | undefined;
   readonly maxMetadataBytes?: number | undefined;
   /** The free space on the disk of a folder, in bytes. */
   readonly freeSpaceIn?: ((folder: string) => number | undefined) | undefined;
@@ -152,7 +153,6 @@ const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_FIRST_CHECK_DELAY_MS = 30_000;
 const DEFAULT_BUSY_RETRY_MS = 60_000;
 const DEFAULT_FAILURE_QUIET_WINDOW_MS = 6 * 60 * 60 * 1000;
-const DEFAULT_HANDOVER_STOP_DEADLINE_MS = 60_000;
 const DEFAULT_MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
 /** For a request to be answered. */
@@ -164,16 +164,6 @@ const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-
-function freeSpaceIn(folder: string): number | undefined {
-  try {
-    const { bavail, blocks, bsize } = statfsSync(folder);
-    // Some network disks do not tell.
-    return blocks > 0 ? bavail * bsize : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function extractSha256ForAsset(checksumsText: string, assetName: string): string | null {
   for (const line of checksumsText.split(/\r?\n/)) {
@@ -223,7 +213,6 @@ export class DaemonAutoUpdater {
   private readonly firstCheckDelayMs: number;
   private readonly busyRetryMs: number;
   private readonly failureQuietWindowMs: number;
-  private readonly handoverStopDeadlineMs: number;
   private readonly maxMetadataBytes: number;
   private readonly freeSpaceIn: (folder: string) => number | undefined;
   private readonly firstStartNeeds: () => number;
@@ -276,7 +265,6 @@ export class DaemonAutoUpdater {
     this.firstCheckDelayMs = Math.max(0, options.firstCheckDelayMs ?? DEFAULT_FIRST_CHECK_DELAY_MS);
     this.busyRetryMs = Math.max(1_000, options.busyRetryMs ?? DEFAULT_BUSY_RETRY_MS);
     this.failureQuietWindowMs = Math.max(0, options.failureQuietWindowMs ?? DEFAULT_FAILURE_QUIET_WINDOW_MS);
-    this.handoverStopDeadlineMs = Math.max(10, options.handoverStopDeadlineMs ?? DEFAULT_HANDOVER_STOP_DEADLINE_MS);
     this.maxMetadataBytes = Math.max(1024, options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES);
     this.freeSpaceIn = options.freeSpaceIn ?? freeSpaceIn;
     this.firstStartNeeds = options.firstStartNeeds ?? (() => 0);
@@ -621,24 +609,6 @@ export class DaemonAutoUpdater {
     }
   }
 
-  private async runBoundedStopGracefully(): Promise<void> {
-    if (!this.stopGracefully) return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        Promise.resolve().then(() => this.stopGracefully!()),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error(`Orderly shutdown exceeded ${this.handoverStopDeadlineMs}ms deadline`));
-          }, this.handoverStopDeadlineMs);
-          unrefTimer(timer);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   /** Starts a new program once, before it takes the place of the old one. Throws when it cannot run here or is another version. */
   private async expectRunning(path: string, name: string, { version, sha256 }: ReleaseAssetManifest): Promise<void> {
     const env: Record<string, string> = {};
@@ -648,7 +618,7 @@ export class DaemonAutoUpdater {
       const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
         env,
         signal: this.stopAbortController.signal,
-        timeoutMs: CRASH_LOOP_WINDOW_MS,
+        stuckAfterMs: CRASH_LOOP_WINDOW_MS,
       });
       const answer = stdout.trim();
       if (stopped || exitCode !== 0) {
@@ -786,7 +756,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) rmSync(workDir, { recursive: true, force: true });
+        if (outcome) removeTreeSync(workDir);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -824,7 +794,7 @@ export class DaemonAutoUpdater {
       this.paused = true;
     } catch (err) {
       // What could not be taken back is for the next start.
-      if (!isUnfinished(binDir, work)) rmSync(workDir, { recursive: true, force: true });
+      if (!isUnfinished(binDir, work)) removeTreeSync(workDir);
       if (this.stopped) {
         return { status: 'disabled' };
       }
@@ -870,9 +840,10 @@ export class DaemonAutoUpdater {
 
     this.setState('restarting');
 
-    // Run bounded orderly shutdown + service restart handover; any error pauses updater to prevent duplicate installs
+    // An orderly end, however long the storing takes, and the start of the new version. Any error pauses
+    // the updater, so that nothing is installed twice.
     try {
-      await this.runBoundedStopGracefully();
+      await this.stopGracefully?.();
       const handover = await this.requestRestart();
       if (!handover.ok) {
         const reason = handover.reason ?? 'Service restart handover was not acknowledged';

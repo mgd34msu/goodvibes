@@ -7,6 +7,7 @@ import {
   type PermissionMode,
   type PublicAgent,
   type RiskClass,
+  type RpcCall,
   type SessionRecord,
   type SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
@@ -14,7 +15,7 @@ import { discoverAcpPresets } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
-import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
+import { assertNoUnconsumedSecretRefs, validateMcpResourceUri } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
@@ -37,6 +38,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { readBoundedMcpResource, resourcesOf } from './mcp-gateway.ts';
+import { callOfPage, folderWithoutChat } from './mcp-pages.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -45,6 +47,9 @@ import { readBoundedMcpResource, resourcesOf } from './mcp-gateway.ts';
 
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_VAULT_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** `ui` for a page. The page of a server may read whatever else that server offers by address. */
+const schemeOf = (uri: string): string => /^([a-z][a-z0-9+.-]*):\/\//i.exec(uri)?.[1]?.toLowerCase() ?? 'ui';
 
 function sanitizeWorkspaceRootForCaller(
   root: SessionWorkspaceRoot,
@@ -133,6 +138,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       throw new Error(`Forbidden: "${method}" blocks peer links and restricted devices`);
     }
   };
+
+  /** Aborted when the service stops, and when the user has had enough of a call. */
+  const untilStopped = (call: RpcCall | undefined): AbortSignal =>
+    call ? AbortSignal.any([daemon.daemonShutdownAbort.signal, call.signal]) : daemon.daemonShutdownAbort.signal;
 
   // =========================================================================
   // E1: Multi-Repo Workspaces (`session.workspace.attach` / `detach`)
@@ -595,15 +604,32 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // =========================================================================
 
   ctx.registerRpc({
+    method: 'mcp.apps.ofCall',
+    riskClass: 'read',
+    description: 'What the page of a tool call is told about it: the tool, what it was given and what it gave back',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      turnId: z.string().min(1),
+      callId: z.string().min(1),
+    }),
+    handler: async (p) => {
+      assertMcpAppsAuthorized('mcp.apps.ofCall');
+      assertSessionAccess(p.sessionId, 'mcp.apps.ofCall');
+      return callOfPage(daemon, p);
+    },
+  });
+
+  ctx.registerRpc({
     method: 'mcp.apps.readResource',
     riskClass: 'admin',
-    description: 'Policy-checked read of an MCP App ui:// resource for opaque-origin rendering',
+    description: 'Policy-checked read of the page of an MCP server, or of another resource its page asks for',
     inputSchema: z.object({
       serverName: z.string().regex(VALID_SERVER_NAME_RE),
       uri: z.string().min(1),
       sessionId: z.string().min(1).optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const signal = untilStopped(call);
       assertMcpAppsAuthorized('mcp.apps.readResource');
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
@@ -618,16 +644,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
       const trimmedUri = p.uri.trim();
-      if (!trimmedUri.toLowerCase().startsWith('ui://')) {
-        throw new Error('mcp.apps.readResource requires a ui:// resource URI');
-      }
-      const pendingLock = daemon.mcpServerLocks.get(p.serverName);
-      if (pendingLock) await pendingLock.catch(() => {});
+      const scheme = schemeOf(trimmedUri);
+      validateMcpResourceUri(trimmedUri, [scheme]);
+      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      signal.throwIfAborted();
       if (!daemon.mcpClients.has(p.serverName)) {
         throw new Error(`MCP server "${p.serverName}" is not connected`);
       }
       const sessionId = p.sessionId ?? 'mcp-apps';
-      const wsRoot = daemon.resolveSessionCwd(sessionId) ?? daemon.dataDir;
+      const wsRoot = daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
       const ov = daemon.engine.getSessionOverrides(sessionId);
       let effectiveUri = trimmedUri;
       // The page belongs to a tool the program ran: in a session of another program it is not judged
@@ -647,14 +672,14 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
-          signal: daemon.daemonShutdownAbort.signal,
+          signal,
         });
         if (!gate.allowed) {
           throw new Error(`Policy denied mcp.apps.readResource: ${gate.reason}`);
         }
         if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
           const rewrittenUri = gate.updatedInput['uri'];
-          if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim().toLowerCase().startsWith('ui://')) {
+          if (typeof rewrittenUri !== 'string' || schemeOf(rewrittenUri.trim()) !== scheme) {
             throw new Error('Invalid updatedInput uri for mcp.apps.readResource');
           }
           effectiveUri = rewrittenUri.trim();
@@ -684,8 +709,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
         : undefined;
       const readOut = await readBoundedMcpResource({
-        client: resourcesOf(daemon, p.serverName),
+        client: resourcesOf(daemon, p.serverName, signal),
         uri: effectiveUri,
+        allowedSchemes: [scheme],
         ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
       });
       if (!readOut.ok) {
@@ -709,16 +735,16 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   ctx.registerRpc({
     method: 'mcp.apps.callTool',
     riskClass: 'admin',
-    description: 'Invoke an MCP tool from an opaque-origin MCP App with policy checks, explicit write approval, and untrusted context exposure tracking',
+    description: 'Use a tool of an MCP server for a page of that server, with the checks and the approval the level asks for',
     inputSchema: z.object({
       serverName: z.string().regex(VALID_SERVER_NAME_RE),
       toolName: z.string().min(1),
       args: z.record(z.unknown()).optional(),
       sessionId: z.string().min(1).optional(),
       approved: z.boolean().optional(),
-      updateModelContext: z.unknown().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const signal = untilStopped(call);
       assertMcpAppsAuthorized('mcp.apps.callTool');
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
@@ -732,8 +758,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
-      const pendingLock = daemon.mcpServerLocks.get(p.serverName);
-      if (pendingLock) await pendingLock.catch(() => {});
+      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      signal.throwIfAborted();
       const entry = daemon.mcpClients.get(p.serverName);
       if (!entry) {
         throw new Error(`MCP server "${p.serverName}" is not connected`);
@@ -750,28 +776,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (!tool) {
         throw new Error(`Tool "${p.toolName}" is not registered on MCP server "${p.serverName}"`);
       }
+      if (entry.client.getDiscoveredToolInfos().find(({ qualifiedName }) => qualifiedName === tool.name)?.isForPages === false) {
+        throw new Error(`The MCP server "${p.serverName}" does not let its pages use "${p.toolName}".`);
+      }
 
       const sessionId = p.sessionId ?? 'mcp-apps';
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(sessionId);
-      const wsRoot = wsCtx?.primaryCwd ?? daemon.resolveSessionCwd(sessionId) ?? daemon.dataDir;
-
-      // Mark `ui/update-model-context` strictly untrusted via ExposureTracker + UntrustedContentLedger
-      let exposedMarked = false;
-      if (p.updateModelContext !== undefined) {
-        const serializedContext =
-          typeof p.updateModelContext === 'string'
-            ? p.updateModelContext
-            : JSON.stringify(p.updateModelContext);
-        daemon.exposure.record(sessionId, 'mcp-app-ui', `mcp-app:${p.serverName}:${p.toolName}`);
-        policy.taintLedger.recordRead(
-          sessionId,
-          'mcp',
-          `mcp-app:${p.serverName}:${p.toolName}`,
-          serializedContext,
-        );
-        exposedMarked = true;
-      }
-
+      const wsRoot = wsCtx?.primaryCwd ?? daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
       const riskClass: RiskClass = tool.riskClass;
       const approvalNeeded = `Explicit user approval (approved: true) is required for ${riskClass === 'read' ? '' : 'non-read '}MCP App tool "${p.toolName}" (riskClass="${riskClass}")`;
       // Off and Low always ask. From Medium on the level decides first, in the session the app is open in.
@@ -824,7 +835,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             sandboxed: daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
-            signal: daemon.daemonShutdownAbort.signal,
+            signal,
           });
         } finally {
           unsubApproval?.();
@@ -861,15 +872,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         if (decision.action === 'deny') {
           throw new Error(`Policy denied MCP App tool "${p.toolName}": ${decision.reason}`);
         }
-        if (decision.action === 'ask' && p.approved !== true) {
-          throw new Error(`Policy requires explicit approval for MCP App tool "${p.toolName}": ${decision.reason}`);
-        }
+        if (decision.action === 'ask' && p.approved !== true) throw new Error(approvalNeeded);
         isolateNetwork = decision.isolateNetwork === true;
       }
 
       assertNoUnconsumedSecretRefs(effectiveArgs, `MCP App tool "${p.serverName}/${p.toolName}"`);
       const parsedArgs = tool.inputSchema.parse(effectiveArgs);
+      let result: unknown;
       const out = await tool.execute(parsedArgs, {
+        passMcpResult: (given) => { result = given; },
         sessionId,
         workspaceRoot: wsRoot,
         ...(wsCtx && wsCtx.additionalWorkspaceRoots.length > 0
@@ -878,7 +889,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ...(wsCtx && wsCtx.readOnlyWorkspaceRoots.length > 0
           ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots }
           : {}),
-        signal: daemon.daemonShutdownAbort.signal,
+        signal,
         exposure: daemon.exposure,
         taintLedger: policy.taintLedger,
         requireOsContainment: policy.requiresOsContainment(),
@@ -888,7 +899,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ok: out.ok,
         output: out.output,
         ...(out.error ? { error: out.error } : {}),
-        exposedMarked,
+        ...(result === undefined ? {} : { result }),
       };
     },
   });
@@ -896,7 +907,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   ctx.registerRpc({
     method: 'mcp.apps.updateModelContext',
     riskClass: 'admin',
-    description: 'Record untrusted ui/update-model-context payloads emitted by an opaque-origin MCP App iframe into daemon exposure and taint tracking',
+    description: 'Give the agent with the next message what the page of an MCP server wants it to know, as untrusted text of that server',
     inputSchema: z.object({
       serverName: z.string().regex(VALID_SERVER_NAME_RE),
       uri: z.string().min(1).optional(),
@@ -915,14 +926,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
       assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess, 'update MCP App model context for session');
       const sourceRef = `mcp-app:${p.serverName}:${p.uri?.trim() || 'context'}`;
-      const serializedContext =
-        typeof p.context === 'string'
-          ? p.context
-          : JSON.stringify(p.context ?? '');
+      const text = daemon.pageContexts.set(p.sessionId, { server: p.serverName, uri: p.uri?.trim() ?? '' }, p.context);
       daemon.exposure.record(p.sessionId, 'mcp', sourceRef);
-      policy.taintLedger.recordRead(p.sessionId, 'mcp', sourceRef, serializedContext);
+      policy.taintLedger.recordRead(p.sessionId, 'mcp', sourceRef, text);
       return {
         ok: true,
+        text,
         sessionId: p.sessionId,
         serverName: p.serverName,
         ...(p.uri ? { uri: p.uri } : {}),

@@ -325,6 +325,9 @@ html, body, #root {
   transition: border-color var(--motion-fast) ease-out, box-shadow var(--motion-fast) ease-out;
 }
 
+/* Fields beside each other share the room there is, which is little on a phone */
+.gv-row > .gv-input { min-width: 0; }
+
 .gv-select:focus,
 .gv-input:focus {
   border-color: var(--accent);

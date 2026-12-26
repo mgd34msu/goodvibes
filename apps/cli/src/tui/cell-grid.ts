@@ -148,9 +148,22 @@ export function boundCellCluster(cluster: string): string {
   return cluster.slice(0, end);
 }
 
+/** One printable ASCII character. Most of what a frame draws is, and each cell of it is looked at several times. */
+function isPlainChar(char: string): boolean {
+  if (char.length !== 1) return false;
+  const code = char.charCodeAt(0);
+  return code >= 0x20 && code <= 0x7e;
+}
+
+/** Whether a cell's glyph takes two columns. */
+function isWideGlyph(char: string): boolean {
+  if (char.length < 2) return char !== '' && !isPlainChar(char) && graphemeDisplayWidth(char) > 1;
+  return getDisplayWidth(char) > 1;
+}
+
 /** Sanitize a single cell glyph so C0/C1/bidi characters and unbounded combining-mark clusters can never corrupt terminal state. */
 export function sanitizeCellChar(raw: string): string {
-  if (raw === '') return '';
+  if (raw === '' || isPlainChar(raw)) return raw;
   const cleaned = raw
     .replace(/[\t\n\r]/g, ' ')
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
@@ -620,7 +633,7 @@ export function stringToLine(
       cells.length = opts.width;
       // Avoid orphan half of a wide glyph at right clip boundary
       const last = cells[cells.length - 1];
-      if (last && last.char !== '' && getDisplayWidth(last.char) > 1) {
+      if (last && isWideGlyph(last.char)) {
         last.char = ' ';
       }
     }
@@ -778,12 +791,12 @@ export class TerminalBuffer {
     const current = this.cells[y]![x]!;
     const safeNextChar = next.char === '' ? '' : sanitizeCellChar(next.char);
     const sanitizedNext: Cell = safeNextChar === next.char ? next : { ...next, char: safeNextChar };
-    const nextIsWide = sanitizedNext.char !== '' && getDisplayWidth(sanitizedNext.char) > 1;
+    const nextIsWide = isWideGlyph(sanitizedNext.char);
     const adjusted: Cell =
       nextIsWide && x === this.width - 1
         ? { ...sanitizedNext, char: ' ' }
         : sanitizedNext;
-    const adjustedIsWide = adjusted.char !== '' && getDisplayWidth(adjusted.char) > 1;
+    const adjustedIsWide = nextIsWide && adjusted === sanitizedNext;
     if (
       cellsVisuallyEqual(current, adjusted)
       && current.chrome === adjusted.chrome
@@ -793,7 +806,7 @@ export class TerminalBuffer {
       return;
     }
     const row = this.ensureOwnRow(y);
-    const prevWasWide = current.char !== '' && getDisplayWidth(current.char) > 1;
+    const prevWasWide = isWideGlyph(current.char);
     const prevWasCont = current.char === '';
 
     // Repair split wide glyphs when overwriting either half with an incompatible cell
@@ -802,7 +815,7 @@ export class TerminalBuffer {
     }
     if (prevWasCont && adjusted.char !== '' && x > 0) {
       const left = row[x - 1]!;
-      if (left.char !== '' && getDisplayWidth(left.char) > 1) {
+      if (isWideGlyph(left.char)) {
         row[x - 1] = { ...left, char: ' ' };
       }
     }
@@ -811,7 +824,7 @@ export class TerminalBuffer {
     if (adjustedIsWide && x + 1 < this.width) {
       // If overwriting a wide glyph at x+1, repair its continuation at x+2
       const right = row[x + 1]!;
-      if (right.char !== '' && getDisplayWidth(right.char) > 1 && x + 2 < this.width && row[x + 2]!.char === '') {
+      if (isWideGlyph(right.char) && x + 2 < this.width && row[x + 2]!.char === '') {
         row[x + 2] = { ...row[x + 2]!, char: ' ' };
       }
       row[x + 1] = { ...cloneCell(adjusted), char: '' };
@@ -841,11 +854,18 @@ export class TerminalBuffer {
     for (let x = 0; x < this.width; x += 1) {
       const c = x < incoming.length ? cloneCell(incoming[x]!) : createEmptyCell();
       // Never place a 2-column wide lead glyph at the rightmost column without its continuation cell
-      if (x === this.width - 1 && c.char !== '' && getDisplayWidth(c.char) > 1) {
+      if (x === this.width - 1 && isWideGlyph(c.char)) {
         c.char = ' ';
       }
       row[x] = c;
     }
+    this.dirtyRows[y] = true;
+  }
+
+  /** Puts a whole row in, which is not changed afterwards: a later write copies it first. */
+  shareRow(y: number, row: Line): void {
+    this.cells[y] = row;
+    this.sharedRows[y] = true;
     this.dirtyRows[y] = true;
   }
 
@@ -858,6 +878,9 @@ export class TerminalBuffer {
   }
 }
 
+/** The rows as they look under a screen. Behind an open one most stay the same from frame to frame, and each is dimmed once. */
+let dimmed: { readonly by: string; readonly rows: WeakMap<Line, Line> } | undefined;
+
 /**
  * Dim every cell in `grid` toward a scrim color (dark mode: `#000000` @ 0.62; light mode: `#1f2328` @ 0.38)
  * with per-pass color memoization, forcing `bold: false`.
@@ -868,6 +891,9 @@ export function dimGrid(grid: TerminalBuffer, opts?: DimGridOptions): void {
   const amount = opts?.amount ?? (isLight ? 0.38 : 0.62);
   const fallbackBg = opts?.terminalBg ?? (isLight ? '#ffffff' : '#0d1117');
   const fallbackFg = opts?.terminalFg ?? (isLight ? '#1f2328' : '#e6edf3');
+  const by = [scrim, amount, fallbackBg, fallbackFg].join(' ');
+  if (dimmed?.by !== by) dimmed = { by, rows: new WeakMap() };
+  const { rows } = dimmed;
   const memo = new Map<string, string>();
 
   const blend = (color: string, fallback: string): string => {
@@ -879,19 +905,28 @@ export function dimGrid(grid: TerminalBuffer, opts?: DimGridOptions): void {
     return mixed;
   };
 
-  for (let y = 0; y < grid.height; y += 1) {
-    for (let x = 0; x < grid.width; x += 1) {
-      const c = grid.getCell(x, y)!;
-      grid.setCell(x, y, {
-        ...c,
-        fg: blend(c.fg, fallbackFg),
-        bg: blend(c.bg, fallbackBg),
-        bold: false,
-      });
-      if (c.char !== '' && getDisplayWidth(c.char) > 1) {
-        x += 1;
+  const dimRow = (row: Line): Line => {
+    const cells: Line = [];
+    for (const { char, ...look } of row) {
+      const lead = cells.at(-1);
+      // The second half of a wide glyph looks like the first.
+      if (char === '' && lead && isWideGlyph(lead.char)) {
+        cells.push({ ...lead, char: '' });
+        continue;
       }
+      cells.push({ ...look, char: sanitizeCellChar(char), fg: blend(look.fg, fallbackFg), bg: blend(look.bg, fallbackBg), bold: false });
     }
+    return cells;
+  };
+
+  for (let y = 0; y < grid.height; y += 1) {
+    const row = grid.cells[y]!;
+    let now = rows.get(row);
+    if (!now) {
+      now = dimRow(row);
+      rows.set(row, now);
+    }
+    grid.shareRow(y, now);
   }
 }
 
@@ -918,8 +953,7 @@ export function stampLayer(grid: TerminalBuffer, layer: SurfaceLayer): void {
       const isWideContinuation =
         cell.char === ''
         && q > 0
-        && line[q - 1]!.char !== ''
-        && getDisplayWidth(line[q - 1]!.char) > 1;
+        && isWideGlyph(line[q - 1]!.char);
       // Transparent cell: skip (NEVER skip an unstyled wide-glyph continuation cell!)
       if (!isWideContinuation && cell.char === '' && cell.fg === '' && cell.bg === '') {
         continue;
@@ -934,7 +968,7 @@ export function stampLayer(grid: TerminalBuffer, layer: SurfaceLayer): void {
         continue;
       }
       const safeChar =
-        (x === grid.width - 1 && cell.char !== '' && getDisplayWidth(cell.char) > 1)
+        (x === grid.width - 1 && isWideGlyph(cell.char))
         || (isWideContinuation && x === 0)
           ? ' '
           : cell.char;
@@ -951,7 +985,7 @@ export function stampLayer(grid: TerminalBuffer, layer: SurfaceLayer): void {
     for (const wx of writtenXs) {
       if (wx > 0 && !writtenXs.has(wx - 1)) {
         const left = grid.getCell(wx - 1, y);
-        if (left && left.char !== '' && getDisplayWidth(left.char) > 1) {
+        if (left && isWideGlyph(left.char)) {
           grid.setCell(wx - 1, y, { ...left, char: ' ' });
         }
       }
@@ -1064,13 +1098,13 @@ export class DiffEngine {
           }
         } else if (rawCh === '') {
           const prevCell = x > 0 ? newRow[x - 1] : undefined;
-          if (prevCell && prevCell.char !== '' && getDisplayWidth(sanitizeCellChar(prevCell.char)) > 1) {
+          if (prevCell && isWideGlyph(sanitizeCellChar(prevCell.char))) {
             // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
             continue;
           }
         }
         const safeChar = isAsciiPrintable ? rawCh : (rawCh === '' ? ' ' : sanitizeCellChar(rawCh));
-        const isWideLead = isAsciiPrintable ? false : getDisplayWidth(safeChar) > 1;
+        const isWideLead = isWideGlyph(safeChar);
         const contChanged =
           isWideLead
           && oldRow !== null
@@ -1124,7 +1158,7 @@ export class DiffEngine {
           this.lastLink = safeLink;
         }
 
-        const charWidth = Math.max(1, getDisplayWidth(safeChar));
+        const charWidth = isAsciiPrintable ? 1 : Math.max(1, getDisplayWidth(safeChar));
         if (lastEmitY === y && lastEmitX === x) {
           parts.push(`${linkOut}${sgrOut}${safeChar}`);
         } else {

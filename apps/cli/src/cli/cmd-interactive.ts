@@ -49,6 +49,7 @@ import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
+import { failureText } from '../waiting-note.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -504,7 +505,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       content,
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     }, {
-      onWaiting: hooks.messageHooks.onWaiting,
+      ...hooks.messageHooks,
       onSent: (messageId) => hooks.onSend?.(content, messageId),
       onFailed: (err) => {
         // It goes with the message when that is sent again.
@@ -682,7 +683,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         } catch (err) {
           // The app says why a message was not sent, and puts it back where it was written.
           if (io.onSend) throw err;
-          io.errOut(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          io.errOut(`${failureText(err)}\n`);
         } finally {
           state.activeConfirmDirectSshExec = prevConfirm;
         }

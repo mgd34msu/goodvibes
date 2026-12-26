@@ -106,8 +106,6 @@ export interface VoiceSpeakResult {
 }
 
 const MAX_SPOKEN_PUSH_CHARS = 4096;
-/** A speech service needs seconds for each sentence, and the sound has to come over the line. */
-const SPEECH_TIMEOUT_MS = 2 * 60_000;
 
 function isCaptureUnavailableError(err: unknown): boolean {
   if (isRpcNotFound(err)) return true;
@@ -414,7 +412,7 @@ export class VoiceStreamClient {
       const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', {
         sessionId,
         delta: slice,
-      }, { timeoutMs: SPEECH_TIMEOUT_MS });
+      });
       totalQueued += res.queuedChunks ?? 0;
     }
     this.spokenChunkCount += totalQueued;
@@ -425,7 +423,7 @@ export class VoiceStreamClient {
     const sessionId = this.activeSpokenSessionId;
     if (!sessionId) return null;
     try {
-      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, { timeoutMs: SPEECH_TIMEOUT_MS });
+      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId });
       this.spokenChunkCount = res.chunks.length;
       if (this.activeSpokenSessionId === sessionId) {
         this.activeSpokenSessionId = null;
@@ -540,7 +538,7 @@ export class VoiceStreamClient {
           ...(options?.provider ? { provider: options.provider } : {}),
           ...(options?.voice ? { voice: options.voice } : {}),
           ...(options?.language ? { language: options.language } : {}),
-        }, { timeoutMs: SPEECH_TIMEOUT_MS });
+        });
         if (this.disposed || this.spokenGeneration !== gen) {
           return { mode: 'batch', chunks: [], interrupted: true };
         }

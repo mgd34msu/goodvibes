@@ -1,13 +1,12 @@
 /** An OpenCode server the user runs, in place of one GoodVibes starts. */
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
-import { discardBody, requestOpenCode, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
+import { discardBody, requestOpenCode, withAnswerLimit, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 
 export interface GivenOpenCodeServer {
   readonly address: string;
   readonly password?: string | undefined;
 }
 
-const ANSWER_LIMIT_MS = 10_000;
 const MAX_ANSWER_BYTES = 64 * 1024;
 /** The first versions of each generation that have what GoodVibes asks for. */
 const FIRST_VERSIONS: Readonly<Record<OpenCodeGeneration, readonly [number, number, number]>> = { v1: [1, 14, 19], v2: [2, 0, 18] };
@@ -41,12 +40,11 @@ function isOlder(version: string, first: readonly [number, number, number]): boo
 
 /** Which OpenCode answers there. Throws with what is wrong. */
 export async function checkGivenServer(server: OpenCodeServer, signal?: AbortSignal): Promise<OpenCodeGeneration> {
-  const limit = AbortSignal.timeout(ANSWER_LIMIT_MS);
   let isRefused = false;
   for (const [path, generation] of [['/global/health', 'v1'], ['/api/info', 'v2']] as const) {
     let answer: Response;
     try {
-      answer = await requestOpenCode(server, 'GET', path, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      answer = await requestOpenCode(server, 'GET', path, { signal: signal && withAnswerLimit(signal) });
     } catch (err) {
       signal?.throwIfAborted();
       throw new Error(`The OpenCode server at ${server.baseClean} does not answer.`, { cause: err });

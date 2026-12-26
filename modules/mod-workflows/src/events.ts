@@ -1,4 +1,4 @@
-import type { ModuleContext } from '@goodvibes/contracts';
+import { WORKFLOW_NODE_PREFIX, type ModuleContext } from '@goodvibes/contracts';
 
 export const MOD_WORKFLOWS_OWNED_TABLES = [
   'mod_workflows',
@@ -23,7 +23,7 @@ export function publishWorkflowRunEvent(
     ctx.publishEvent?.({
       type: 'fleet.upserted',
       node: {
-        id: `svc_workflow_${run.runId}`,
+        id: WORKFLOW_NODE_PREFIX + run.runId,
         kind: 'background-service',
         label: `Workflow ${run.workflowId} (${run.status})`,
         status: mapWorkflowStatusToFleetStatus(run.status),

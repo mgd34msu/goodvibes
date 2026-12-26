@@ -33,6 +33,7 @@ import {
   VALID_GATEWAY_TRANSPORTS,
   VALID_HOOK_ACTIONS,
   extractPluginToolMetadata,
+  hookTimeout,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
@@ -749,7 +750,7 @@ export async function loadLimitedPluginInSandbox(
     let retained: QuickJSHandle | undefined;
     let commandStr: string | undefined;
     let promptStr: string | undefined;
-    let hookTimeoutMs: number | undefined;
+    let timeout: ReturnType<typeof hookTimeout> = {};
 
     if (hookType === 'callback') {
       const cbH = ctx.getProp(defH, 'callback');
@@ -775,10 +776,7 @@ export async function loadLimitedPluginInSandbox(
       }
       const timeoutH = ctx.getProp(defH, 'timeoutMs');
       try {
-        const rawTimeout = vm.dumpVm(timeoutH);
-        if (typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0) {
-          hookTimeoutMs = Math.max(500, Math.min(30_000, Math.floor(rawTimeout)));
-        }
+        timeout = hookTimeout(vm.dumpVm(timeoutH));
       } finally {
         timeoutH.dispose();
       }
@@ -805,7 +803,7 @@ export async function loadLimitedPluginInSandbox(
       ...(commandStr !== undefined ? { command: commandStr } : {}),
       ...(promptStr !== undefined ? { prompt: promptStr } : {}),
       ...(matchPredicate !== undefined ? { match: matchPredicate } : {}),
-      ...(hookTimeoutMs !== undefined ? { timeoutMs: hookTimeoutMs } : {}),
+      ...timeout,
       ...(hookAction !== undefined ? { action: hookAction } : {}),
       ...(hookMessage !== undefined ? { message: hookMessage } : {}),
       invoke: (payload) => {

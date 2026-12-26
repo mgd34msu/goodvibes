@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ContainmentUnavailableError } from './backends.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
@@ -89,7 +89,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n) | (1n << 16n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
-  'const READ_FILES = 1n << 2n;',
+  'const READ = (1n << 2n) | (1n << 3n);',
   'const addPaths = (paths, isRw) => {',
   '  for (const p of paths || []) {',
   '    const fd = libc.open(Buffer.from(p + "\\0"), OPEN_FLAGS);',
@@ -98,7 +98,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      const rights = p === "/proc" ? READ_FILES : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
+  '      const rights = p === "/proc" ? READ : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
   '      paView.setBigUint64(0, rights, true);',
   '      paView.setInt32(8, fd, true);',
   '      if (Number(scAdd(445n, rfd, 1, ptr(pa), 0)) < 0) {',
@@ -203,6 +203,11 @@ export function buildLandlockWrappedCommand(
     readonly helper?: LandlockHelper | null | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
     readonly gitFoldersInFixed?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
+    /**
+     * Only with `helper`: the folders with the worktrees of a repository, and which one in each is the command's own. The
+     * others are changed through the helper alone.
+     */
+    readonly worktrees?: ReadonlyMap<string, string> | undefined;
     /** Only with `helper`: what the commands of a session have in `/tmp`. */
     readonly shared?: SharedTmp | undefined;
   },
@@ -306,10 +311,11 @@ export function buildLandlockWrappedCommand(
   const addRoIfExists = (p: string): void => {
     if (p && existsSync(p)) roSet.add(p);
   };
-  // Files in `/proc` can be read by their name, but not listed: Bun and other programs read their own memory map there
-  // when they start, and give up without it. Every new process gets a new folder, so a rule for that one alone isn't
-  // possible. What belongs to processes outside (their environment, memory, open files and folders) stays closed: Landlock
-  // itself refuses that. What anybody on the computer can read of them, such as the command line, is readable.
+  // Everything in `/proc` can be read: Bun and other programs read their own memory map there when they start, and give up
+  // without it, and ones that can't list their open files close every number a file could have, for minutes. Each new
+  // process gets a new folder, so a rule for that one alone isn't possible. What belongs to processes outside (their
+  // environment, memory, open files and folders) stays closed: Landlock itself refuses that. What anybody on the computer
+  // can read of them, such as the command line, is readable.
   // NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
   // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`), only explicit safe character device nodes.
   for (const sysRo of [
@@ -453,6 +459,9 @@ export function buildLandlockWrappedCommand(
   const hasStrictExclusionInside = (rootDir: string): boolean => readOnly.hasOneIn(rootDir) || writeDenied.hasOneIn(rootDir);
   /** Folders with something closed in them, and which names in each: `never`, or `later` for a folder that is missing. */
   const held = new Map<string, Map<string, 'never' | 'later'>>();
+  const worktrees = options.worktrees ?? new Map<string, string>();
+  /** Whether this is the folder of a worktree that isn't the command's own. */
+  const isOtherWorktree = (path: string): boolean => worktrees.has(dirname(path)) && worktrees.get(dirname(path)) !== basename(path);
   const hold = (folder: string, closed: readonly string[]): void => {
     if (held.has(folder)) return;
     const names = new Map<string, 'never' | 'later'>();
@@ -469,6 +478,11 @@ export function buildLandlockWrappedCommand(
       }
     }
     for (const [child, paths] of inMissing) if (names.get(relative(folder, child)) === 'later') hold(child, paths);
+    const inThis = join(folder, 'worktrees');
+    if (!worktrees.has(inThis)) return;
+    const isThere = lstatSync(inThis, { throwIfNoEntry: false }) !== undefined;
+    names.set('worktrees', isThere ? 'never' : 'later');
+    if (!isThere) hold(inThis, []);
   };
   /** What lies in a folder, except for links that lead out of it or back to it: these must not get any rights. */
   const entriesOf = remembered((folder: string): readonly { readonly child: string; readonly childReal: string; readonly entry: Dirent }[] => {
@@ -498,7 +512,7 @@ export function buildLandlockWrappedCommand(
     if (isAtOrInsideAnyExclusion(rootDir, isV4Wt)) {
       return;
     }
-    if (!hasStrictExclusionInside(rootDir)) {
+    if (!hasStrictExclusionInside(rootDir) && !worktrees.has(rootDir)) {
       rwSet.add(rootDir);
       return;
     }
@@ -511,8 +525,8 @@ export function buildLandlockWrappedCommand(
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
     for (const { child, childReal, entry } of entriesOf(rootDir)) {
-      if (isAtOrInsideAnyExclusion(child, isV4Wt) || (childReal !== child && isAtOrInsideAnyExclusion(childReal, isV4Wt))) continue;
-      if (hasStrictExclusionInside(child) || (childReal !== child && hasStrictExclusionInside(childReal))) {
+      if (isAtOrInsideAnyExclusion(child, isV4Wt) || (childReal !== child && isAtOrInsideAnyExclusion(childReal, isV4Wt)) || isOtherWorktree(child)) continue;
+      if (hasStrictExclusionInside(child) || (childReal !== child && hasStrictExclusionInside(childReal)) || worktrees.has(childReal)) {
         if (!entry.isDirectory()) continue;
         grantRwExcludingSubtrees(childReal, isV4Wt, depthRemaining - 1);
       } else {
@@ -523,8 +537,9 @@ export function buildLandlockWrappedCommand(
 
   /** Everything in a Git folder except for what is fixed. The folders on the way to that are looked after. */
   const grantGitFolder = (folder: string, fixed: readonly string[]): void => {
+    if (isOtherWorktree(folder)) return;
     const inside = fixed.filter((path) => isPathStrictlyInside(path, folder));
-    if (inside.length === 0) {
+    if (inside.length === 0 && !worktrees.has(folder)) {
       rwSet.add(folder);
       return;
     }
@@ -642,6 +657,7 @@ export function buildLandlockWrappedCommand(
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
+        ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
       ...(options.shared

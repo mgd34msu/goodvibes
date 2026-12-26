@@ -12,13 +12,11 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
-import { CodexNoAnswerError, CodexRefusalError, type CodexAppServer } from './app-server.ts';
+import { CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { REPORT_BEGINNING } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
 
-const LIST_TIMEOUT_MS = 30_000;
-const READ_TIMEOUT_MS = 90_000;
 const TURNS_AT_ONCE = 50;
 const ITEMS_AT_ONCE = 200;
 
@@ -29,8 +27,6 @@ const EDITOR_REQUEST = '## My request for Codex:';
 const UNKNOWN_REQUEST = /unknown (?:variant|method|request)|method not found|unsupported method/i;
 
 export class CodexStoredConversations implements StoredConversations {
-  private isSilent = false;
-
   constructor(
     private readonly server: CodexAppServer,
     private readonly end: () => Promise<void>,
@@ -38,11 +34,11 @@ export class CodexStoredConversations implements StoredConversations {
 
   async list({ cwd, cursor, limit }: Parameters<StoredConversations['list']>[0]): Promise<StoredConversationPage> {
     const asked = { limit, sortKey: 'updated_at', ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) };
-    const answer = await this.ask('thread/list', { ...asked, ...OWN_THREADS }, LIST_TIMEOUT_MS)
+    const answer = await this.ask('thread/list', { ...asked, ...OWN_THREADS })
       // An older Codex does not know every kind of thread.
       .catch((err: unknown) => {
         if (!(err instanceof CodexRefusalError)) throw err;
-        return this.ask('thread/list', asked, LIST_TIMEOUT_MS);
+        return this.ask('thread/list', asked);
       })
       .catch((err: unknown) => {
         if (!isUnknownRequest(err)) throw err;
@@ -56,7 +52,7 @@ export class CodexStoredConversations implements StoredConversations {
   }
 
   async read({ id, cwd }: { readonly id: string; readonly cwd: string }): Promise<StoredConversation> {
-    const about = record((await this.ask('thread/read', { threadId: id, includeTurns: false }, READ_TIMEOUT_MS))?.['thread']);
+    const about = record((await this.ask('thread/read', { threadId: id, includeTurns: false }))?.['thread']);
     if (!about) throw new Error('Codex no longer has this conversation.');
     const folder = words(about['cwd']) ?? cwd;
     const said = new StoredMessages();
@@ -68,7 +64,7 @@ export class CodexStoredConversations implements StoredConversations {
   }
 
   isOver(): boolean {
-    return this.isSilent || this.server.hasEnded;
+    return this.server.hasEnded;
   }
 
   close(): Promise<void> {
@@ -84,10 +80,10 @@ export class CodexStoredConversations implements StoredConversations {
       try {
         page = await this.ask('thread/turns/list', {
           threadId, limit: TURNS_AT_ONCE, sortDirection: 'asc', itemsView: 'full', ...(cursor ? { cursor } : {}),
-        }, READ_TIMEOUT_MS);
+        });
       } catch (err) {
         if (cursor || !isUnknownRequest(err)) throw err;
-        const whole = await this.ask('thread/read', { threadId, includeTurns: true }, READ_TIMEOUT_MS);
+        const whole = await this.ask('thread/read', { threadId, includeTurns: true });
         yield* records(record(whole?.['thread'])?.['turns']);
         return;
       }
@@ -107,7 +103,7 @@ export class CodexStoredConversations implements StoredConversations {
     do {
       const page = await this.ask('thread/items/list', {
         threadId, limit: ITEMS_AT_ONCE, sortDirection: 'asc', ...(cursor ? { cursor } : {}),
-      }, READ_TIMEOUT_MS);
+      });
       for (const { turnId, item } of records(page?.['data'])) {
         const items = byTurn.get(String(turnId)) ?? [];
         items.push(item);
@@ -119,13 +115,8 @@ export class CodexStoredConversations implements StoredConversations {
     return byTurn;
   }
 
-  private async ask(method: string, params: Fields, timeoutMs: number): Promise<Fields | undefined> {
-    try {
-      return record(await this.server.request(method, params, { timeoutMs }));
-    } catch (err) {
-      if (err instanceof CodexNoAnswerError) this.isSilent = true;
-      throw err;
-    }
+  private async ask(method: string, params: Fields): Promise<Fields | undefined> {
+    return record(await this.server.request(method, params));
   }
 }
 

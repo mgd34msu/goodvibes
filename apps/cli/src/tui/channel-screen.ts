@@ -12,7 +12,6 @@ import {
   sendToChannel,
   typedAccountIds,
   undeliveredMessages,
-  WAITING_MESSAGES,
   type HeldMessage,
   type MessagingChannel,
   type UndeliveredMessage,
@@ -28,6 +27,7 @@ import {
 } from './modal-keys/loaders.ts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { PagedRows, type RowsView } from './paged-rows.ts';
 import {
   escapeOnPage,
   pagesOnScreen,
@@ -50,23 +50,13 @@ type ChannelPage =
 
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
 
-/** Messages of a channel that wait for the user. */
-interface Waiting<Message> {
-  /** Missing until they were read once. */
-  items?: readonly Message[] | undefined;
-  /** Why they could not be read the last time. */
-  problem?: string | undefined;
-  /** Counts the readings, so that only the newest one is shown. */
-  reading: number;
-}
-
 export interface ChannelScreen extends Pages<ChannelPage, ChannelVisit> {
   readonly kind: 'channel';
   /** Where Esc leads back to. It holds the channel as it was last read. */
   readonly list: InspectorModal;
   readonly channelId: string;
-  readonly undelivered: Waiting<UndeliveredMessage>;
-  readonly held: Waiting<HeldMessage>;
+  readonly undelivered: PagedRows<UndeliveredMessage>;
+  readonly held: PagedRows<HeldMessage>;
   /** One of these messages is being sent or decided. */
   isBusy?: boolean | undefined;
 }
@@ -143,31 +133,7 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   }
 
   async readWaiting(): Promise<void> {
-    const { undelivered, held, list, channelId } = this.screen;
-    await Promise.all([
-      this.read('undelivered', undelivered, () => undeliveredMessages(this.call, channelId)),
-      ...(channelOf(list, channelId)?.kind === 'telegram' ? [this.read('held', held, () => heldMessages(this.call, channelId))] : []),
-    ]);
-  }
-
-  /** What was shown stays when they can't be read, and so does the selection when others come. */
-  private async read<Message extends { readonly id: string }>(at: ChannelPage['at'], waiting: Waiting<Message>, ask: () => Promise<readonly Message[]>): Promise<void> {
-    const reading = ++waiting.reading;
-    let items = waiting.items;
-    let problem: string | undefined;
-    try {
-      items = await ask();
-    } catch (err) {
-      problem = err instanceof Error ? err.message : String(err);
-    }
-    if (reading !== waiting.reading || this.isOver()) return;
-    const { path } = this.screen;
-    const page = path.at(-1)?.page.at === at ? this.screen : path.find((each) => each.page.at === at);
-    const selected = page && waiting.items?.[page.selectedIndex]?.id;
-    const now = items?.findIndex(({ id }) => id === selected) ?? -1;
-    if (page && now >= 0) page.selectedIndex = now;
-    Object.assign(waiting, { items, problem });
-    this.renderNow();
+    await Promise.all([this.screen.undelivered.reload(), this.screen.held.reload()]);
   }
 
   /** Does something with the message that is open. Its list is shown again when that worked. */
@@ -198,19 +164,23 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     });
   }
 
-  decide({ id, sender }: HeldMessage, decision: 'approved' | 'denied'): void {
-    this.settle(decision === 'approved' ? 'Approving…' : 'Rejecting…', 1, async () => {
+  decide({ id, sender, isFromBackup }: HeldMessage, decision: 'approved' | 'denied'): void {
+    const isApproved = decision === 'approved';
+    const [doing, done] = isFromBackup
+      ? isApproved ? ['Passing it on…', 'The agent answers the message'] : ['Removing…', 'The message was removed']
+      : [isApproved ? 'Approving…' : 'Rejecting…', `${isApproved ? 'Approved' : 'Rejected'} the message from ${sender}`];
+    this.settle(doing, 1, async () => {
       await decideHeldMessage(this.call, id, decision);
-      return `${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${sender}`;
+      return done;
     });
   }
 }
 
 const newAddressText = (label: string): string => `${label} has another address since this message was written.`;
 
-function countText({ items, problem }: Waiting<unknown>): string {
-  if (!items) return problem === undefined ? '…' : 'could not be loaded';
-  return items.length === 0 ? 'none' : items.length < WAITING_MESSAGES ? String(items.length) : `${WAITING_MESSAGES} or more`;
+function countText({ rows, total, problem }: RowsView<unknown>): string {
+  if (!rows) return problem === undefined ? '…' : 'could not be loaded';
+  return total === 0 ? 'none' : String(total);
 }
 
 function accountsRow(channel: MessagingChannel): Row {
@@ -247,6 +217,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
     title: label,
     lines: [
       ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
+      ...(channel.missedProblem ? [{ text: channel.missedProblem, isWarning: true }] : []),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
       { text: `${kind} · ${target}` },
@@ -297,14 +268,14 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         id: 'undelivered',
         label: 'Messages that did not arrive',
         right: countText(undelivered),
-        run: (visit) => visit.open({ at: 'undelivered' }),
+        run: (visit) => visit.open({ at: 'undelivered' }, undelivered.selectedIndex),
       },
-      ...(kind === 'telegram' && (quarantineNonOwner || held.items?.length)
+      ...((kind === 'telegram' && quarantineNonOwner) || held.total > 0
         ? [{
             id: 'held',
-            label: 'Messages waiting for your approval',
+            label: 'Messages waiting for your decision',
             right: countText(held),
-            run: (visit: ChannelVisit) => visit.open({ at: 'held' }),
+            run: (visit: ChannelVisit) => visit.open({ at: 'held' }, held.selectedIndex),
           }]
         : []),
     ],
@@ -313,10 +284,9 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
 
 function waitingView<Message extends { readonly id: string; readonly text: string; readonly createdAt: number }>(
   title: string,
-  { items, problem }: Waiting<Message>,
-  { whenNone, whenDone, detailOf, page }: {
+  { rows, total, problem }: RowsView<Message>,
+  { whenNone, detailOf, page }: {
     readonly whenNone: string;
-    readonly whenDone: string;
     readonly detailOf: (message: Message) => string;
     readonly page: 'undelivered-message' | 'held-message';
   },
@@ -325,13 +295,12 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
     title,
     lines: problem !== undefined
       ? [{ text: `The messages could not be loaded: ${problem}`, isWarning: true }]
-      : !items
+      : !rows
         ? [{ text: 'Loading…' }]
-        : items.length === 0
-          ? [{ text: whenNone }]
-          : items.length < WAITING_MESSAGES ? [] : [{ text: `The newest ${WAITING_MESSAGES} are shown. The ones before come when these are ${whenDone}.` }],
+        : total === 0 ? [{ text: whenNone }] : [],
+    rowsToCome: total - (rows?.length ?? 0),
     rows: [
-      ...(items ?? []).map((message): Row => ({
+      ...(rows ?? []).map((message): Row => ({
         id: message.id,
         label: clipText(oneLine(message.text), 36),
         detail: detailOf(message),
@@ -374,6 +343,20 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
 
 function heldView(message: HeldMessage | undefined, label: string): View {
   if (!message) return doneView(label);
+  if (message.isFromBackup) {
+    return {
+      title: `${label}: message without an answer`,
+      lines: [
+        { text: `From ${message.sender} · ${writtenAt(message.createdAt)}` },
+        { text: 'The agent had not begun with it when the backup was made. It may have been answered since, so the agent does not begin by itself.' },
+      ],
+      rows: [
+        { id: 'answer', label: 'Have it answered', run: (visit) => visit.decide(message, 'approved') },
+        { id: 'remove', label: 'Remove it', run: (visit) => visit.decide(message, 'denied') },
+      ],
+      written: message,
+    };
+  }
   return {
     title: `${label}: message from ${message.sender}`,
     lines: [
@@ -424,23 +407,21 @@ function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
     case 'undelivered':
       return waitingView(`${channel.label}: messages that did not arrive`, undelivered, {
         whenNone: 'Every message arrived.',
-        whenDone: 'sent',
         detailOf: ({ originalTarget, errorReason }) => `${originalTarget} · ${errorReason}`,
         page: 'undelivered-message',
       });
     case 'held':
-      return waitingView(`${channel.label}: messages waiting for your approval`, held, {
+      return waitingView(`${channel.label}: messages waiting for your decision`, held, {
         whenNone: 'No message is waiting.',
-        whenDone: 'approved or rejected',
-        detailOf: ({ sender }) => sender,
+        detailOf: ({ sender, isFromBackup }) => (isFromBackup ? `${sender} · no answer yet` : sender),
         page: 'held-message',
       });
     case 'undelivered-message':
-      return undeliveredView(undelivered.items?.find(({ id }) => id === page.id), channel.label);
+      return undeliveredView(undelivered.rows?.find(({ id }) => id === page.id), channel.label);
     case 'new-address':
-      return newAddressView(undelivered.items?.find(({ id }) => id === page.id), channel);
+      return newAddressView(undelivered.rows?.find(({ id }) => id === page.id), channel);
     case 'held-message':
-      return heldView(held.items?.find(({ id }) => id === page.id), channel.label);
+      return heldView(held.rows?.find(({ id }) => id === page.id), channel.label);
     default:
       return channelView(channel, screen, tui);
   }
@@ -456,15 +437,22 @@ export function openChannel(tui: TuiSessionState, actions: Actions, list: Inspec
     kind: 'channel',
     list,
     channelId,
-    undelivered: { reading: 0 },
-    held: { reading: 0 },
+    undelivered: new PagedRows(
+      (part) => undeliveredMessages(visit.call, part, channelId),
+      () => visit.follow(({ at }) => at === 'undelivered', screen.undelivered.selectedIndex),
+    ),
+    held: new PagedRows(
+      (part) => heldMessages(visit.call, part, { channelId }),
+      () => visit.follow(({ at }) => at === 'held', screen.held.selectedIndex),
+    ),
     path: [{ page: { at: 'channel' }, selectedIndex: 0 }],
     selectedIndex: 0,
     search: '',
   };
+  const visit = new ChannelVisit(tui, actions.renderNow, screen);
   tui.activeWorkspaceModal = screen;
   actions.renderNow();
-  void new ChannelVisit(tui, actions.renderNow, screen).readWaiting();
+  void visit.readWaiting();
 }
 
 /** Esc: out of what is typed in, then a page back. */
@@ -474,7 +462,12 @@ export function leaveChannel(tui: TuiSessionState, actions: Actions, screen: Cha
 }
 
 export function handleChannelKey(tui: TuiSessionState, actions: Actions, screen: ChannelScreen, ev: ModalKeyEvent, nav: ModalNav): void {
-  if (pressOnPage(screen, shownView(screen, tui), new ChannelVisit(tui, actions.renderNow, screen), ev, nav)) actions.renderNow();
+  const before = screen.path.at(-1)?.page;
+  if (!pressOnPage(screen, shownView(screen, tui), new ChannelVisit(tui, actions.renderNow, screen), ev, nav)) return;
+  const page = screen.path.at(-1)?.page;
+  if (page === before && page?.at === 'undelivered') screen.undelivered.select(screen.selectedIndex);
+  if (page === before && page?.at === 'held') screen.held.select(screen.selectedIndex);
+  actions.renderNow();
 }
 
 export function typeInChannel(actions: Actions, screen: ChannelScreen, text: string): void {

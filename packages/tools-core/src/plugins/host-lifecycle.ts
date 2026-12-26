@@ -24,6 +24,7 @@ import {
 } from './confinement.ts';
 import {
   emitPluginEvent,
+  endHookCommands,
   releasePluginEventReservations,
   reservePluginEventEmit,
   type PluginHostDispatchContext,
@@ -137,6 +138,7 @@ export function unregisterActiveSynchronously(
 ): void {
   active.unloadState.unloaded = true;
   releasePluginEventReservations(ctx, active.id);
+  endHookCommands(ctx, `plugin:${active.id}`);
   try { ctx.callbacks.onPluginUnloaded?.(active.id, reason); } catch { /* best-effort */ }
   for (const tool of active.tools) {
     try { ctx.callbacks.unregisterTool?.(tool.name, active.id); } catch { /* best-effort */ }

@@ -20,7 +20,7 @@ import {
   type ReadImage,
 } from '@goodvibes/tools-core';
 import { estimateConversationTokens, neededMessages, setFileTokens } from './compaction.ts';
-import { MadeFiles } from './made-files.ts';
+import { hasContent, MadeFiles } from './made-files.ts';
 import type { ModelInputs } from './model-inputs.ts';
 import { isContextSizeExceededError, ProviderHttpError } from './retry.ts';
 import type { ConversationMessage, NativeProviderKind, WireMessage, WirePart } from './wire-shared.ts';
@@ -176,12 +176,16 @@ function canBeAboutFiles(err: unknown): err is ProviderHttpError {
 const statedType = (file: ModelFile): string => file.mimeType.split(';', 1)[0]!.trim().toLowerCase();
 
 const isPdf = (file: ModelFile): boolean =>
-  Boolean(file.dataBase64) && (statedType(file) === 'application/pdf' || file.dataBase64?.startsWith('JVBERi0') === true);
+  hasContent(file) && (statedType(file) === 'application/pdf' || file.dataBase64?.startsWith('JVBERi0') === true);
 
 function isPicture(file: ModelFile): boolean {
   if (!file.dataBase64 || isPdf(file)) return false;
   return statedType(file).startsWith('image/') || pictureTypeOf(Buffer.from(file.dataBase64.slice(0, 172), 'base64')) !== undefined;
 }
+
+/** How long the file is in base64. */
+const sizeInRequest = (file: ModelFile): number =>
+  file.dataBase64?.length ?? ('sizeBytes' in file ? Math.ceil(file.sizeBytes / 3) * 4 : 0);
 
 const isToSee = (file: ModelFile): boolean => isPdf(file) || isPicture(file);
 
@@ -345,6 +349,8 @@ export class ModelFiles {
     await this.decide(target, messages, signal);
     const sent = this.sentTo(target.model);
     const limits = this.limits.get(target.model);
+    const before = files.map((file) => ({ file, how: sent.get(file)! }));
+    let tookPictures = false;
     let refusal: ProviderHttpError | undefined;
     for (;;) {
       const request = await this.request(target, messages, signal);
@@ -361,12 +367,23 @@ export class ModelFiles {
         if (files.length > 0 && isTooLong(err)) {
           target.onTooLong?.(err);
           if (this.cutShorter(target, messages)) continue;
-        } else if (files.length > 0 && canBeAboutFiles(err) && await this.simplify(target, err, files, request, signal)) {
-          refusal ??= err;
-          continue;
+        } else if (files.length > 0 && canBeAboutFiles(err)) {
+          tookPictures ||= (await target.inputs()).pictures === true;
+          if (await this.simplify(target, err, files, request, signal)) {
+            refusal ??= err;
+            continue;
+          }
         }
-        // No form of the files made the provider take the request, so it said nothing about how much it takes.
+        // No form of the files made the provider take the request, so it said nothing about them or how much it takes:
+        // it can have refused it for a reason of its own, such as an empty account.
         this.limits.set(target.model, limits ?? {});
+        if (!isTooLong(err)) {
+          for (const { file, how } of before) {
+            sent.set(file, how);
+            setFileTokens(file, how.tokens);
+          }
+          if (tookPictures) target.onPictures?.(true);
+        }
         // The first answer says best why. What came earlier in the conversation is made shorter by the caller.
         throw canBeAboutFiles(err) && !isTooLong(err) ? refusal ?? err : err;
       }
@@ -506,12 +523,12 @@ export class ModelFiles {
     signal: AbortSignal,
   ): Promise<Shown> {
     const name = nameOf(file) || 'document.pdf';
-    const whole = file.dataBase64 ?? '';
+    const fits = sizeInRequest(file) <= left.size;
     const read = await this.made.pages(file, signal);
     if ('problem' in read) {
       // Its provider can perhaps read more of a damaged one.
-      return form === 'whole' && !read.problem.includes('locked') && whole.length <= left.size
-        ? { parts: [{ type: 'pdf', name, dataBase64: whole }] }
+      return form === 'whole' && !read.problem.includes('locked') && fits
+        ? { parts: [{ type: 'pdf', name, dataBase64: await this.made.whole(file) }] }
         : notShown(read.problem);
     }
     const { pages } = read;
@@ -524,11 +541,12 @@ export class ModelFiles {
       const choice = choosePages(pages, range, { maxTokens, maxPages: left.pages, maxPictures: Infinity, tokensOf: pageTokens(target, form) });
       const { first, last } = choice;
       const isAll = first === 1 && last === pages.length;
-      const made = isAll || choice.maxChars !== undefined ? { dataBase64: whole } : await this.made.part(file, first, last, signal);
+      const isTooMuch = choice.maxChars !== undefined || (isAll && !fits);
+      const made = isTooMuch ? undefined : isAll ? { dataBase64: await this.made.whole(file) } : await this.made.part(file, first, last, signal);
       // One that is too large for a request can still go as pictures of its pages.
-      if (choice.maxChars === undefined && 'dataBase64' in made && made.dataBase64.length <= left.size) {
+      if (made && 'dataBase64' in made && made.dataBase64.length <= left.size) {
         const shown: Shown = isAll
-          ? { parts: [{ type: 'pdf', name, dataBase64: whole }] }
+          ? { parts: [{ type: 'pdf', name, dataBase64: made.dataBase64 }] }
           : shownPages({ name, howToRead, choice, pdf: made.dataBase64, pictures: new Map(), hasPictures: true });
         return { ...shown, pages: last - first + 1 };
       }

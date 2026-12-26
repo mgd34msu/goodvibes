@@ -35,6 +35,7 @@ import {
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
+import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
@@ -59,26 +60,6 @@ export interface PasskeyCredentialView {
   readonly deviceId?: string | undefined;
   readonly createdAt?: number | undefined;
   readonly revokedAt?: number | undefined;
-}
-
-interface ChannelDlqItemView {
-  readonly id: string;
-  readonly channelId: string;
-  readonly originalTarget: string;
-  readonly text: string;
-  readonly errorReason: string;
-  readonly status: string;
-  readonly attempts?: number | undefined;
-  readonly createdAt: number;
-}
-
-interface TelegramQuarantineReviewView {
-  readonly id: string;
-  readonly channelId: string;
-  readonly sender: string;
-  readonly content: string;
-  readonly state: string;
-  readonly createdAt: number;
 }
 
 interface CompanionTokenView {
@@ -308,6 +289,7 @@ export function PlacesView(props: {
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
   const channelName = (id: string): string => channels.find((channel) => channel.id === id)?.label ?? id;
+  const waitingMessages = { client, isConnected: state.connection === 'connected', changes: state.channelChanges, channelName, onNotify };
   const channelReadingRef = useRef({ last: 0, shown: 0 });
   /** Answers `false` when a later reading of the channels is shown already. */
   const showChannels = (profiles: MessagingChannel[], reading: number): boolean => {
@@ -316,8 +298,6 @@ export function PlacesView(props: {
     setChannels(profiles);
     return true;
   };
-  const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
-  const [telegramReviews, setTelegramReviews] = useState<TelegramQuarantineReviewView[]>([]);
   const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
   const [tgAllowedSenders, setTgAllowedSenders] = useState('');
   const [channelAllowedSendersById, setChannelAllowedSendersById] = useState<Record<string, string>>({});
@@ -533,8 +513,6 @@ export function PlacesView(props: {
       setSecKey('');
       setSecVal('');
       setChannels([]);
-      setChannelDlq([]);
-      setTelegramReviews([]);
       setChannelAllowedSendersById({});
       setChannelListenerBusyId(null);
       setChProjectId('');
@@ -599,11 +577,7 @@ export function PlacesView(props: {
         setSecretKeys(res.secrets ?? []);
       } else if (targetTab === 'channels') {
         const reading = ++channelReadingRef.current.last;
-        const [res, dlqRes, reviewsRes] = await Promise.all([
-          reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {}),
-          reqClient.call<{ items?: ChannelDlqItemView[] }>('channels.dlq.list', { status: 'queued' }).catch(() => ({ items: [] })),
-          reqClient.call<{ reviews?: TelegramQuarantineReviewView[] }>('channels.delegated.list', { state: 'pending' }).catch(() => ({ reviews: [] })),
-        ]);
+        const res = await reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = res.profiles ?? [];
         showChannels(profiles, reading);
@@ -627,8 +601,6 @@ export function PlacesView(props: {
             setTgAllowedSenders(firstTelegram.allowedSenderIds.join(', '));
           }
         }
-        setChannelDlq(Array.isArray(dlqRes?.items) ? dlqRes.items : []);
-        setTelegramReviews(Array.isArray(reviewsRes?.reviews) ? reviewsRes.reviews : []);
       } else if (targetTab === 'infra') {
         try {
           const st = await reqClient.call<ClusterStatusSnapshot>('cluster.status', {});
@@ -1565,7 +1537,9 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
-                      {missing && <div style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{missing}</span></div>}
+                      {[missing, c.missedProblem].map((problem) => problem && (
+                        <div key={problem} style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span></div>
+                      ))}
                       <div style={{ flexBasis: '100%' }}>
                         <select
                           aria-label={`Target project of ${c.label}`}
@@ -1605,11 +1579,8 @@ export function PlacesView(props: {
                   })}
                 </div>
               </div>
-              <div className="gv-card" data-testid="telegram-quarantine-panel">
-                <div className="gv-row-between">
-                  <strong>Telegram Unknown-Sender Quarantine ({telegramReviews.length} pending)</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('channels')}>Refresh</button>
-                </div>
+              <MessagesOfBackup {...waitingMessages} />
+              <UnknownSenderMessages {...waitingMessages}>
                 <div className="gv-row-wrap" style={{ gap: 8, alignItems: 'center', fontSize: 12 }}>
                   <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
                     <input
@@ -1639,103 +1610,8 @@ export function PlacesView(props: {
                     }}
                   />
                 </div>
-                {telegramReviews.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No quarantined Telegram messages awaiting review.</div>
-                ) : (
-                  telegramReviews.slice(0, 15).map((rev) => (
-                    <div key={rev.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{rev.sender}</strong> · {channelName(rev.channelId)}
-                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{rev.content.slice(0, 160)}</div>
-                      </div>
-                      <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-accent"
-                          onClick={() => void runStepUpAwareRemoteRpc(
-                            'channels.delegated.resolve',
-                            { id: rev.id, decision: 'approved' },
-                            `Approved Telegram message from ${rev.sender}`,
-                          )}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-danger"
-                          onClick={() => void runStepUpAwareRemoteRpc(
-                            'channels.delegated.resolve',
-                            { id: rev.id, decision: 'denied' },
-                            `Denied Telegram message from ${rev.sender}`,
-                          )}
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-              <div className="gv-card" data-testid="channel-dlq-panel">
-                <div className="gv-row-between">
-                  <strong>Messages That Did Not Arrive ({channelDlq.length})</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('channels')}>Refresh</button>
-                </div>
-                {channelDlq.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>Every message arrived.</div>
-                ) : (
-                  channelDlq.slice(0, 10).map((item) => (
-                    <div key={item.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{channelName(item.channelId)}</strong> · <span className="gv-muted">{item.originalTarget}</span>
-                        <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{item.errorReason}</div>
-                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{item.text.slice(0, 120)}</div>
-                      </div>
-                      <button
-                        type="button"
-                        className="gv-btn gv-btn-accent"
-                        onClick={async () => {
-                          const reqClient = client;
-                          if (!reqClient) return;
-                          const reqHostGen = hostGenRef.current;
-                          const sendAgain = async (params: Readonly<Record<string, unknown>>): Promise<void> => {
-                            const { delivered, error } = await callWithStepUp<{ readonly delivered: boolean; readonly error?: string }>('channels.dlq.replay', { id: item.id, ...params });
-                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                            await loadTab('channels');
-                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                            if (delivered) onNotify(`Sent to ${channelName(item.channelId)}`, 'success');
-                            else onNotify(error ?? `${channelName(item.channelId)} did not take the message.`, 'error');
-                          };
-                          try {
-                            await sendAgain({});
-                          } catch (err) {
-                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                            if (err instanceof Error && /toCurrent:\s*true/i.test(err.message)) {
-                              setConfirmAction({
-                                title: 'Send to the New Address',
-                                message: `The channel "${channelName(item.channelId)}" has another address since this message was written.`,
-                                confirmLabel: 'Send There',
-                                danger: true,
-                                run: async () => {
-                                  try {
-                                    await sendAgain({ toCurrent: true });
-                                  } catch (replayErr) {
-                                    if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(replayErr);
-                                  }
-                                },
-                              });
-                            } else {
-                              notifyRpcErr(err);
-                            }
-                          }
-                        }}
-                      >
-                        Send Again
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
+              </UnknownSenderMessages>
+              <UndeliveredMessages {...waitingMessages} />
               <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
                 <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
               </Suspense>

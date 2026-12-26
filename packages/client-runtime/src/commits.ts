@@ -23,7 +23,7 @@ export async function commitAndWatch(
   onRun: (run: CommitRun | null) => void,
 ): Promise<CommitResult> {
   const commitId = newIdempotencyKey();
-  const answer = client.call<CommitResult>('git.commit', { cwd, message, commitId }, { idempotencyKey: commitId, timeoutMs: 0 });
+  const answer = client.call<CommitResult>('git.commit', { cwd, message, commitId }, { idempotencyKey: commitId, isShown: true });
   let isOver = false;
   const over = answer.catch(() => {}).then(() => { isOver = true; });
   void (async () => {

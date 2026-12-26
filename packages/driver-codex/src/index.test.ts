@@ -397,10 +397,9 @@ describe('driver-codex', () => {
   });
 
   test('sync stdin.write throw fails fast in startSession/sendTurn and probe; probe handles spawn throw, missing pipes, reader cancel; failed turn does not burn maxTurns', async () => {
-    // 1. startSession rejects immediately on sync stdin.write throw (never waits for 60s handshake timeout)
+    // 1. startSession rejects immediately on sync stdin.write throw
     const t0 = Date.now();
     const brokenStartDriver = new CodexAgentDriver({
-      handshakeTimeoutMs: 60_000,
       spawnImpl: () => {
         let resolveExit!: (code: number) => void;
         const exited = new Promise<number>((r) => { resolveExit = r; });

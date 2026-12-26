@@ -2,29 +2,31 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
-  assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  resolveSafePublicDestination,
+  readBoundedTextStream,
+  requestUntilSilent,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
   assertSafeCalendarPathSegment,
   CalendarAccountRegistry,
   isSafeCalendarPathSegment,
+  NEW_TOKEN,
   type CalendarAccountCredentials,
   type CalendarAccountProvider,
   type CalendarAccountRecord,
   type CalendarSecretStorePort,
 } from './accounts.ts';
+import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
 import {
   assertSafeAttendeeEmail,
+  caldavCalendarMark,
   CaldavHttpError,
   deleteCaldavEvent,
   discoverCaldavCalendars,
@@ -34,6 +36,7 @@ import {
   putCaldavEvent,
   reportCaldavEvents,
   resolveContainedCaldavResourceUrl,
+  type CaldavConfig,
   type RsvpStatus,
 } from './caldav.ts';
 import {
@@ -49,6 +52,8 @@ import {
   type IcsSurvey,
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
+import { asSyncError, refusedSync } from './sync-errors.ts';
+import { FIRST_CALENDAR, FROM_ENVIRONMENT, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import {
   isValidCalendarDate,
   isValidIanaTimeZone,
@@ -140,6 +145,24 @@ function clockAsUtcMs(ms: number, timeZone: string): number {
   const wall = utcToZonedWallClock(ms, timeZone);
   const clockMs = safeUtcDateMs(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second);
   return Math.abs(clockMs - ms) <= 2 * DAY_MS ? clockMs : ms;
+}
+
+/** The moment the clock in `timeZone` shows what `clockAsUtcMs` made of it. */
+function clockToMs(clockMs: number, timeZone: string): number {
+  const clock = new Date(clockMs);
+  return zonedWallClockToUtcMs({
+    year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
+    hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
+  }, timeZone);
+}
+
+const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+/** The rule of a series that has moved by so many days: a weekly one can name its weekdays, and they move along. */
+function moveWeekdays(rrule: string, days: number): string {
+  if (!rrule.includes('FREQ=WEEKLY')) return rrule;
+  return rrule.replace(/BYDAY=((?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA))*)/, (_, named: string) =>
+    `BYDAY=${named.split(',').map((day) => WEEKDAYS[(((WEEKDAYS.indexOf(day) + days) % 7) + 7) % 7]).join(',')}`);
 }
 
 /** When an event is, in words for the agent: its dates when it is all day, else its times on the clock of `timeZone`. */
@@ -1291,12 +1314,32 @@ function normalizeCalendarSessionId(
   return trimmed;
 }
 
+interface CaldavSyncInput {
+  readonly url?: string | undefined;
+  readonly accountId?: string | undefined;
+  readonly username?: string | undefined;
+  readonly password?: string | undefined;
+  readonly calendarId?: string | undefined;
+  readonly fromIso?: string | undefined;
+  readonly toIso?: string | undefined;
+}
+
+interface CaldavTarget {
+  readonly account: CalendarAccountRecord | null;
+  readonly config: CaldavConfig;
+}
+
 export class CalendarStore {
   readonly accounts: CalendarAccountRegistry;
   private readonly feedSyncs = new Map<string, Promise<{ readonly notModified: boolean; readonly imported: number }>>();
   private readonly feedsBeingRemoved = new Set<string>();
   private readonly disposeController = new AbortController();
   private disposed = false;
+  private readonly notice: ChangeNotice;
+  private readonly marks: SyncMarks;
+  private readonly keeper: CalendarKeeper;
+  /** The calendars set up without an account, which are looked for now and then only. */
+  private withoutAccount: { readonly at: number; readonly providers: ReadonlyArray<keyof typeof FROM_ENVIRONMENT> } | undefined;
 
   constructor(
     private readonly db: Database,
@@ -1312,11 +1355,15 @@ export class CalendarStore {
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
       readonly getTimeZone?: (() => string | undefined) | undefined;
+      readonly onChanged?: (() => void) | undefined;
     },
   ) {
     runSchemaMigrations(this.db, 'mod-calendar', MOD_CALENDAR_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+    this.notice = new ChangeNotice(this.options?.onChanged);
+    this.marks = new SyncMarks(this.db);
+    this.keeper = new CalendarKeeper(() => this.syncSources(), this.notice.changed);
     this.accounts = new CalendarAccountRegistry(
       this.db,
       this.options?.secretStore,
@@ -1324,11 +1371,20 @@ export class CalendarStore {
       this.options?.dnsLookupFn,
       this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync,
       this.disposeController.signal,
+      {
+        changed: this.notice.changed,
+        connected: (id) => {
+          this.notice.changed();
+          void this.keeper.begin(id);
+        },
+      },
     );
   }
 
   dispose(): void {
     this.disposed = true;
+    this.keeper.stop();
+    this.notice.end();
     this.disposeController.abort(new Error('CalendarStore has been disposed'));
   }
 
@@ -1338,8 +1394,81 @@ export class CalendarStore {
     }
   }
 
-  private requestSignal(timeoutMs: number): AbortSignal {
-    return AbortSignal.any([AbortSignal.timeout(timeoutMs), this.disposeController.signal]);
+  /** From now on the connected calendars and the feeds are synced by themselves. */
+  keepInStep(): void {
+    this.keeper.start();
+  }
+
+  /** How it stands with the events of an account, a feed, or one of `FROM_ENVIRONMENT`. */
+  syncStateOf(id: string, lastSyncedAt = this.marks.lastSyncedAt(id)): { readonly lastSyncedAt?: number; readonly problem?: string } {
+    const problem = this.keeper.problemOf(id);
+    return { ...(lastSyncedAt === undefined ? {} : { lastSyncedAt }), ...(problem === undefined ? {} : { problem }) };
+  }
+
+  /** A secret was stored or deleted: a calendar that is signed in with it is tried again at once. */
+  secretChanged(key: string): void {
+    const provider = key === 'GOOGLE_CALENDAR_ACCESS_TOKEN' ? 'google-oauth' : key.startsWith('CALDAV_') ? 'caldav' : undefined;
+    if (!provider) return;
+    this.withoutAccount = undefined;
+    const accounts = provider === 'caldav' ? this.accounts.listAccounts().filter((acc) => acc.provider === provider) : [];
+    for (const id of [FROM_ENVIRONMENT[provider], ...accounts.map((acc) => acc.id)]) void this.keeper.begin(id);
+  }
+
+  /** The kinds of calendars that are set up through secrets or environment values. An account of the same kind takes their place. */
+  async calendarsWithoutAccount(): Promise<ReadonlyArray<keyof typeof FROM_ENVIRONMENT>> {
+    const now = Date.now();
+    if (!this.withoutAccount || hasPassed(this.withoutAccount.at, SYNC_EVERY_MS, now)) {
+      const isSetUp = async (keys: readonly string[]): Promise<boolean> =>
+        (await Promise.all(keys.map((key) => this.lookupAsync(key).catch(() => undefined)))).every(Boolean);
+      const [google, caldav] = await Promise.all([isSetUp(['GOOGLE_CALENDAR_ACCESS_TOKEN']), isSetUp(['CALDAV_URL', 'CALDAV_PASSWORD'])]);
+      this.withoutAccount = { at: now, providers: [...(google ? ['google-oauth' as const] : []), ...(caldav ? ['caldav' as const] : [])] };
+    }
+    const kinds = new Set(this.accounts.listAccounts().map(({ provider }) => provider));
+    return this.withoutAccount.providers.filter((provider) => !kinds.has(provider));
+  }
+
+  private async syncSources(): Promise<SyncSource[]> {
+    const calendarsOf = (source: string, provider: CalendarAccountProvider): SyncSource[] => {
+      const first: SyncedCalendar = { source, calendarId: FIRST_CALENDAR[provider], address: '' };
+      const others = this.marks.calendarsOf(source).filter((calendar) => syncKey(calendar) !== source);
+      return [first, ...others].map((calendar) => ({
+        id: syncKey(calendar),
+        lastSyncedAt: this.marks.get(calendar)?.syncedAt ?? undefined,
+        sync: () => this.keepCalendar(calendar, provider),
+      }));
+    };
+    return [
+      ...this.accounts.listAccounts().flatMap(({ id, provider }) => calendarsOf(id, provider)),
+      ...(await this.calendarsWithoutAccount()).flatMap((provider) => calendarsOf(FROM_ENVIRONMENT[provider], provider)),
+      ...this.accounts.listSubscriptions().map(({ id, lastSyncedAt }) => ({ id, lastSyncedAt, sync: () => this.syncFeedOnce(id) })),
+    ];
+  }
+
+  /** Reads a calendar again when the other side says that something in it has changed, and once a day at any rate: the time that is read moves on. */
+  private async keepCalendar(calendar: SyncedCalendar, provider: CalendarAccountProvider): Promise<void> {
+    const accountId = calendar.source.startsWith('@') ? undefined : calendar.source;
+    const known = this.marks.get(calendar);
+    const isRecent = known !== null && !hasPassed(known.readAt, DAY_MS, Date.now());
+    if (provider === 'google-oauth') {
+      if (isRecent && known.mark !== null && !await this.googleHasNews(calendar.calendarId, accountId, known.mark)) {
+        this.marks.isStillInStep(calendar, known.mark);
+      } else {
+        await this.readGoogleCalendar(calendar.calendarId, accountId);
+      }
+    } else if (provider === 'caldav') {
+      const target = await this.caldavTarget({ accountId, url: calendar.address || undefined });
+      const mark = await caldavCalendarMark(target.config);
+      if (isRecent && mark !== null && mark === known.mark) this.marks.isStillInStep(calendar, mark);
+      else await this.readCaldav(target, { calendarId: calendar.calendarId }, calendar, mark);
+    } else if (accountId) {
+      // Asking Microsoft for changes the first time goes through all events, so the events of a new account come first.
+      const news = known && await this.accounts.microsoftGraphNews(accountId, known.mark).catch((err: unknown) => {
+        if (asSyncError(err).kind !== 'other') throw err;
+        return null;
+      });
+      if (isRecent && news && !news.isNew) this.marks.isStillInStep(calendar, news.mark);
+      else await this.readMicrosoftGraph(accountId, calendar.calendarId, undefined, news?.mark ?? null);
+    }
   }
 
   private hasSessionsTable(): boolean {
@@ -1615,7 +1744,8 @@ export class CalendarStore {
       }
     }
 
-    this.db.query(`
+    // A sync brings most events as they are stored already: those are not written again.
+    const { changes } = this.db.query(`
       INSERT INTO mod_calendar_events
         (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json, recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, untrusted_external, all_day, cancelled, series_uid, subscription_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1644,6 +1774,13 @@ export class CalendarStore {
         cancelled = excluded.cancelled,
         series_uid = excluded.series_uid,
         subscription_id = excluded.subscription_id
+      WHERE (title, start_ms, end_ms, start_iso, end_iso, location, notes, rrule, time_zone, exdates_json, rdates_json,
+          recurrence_id, organizer, attendees_json, etag, remote_href, remote_uid, account_id, all_day, cancelled, series_uid, subscription_id)
+        IS NOT (excluded.title, excluded.start_ms, excluded.end_ms, excluded.start_iso, excluded.end_iso, excluded.location, excluded.notes,
+          excluded.rrule, excluded.time_zone, excluded.exdates_json, excluded.rdates_json, excluded.recurrence_id, excluded.organizer,
+          excluded.attendees_json, excluded.etag, excluded.remote_href, excluded.remote_uid, excluded.account_id, excluded.all_day,
+          excluded.cancelled, excluded.series_uid, excluded.subscription_id)
+        OR excluded.untrusted_external > mod_calendar_events.untrusted_external
     `).run(
       id,
       calendarId,
@@ -1671,6 +1808,7 @@ export class CalendarStore {
       input.seriesUid ?? null,
       input.subscriptionId ?? null,
     );
+    if (changes > 0) this.notice.changed();
     return this.get(id)!;
   }
 
@@ -2017,7 +2155,7 @@ export class CalendarStore {
     if (bytes > MAX_CALENDAR_BYTES) throw tooLargeError('This file', bytes);
     const survey = await surveyIcs(pieces);
     if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError('This file', survey.events);
-    const { imported } = await this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone });
+    const { imported } = await this.notice.after(() => this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone }));
     return { imported };
   }
 
@@ -2047,9 +2185,7 @@ export class CalendarStore {
       try {
         storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
         // The same moved date as an older version stored it, for a time it did not work out: without this it would show twice.
-        for (const formerId of ev.formerIds ?? []) {
-          this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(formerId);
-        }
+        for (const formerId of ev.formerIds ?? []) this.remove(formerId, 'AND untrusted_external = 1');
         imported += 1;
       } catch {
         // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
@@ -2119,9 +2255,13 @@ export class CalendarStore {
    */
   private removeGone(rows: readonly SyncedRow[], isStillThere: (row: SyncedRow) => boolean): number {
     const gone = rows.filter((row) => !isStillThere(row));
-    const remove = this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1');
-    for (const row of gone) remove.run(row.id);
+    for (const row of gone) this.remove(row.id, 'AND untrusted_external = 1');
     return gone.length;
+  }
+
+  /** Every single event that goes does so here. */
+  private remove(id: string, onlyWhen: 'AND untrusted_external = 1' | '' = ''): void {
+    if (this.db.query(`DELETE FROM mod_calendar_events WHERE id = ? ${onlyWhen}`).run(id).changes > 0) this.notice.changed();
   }
 
   private assertAccountStillThere(accountId: string): void {
@@ -2194,6 +2334,10 @@ export class CalendarStore {
 
   /** Sync a feed. Asked again while it is at it, it gives the outcome of that same sync. */
   syncSubscription(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
+    return this.feedSyncs.get(subscriptionId) ?? this.keeper.run(subscriptionId, () => this.syncFeedOnce(subscriptionId));
+  }
+
+  private syncFeedOnce(subscriptionId: string): Promise<{ readonly notModified: boolean; readonly imported: number }> {
     const running = this.feedSyncs.get(subscriptionId);
     if (running) return running;
     const sync = this.syncFeed(subscriptionId).finally(() => this.feedSyncs.delete(subscriptionId));
@@ -2206,21 +2350,24 @@ export class CalendarStore {
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     this.assertNotDisposed();
     if (res.notModified || !res.icsPieces?.length) return { notModified: true, imported: 0 };
-    const survey = await surveyIcs(res.icsPieces);
+    const pieces = res.icsPieces;
+    const survey = await surveyIcs(pieces);
     if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError(`"${res.label}"`, survey.events);
-    const { imported, storedIds } = await this.storeIcs(res.icsPieces, survey, {
-      calendarId: res.calendarId,
-      untrustedExternal: true,
-      subscriptionId,
+    return this.notice.after(async () => {
+      const { imported, storedIds } = await this.storeIcs(pieces, survey, {
+        calendarId: res.calendarId,
+        untrustedExternal: true,
+        subscriptionId,
+      });
+      const slice = (run: () => void): void => this.storeSlice(run, subscriptionId);
+      if (survey.whole) {
+        const removed = await this.removeFromFeed(subscriptionId, (row) => storedIds.has(row.id) || isUnreadEvent(row, survey.uids), slice);
+        if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
+      }
+      // Without its etag, a feed that broke off is read again at the next sync.
+      slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined));
+      return { notModified: false, imported };
     });
-    const slice = (run: () => void): void => this.storeSlice(run, subscriptionId);
-    if (survey.whole) {
-      const removed = await this.removeFromFeed(subscriptionId, (row) => storedIds.has(row.id) || isUnreadEvent(row, survey.uids), slice);
-      if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
-    }
-    // Without its etag, a feed that broke off is read again at the next sync.
-    slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined));
-    return { notModified: false, imported };
   }
 
   /** Remove a feed with its events, some milliseconds at a time. The feed itself goes last: until then it can be removed again. */
@@ -2230,11 +2377,13 @@ export class CalendarStore {
     try {
       // Should the service stop halfway, the next sync reads the feed in full and brings the events back.
       this.accounts.readFeedAgain(subscriptionId);
-      await this.removeFromFeed(subscriptionId, () => false, (run) => {
-        this.assertNotDisposed();
-        this.db.transaction(run)();
+      return await this.notice.after(async () => {
+        await this.removeFromFeed(subscriptionId, () => false, (run) => {
+          this.assertNotDisposed();
+          this.db.transaction(run)();
+        });
+        return this.accounts.removeSubscription(subscriptionId);
       });
-      return this.accounts.removeSubscription(subscriptionId);
     } finally {
       this.feedsBeingRemoved.delete(subscriptionId);
     }
@@ -2279,15 +2428,25 @@ export class CalendarStore {
   }
 
   /** Sync events from a CalDAV endpoint (`REPORT calendar-query`) with SSRF validation and credential origin pinning, preserving remoteHref & account credentials. */
-  async syncCalDav(input: {
-    readonly url?: string | undefined;
-    readonly accountId?: string | undefined;
-    readonly username?: string | undefined;
-    readonly password?: string | undefined;
-    readonly calendarId?: string | undefined;
-    readonly fromIso?: string | undefined;
-    readonly toIso?: string | undefined;
-  }): Promise<{ readonly synced: number }> {
+  async syncCalDav(input: CaldavSyncInput): Promise<{ readonly synced: number }> {
+    const target = await this.caldavTarget(input);
+    // With a sign-in, or a time, of its own it is read this once. Otherwise it is kept in step from now on.
+    if ([input.username, input.password, input.fromIso, input.toIso].some((value) => value !== undefined)) {
+      return this.readCaldav(target, input);
+    }
+    const { baseUrl } = target.config;
+    const isElsewhere = input.url !== undefined && baseUrl !== (await this.caldavTarget({ accountId: input.accountId })).config.baseUrl;
+    const calendar: SyncedCalendar = {
+      source: target.account?.id ?? FROM_ENVIRONMENT.caldav,
+      calendarId: input.calendarId ?? FIRST_CALENDAR.caldav,
+      address: isElsewhere ? baseUrl : '',
+    };
+    return this.keeper.run(syncKey(calendar), async () =>
+      this.readCaldav(target, input, calendar, await caldavCalendarMark(target.config)));
+  }
+
+  /** Where the events are read, and with which sign-in. */
+  private async caldavTarget(input: CaldavSyncInput): Promise<CaldavTarget> {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const validateCaldavUrl = async (raw: string, label: string): Promise<string> =>
       fetchImpl === fetch || this.options?.dnsLookupFn
@@ -2519,8 +2678,9 @@ export class CalendarStore {
     }
 
     this.assertNotDisposed();
-    const { resources, listedHrefs, complete } = await reportCaldavEvents(
-      {
+    return {
+      account: acc,
+      config: {
         baseUrl: safeUrl,
         username: user,
         password: pass,
@@ -2528,6 +2688,19 @@ export class CalendarStore {
         dnsLookupFn: this.options?.dnsLookupFn,
         signal: this.disposeController.signal,
       },
+    };
+  }
+
+  /** Reads all events of the calendar, or those of a time, and drops the stored ones that are gone. */
+  private async readCaldav(
+    { account: acc, config }: CaldavTarget,
+    input: Pick<CaldavSyncInput, 'calendarId' | 'fromIso' | 'toIso'>,
+    calendar?: SyncedCalendar,
+    mark: string | null = null,
+  ): Promise<{ readonly synced: number }> {
+    const safeUrl = config.baseUrl;
+    const { resources, listedHrefs, complete } = await reportCaldavEvents(
+      config,
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
     this.assertNotDisposed();
@@ -2582,18 +2755,24 @@ export class CalendarStore {
         const uids = uidsByHref.get(row.remote_href!);
         return uids === undefined || isUnreadEvent(row, uids);
       });
+      if (calendar) this.marks.wasRead(calendar, mark);
     })();
     return { synced };
   }
 
   /** Sync the events of a registered `msgraph-oauth` account from Microsoft Graph: all of them, or with `limit` that many. */
-  async syncMicrosoftGraphCalendar(accountId: string, calendarId = 'msgraph', limit?: number): Promise<{ readonly synced: number }> {
+  async syncMicrosoftGraphCalendar(accountId: string, calendarId: string = FIRST_CALENDAR['msgraph-oauth'], limit?: number): Promise<{ readonly synced: number }> {
     this.assertNotDisposed();
     const acc = this.accounts.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
     if (acc.provider !== 'msgraph-oauth') {
       throw new Error(`Calendar account "${accountId}" is not a Microsoft Graph account (provider="${acc.provider}")`);
     }
+    return this.keeper.run(syncKey({ source: accountId, calendarId, address: '' }), () => this.readMicrosoftGraph(accountId, calendarId, limit));
+  }
+
+  /** `mark` as null leaves the one there is. */
+  private async readMicrosoftGraph(accountId: string, calendarId: string, limit?: number, mark: string | null = null): Promise<{ readonly synced: number }> {
     const listing = await this.accounts.fetchMicrosoftGraphEvents(accountId, limit);
     this.assertNotDisposed();
     const localZone = this.localTimeZone();
@@ -2624,8 +2803,7 @@ export class CalendarStore {
         });
       }
       // 4.3.0 stored a series once, as an event on its first date. Its dates are stored one by one now.
-      const removeSeries = this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND account_id = ?');
-      for (const seriesId of listing.seriesIds) removeSeries.run(msgraphEventId(calendarId, seriesId, accountId), accountId);
+      for (const seriesId of listing.seriesIds) this.remove(msgraphEventId(calendarId, seriesId, accountId));
       for (const ev of listing.events) {
         try {
           this.upsert({
@@ -2652,14 +2830,16 @@ export class CalendarStore {
           // Isolate individual malformed remote events
         }
       }
+      const calendar: SyncedCalendar = { source: accountId, calendarId, address: '' };
+      if (limit === undefined) this.marks.wasRead(calendar, mark ?? undefined);
     })();
     return { synced };
   }
 
   /** Sync upcoming events from Google Calendar REST API using `GOOGLE_CALENDAR_ACCESS_TOKEN` or a registered `google-oauth` account. */
-  async syncGoogleCalendar(calendarId = 'primary', accountId?: string): Promise<{ readonly synced: number }> {
+  async syncGoogleCalendar(calendarId: string = FIRST_CALENDAR['google-oauth'], accountId?: string): Promise<{ readonly synced: number }> {
     this.assertNotDisposed();
-    const safeCalendarId = assertSafeCalendarPathSegment(calendarId.trim() || 'primary', 'Google Calendar calendarId');
+    const safeCalendarId = assertSafeCalendarPathSegment(calendarId.trim() || FIRST_CALENDAR['google-oauth'], 'Google Calendar calendarId');
     if (accountId) {
       const acc = this.accounts.getAccount(accountId);
       if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
@@ -2667,16 +2847,63 @@ export class CalendarStore {
         throw new Error(`Calendar account "${accountId}" is not a Google OAuth account (provider="${acc.provider}")`);
       }
     }
+    const source = accountId ?? FROM_ENVIRONMENT['google-oauth'];
+    return this.keeper.run(syncKey({ source, calendarId: safeCalendarId, address: '' }), () => this.readGoogleCalendar(safeCalendarId, accountId));
+  }
+
+  /** One answer of Google to a question about the events of a calendar. `null`: what was asked is too long ago for Google. */
+  private async askGoogle<T>(calendarId: string, accountId: string | undefined, query: string): Promise<{ readonly data: T; readonly at: number | undefined } | null> {
+    this.assertNotDisposed();
     const token = accountId
       ? await this.accounts.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth')
       : await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
     this.assertNotDisposed();
     if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
-    const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const encCal = encodeURIComponent(safeCalendarId);
-    const expectedListPathname = `/calendar/v3/calendars/${encCal}/events`;
+    const path = `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`;
+    const url = `https://www.googleapis.com${path}?${query}`;
+    if (new URL(url).pathname !== path) {
+      throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
+    }
+    const headers = { authorization: `Bearer ${token}`, accept: 'application/json' };
+    const resp = await requestUntilSilent(
+      'Google',
+      (signal) => this.accounts.publicRequest(url, { requireHttps: true, headers, signal }),
+      this.disposeController.signal,
+    );
+    if (resp.status === 410) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (!resp.ok) {
+      const { text } = await readBoundedTextStream(resp, 64 * 1024);
+      if (resp.status === 403 && /rateLimitExceeded|quotaExceeded/i.test(text)) throw refusedSync('Google', 429, NEW_TOKEN);
+      throw refusedSync('Google', resp.status, NEW_TOKEN);
+    }
+    const at = Date.parse(resp.headers.get('date') ?? '');
+    const data = await readBoundedJsonStrict(resp, 8 * 1024 * 1024, 'Google Calendar') as T;
+    this.assertNotDisposed();
+    return { data, at: Number.isNaN(at) ? undefined : at };
+  }
+
+  /** Whether an event was added, changed or deleted since `mark`, an RFC 3339 time of Google's clock. */
+  private async googleHasNews(calendarId: string, accountId: string | undefined, mark: string): Promise<boolean> {
+    const query = `maxResults=250&fields=${encodeURIComponent('items(id),nextPageToken')}&updatedMin=${encodeURIComponent(mark)}`;
+    let pageToken: string | undefined;
+    for (let page = 0; page < MAX_GOOGLE_PAGES; page++) {
+      const answer = await this.askGoogle<{ items?: unknown[]; nextPageToken?: string }>(
+        calendarId, accountId, `${query}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
+      );
+      if (!answer || !Array.isArray(answer.data.items) || answer.data.items.length > 0) return true;
+      pageToken = answer.data.nextPageToken;
+      if (!pageToken) return false;
+    }
+    return true;
+  }
+
+  private async readGoogleCalendar(safeCalendarId: string, accountId?: string): Promise<{ readonly synced: number }> {
     let pageToken: string | undefined;
     let synced = 0;
+    let mark: string | undefined;
     const nowMs = Date.now();
     // Google lists by start, and a series without an end goes on for years: a year ahead is enough, and 500 events at least.
     // The last 30 days are read to bring events that were synced before up to date. Past events are not added.
@@ -2688,48 +2915,7 @@ export class CalendarStore {
     let ended = false;
     for (let page = 0; page < MAX_GOOGLE_PAGES && !ended; page++) {
       if (upcoming >= 500 && lastStartMs > listToMs) break;
-      this.assertNotDisposed();
-      const url = `https://www.googleapis.com/calendar/v3/calendars/${encCal}/events?maxResults=250&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date(listFromMs).toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
-      if (new URL(url).pathname !== expectedListPathname) {
-        throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
-      }
-      let resp: Response;
-      if (fetchImpl === fetch || this.options?.dnsLookupFn) {
-        const dest = await resolveSafePublicDestination(assertSafePublicHttpsUrl(url).toString(), this.options?.dnsLookupFn, { requireHttps: true });
-        this.assertNotDisposed();
-        if (fetchImpl === fetch && dest.addresses.length > 0) {
-          resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'GET',
-            headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-            signal: this.requestSignal(15_000),
-          });
-          if (resp.status >= 300 && resp.status < 400) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`Google Calendar redirect rejected (HTTP ${resp.status})`);
-          }
-        } else {
-          resp = await fetchImpl(dest.url.toString(), {
-            redirect: 'error',
-            headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-            signal: this.requestSignal(15_000),
-          });
-        }
-      } else {
-        resp = await fetchImpl(url, {
-          redirect: 'error',
-          headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-          signal: this.requestSignal(15_000),
-        });
-      }
-      if (this.disposed || this.disposeController.signal.aborted) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error('CalendarStore has been disposed');
-      }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Google Calendar sync failed: HTTP ${resp.status}`);
-      }
-      const data = (await readBoundedJsonStrict(resp, 8 * 1024 * 1024, 'Google Calendar')) as {
+      const answer = await this.askGoogle<{
         nextPageToken?: string;
         items?: Array<{
           id?: string;
@@ -2743,12 +2929,17 @@ export class CalendarStore {
           start?: { dateTime?: string; date?: string; timeZone?: string };
           end?: { dateTime?: string; date?: string; timeZone?: string };
         }>;
-      };
-      this.assertNotDisposed();
+      }>(
+        safeCalendarId, accountId,
+        `maxResults=250&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date(listFromMs).toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
+      );
       // Not a list of events: what it does not name is not gone.
-      if (!Array.isArray(data.items)) return { synced };
+      if (!answer || !Array.isArray(answer.data.items)) return { synced };
+      const { data, at } = answer;
+      // A little earlier than Google's clock says, or than the own one when it doesn't, so that no change falls in between.
+      mark ??= new Date(at === undefined ? nowMs - 5 * 60_000 : at - 60_000).toISOString();
       if (accountId) this.assertAccountStillThere(accountId);
-      const items = data.items;
+      const items = answer.data.items;
       const parseGoogleDateOnlyStart = (dateStr?: string): string | null => {
         if (!dateStr) return null;
         const m = DATE_ONLY_ISO_RE.exec(dateStr.trim());
@@ -2833,6 +3024,7 @@ export class CalendarStore {
       listFromMs + DAY_MS, ended ? Number.POSITIVE_INFINITY : lastStartMs - DAY_MS,
     );
     this.removeGone(rows, (row) => row.remote_uid !== null && listedIds.has(row.remote_uid));
+    this.marks.wasRead({ source: accountId ?? FROM_ENVIRONMENT['google-oauth'], calendarId: safeCalendarId, address: '' }, mark);
     return { synced };
   }
 
@@ -2894,11 +3086,9 @@ export class CalendarStore {
     const stored = this.get(id);
     if (!stored) return false;
     this.db.transaction(() => {
-      this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(id);
+      this.remove(id);
       if (stored.recurrenceId) return;
-      for (const changed of this.changedDatesOf(stored)) {
-        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
-      }
+      for (const changed of this.changedDatesOf(stored)) this.remove(changed.id);
     })();
     return true;
   }
@@ -2972,11 +3162,11 @@ export class CalendarStore {
     }
     this.db.transaction(() => {
       this.rememberDeleted(stored, { dateIso });
-      if (changed) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      if (changed) this.remove(changed.id);
       const current = series ? this.get(series.id) : null;
       if (!current) return;
       if (!current.accountId && !this.hasDateBesides(current, dateMs)) {
-        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(current.id);
+        this.remove(current.id);
         return;
       }
       const skipped = current.exdates ?? [];
@@ -3007,11 +3197,10 @@ export class CalendarStore {
       if (seriesUid) {
         this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
           .run(seriesUid, stored.calendarId, stored.accountId ?? null);
+        this.notice.changed();
       }
       if (withItsSeries) {
-        for (const changed of this.changedDatesOf(stored)) {
-          this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
-        }
+        for (const changed of this.changedDatesOf(stored)) this.remove(changed.id);
       }
       return this.delete(stored.id) || seriesUid !== undefined;
     })();
@@ -3025,21 +3214,38 @@ export class CalendarStore {
     return ev.remoteHref ? 'CalDAV' : undefined;
   }
 
+  /** `keptElsewhere` for many events: each calendar is looked up once. */
+  private keepers(): (ev: CalendarEventRecord) => string | undefined {
+    const known = new Map<string, string | undefined>();
+    return (ev) => {
+      const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
+      if (!known.has(source)) known.set(source, this.keptElsewhere(ev));
+      return known.get(source);
+    };
+  }
+
+  /** The events of `range()` for a screen, each with the other calendar it is kept in, if any: only there can it be changed. */
+  withKeeper(events: readonly CalendarEventRecord[]): Array<CalendarEventRecord & { readonly keptIn?: string }> {
+    const keeperOf = this.keepers();
+    return events.map((ev) => {
+      const keptIn = keeperOf(ev);
+      return keptIn === undefined ? ev : { ...ev, keptIn };
+    });
+  }
+
   /** The events of `range()` as the agent reads them: one line each, with the id to change it by, or the calendar it is kept in. */
   listForAgent(events: readonly CalendarEventRecord[]): string {
     const zone = this.localTimeZone();
     const lines = [`Times are in ${zone}.`];
     const seriesIds = new Set<string>();
-    const elsewhere = new Map<string, string | undefined>();
+    const keeperOf = this.keepers();
     const notesOf = (ev: CalendarEventRecord): string => ev.notes?.replace(/\s+/g, ' ').trim() ?? '';
     const withNotes = events.filter(notesOf).length;
     const areNotesWhole = withNotes === 1 || events.reduce((sum, ev) => sum + notesOf(ev).length, 0) <= AGENT_NOTES_CHARS;
     const notesRoom = areNotesWhole ? Number.POSITIVE_INFINITY : Math.max(MIN_AGENT_NOTE_CHARS, Math.floor(AGENT_NOTES_CHARS / withNotes));
     let isNoteCut = false;
     for (const ev of events) {
-      const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
-      if (!elsewhere.has(source)) elsewhere.set(source, this.keptElsewhere(ev));
-      const keptIn = elsewhere.get(source);
+      const keptIn = keeperOf(ev);
       let id = ev.id;
       if (!keptIn && CalendarStore.isSeries(ev)) {
         // The first date of a series has the plain id of the series. Here every date gets an id of its own.
@@ -3066,20 +3272,12 @@ export class CalendarStore {
    * Change an event that is kept here: one event, one date of a series (by the id of that date), or a whole series, whose
    * start and end are those of its first date. What `changes` leaves out stays as it is; an empty text removes it.
    */
-  changeEvent(id: string, changes: {
-    readonly title: string;
-    readonly start?: AgentTime | undefined;
-    readonly end?: AgentTime | undefined;
-    readonly timeZone?: string | undefined;
-    readonly location?: string | undefined;
-    readonly notes?: string | undefined;
-    readonly rrule?: string | undefined;
-  }): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
+  changeEvent(id: string, changes: EventChanges): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
     const found = this.locate(id);
-    if (!found) throw new Error(`There is no event with the id "${id}". List the calendar again for its present id.`);
+    if (!found) throw new CalendarChangeError('This event is no longer in the calendar.', `The id was "${id}". List the calendar again for its present id.`);
     const { stored, dateMs } = found;
     const keptIn = this.keptElsewhere(stored);
-    if (keptIn) throw new Error(`This event is kept in "${keptIn}" and can only be changed there. Do not add a second one here; tell the person.`);
+    if (keptIn) throw new CalendarChangeError(`This event is kept in "${keptIn}" and can only be changed there.`, 'Do not add a second one here; tell the person.');
     if (changes.rrule !== undefined && (dateMs !== undefined || stored.recurrenceId)) {
       throw new Error('This id stands for one date of a series. To change how the series repeats, use the id of the series.');
     }
@@ -3104,7 +3302,7 @@ export class CalendarStore {
     const timeZone = changes.timeZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
     const next = {
       ...rest,
-      title: changes.title,
+      title: changes.title ?? before.title,
       startIso: new Date(startMs).toISOString(),
       endIso: new Date(endMs).toISOString(),
       ...(allDay ? { allDay } : {}),
@@ -3122,24 +3320,52 @@ export class CalendarStore {
     return { before, after: this.changeSeries(stored, next) };
   }
 
+  /**
+   * Change an event the way somebody sees it in a calendar: `id` is that of the date they look at, and the times are those of
+   * this date, also when `scope` is the whole series. The series then moves by as much as the date did, on the clock.
+   */
+  changeShownEvent(id: string, scope: 'date' | 'series' | undefined, changes: EventChanges): CalendarEventRecord {
+    const found = this.locate(id);
+    if (!found) return this.changeEvent(id, changes).after;
+    const series = found.stored.recurrenceId ? this.seriesOf(found.stored) : found.stored;
+    if (!series || !CalendarStore.isSeries(series)) return this.changeEvent(id, changes).after;
+    const firstMs = Date.parse(series.startIso);
+    if (scope !== 'series') return this.changeEvent(found.stored.recurrenceId ? id : `${series.id}#${found.dateMs ?? firstMs}`, changes).after;
+    const { start, end } = changes;
+    if (!start || !end) return this.changeEvent(series.id, changes).after;
+
+    const shownMs = found.dateMs ?? Date.parse(found.stored.startIso);
+    const zone = series.timeZone ?? (series.allDay ? this.localTimeZone() : 'UTC');
+    const onClock = (ms: number, isDate = false): number => {
+      const clockMs = isDate ? ms : clockAsUtcMs(ms, zone);
+      return start.isDate ? Math.floor(clockMs / DAY_MS) * DAY_MS : clockMs;
+    };
+    const firstClockMs = onClock(firstMs, series.allDay) + onClock(start.ms, start.isDate) - onClock(shownMs, found.stored.allDay);
+    const newFirstMs = start.isDate ? firstClockMs : clockToMs(firstClockMs, zone);
+    return this.changeEvent(series.id, {
+      ...changes,
+      start: { ms: newFirstMs, isDate: start.isDate },
+      end: { ms: newFirstMs + end.ms - start.ms, isDate: end.isDate },
+      ...(series.allDay && !start.isDate ? { timeZone: zone } : {}),
+    }).after;
+  }
+
   /** Store a changed series. The dates it leaves out, adds or has changed move along with its start, on the clock of its zone. */
   private changeSeries(stored: CalendarEventRecord, next: CalendarEventRecord): CalendarEventRecord {
     const zoneOf = (ev: { readonly allDay?: boolean | undefined; readonly timeZone?: string | undefined }): string =>
       (ev.allDay ? 'UTC' : ev.timeZone ?? 'UTC');
     const movedByMs = clockAsUtcMs(Date.parse(next.startIso), zoneOf(next)) - clockAsUtcMs(Date.parse(stored.startIso), zoneOf(stored));
-    const moveAlong = (iso: string): string => {
-      const clock = new Date(clockAsUtcMs(Date.parse(iso), zoneOf(stored)) + movedByMs);
-      const ms = zonedWallClockToUtcMs({
-        year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
-        hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
-      }, zoneOf(next));
-      return new Date(ms).toISOString();
-    };
+    const moveAlong = (iso: string): string =>
+      new Date(clockToMs(clockAsUtcMs(Date.parse(iso), zoneOf(stored)) + movedByMs, zoneOf(next))).toISOString();
     const lastMoment = next.rrule === stored.rrule ? /UNTIL=(\d{8}T\d{6}Z?)/i.exec(next.rrule ?? '') : null;
     const lastIso = lastMoment ? parseIcsZonedDateTime(lastMoment[1]!, stored.timeZone)?.iso : undefined;
-    const rrule = lastMoment && lastIso
+    let rrule = lastMoment && lastIso
       ? next.rrule!.replace(lastMoment[0], `UNTIL=${moveAlong(lastIso).replace(/[-:]|\.\d{3}/g, '')}`)
       : next.rrule;
+    if (rrule && next.rrule === stored.rrule) {
+      const dayOf = (ev: CalendarEventRecord): number => Math.floor(clockAsUtcMs(Date.parse(ev.startIso), zoneOf(ev)) / DAY_MS);
+      rrule = moveWeekdays(rrule, dayOf(next) - dayOf(stored));
+    }
     const { exdates, rdates } = stored;
     const moved: CalendarEventRecord = {
       ...next,
@@ -3149,12 +3375,12 @@ export class CalendarStore {
     };
     const hasDateAt = (ms: number): boolean => expandRruleOccurrences({ ...moved, exdates: [] }, ms, ms, 200).some((ev) => Date.parse(ev.startIso) === ms);
     if (moved.rrule && (movedByMs !== 0 || moved.rrule !== stored.rrule) && !hasDateAt(Date.parse(moved.startIso))) {
-      throw new Error(`The rule ${moved.rrule} has no date on the new first date. Pass the rrule that goes with it as well.`);
+      throw new CalendarChangeError(`The series repeats by the rule ${moved.rrule}, which has no date on its new first day.`, 'Pass the rrule that goes with it as well.');
     }
 
     const changedDates = this.changedDatesOf(stored);
     return this.db.transaction(() => {
-      for (const changed of changedDates) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+      for (const changed of changedDates) this.remove(changed.id);
       const after = this.upsert(moved);
       for (const changed of changedDates) {
         const recurrenceId = moveAlong(changed.recurrenceId!);
@@ -3188,19 +3414,44 @@ export class CalendarStore {
   }
 }
 
-/** A time the agent gives: a moment, or for an all-day event a date (in the form those are stored in). */
-interface AgentTime {
+/** A time that is given: a moment, or for an all-day event a date (in the form those are stored in). */
+interface GivenTime {
   readonly ms: number;
   readonly isDate: boolean;
 }
 
+interface EventChanges {
+  readonly title?: string | undefined;
+  readonly start?: GivenTime | undefined;
+  readonly end?: GivenTime | undefined;
+  readonly timeZone?: string | undefined;
+  readonly location?: string | undefined;
+  readonly notes?: string | undefined;
+  readonly rrule?: string | undefined;
+}
+
+/** Why an event cannot be changed, and what the agent can do about it. */
+class CalendarChangeError extends Error {
+  constructor(message: string, readonly advice: string) {
+    super(message);
+  }
+}
+
 const MIXED_TIMES = 'Give the start and the end both as dates (all day) or both as times.';
 
-function readAgentTime(raw: string, label: 'startIso' | 'endIso'): AgentTime {
+function readAgentTime(raw: string, label: 'startIso' | 'endIso'): GivenTime {
   const trimmed = raw.trim();
   const isDate = DATE_ONLY_ISO_RE.test(trimmed);
   const { ms } = parseStrictIso(isDate ? `${trimmed}T00:00:00Z` : trimmed, label);
   return { ms: isDate && label === 'endIso' ? ms + DAY_MS - 1000 : ms, isDate };
+}
+
+function changeForAgent(store: CalendarStore, id: string, changes: EventChanges): ReturnType<CalendarStore['changeEvent']> {
+  try {
+    return store.changeEvent(id, changes);
+  } catch (err) {
+    throw err instanceof CalendarChangeError ? new Error(`${err.message} ${err.advice}`) : err;
+  }
 }
 
 export function createCalendarModule(
@@ -3219,9 +3470,16 @@ export function createCalendarModule(
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     /** The owner's time zone, when their profile names one. */
     readonly getTimeZone?: (() => string | undefined) | undefined;
+    /** Called after events, connected calendars or feeds changed, once for all that happens in one go. */
+    readonly onChanged?: (() => void) | undefined;
+    /** Resolves when the start is over. From then on calendars and feeds are synced by themselves; without it only when asked. */
+    readonly whenStarted?: (() => Promise<void>) | undefined;
+    /** Calls `listener` with the name of each secret that is stored or deleted, until what it returns is called. */
+    readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
+  let stopListening: (() => void) | undefined;
   const arrivingFiles = new ArrivingFiles();
   let disposed = true;
   let generation = 0;
@@ -3240,7 +3498,7 @@ export function createCalendarModule(
       kind: 'tool-pack',
       description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
       capabilities: [
-        'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
+        'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
         'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
         'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
         'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync', 'calendar.subscriptions.remove',
@@ -3254,12 +3512,15 @@ export function createCalendarModule(
         'mod_calendar_accounts',
         'mod_calendar_subscriptions',
         'mod_calendar_deleted',
+        'mod_calendar_sync_marks',
       ]);
       disposed = false;
       generation += 1;
       const gen = generation;
       const requireStore = (): CalendarStore => getStore(gen);
-      requireStore();
+      const opened = requireStore();
+      void options?.whenStarted?.().then(() => opened.keepInStep(), () => {});
+      stopListening = options?.onSecretChanged?.((key) => opened.secretChanged(key));
       // H-25: Fail closed — ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         const clean = normalizeCalendarSessionId(sessionId, { rejectBlank: true });
@@ -3321,6 +3582,28 @@ export function createCalendarModule(
         },
       });
       ctx.registerRpc({
+        method: 'calendar.change',
+        riskClass: 'admin',
+        description: 'Change an event that is kept here. What is left out stays as it is, and an empty location or notes removes it. The id and the times are those of the date that is shown; for a repeating event `scope` says whether this date changes (the default) or the whole series',
+        inputSchema: z.object({
+          id: z.string().min(1),
+          scope: z.enum(['date', 'series']).optional(),
+          title: z.string().trim().min(1).optional(),
+          startIso: z.string().min(1).optional(),
+          endIso: z.string().min(1).optional(),
+          allDay: z.boolean().optional(),
+          location: z.string().optional(),
+          notes: z.string().optional(),
+        }).refine((p) => (p.startIso === undefined) === (p.endIso === undefined), 'Give the start and the end together'),
+        handler: async ({ id, scope, title, startIso, endIso, allDay = false, location, notes }) => {
+          assertOwnerSession('calendar.change');
+          const times = startIso !== undefined && endIso !== undefined
+            ? { start: { ms: parseStrictIso(startIso, 'startIso').ms, isDate: allDay }, end: { ms: parseStrictIso(endIso, 'endIso').ms, isDate: allDay } }
+            : {};
+          return { event: requireStore().changeShownEvent(id, scope, { title, location, notes, ...times }) };
+        },
+      });
+      ctx.registerRpc({
         method: 'calendar.range',
         riskClass: 'admin',
         description: 'Query calendar events overlapping a time range (DST-aware RRULE expansion + read-time exposure tainting)',
@@ -3334,7 +3617,8 @@ export function createCalendarModule(
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession('calendar.range', p.sessionId);
-          return { events: requireStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone) };
+          const active = requireStore();
+          return { events: active.withKeeper(active.range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone)) };
         },
       });
       ctx.registerRpc({
@@ -3481,11 +3765,16 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.accounts.list',
         riskClass: 'admin',
-        description: 'List configured calendar accounts (metadata only)',
+        description: 'List the connected calendars, and under `withoutAccount` those set up through secrets or environment values. `problem` says why the last sync of one failed',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('calendar.accounts.list');
-          return { accounts: requireStore().accounts.listAccounts() };
+          const active = requireStore();
+          const withoutAccount = await active.calendarsWithoutAccount();
+          return {
+            accounts: active.accounts.listAccounts().map((account) => ({ ...account, ...active.syncStateOf(account.id) })),
+            withoutAccount: withoutAccount.map((provider) => ({ provider, ...active.syncStateOf(FROM_ENVIRONMENT[provider]) })),
+          };
         },
       });
       ctx.registerRpc({
@@ -3511,11 +3800,12 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.subscriptions.list',
         riskClass: 'admin',
-        description: 'List subscribed ICS feeds (masked URLs)',
+        description: 'List subscribed ICS feeds (masked URLs). `problem` says why the last sync of one failed',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('calendar.subscriptions.list');
-          return { subscriptions: requireStore().accounts.listSubscriptions() };
+          const active = requireStore();
+          return { subscriptions: active.accounts.listSubscriptions().map((feed) => ({ ...feed, ...active.syncStateOf(feed.id, feed.lastSyncedAt) })) };
         },
       });
       ctx.registerRpc({
@@ -3640,7 +3930,7 @@ export function createCalendarModule(
           if (start && end && start.isDate !== end.isDate) throw new Error(MIXED_TIMES);
           const changedId = p.id?.trim();
           if (changedId) {
-            const { before, after } = active.changeEvent(changedId, { ...p, start, end });
+            const { before, after } = changeForAgent(active, changedId, { ...p, start, end });
             const was = describeWhen(before, zone);
             const now = describeWhen(after, zone);
             const when = was === now ? now : `was ${was}; now ${now}`;
@@ -3667,6 +3957,8 @@ export function createCalendarModule(
       disposed = true;
       generation += 1;
       arrivingFiles.clear();
+      stopListening?.();
+      stopListening = undefined;
       store?.dispose();
       store = null;
     },

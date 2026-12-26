@@ -1,10 +1,13 @@
 import { relative, resolve } from 'node:path';
 import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  hookEndText,
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
+  takesTime,
   unrefTimer,
+  type ListedHook,
   type McpServerStanding,
   type McpServerVariable,
   type ProjectRecord,
@@ -69,19 +72,31 @@ interface RpcMcpServer extends McpServerStanding {
   readonly variables?: readonly McpServerVariable[] | undefined;
 }
 
-/** The servers for the MCP window. */
-export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspaceServerEntry[]> {
-  const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
-  const here = projectFolder(tui);
-  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
+/** The servers for the MCP window, or why they could not be read. */
+export interface McpServersRead {
+  readonly servers?: McpWorkspaceServerEntry[] | undefined;
+  readonly problem?: string | undefined;
 }
 
-/** The selected server stays selected. */
-export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, servers: McpWorkspaceServerEntry[]): void {
+export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRead> {
+  try {
+    const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
+    const here = projectFolder(tui);
+    return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
+  } catch (err) {
+    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** The selected server stays selected. When the servers could not be read, those it had stay, and it says so. */
+export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, { servers, problem }: McpServersRead): void {
+  wm.problem = problem;
+  if (!servers) return;
   const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
   wm.servers = servers;
-  const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
-  if (at !== -1) wm.selectedIndex = at;
+  const shown = filterMcpServers(servers, wm.query);
+  const at = shown.findIndex((srv) => srv.id === selected);
+  wm.selectedIndex = at === -1 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
 }
 
 const MCP_REFRESH_MS = 3_000;
@@ -107,12 +122,11 @@ export function keepMcpModalUpToDate(
     readAt = Date.now();
     const { hostGen, mcpLoadSeq } = tui;
     void readMcpServers(tui)
-      .then((servers) => {
+      .then((read) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
-        showMcpServers(wm, servers);
+        showMcpServers(wm, read);
         renderNow();
       })
-      .catch(() => {})
       .finally(() => {
         isReading = false;
       });
@@ -226,12 +240,13 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
-    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    status: missing || channel.missedProblem || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
       ...(missing ? [`${missing}.`] : []),
+      ...(channel.missedProblem ? [channel.missedProblem] : []),
       ...accountLines,
-      ...(missing || accountLines.length > 0 ? [''] : []),
+      ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Kind: ${kind}`,
       `ID: ${id}`,
@@ -410,22 +425,32 @@ async function readResourceInspector(
       };
     }
     case 'hooks': {
-      const res = await callAutoEnableRpc<{
-        rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-        hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-      }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [], hooks: [] }));
-      const list = Array.isArray(res?.rules) ? res.rules : (Array.isArray(res?.hooks) ? res.hooks : []);
+      const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
         title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered. Use /hooks add <stage> <pattern> <action> <msg>.',
+        emptyMessage: 'No lifecycle hooks registered.',
+        primaryHint: 'when it ends and more',
         deleteHint: 'remove',
-        items: list.map((h) => ({
+        items: rules.map((h) => ({
           id: h.id,
           label: `${h.stage}: ${h.toolPattern}`,
-          desc: h.action,
+          desc: `${h.action} · ${h.name}`,
           right: h.stage,
           status: 'ok' as const,
-          detailLines: [`Stage: ${h.stage}`, `Tool pattern: ${h.toolPattern}`, `Action: ${h.action}`, `ID: ${h.id}`, '', 'Press Ctrl+D to remove this hook.'],
+          hook: h,
+          detailLines: [
+            `Name: ${h.name}`,
+            `Stage: ${h.stage}`,
+            `Tool pattern: ${h.toolPattern}`,
+            `Action: ${h.action}`,
+            `Message: ${h.message}`,
+            ...(h.command ? [`Command: ${h.command}`] : []),
+            ...(h.url ? [`Address: ${h.url}`] : []),
+            ...(takesTime(h) ? [`It ${hookEndText(h.timeout)}`] : []),
+            `ID: ${h.id}`,
+            '',
+            'Press Ctrl+D to remove this hook.',
+          ],
         })),
       };
     }

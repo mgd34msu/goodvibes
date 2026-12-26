@@ -14,13 +14,13 @@ import type { WorkspaceModalKind } from '../../commands.ts';
 import { modelNames, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
-  filterSessionModalEntries,
   filterSettingsEntries,
   isSettingsSidebarVisible,
   ONBOARDING_TOPICS,
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { isSearching, readMoreFound, searchMessages, shownSessions } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
@@ -460,11 +460,15 @@ export function handleSessionsModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
-  const filtered = filterSessionModalEntries(wm.sessions, wm.query);
-  if (ev.ctrl && ev.name === 'u') {
-    wm.query = '';
+  const filtered = shownSessions(wm);
+  const search = (query: string): void => {
+    wm.query = query;
     wm.selectedIndex = 0;
+    searchMessages(tui, actions, wm);
     actions.renderNow();
+  };
+  if (ev.ctrl && ev.name === 'u') {
+    search('');
     return;
   }
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
@@ -474,6 +478,7 @@ export function handleSessionsModalKey(
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
     wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
+    readMoreFound(tui, actions, wm);
     actions.renderNow();
     return;
   }
@@ -483,21 +488,20 @@ export function handleSessionsModalKey(
   }
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
-    tui.lineChain = tui.lineChain
-      .then(() => actions.executeSlashLine('/new'))
+    void tui.lines
+      .add(() => actions.executeSlashLine('/new'))
       .catch((err) => {
         if (!tui.closed) actions.setTransientStatus(`New session error: ${err instanceof Error ? err.message : String(err)}`);
       });
     return;
   }
   if (ev.name === 'backspace') {
-    wm.query = deleteLastCodePoint(wm.query);
-    wm.selectedIndex = 0;
-    actions.renderNow();
+    search(deleteLastCodePoint(wm.query));
     return;
   }
   if (nav === 'choose') {
     const picked = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!picked && isSearching(wm)) return;
     if (picked && tui.deps.sshActive && picked.driverId !== 'native') {
       actions.setTransientStatus(`Refused switching to "${picked.title}" (driver "${picked.driverId}") while --ssh is active`);
       return;
@@ -522,12 +526,7 @@ export function handleSessionsModalKey(
     }
     return;
   }
-  if (ev.char && !ev.ctrl && !ev.alt) {
-    wm.query += ev.char;
-    wm.selectedIndex = 0;
-    actions.renderNow();
-  }
-  return;
+  if (ev.char && !ev.ctrl && !ev.alt) search(wm.query + ev.char);
 }
 
 export function handleModulesModalKey(

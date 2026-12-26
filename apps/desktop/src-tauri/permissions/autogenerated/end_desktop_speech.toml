@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-end-desktop-speech"
+description = "Enables the end_desktop_speech command without any pre-configured scope."
+commands.allow = ["end_desktop_speech"]
+
+[[permission]]
+identifier = "deny-end-desktop-speech"
+description = "Denies the end_desktop_speech command without any pre-configured scope."
+commands.deny = ["end_desktop_speech"]

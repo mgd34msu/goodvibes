@@ -1,5 +1,4 @@
 /** A program that is only asked something, over JSON-RPC with one message to a line. */
-import { unrefTimer } from '@goodvibes/contracts';
 import { Pace, stopChildGracefully } from '@goodvibes/sandbox';
 import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText } from './index.ts';
 import { isLongJson, parseLongJson } from './long-json.ts';
@@ -52,7 +51,6 @@ export class AskedProgram {
   private readonly stop = new AbortController();
   private nextId = 1;
   private hasEnded = false;
-  private isSilent = false;
 
   constructor(
     private readonly program: ProgramStreams,
@@ -66,28 +64,23 @@ export class AskedProgram {
     void this.read();
   }
 
-  /** The program has ended, or has left a request without an answer. */
+  /** The program has ended. */
   get isOver(): boolean {
-    return this.hasEnded || this.isSilent;
+    return this.hasEnded;
   }
 
-  request(method: string, params: Json, timeoutMs: number): Promise<unknown> {
+  /** Waits as long as the program runs; who asks ends a program that says nothing. */
+  request(method: string, params: Json): Promise<unknown> {
     if (this.hasEnded) return Promise.reject(this.goneError());
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.isSilent = true;
-        this.waiting.delete(id);
-        reject(new Error(`The program did not answer within ${Math.round(timeoutMs / 1_000)} seconds.`));
-      }, timeoutMs);
-      unrefTimer(timer);
       const settled = <T>(settle: (value: T) => void) => (value: T): void => {
-        clearTimeout(timer);
         this.waiting.delete(id);
         settle(value);
       };
-      this.waiting.set(id, { resolve: settled(resolve), reject: settled(reject) });
-      this.send({ id, method, params });
+      const waiting = { resolve: settled(resolve), reject: settled(reject) };
+      this.waiting.set(id, waiting);
+      if (!this.send({ id, method, params })) waiting.reject(this.goneError());
     });
   }
 
@@ -102,12 +95,14 @@ export class AskedProgram {
     await stopChildGracefully(this.program, { graceMs: STOP_GRACE_MS, forcedExitMs: FORCED_EXIT_MS });
   }
 
-  private send(message: Json): void {
+  private send(message: Json): boolean {
     try {
       this.program.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
       this.program.stdin.flush?.();
+      return true;
     } catch (err) {
       this.stderr.append(err instanceof Error ? err.message : String(err));
+      return false;
     }
   }
 

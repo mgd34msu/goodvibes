@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import {
@@ -36,6 +36,7 @@ import {
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
 } from './mcp-app-html.ts';
+import { folderWithoutChat } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
@@ -79,12 +80,14 @@ export async function readBoundedMcpResource(input: {
   readonly uri: string;
   readonly cleanText?: ((raw: string) => string) | undefined;
   readonly maxBytes?: number | undefined;
+  /** The usual ones when it is missing. */
+  readonly allowedSchemes?: readonly string[] | undefined;
 }): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
   const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
   const cleanText = input.cleanText ?? ((raw: string): string => raw);
   let readRes: McpReadResourceResult;
   try {
-    readRes = await input.client.readResource(input.uri, { maxBytes });
+    readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
     const msg = cleanText(err instanceof Error ? err.message : String(err));
     if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
@@ -137,9 +140,9 @@ export async function readBoundedMcpResource(input: {
   return { ok: true, contents: safeContents, decodedTexts };
 }
 
-/** The resources of a server, read over the connection it has when the reading begins. */
-export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal?: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
-  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => client.readResource(uri, options), { signal }) };
+/** The resources of a server, read over the connection it has when the reading begins. `signal` ends the wait for them. */
+export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
+  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => orAborted(client.readResource(uri, options), signal), { signal }) };
 }
 
 interface GatewayTokenRecord {
@@ -530,7 +533,9 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {});
     }
     if (method === 'tools/list') {
-      const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
+      const offered = new Set(entry.toolNames
+        .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
+        .map((name) => readToolNameSuffix(name, record.serverName)));
       // A program that starts up doesn't wait for the calls of others.
       const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
       const rawTools = listed.filter((tool) => offered.has(tool.name));
@@ -566,7 +571,7 @@ export class McpUpstreamGateway {
         (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
       );
       const tool = registeredName ? this.daemon.tools.get(registeredName) : undefined;
-      if (!tool) {
+      if (!tool || tool.isForPagesOnly) {
         return jsonRpcError(id, -32601, `Tool "${requestedName}" is not registered on MCP server "${record.serverName}"`);
       }
 
@@ -1065,7 +1070,7 @@ export class McpUpstreamGateway {
         explicitSessionId,
       );
     }
-    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
+    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
     let effectiveUri = uri;
     // The page belongs to a tool the program ran: in a session of another program it is not judged

@@ -24,10 +24,12 @@ import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
+import { WorkflowRuns } from './WorkflowRuns.tsx';
 
 export type AutomationSubTab =
   | 'workflows'
@@ -102,24 +104,6 @@ interface WorkflowDraftStep {
   readonly placementFallbackLocal: boolean;
 }
 
-interface WorkflowPendingApprovalView {
-  readonly stepId: string;
-  readonly stepName: string;
-  readonly prompt: string;
-  readonly choices?: readonly string[] | undefined;
-  readonly requestedAt: number;
-}
-
-interface WorkflowRunView {
-  readonly runId: string;
-  readonly workflowId: string;
-  readonly status: string;
-  readonly startedAt: number;
-  readonly waitsOn?: string | undefined;
-  readonly pendingApprovals?: readonly WorkflowPendingApprovalView[] | undefined;
-  readonly results?: ReadonlyArray<{ readonly stepId: string; readonly status: string; readonly error?: string | undefined }> | undefined;
-}
-
 interface WatcherChangeView {
   readonly watcherId: string;
   readonly path: string;
@@ -152,13 +136,10 @@ const commandLine = (grant: { readonly command: string; readonly args?: readonly
 
 const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
 
-const MAX_ENDED_CI_WATCHES = 10;
-const MAX_SHOWN_CI_CHECKS = 20;
-
-/** The watches that go on, then the last ones that ended. */
+/** The watches that go on, then those that ended, the last one first. */
 function ciWatchRows(targets: readonly CiTargetView[]): CiTargetView[] {
   const ended = targets.filter((t) => t.retiredAt).sort((a, b) => (b.retiredAt ?? 0) - (a.retiredAt ?? 0));
-  return [...targets.filter((t) => !t.retiredAt), ...ended.slice(0, MAX_ENDED_CI_WATCHES)];
+  return [...targets.filter((t) => !t.retiredAt), ...ended];
 }
 
 function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCheckView[]): string {
@@ -199,12 +180,11 @@ export function AutomationView(props: {
 
   // Workflows
   const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; projectId?: string; steps: ReadonlyArray<{ id: string; name: string; kind?: string; prompt: string; dependsOn?: readonly string[] }> }>>([]);
-  const [runs, setRuns] = useState<WorkflowRunView[]>([]);
+  const [startedRuns, setStartedRuns] = useState(0);
   const [wfId, setWfId] = useState('');
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
-  const [wfApprovalChoices, setWfApprovalChoices] = useState<Record<string, string>>({});
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -242,17 +222,6 @@ export function AutomationView(props: {
   const [ciOwner, setCiOwner] = useState('');
   const [ciRepo, setCiRepo] = useState('');
   const [ciRef, setCiRef] = useState('main');
-
-  // Hooks
-  const [hooks, setHooks] = useState<Array<{ id: string; name: string; stage: string; toolPattern: string; action: string; message: string; runner?: string; command?: string; url?: string }>>([]);
-  const [hkName, setHkName] = useState('');
-  const [hkStage, setHkStage] = useState<'pre-tool' | 'post-tool' | 'pre-turn' | 'post-turn'>('pre-tool');
-  const [hkPattern, setHkPattern] = useState('*');
-  const [hkAction, setHkAction] = useState<'allow' | 'deny' | 'warn' | 'ask'>('warn');
-  const [hkRunner, setHkRunner] = useState<'pattern' | 'command' | 'http'>('pattern');
-  const [hkCommand, setHkCommand] = useState('');
-  const [hkUrl, setHkUrl] = useState('');
-  const [hkMsg, setHkMsg] = useState('');
 
   // GitLab
   const [glPath, setGlPath] = useState('');
@@ -347,14 +316,12 @@ export function AutomationView(props: {
       setConfirmAction(null);
       setDisabledMod(null);
       setWorkflows([]);
-      setRuns([]);
       setTriggers([]);
       setTriggerGrants([]);
       setWatchers([]);
       setWatcherChanges([]);
       setCiTargets([]);
       setCiChecks({});
-      setHooks([]);
     }
   }, [client]);
 
@@ -384,13 +351,9 @@ export function AutomationView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'workflows') {
-        const [w, r] = await Promise.all([
-          reqClient.call<{ workflows: typeof workflows }>('workflows.list', {}),
-          reqClient.call<{ runs: typeof runs }>('workflows.runs', {}),
-        ]);
+        const w = await reqClient.call<{ workflows: typeof workflows }>('workflows.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWorkflows(w.workflows ?? []);
-        setRuns(r.runs ?? []);
       } else if (targetTab === 'triggers') {
         const [res, grantsRes] = await Promise.all([
           reqClient.call<{ triggers: typeof triggers }>('triggers.list', {}),
@@ -408,10 +371,6 @@ export function AutomationView(props: {
         const res = await reqClient.call<{ targets: typeof ciTargets }>('ci.watch.list', { includeRetired: true });
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCiTargets(res.targets ?? []);
-      } else if (targetTab === 'hooks') {
-        const res = await reqClient.call<{ rules?: typeof hooks }>('hooks.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setHooks(res.rules ?? []);
       } else if (targetTab === 'gitlab') {
         if (glPath.trim()) {
           await showForgeList('gitlab', glMrs, async (from, cursor) => {
@@ -502,6 +461,9 @@ export function AutomationView(props: {
           </button>
         ))}
       </div>
+
+      {/* Also while the hooks are off: those of plugins run then too. */}
+      {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
       {disabledMod ? (
         <div className="gv-card">
@@ -795,8 +757,8 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Workflows ({workflows.length}) &amp; Recent Runs ({runs.length})</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('workflows')}>
+                  <strong>Workflows ({workflows.length})</strong>
+                  <button type="button" className="gv-btn" onClick={() => { void loadTab('workflows'); setStartedRuns((n) => n + 1); }}>
                     <RefreshCw size={12} /> Refresh
                   </button>
                 </div>
@@ -813,7 +775,7 @@ export function AutomationView(props: {
                       onClick={() => void runGuardedMutation(
                         (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
                         async (started) => {
-                          await loadTab('workflows');
+                          setStartedRuns((n) => n + 1);
                           onNotify(`Started workflow run ${started.runId}`, 'success');
                         },
                         `workflow:${w.id}`,
@@ -823,108 +785,14 @@ export function AutomationView(props: {
                     </button>
                   </div>
                 ))}
-                {runs.slice(0, 10).map((r) => {
-                  const canCancel = r.status === 'running' || r.status === 'waiting_approval' || r.status === 'interrupted';
-                  const pending = r.pendingApprovals ?? [];
-                  const failed = r.results?.filter((step) => step.status === 'failed' && step.error) ?? [];
-                  const stepNames = new Map(workflows.find((w) => w.id === r.workflowId)?.steps.map((step) => [step.id, step.name]));
-                  return (
-                    <div key={r.runId} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
-                      <div className="gv-row-between">
-                        <span><code>{r.workflowId}</code> <span className="gv-muted">({r.runId.slice(0, 12)})</span></span>
-                        <div className="gv-row" style={{ gap: 6 }}>
-                          <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>{r.status === 'running' ? r.waitsOn ?? r.status : [r.status, r.waitsOn].filter(Boolean).join(' · ')}</span>
-                          {canCancel && (
-                            <button
-                              type="button"
-                              className="gv-btn gv-btn-danger"
-                              disabled={busyAction !== null}
-                              onClick={() => void runGuardedMutation(
-                                (c) => c.call('workflows.cancel', { runId: r.runId }),
-                                async () => {
-                                  await loadTab();
-                                  onNotify(`Cancelled workflow run ${r.runId}`, 'info');
-                                },
-                                `wf-cancel:${r.runId}`,
-                              )}
-                            >
-                              Cancel
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {failed.map((step) => (
-                        <div key={step.stepId}>
-                          <strong>{stepNames.get(step.stepId) ?? step.stepId}</strong> failed
-                          <pre className="gv-code" tabIndex={0} style={{ maxHeight: 160, overflow: 'auto', fontSize: 11 }}>{step.error}</pre>
-                        </div>
-                      ))}
-                      {pending.map((pa) => {
-                        const choiceKey = `${r.runId}:${pa.stepId}`;
-                        const selectedChoice = wfApprovalChoices[choiceKey] ?? pa.choices?.[0] ?? '';
-                        return (
-                          <div key={pa.stepId} className="gv-banner-warn" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            <div>
-                              <strong>Approval required: {pa.stepName}</strong> (<code>{pa.stepId}</code>)
-                            </div>
-                            <div className="gv-muted">{pa.prompt}</div>
-                            {pa.choices && pa.choices.length > 0 && (
-                              <select
-                                aria-label={`Approval choice for ${pa.stepName}`}
-                                className="gv-select"
-                                value={selectedChoice}
-                                onChange={(e) => setWfApprovalChoices((prev) => ({ ...prev, [choiceKey]: e.target.value }))}
-                              >
-                                {pa.choices.map((ch) => <option key={ch} value={ch}>{ch}</option>)}
-                              </select>
-                            )}
-                            <div className="gv-row" style={{ gap: 6 }}>
-                              <button
-                                type="button"
-                                className="gv-btn gv-btn-accent"
-                                disabled={busyAction !== null}
-                                onClick={() => void runGuardedMutation(
-                                  (c) => c.call('workflows.approveStep', {
-                                    runId: r.runId,
-                                    stepId: pa.stepId,
-                                    decision: 'approve',
-                                    ...(selectedChoice ? { choice: selectedChoice } : {}),
-                                  }),
-                                  async () => {
-                                    await loadTab();
-                                    onNotify(`Approved workflow step "${pa.stepName}"`, 'success');
-                                  },
-                                  `wf-approve:${r.runId}:${pa.stepId}`,
-                                )}
-                              >
-                                Approve Step
-                              </button>
-                              <button
-                                type="button"
-                                className="gv-btn gv-btn-danger"
-                                disabled={busyAction !== null}
-                                onClick={() => void runGuardedMutation(
-                                  (c) => c.call('workflows.approveStep', {
-                                    runId: r.runId,
-                                    stepId: pa.stepId,
-                                    decision: 'reject',
-                                  }),
-                                  async () => {
-                                    await loadTab();
-                                    onNotify(`Rejected workflow step "${pa.stepName}"`, 'info');
-                                  },
-                                  `wf-reject:${r.runId}:${pa.stepId}`,
-                                )}
-                              >
-                                Reject Step
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
+                <WorkflowRuns
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  workflows={workflows}
+                  fleet={state.fleet}
+                  started={startedRuns}
+                  onNotify={onNotify}
+                />
               </div>
             </div>
           )}
@@ -1297,6 +1165,7 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Watched Refs ({ciTargets.filter((t) => !t.retiredAt).length})</strong>
+                <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
                     <div style={{ minWidth: 0 }}>
@@ -1309,8 +1178,8 @@ export function AutomationView(props: {
                         {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
                       {ciChecks[t.id] ? (
-                        <div style={{ fontSize: 12 }}>
-                          {ciChecks[t.id]!.slice(0, MAX_SHOWN_CI_CHECKS).map((check, i) => (
+                        <div className="gv-long-list" style={{ fontSize: 12, gap: 2 }}>
+                          {ciChecks[t.id]!.map((check, i) => (
                             <div key={`${check.name}:${i}`}>
                               {check.name}: {check.status === 'completed' ? (check.conclusion ?? 'done') : 'not finished'}{' '}
                               {check.detailsUrl && (
@@ -1320,7 +1189,6 @@ export function AutomationView(props: {
                               )}
                             </div>
                           ))}
-                          {ciChecks[t.id]!.length > MAX_SHOWN_CI_CHECKS && <div>and {ciChecks[t.id]!.length - MAX_SHOWN_CI_CHECKS} more</div>}
                         </div>
                       ) : t.failingChecks && t.failingChecks.length > 0 ? (
                         <div style={{ fontSize: 12 }}>Failed: {t.failingChecks.join(', ')}</div>
@@ -1366,114 +1234,18 @@ export function AutomationView(props: {
                     </div>
                   </div>
                 ))}
+                </div>
               </div>
             </div>
           )}
 
           {tab === 'hooks' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register Lifecycle Hook</strong>
-                <input className="gv-input" placeholder="Hook name" value={hkName} onChange={(e) => setHkName(e.target.value)} />
-                <div className="gv-row">
-                  <select aria-label="Hook stage" className="gv-select" value={hkStage} onChange={(e) => setHkStage(e.target.value as typeof hkStage)}>
-                    <option value="pre-tool">pre-tool</option>
-                    <option value="post-tool">post-tool</option>
-                    <option value="pre-turn">pre-turn</option>
-                    <option value="post-turn">post-turn</option>
-                  </select>
-                  <select aria-label="Hook action" className="gv-select" value={hkAction} onChange={(e) => setHkAction(e.target.value as typeof hkAction)}>
-                    <option value="warn">warn</option>
-                    <option value="deny">deny</option>
-                    <option value="allow">allow</option>
-                    <option value="ask">ask</option>
-                  </select>
-                  <select aria-label="Hook runner type" className="gv-select" value={hkRunner} onChange={(e) => setHkRunner(e.target.value as typeof hkRunner)}>
-                    <option value="pattern">Rule (pattern)</option>
-                    <option value="command">Command</option>
-                    <option value="http">HTTP</option>
-                  </select>
-                </div>
-                <input className="gv-input" placeholder="Tool pattern (* or exec)" value={hkPattern} onChange={(e) => setHkPattern(e.target.value)} />
-                {hkRunner === 'command' && (
-                  <input
-                    className="gv-input gv-mono"
-                    aria-label="Hook runner command"
-                    placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)"
-                    value={hkCommand}
-                    onChange={(e) => setHkCommand(e.target.value)}
-                  />
-                )}
-                {hkRunner === 'http' && (
-                  <input
-                    className="gv-input gv-mono"
-                    aria-label="Hook runner HTTP URL"
-                    placeholder="Webhook URL (https://hooks.example.com/policy)"
-                    value={hkUrl}
-                    onChange={(e) => setHkUrl(e.target.value)}
-                  />
-                )}
-                <input className="gv-input" placeholder="Hook message" value={hkMsg} onChange={(e) => setHkMsg(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={
-                    !hkName.trim()
-                    || !hkPattern.trim()
-                    || !hkMsg.trim()
-                    || (hkRunner === 'command' && !hkCommand.trim())
-                    || (hkRunner === 'http' && !hkUrl.trim())
-                  }
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('hooks.register', {
-                      name: hkName.trim(),
-                      stage: hkStage,
-                      toolPattern: hkPattern.trim(),
-                      action: hkAction,
-                      message: hkMsg.trim(),
-                      runner: hkRunner,
-                      ...(hkRunner === 'command' ? { command: hkCommand.trim() } : {}),
-                      ...(hkRunner === 'http' ? { url: hkUrl.trim() } : {}),
-                    }),
-                    async () => {
-                      setHkName(''); setHkMsg(''); setHkCommand(''); setHkUrl('');
-                      await loadTab();
-                      onNotify('Registered lifecycle hook', 'success');
-                    },
-                  )}
-                >
-                  Register Hook
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Lifecycle Hooks ({hooks.length})</strong>
-                {hooks.map((h) => (
-                  <div key={h.id} className="gv-row-between">
-                    <div>
-                      <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
-                      {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
-                      <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
-                    </div>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Remove hook ${h.name}`}
-                      onClick={() => setConfirmAction({
-                        title: h.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?',
-                        message: h.action === 'deny'
-                          ? `Permanently remove active "${h.stage}" DENY security hook "${h.name}" matching "${h.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
-                          : `Permanently remove "${h.stage}" lifecycle hook "${h.name}" (${h.action} on "${h.toolPattern}")?`,
-                        confirmLabel: 'Remove Hook',
-                        danger: true,
-                        run: () => runGuardedMutation((c) => c.call('hooks.remove', { id: h.id }), () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <HooksPanel
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onNotify={onNotify}
+              onModuleOff={() => setDisabledMod(AUTO_MOD.hooks)}
+            />
           )}
 
           {tab === 'gitlab' && (

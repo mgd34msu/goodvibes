@@ -6,9 +6,11 @@ import {
   commitAndWatch,
   commitDoneLine,
   commitRunLine,
+  foundText,
   lookForUpdate,
   newIdempotencyKey,
   readWholeList,
+  searchChats,
   sendToChannel,
   unofferedApprovalText,
   versionLine,
@@ -26,6 +28,7 @@ import {
   deletedKeyNote,
   DRIVER_IDS,
   eachListPage,
+  hookTimeoutOf,
   keyHoldLine,
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
@@ -261,6 +264,27 @@ async function sendFrom(
 /** The folder of the project, also while the session works in a worktree of it. */
 function projectFolder(ctx: SlashCommandContext): string {
   return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
+}
+
+/** The words of a typed command, with what stands in quotes as one: `--command "sleep 5"` has two. */
+function wordsWithQuotes(typed: readonly string[]): string[] {
+  const words: string[] = [];
+  let quote: string | undefined;
+  for (const word of typed) {
+    if (quote === undefined) {
+      const [, before = '', opened, rest = ''] = /^(--[\w-]+=)?(["'])(.*)$/s.exec(word) ?? [];
+      quote = opened;
+      words.push(opened === undefined ? word : before + rest);
+    } else {
+      words.push(`${words.pop()} ${word}`);
+    }
+    const last = words.at(-1) ?? '';
+    if (quote !== undefined && last.endsWith(quote)) {
+      words[words.length - 1] = last.slice(0, -1);
+      quote = undefined;
+    }
+  }
+  return quote === undefined ? words : [...typed];
 }
 
 const SEE_STARTS = 'See how it goes in /mcp.';
@@ -753,16 +777,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const query = args.join(' ').trim();
         if (!query) { ctx.write('Usage: /search <query>\n'); return; }
-        const res = await ctx.client.call<{
-          sessions: Array<{ id: string; title: string }>;
-          messages: Array<{ sessionId: string; sessionTitle: string; message: { content: string } }>;
-        }>('session.search', { query, limit: 15 });
-        if (res.sessions.length === 0 && res.messages.length === 0) {
-          ctx.write('No matches found.\n');
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('sessions', { initialQuery: query });
           return;
         }
-        for (const s of res.sessions) ctx.write(`  [session] ${sanitizeDisplayText(s.id)}: ${sanitizeDisplayText(s.title)}\n`);
-        for (const m of res.messages) ctx.write(`  [msg]     ${sanitizeDisplayText(m.sessionId)} (${sanitizeDisplayText(m.sessionTitle)}): ${sanitizeDisplayText(m.message.content).slice(0, 80)}\n`);
+        for (let offset = 0; ;) {
+          const { chats, total } = await searchChats(ctx.client, query, { offset, limit: 50 });
+          if (offset === 0) ctx.write(chats.length === 0 ? 'No matches found.\n' : `${total} ${total === 1 ? 'chat' : 'chats'}:\n`);
+          for (const chat of chats) {
+            ctx.write(`  ${sanitizeDisplayText(chat.sessionId)}  ${sanitizeDisplayText(chat.title)} (${foundText(chat)})\n`);
+            if (chat.excerpt) ctx.write(`      ${sanitizeDisplayText(chat.excerpt)}\n`);
+          }
+          offset += chats.length;
+          if (chats.length === 0 || offset >= total) return;
+        }
       },
     }),
     defineCommand({
@@ -1743,7 +1771,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'hooks',
       category: 'modules',
       summary: 'List, register, or remove lifecycle hooks',
-      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] <msg...>|remove <id>]',
+      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] <msg...>|remove <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
@@ -1752,13 +1780,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'add') {
-          const [, stage, toolPattern, action, ...rest] = args;
+          const [, stage, toolPattern, action, ...rest] = wordsWithQuotes(args);
           if (!stage || !toolPattern || !action) {
-            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] [msg...]\n');
+            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] [msg...]\n');
             return;
           }
           let command: string | undefined;
           let httpUrl: string | undefined;
+          let timeout: number | null | undefined = null;
           let allowInternal = false;
           let asyncBackground = false;
           const msgParts: string[] = [];
@@ -1776,6 +1805,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               httpUrl = tok.slice('--http='.length);
             } else if (tok.startsWith('--url=')) {
               httpUrl = tok.slice('--url='.length);
+            } else if (tok === '--timeout') {
+              timeout = hookTimeoutOf(rest[i + 1] ?? '-');
+              i += 1;
+            } else if (tok.startsWith('--timeout=')) {
+              timeout = hookTimeoutOf(tok.slice('--timeout='.length));
             } else if (tok === '--allow-internal') {
               allowInternal = true;
             } else if (tok === '--async') {
@@ -1786,6 +1820,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           if (command && httpUrl) {
             ctx.write('Error: specify either --command or --http, not both.\n');
+            return;
+          }
+          if (timeout === undefined) {
+            ctx.write('Error: --timeout takes the seconds after which the hook is ended, such as --timeout 30.\n');
             return;
           }
           const runner: 'command' | 'http' | undefined = command ? 'command' : httpUrl ? 'http' : undefined;
@@ -1806,6 +1844,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(httpUrl ? { url: httpUrl } : {}),
             ...(allowInternal ? { allowInternal: true } : {}),
             ...(asyncBackground ? { asyncBackground: true } : {}),
+            ...(timeout === null ? {} : { timeout }),
           });
           ctx.write(`Registered ${runner ?? 'pattern'} hook ${sanitizeDisplayText(h.id)}.\n`);
           return;
@@ -1856,9 +1895,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'runs') {
-          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', { limit: 500 });
-          if (res.runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of res.runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          const runs = await readWholeList(async (offset) => {
+            const page = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }>; total?: number }>(
+              ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
+            );
+            return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
+          });
+          if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
+          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {

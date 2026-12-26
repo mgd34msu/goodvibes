@@ -203,11 +203,17 @@
   position: fixed;
   right: 16px;
   bottom: 16px;
+  z-index: 1200;
+}
+
+.gv-toast-stack,
+.gv-toast-stack > [role="status"] {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 1200;
 }
+
+.gv-toast-stack > [role="status"]:empty { display: none; }
 
 .gv-toast {
   display: flex;

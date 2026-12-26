@@ -8,8 +8,6 @@ import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import type { ClaudeQuery } from './claude-query.ts';
 import { claudeConfigDir, type ClaudeEnv } from './claude-settings.ts';
 
-/** Claude Code itself takes about a minute to start on a busy machine. */
-const START_TIMEOUT_MS = 5 * 60_000;
 const MCP_TIMEOUT_MS = 90_000;
 const SLOW_SERVER_KEPT_MS = 15 * 60_000;
 const EXIT_TIMEOUT_MS = 10_000;
@@ -148,7 +146,8 @@ export interface ClaudeStartInput {
 
 const BACKGROUND_ENV = { MCP_CONNECTION_NONBLOCKING: '0', CLAUDE_CODE_MCP_STARTUP_WAIT_MS: '0' };
 
-type StartFailure = 'initialize' | 'servers';
+// A new conversation has a new id each time: Claude Code may have begun to store the one before.
+const conversationOf = ({ resume }: ClaudeStartInput): StartOptions => (resume === undefined ? { sessionId: randomUUID() } : { resume });
 
 /** Ends a program that does not answer, and waits until it is gone: it holds the conversation. */
 async function kill(claude: ClaudeQuery): Promise<void> {
@@ -157,25 +156,24 @@ async function kill(claude: ClaudeQuery): Promise<void> {
   claude.close();
 }
 
-/** One start. Servers go to Claude Code over its input: on its command line anybody could read them. */
-async function startOnce(input: ClaudeStartInput, servers: ClaudeMcpServers): Promise<ClaudeStart | StartFailure> {
+/**
+ * One start, which can take as long as Claude Code needs. Undefined when it did not get past its servers.
+ * They go to it over its input: on its command line anybody could read them.
+ */
+async function startOnce(input: ClaudeStartInput): Promise<ClaudeStart | undefined> {
+  const { servers } = input;
   const inBackground = input.slow ? Object.keys(servers).filter(input.slow.isSlow) : [];
-  // A new conversation has a new id each time: Claude Code may have begun to store the one before.
-  const id = input.resume === undefined ? { sessionId: randomUUID() } : { resume: input.resume };
   const claude = inBackground.length === 0
-    ? input.open(id, {})
+    ? input.open(conversationOf(input), {})
     : input.open({
-      ...id,
+      ...conversationOf(input),
       mcpServersDelivery: 'initialize',
       mcpServers: Object.fromEntries(Object.entries(servers).filter(([name]) => inBackground.includes(name))),
     }, BACKGROUND_ENV);
   if (Object.keys(servers).length === 0) return { claude, leftOut: [], inBackground };
   const stopped = new Promise<void>((resolve) => { input.signal.addEventListener('abort', () => resolve(), { once: true }); });
   const answer = claude.query.initializationResult().catch(() => undefined);
-  if (!(await answeredWithin(START_TIMEOUT_MS, Promise.race([answer, stopped])))) {
-    await kill(claude);
-    return 'initialize';
-  }
+  await Promise.race([answer, stopped]);
   if (input.signal.aborted) return { claude, leftOut: [], inBackground };
   const now = { ...servers };
   if (inBackground.length > 0) {
@@ -183,10 +181,13 @@ async function startOnce(input: ClaudeStartInput, servers: ClaudeMcpServers): Pr
     // Another version took its place, which does not know this way.
     else input.slow?.forget();
   }
-  if (!(await answeredWithin(MCP_TIMEOUT_MS, Promise.race([claude.query.setMcpServers(now), stopped])))) {
+  const connected = Promise.race([claude.query.setMcpServers(now), stopped]);
+  // Claude Code gives up on a server itself; one it stays stuck with is left out after this.
+  if (input.slow && !(await answeredWithin(MCP_TIMEOUT_MS, connected))) {
     await kill(claude);
-    return 'servers';
+    return undefined;
   }
+  await connected.catch(() => {});
   return { claude, leftOut: [], inBackground };
 }
 
@@ -195,14 +196,9 @@ async function startOnce(input: ClaudeStartInput, servers: ClaudeMcpServers): Pr
  * server it answers nothing, so which one held it up is not known: after two tries it runs without.
  */
 export async function startClaude(input: ClaudeStartInput): Promise<ClaudeStart> {
-  let failure: ClaudeStart | StartFailure = 'initialize';
-  for (let attempt = 0; attempt < 2 && !input.signal.aborted; attempt += 1) {
-    failure = await startOnce(input, input.servers);
-    if (typeof failure === 'object') return failure;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const started = await startOnce(input);
+    if (started) return started;
   }
-  if (failure === 'servers' && !input.signal.aborted) {
-    const without = await startOnce({ ...input, slow: undefined }, {});
-    if (typeof without === 'object') return { ...without, leftOut: Object.keys(input.servers) };
-  }
-  throw new Error('Claude Code did not answer while it started. Send the message again; if that keeps failing, see whether `claude` starts in a terminal.');
+  return { claude: input.open(conversationOf(input), {}), leftOut: Object.keys(input.servers), inBackground: [] };
 }

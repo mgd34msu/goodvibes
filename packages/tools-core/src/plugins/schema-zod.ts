@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
+import { RISK_CLASSES, type HookRunWatcher, type RiskClass } from '@goodvibes/contracts';
 import type { RuleWarning } from '@goodvibes/policy';
 import { roundLongNumbers } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from '../json-schema.ts';
@@ -225,7 +225,9 @@ export interface PluginHookCommandRequest {
   readonly command: string;
   readonly cwd: string;
   readonly payload: Readonly<Record<string, unknown>>;
-  readonly timeoutMs: number;
+  /** Without it, the command runs to its end. */
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly requireOsContainment?: boolean | undefined;
   readonly readOnlyCwd?: boolean | undefined;
 }
@@ -235,6 +237,9 @@ export interface PluginHookCommandResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut?: boolean | undefined;
+  readonly aborted?: boolean | undefined;
+  /** It wrote more than is kept of its answer. */
+  readonly truncated?: boolean | undefined;
 }
 
 export interface PluginRuntimeProviderRegistration {
@@ -361,6 +366,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly emitEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => Promise<void> | void) | undefined;
   readonly uiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   readonly uiPrompt?: ((request: PluginRuntimeUiPromptRequest) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
+  /** Told of every command of a hook, so that the user sees it run and can end it. */
+  readonly onHookRun?: HookRunWatcher | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   readonly checkNeverRun?: ((command: string, cwd?: string) => { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined) | undefined;
   readonly log?: ((pluginId: string, level: string, message: string) => void) | undefined;

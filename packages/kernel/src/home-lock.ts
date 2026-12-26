@@ -134,6 +134,9 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
   return bestFsType;
 }
 
+const SERVICE_STATES = ['starting', 'running', 'ending'] as const;
+export type ServiceState = (typeof SERVICE_STATES)[number];
+
 /**
  * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/v4/`),
  * lifted from v3 (`home-single-writer.ts` + `process-lock.ts`).
@@ -141,16 +144,20 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
  * Uses a kernel-released SQLite `BEGIN IMMEDIATE` byte-range lock on
  * `<dataDir>/owner.writer.sqlite` so the OS automatically releases the claim on
  * process exit or SIGKILL (zero stale-PID guesswork). An advisory `owner.json`
- * beside it records `{ pid, claimedAt }` so refusals name the live holder.
+ * beside it records `{ pid, claimedAt }` so refusals name the live holder, and for a
+ * service how far it is.
  */
 export interface HomeOwnerClaim {
   readonly pid: number;
   readonly claimedAt: number;
+  /** How far the service is that holds it. A command that works on the data, or a service older than this, says nothing. */
+  readonly service?: ServiceState | undefined;
 }
 
 export interface HeldHomeLock {
   readonly lockPath: string;
   readonly claimPath: string;
+  noteService(state: ServiceState): void;
   release(): void;
 }
 
@@ -178,6 +185,7 @@ export class HomeLockBusyError extends Error {
 interface ActiveLocalClaim {
   readonly db: Database;
   readonly claimPath: string;
+  readonly claimedAt: number;
   count: number;
 }
 
@@ -188,9 +196,11 @@ function readAdvisoryClaim(claimPath: string): HomeOwnerClaim | null {
     const raw = readFileSync(claimPath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<HomeOwnerClaim>;
     if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      const service = SERVICE_STATES.find((state) => state === parsed.service);
       return {
         pid: parsed.pid,
         claimedAt: typeof parsed.claimedAt === 'number' && Number.isFinite(parsed.claimedAt) ? parsed.claimedAt : 0,
+        ...(service ? { service } : {}),
       };
     }
   } catch {
@@ -210,6 +220,8 @@ export class HomeLockUnavailableError extends Error {
 export interface AcquireHomeLockOptions {
   /** Restart-handover grace retry window in ms via SQLite busy_timeout (default 500ms; pass 0 for immediate fail). */
   readonly retryMs?: number | undefined;
+  /** A service takes it, which is starting now. */
+  readonly forService?: boolean | undefined;
 }
 
 function isSqliteBusyError(err: unknown): boolean {
@@ -221,6 +233,23 @@ function isSqliteBusyError(err: unknown): boolean {
     || code.startsWith('SQLITE_LOCKED')
     || /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
   );
+}
+
+/** What has a home folder now: a service, also one that is only starting, or a command that works on its data. Null when nothing has it. */
+export function homeHolder(dataDir: string): HomeOwnerClaim | null {
+  const lockPath = join(resolve(dataDir), 'owner.writer.sqlite');
+  if (!existsSync(lockPath)) return null;
+  let db: Database | undefined;
+  try {
+    db = new Database(lockPath, { readwrite: true });
+    db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; ROLLBACK;');
+    return null;
+  } catch (err) {
+    // For anything else, whoever claims it says what is wrong.
+    return isSqliteBusyError(err) ? readAdvisoryClaim(join(resolve(dataDir), 'owner.json')) ?? { pid: 0, claimedAt: 0 } : null;
+  } finally {
+    db?.close();
+  }
 }
 
 function writeAdvisoryClaimAtomic(claimPath: string, claim: HomeOwnerClaim): void {
@@ -272,16 +301,7 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
   const existing = heldByLockPath.get(lockPath);
   if (existing) {
     existing.count += 1;
-    let released = false;
-    return {
-      lockPath,
-      claimPath,
-      release() {
-        if (released) return;
-        released = true;
-        releaseLocalClaim(lockPath, existing);
-      },
-    };
+    return holdOf(lockPath, existing);
   }
 
   const retryMs = Math.max(0, Math.min(5_000, Math.floor(options?.retryMs ?? 500)));
@@ -307,8 +327,9 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
   }
 
   let step = 'write owner claim';
+  const claimedAt = Date.now();
   try {
-    writeAdvisoryClaimAtomic(claimPath, { pid: process.pid, claimedAt: Date.now() });
+    writeAdvisoryClaimAtomic(claimPath, { pid: process.pid, claimedAt, ...(options?.forService ? { service: 'starting' } : {}) });
     step = 'finish the backup import that was cut off';
     finishHomeReplacement(canonicalDir);
   } catch (err) {
@@ -317,12 +338,19 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
     throw new HomeLockUnavailableError(resolvedDir, `Failed to ${step}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const record: ActiveLocalClaim = { db, claimPath, count: 1 };
+  const record: ActiveLocalClaim = { db, claimPath, claimedAt, count: 1 };
   heldByLockPath.set(lockPath, record);
+  return holdOf(lockPath, record);
+}
+
+function holdOf(lockPath: string, record: ActiveLocalClaim): HeldHomeLock {
   let released = false;
   return {
     lockPath,
-    claimPath,
+    claimPath: record.claimPath,
+    noteService(service) {
+      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service });
+    },
     release() {
       if (released) return;
       released = true;

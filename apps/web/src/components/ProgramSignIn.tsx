@@ -352,19 +352,21 @@ export function ProgramAccountCard(props: {
   const [showsMethods, setShowsMethods] = useState(props.beginsWithSignIn === true);
   const [showsEmail, setShowsEmail] = useState(false);
   const [asksSignOut, setAsksSignOut] = useState(false);
-  const shownClient = useRef<GoodVibesClient | null>(null);
+  /** The account that is shown, new for each program and client; none once this is gone. */
+  const shown = useRef<object>(undefined);
   const call = programCallOf(client);
 
   const load = async (): Promise<ProgramAccountStatus | undefined> => {
+    const account = shown.current;
+    const isGone = (): boolean => !account || shown.current !== account;
     try {
-      const read = await loadProgramAccount(call, program);
-      if (shownClient.current !== client) return undefined;
-      setStatus(read);
-      setLoadProblem(undefined);
-      props.onStatus?.(read);
-      return read;
+      return await loadProgramAccount(call, program, (read) => {
+        setStatus(read);
+        setLoadProblem(undefined);
+        props.onStatus?.(read);
+      }, isGone);
     } catch (err) {
-      if (shownClient.current === client) setLoadProblem(errMsg(err));
+      if (!isGone()) setLoadProblem(errMsg(err));
       return undefined;
     }
   };
@@ -382,9 +384,9 @@ export function ProgramAccountCard(props: {
   };
 
   useEffect(() => {
-    shownClient.current = client;
+    shown.current = {};
     void loadAndFollow();
-    return () => { shownClient.current = null; };
+    return () => { shown.current = undefined; };
   }, [client, programKey(program.driverId, program.acpAgentId)]);
 
   if (!status) {
@@ -447,7 +449,7 @@ export function ProgramAccountCard(props: {
           </div>
         </div>
         <div className="gv-row-wrap">
-          <span className={`gv-pill ${isSignedIn && !isRunning ? 'gv-pill-ok' : ''}`}>{isRunning ? 'signing in' : ACCOUNT_STATE_LABELS[status.state]}</span>
+          <span className={`gv-pill ${isSignedIn && !isRunning ? 'gv-pill-ok' : ''}`}>{isRunning ? 'signing in' : status.isStarting ? 'starting' : ACCOUNT_STATE_LABELS[status.state]}</span>
           {status.canSignOut && !isRunning && (
             <button type="button" className="gv-btn" onClick={() => setAsksSignOut(true)}>Sign out</button>
           )}

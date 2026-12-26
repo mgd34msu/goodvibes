@@ -4,7 +4,7 @@ import type { ContainedProcessHandle } from '@goodvibes/sandbox';
 import type { ParsedCliArgs } from '../cli-args.ts';
 import {
   invokeOneShotDaemonRpc,
-  readLiveDiscovery,
+  runningService,
   withDaemonRpcSession,
 } from '../cli-daemon-bootstrap.ts';
 import {
@@ -136,7 +136,7 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           fn,
         ),
       callRunningService: async <T>(method: string, params: Record<string, unknown>) =>
-        (await readLiveDiscovery(dataDir))
+        (await runningService(dataDir))
           ? { result: await invokeOneShotDaemonRpc<T>({ method, params, standalone: false, dataDir, requireLiveDaemon: true }) }
           : undefined,
     });
@@ -160,8 +160,7 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
     && !parsed.standalone
     && !options.standaloneDaemonOptions
   ) {
-    const live = await readLiveDiscovery(dataDir);
-    if (!live) {
+    if (!await runningService(dataDir)) {
       try {
         return await handleMcpRepinCommand({
           serverName: parsed.subArgs[1],

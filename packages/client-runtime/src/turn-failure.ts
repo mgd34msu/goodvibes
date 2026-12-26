@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { firstChars, readableErrorBody, saysNoKeyYet } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysNoKeyYet, saysNoProvider, saysToolsFailed } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn } from '@goodvibes/contracts/programs';
 
@@ -26,15 +26,8 @@ export interface ClassifiedTurnFailure {
 
 const MAX_CLASSIFY_CHARS = 8192;
 
-/** The reason with what a provider answered as the sentence in that answer, instead of the answer as it was sent. */
-export function failureInWords(rawError: string): string {
-  const [who, ...answer] = rawError.split(/(?<= HTTP \d{3}): (?=\{)/);
-  const said = answer.length > 0 && readableErrorBody(answer.join(': '));
-  return said ? `${who}: ${said}` : rawError;
-}
-
 export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
-  const text = rawError.trim() || 'No reason was given.';
+  const text = failureInWords(rawError.trim()) || 'No reason was given.';
   const beginning = firstChars(text, MAX_CLASSIFY_CHARS);
   const lower = beginning.toLowerCase();
 
@@ -63,6 +56,32 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
+  // Before the words below: the reason of the last tool says nothing about the model.
+  if (saysToolsFailed(text)) {
+    return {
+      category: 'unknown',
+      title: 'The agent stopped',
+      guidance: 'Every tool it used failed, many times in a row. The details say why the last one did. Try again, or tell it what to do instead.',
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+    };
+  }
+
+  if (saysNoProvider(text)) {
+    return {
+      category: 'model',
+      title: 'No provider for this model',
+      guidance: text,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+      settings: 'connection',
+    };
+  }
+
   const connectionFailed: ClassifiedTurnFailure = {
     category: 'network',
     title: 'The model could not be reached',
@@ -76,8 +95,31 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   // Before the words below, which may be in an address. What the other models said comes after the reason itself.
   if (saysNoAnswer(beginning.split(' (fallbacks failed: ')[0] ?? '')) return connectionFailed;
 
+  if (lower.includes(' sends requests on to another address')) {
+    return {
+      ...connectionFailed,
+      title: 'The address leads elsewhere',
+      guidance: 'GoodVibes does not follow, because the key would go there too. Enter the right address in the settings of this connection.',
+    };
+  }
+
+  // The provider took the key, but there is nothing left to pay with. Some say that with the number of a refused key.
+  const isRequestRefused = lower.includes(' refused the request');
+  if ((isRequestRefused || lower.includes(' takes no more requests')) && /\b(credits?|billing|balance|payment|insufficient[_\s-]quota|402)\b/.test(lower)) {
+    return {
+      category: 'rate-limit',
+      title: 'Limit reached',
+      guidance: 'What this account may use at the provider is used up. Raise it there, or take another model.',
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+    };
+  }
+
   if (
-    /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|credentials not configured|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
+    /\b(unauthorized|refused the (?:key|sign-in)|invalid[_\s-]?api[_\s-]?key|api key not valid|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
+    || (!isRequestRefused && /\b(401|403)\b/.test(lower))
   ) {
     return {
       category: 'auth',
@@ -90,7 +132,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  if (/\b(429|rate[_\s-]?limit|too many requests|quota|overloaded|capacity)\b/.test(lower)) {
+  if (/\b(429|takes no more requests|rate[_\s-]?limit|too many requests|quota|overloaded|capacity)\b/.test(lower)) {
     return {
       category: 'rate-limit',
       title: 'Limit reached',
@@ -102,7 +144,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  if (/\b(context[_\s-]?length|maximum context|too many tokens|prompt is too long|token limit)\b/.test(lower)) {
+  if (/\b(context[_\s-]?(?:length|window)|maximum context|too many tokens|prompt is too long|token limit)\b/.test(lower)) {
     return {
       category: 'context-length',
       title: 'The chat is too long for this model',
@@ -125,6 +167,14 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
       canSwitchModel: false,
       canSignIn: false,
       settings: 'permissions',
+    };
+  }
+
+  if (/ has a fault of its own| answered with an error| sent an answer that can't be read| ended its answer before /.test(lower)) {
+    return {
+      ...connectionFailed,
+      title: 'The provider failed',
+      guidance: 'It was reached, but its answer was an error or could not be read. Try again in a while, or take another model.',
     };
   }
 

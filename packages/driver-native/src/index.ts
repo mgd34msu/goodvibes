@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, noKeyYet, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { firstChars, noKeyYet, noProviderFor, ReasoningEffortSchema, toolsFailed, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -77,9 +77,6 @@ import {
   type PromptCacheWarmerUpdate,
 } from './prompt-cache.ts';
 import {
-  CIRCUIT_BREAKER_TRIPPED,
-  CONSECUTIVE_ERROR_BREAK,
-  ConsecutiveErrorBreaker,
   CONTEXT_REFUSAL_STATUSES,
   extractStatedContextLimit,
   isContextSizeExceededError,
@@ -296,9 +293,12 @@ export interface NativeDriverOptions {
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 200;
 
+/** A reply in which so often every tool failed, one round after another, leads nowhere and costs money. */
+const MAX_FAILED_TOOL_ROUNDS = 10;
+
 /**
  * Normalize a configured `maxToolRounds` value:
- * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or circuit breakers)
+ * - `0` => `Number.POSITIVE_INFINITY` (unlimited; stopped only by completion, user cancel, or tools that go on failing)
  * - positive finite number => that number, as a whole one of at least 1
  * - unset / negative / non-numeric => `DEFAULT_MAX_TOOL_ROUNDS` (`200`)
  */
@@ -831,7 +831,6 @@ export class NativeAgentDriver implements AgentDriver {
     let turnOneCompleted = false;
     let pinnedWireTools: CoreToolDefinition[] | undefined;
     let lastToolNames: string[] = [];
-    const errorBreaker = new ConsecutiveErrorBreaker();
     const sessionCacheHits = new CacheHitTracker();
     let sessionSpendUsd = 0;
     const compactionManager = new CompactionManager({
@@ -1011,9 +1010,6 @@ export class NativeAgentDriver implements AgentDriver {
           tellConversation();
         };
         try {
-        if (errorBreaker.isTripped()) {
-          throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
-        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
@@ -1147,7 +1143,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
-          throw new Error(`No provider endpoint configured for model "${activeModel}"`);
+          throw new Error(noProviderFor(activeModel));
         }
         currentResolvedModel = resolvedModel;
         lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
@@ -1188,7 +1184,14 @@ export class NativeAgentDriver implements AgentDriver {
           : this.options.maxToolRounds;
         const maxRounds = normalizeMaxToolRounds(rawMaxRounds);
         const failedModelsThisTurn = new Set<string>();
-        const toolErrorBreaker = new ConsecutiveErrorBreaker();
+        let failedToolRounds = 0;
+        /** Ends the reply when the agent gets nowhere. */
+        const noteFailedTools = (): void => {
+          failedToolRounds += 1;
+          if (failedToolRounds < MAX_FAILED_TOOL_ROUNDS) return;
+          const last = history.findLast((m) => m.role === 'tool')?.content.replace(/^Error: /, '').trim().split('\n', 1)[0] ?? '';
+          throw new Error(toolsFailed(failedToolRounds, redactKnownValues(firstChars(last, 400), this.getEffectiveSecretValues())));
+        };
 
         const appendFullText = (chunk: string): void => {
           if (!chunk) return;
@@ -1728,7 +1731,6 @@ export class NativeAgentDriver implements AgentDriver {
                 canRetry: () => !deliveredOutput,
               });
               noteOutcome(providerIdFor(resolvedModel, endpoint));
-              errorBreaker.recordSuccess();
             } catch (primaryErr) {
               if (isAbortLikeError(primaryErr, localAbort.signal)) {
                 throw primaryErr;
@@ -1784,7 +1786,6 @@ export class NativeAgentDriver implements AgentDriver {
                         canRetry: () => !deliveredOutput,
                       });
                       noteOutcome(primaryProv);
-                      errorBreaker.recordSuccess();
                     } catch (retryErr) {
                       effectivePrimaryErr = retryErr;
                     }
@@ -1811,7 +1812,6 @@ export class NativeAgentDriver implements AgentDriver {
                       canRetry: () => !deliveredOutput,
                     });
                     noteOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
                   }
                 } catch (retryErr) {
                   effectivePrimaryErr = retryErr;
@@ -1920,7 +1920,6 @@ export class NativeAgentDriver implements AgentDriver {
                     preCallMutationSeq = compactionManager.getMutationSeq();
                     afterCompaction(reactiveOutcome.snapshot?.snapshotId);
                     noteOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
                     if (retryResponse?.usage) {
                       accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
                       recoveredUsageAccounted = true;
@@ -2041,7 +2040,6 @@ export class NativeAgentDriver implements AgentDriver {
                   currentResolvedModel = fbModel;
                   lastWarmEndpoint = { ep: fbEp, model: fbModel };
                   noteOutcome(fbProv);
-                  errorBreaker.recordSuccess();
                   break;
                 }
                 if (!recovered) {
@@ -2056,24 +2054,15 @@ export class NativeAgentDriver implements AgentDriver {
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
                   }
-                  const breakerState = errorBreaker.recordAllFailed();
-                  if (breakerState === 'break') {
-                    throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
-                  }
-                  if (breakerState === 'warn') {
-                    const remaining = CONSECUTIVE_ERROR_BREAK - errorBreaker.consecutiveErrors;
-                    callbacks.onThinkingDelta?.(`[Provider warning: ${errorBreaker.consecutiveErrors} consecutive failures; ${remaining} more will trip the circuit breaker]`);
-                  }
                   const extraSecrets = this.getEffectiveSecretValues();
+                  const safePrimaryMsg = redactKnownValues(
+                    effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
+                    extraSecrets,
+                  );
                   if (fallbackErrors.length > 0) {
-                    const baseMsg = redactKnownValues(
-                      effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
-                      extraSecrets,
-                    );
-                    throw new Error(`${baseMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
+                    throw new Error(`${safePrimaryMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
                   }
                   if (effectivePrimaryErr instanceof Error) {
-                    const safePrimaryMsg = redactKnownValues(effectivePrimaryErr.message, extraSecrets);
                     if (safePrimaryMsg !== effectivePrimaryErr.message) {
                       if (effectivePrimaryErr instanceof ProviderHttpError) {
                         throw new ProviderHttpError(safePrimaryMsg, {
@@ -2165,13 +2154,7 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
               if (!localAbort.signal.aborted) {
-                const toolBreakerState = toolErrorBreaker.recordAllFailed();
-                if (toolBreakerState === 'warn') {
-                  const rem = CONSECUTIVE_ERROR_BREAK - toolErrorBreaker.consecutiveErrors;
-                  callbacks.onThinkingDelta?.(`[Tool warning: ${toolErrorBreaker.consecutiveErrors} consecutive all-failed tool rounds; ${rem} more will stop the turn]`);
-                } else if (toolBreakerState === 'break') {
-                  throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: ${toolErrorBreaker.consecutiveErrors} consecutive tool rounds failed`);
-                }
+                noteFailedTools();
                 if (round + 1 >= maxRounds) {
                   hitToolRoundLimit = true;
                 }
@@ -2353,15 +2336,9 @@ export class NativeAgentDriver implements AgentDriver {
             // Guard against infinite all-failed tool loops (matching main:core/turn-loop.ts)
             if (!localAbort.signal.aborted && toolRoundOutcome.preparedCount > 0) {
               if (toolRoundOutcome.anyToolOk) {
-                toolErrorBreaker.recordSuccess();
+                failedToolRounds = 0;
               } else {
-                const toolBreakerState = toolErrorBreaker.recordAllFailed();
-                if (toolBreakerState === 'warn') {
-                  const rem = CONSECUTIVE_ERROR_BREAK - toolErrorBreaker.consecutiveErrors;
-                  callbacks.onThinkingDelta?.(`[Tool warning: ${toolErrorBreaker.consecutiveErrors} consecutive all-failed tool rounds; ${rem} more will stop the turn]`);
-                } else if (toolBreakerState === 'break') {
-                  throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: ${toolErrorBreaker.consecutiveErrors} consecutive tool rounds failed`);
-                }
+                noteFailedTools();
               }
             }
             if (!localAbort.signal.aborted && round + 1 >= maxRounds) {
@@ -2413,7 +2390,6 @@ export class NativeAgentDriver implements AgentDriver {
         if (!turnInFlight) {
           currentResolvedModel = model;
         }
-        errorBreaker.reset();
         lastWarmEndpoint = null;
         cacheWarmer?.pause();
       },

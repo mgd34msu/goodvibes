@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -524,6 +524,7 @@ export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: 
 }
 
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
+  if (saysToolsFailed(errorMessage)) return 'error';
   const lower = errorMessage.toLowerCase();
   if (
     lower.includes('context_overflow')
@@ -537,6 +538,9 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
   }
   if (
     saysNoKeyYet(errorMessage)
+    || saysNoProvider(errorMessage)
+    || lower.includes(' refused the key')
+    || lower.includes(' refused the sign-in')
     || lower.includes('preflight')
     || lower.includes('api key')
     || lower.includes('not authenticated')

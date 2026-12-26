@@ -21,6 +21,7 @@ import type {
   TurnSuspensionStatus,
   TurnUsage,
 } from '@goodvibes/contracts';
+import { failureInWords, firstChars } from '@goodvibes/contracts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
@@ -64,6 +65,16 @@ export interface RawCheckpointRowWithGroup {
   readonly created_at: number;
 }
 
+/** Why a reply failed also stands at the end of its text. Up to 4.4.0 both had the answer of the provider as it came. */
+function whyItFailed({ content, error }: RawMessageRowWithTree): Pick<MessageRecord, 'content' | 'error'> {
+  if (!error) return { content };
+  const said = failureInWords(error);
+  return {
+    content: said !== error && content.endsWith(error) ? `${firstChars(content, content.length - error.length)}${said}` : content,
+    error: said,
+  };
+}
+
 export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
   return {
     id: r.id,
@@ -72,7 +83,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.parent_id ? { parentId: r.parent_id } : {}),
     ...(r.branch_id ? { branchId: r.branch_id } : {}),
     role: r.role as MessageRecord['role'],
-    content: r.content,
+    ...whyItFailed(r),
     ...(r.thinking ? { thinking: r.thinking } : {}),
     ...(r.driver_id ? { driverId: r.driver_id as DriverId } : {}),
     deliveryState: r.delivery_state as MessageRecord['deliveryState'],
@@ -81,7 +92,6 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.parts_json ? { parts: JSON.parse(r.parts_json) as MessagePart[] } : {}),
     ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
     ...(r.model ? { model: r.model } : {}),
-    ...(r.error ? { error: r.error } : {}),
     ...(r.is_steered ? { isSteered: true } : {}),
     ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     createdAt: r.created_at,

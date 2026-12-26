@@ -35,6 +35,7 @@ import {
 import { ConnectionListError, readConnectionModels } from './connection-check.ts';
 import { loadCustomProviders } from './connection-file.ts';
 import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
+import { sentElsewhere } from './provider-error.ts';
 import {
   asRecord,
   canReach,
@@ -86,7 +87,7 @@ async function fetchPinnedDiscovery(
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Unexpected redirect (HTTP ${resp.status}) from ${url.origin}`);
+      throw sentElsewhere(url.host, resp, url.href);
     }
     return resp;
   }
@@ -436,8 +437,9 @@ export async function resolveLiveProviderEndpoint(
     }
     const providerSpec = provider ? (BUILTIN_PROVIDER_MAP.get(provider) ?? custom) : undefined;
     const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && localEnvEndpoints.some((e) => e.id === provider));
-    if (ep && isSpecLocal && !ep.localOnly) {
-      ep = { ...ep, localOnly: true };
+    if (ep) {
+      const name = ep.name ?? providerSpec?.displayName ?? localEnvEndpoints.find((e) => e.id === provider)?.displayName ?? provider;
+      ep = { ...ep, ...(name === undefined ? {} : { name }), ...(isSpecLocal ? { localOnly: true } : {}) };
     }
     const bedrockAccessKeyId = !customResolved && isBedrock
       ? await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver)

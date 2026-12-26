@@ -6,6 +6,7 @@ import {
   clockTime,
   computerTimeZone,
   defineModule,
+  failureInWords,
   firstChars,
   formatEveryInterval,
   isScheduleOver,
@@ -1289,7 +1290,7 @@ export class ScheduleStore {
       scheduleId: r.schedule_id,
       ranAt: r.ran_at,
       status: r.status as ScheduleRunStatus,
-      ...(r.note ? { note: r.note } : {}),
+      ...(r.note ? { note: failureInWords(r.note) } : {}),
     }));
   }
 }

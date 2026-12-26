@@ -624,15 +624,21 @@ export async function seenOnNtfy({ call, token, topicUrl, since, own, signal }: 
 }
 
 async function* linesOf(resp: Response): AsyncGenerator<string> {
+  const reader = resp.body?.getReader();
+  if (!reader) return;
   const decoder = new TextDecoder();
   let rest = '';
-  for await (const piece of resp.body ?? []) {
-    const lines = (rest + decoder.decode(piece, { stream: true })).split('\n');
-    rest = lines.pop() ?? '';
-    if (rest.length > MAX_NTFY_LINE_BUFFER_CHARS) throw new HistoryRefusedError('ntfy sent a line that is too long');
-    yield* lines;
+  try {
+    for (let piece = await reader.read(); !piece.done; piece = await reader.read()) {
+      const lines = (rest + decoder.decode(piece.value, { stream: true })).split('\n');
+      rest = lines.pop() ?? '';
+      if (rest.length > MAX_NTFY_LINE_BUFFER_CHARS) throw new HistoryRefusedError('ntfy sent a line that is too long');
+      yield* lines;
+    }
+    yield rest;
+  } finally {
+    await reader.cancel().catch(() => {});
   }
-  yield rest;
 }
 
 function parsed(line: string): unknown {

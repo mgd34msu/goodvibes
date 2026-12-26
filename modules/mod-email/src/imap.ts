@@ -17,7 +17,7 @@ import {
   quoteImapString,
 } from './imap-protocol.ts';
 import { MAX_TEXT_BYTES, type MissingText } from './mail-text.ts';
-import { decodeRfc2047 } from './mime.ts';
+import { decodeRfc2047, type ComposedMail } from './mime.ts';
 import {
   connectPinnedMailSocket,
   createLineSocketReader,
@@ -114,7 +114,7 @@ export async function appendDraftViaImap(config: {
   readonly port: number;
   readonly user: string;
   readonly pass: string;
-  readonly rawMessage: string;
+  readonly mail: ComposedMail;
   readonly mailbox?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly socketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
@@ -159,14 +159,13 @@ export async function appendDraftViaImap(config: {
       mailbox = special.drafts ?? 'Drafts';
     }
 
-    const normalizedRaw = config.rawMessage.replace(/\r\n|\r|\n/g, '\r\n');
-    const appendHeader = buildImapAppendHeader('A3', mailbox, normalizedRaw, ['\\Draft', '\\Seen']);
-    io.sendLine(appendHeader.commandLine);
+    io.sendLine(buildImapAppendHeader('A3', mailbox, config.mail.sizeBytes));
     const cont = await io.readImapUntilContinuationOrTag('A3');
     if (!cont.ready) {
       throw new Error(`IMAP APPEND rejected: ${redactKnownValues(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
     }
-    await io.sendAll(Buffer.from(`${normalizedRaw}\r\n`));
+    await io.sendAll(config.mail.pieces());
+    await io.sendAll(['\r\n']);
     const appendLines = await io.readImapUntilTag('A3');
     if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
       throw new Error(`IMAP APPEND failed: ${redactKnownValues(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);

@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto';
-import { accessSync, chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, read, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, lstatSync, mkdirSync, mkdtempSync, openSync, read, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Pace } from '@goodvibes/sandbox';
-import { beginIndex, type ChangedFiles, type LastIndex } from './checkpoint-index.ts';
-import { listAllGit, listGit, look, nameLine, nameText, placeOf } from './file-names.ts';
+import { z } from 'zod';
+import type { ChangedFiles } from './checkpoint-index.ts';
+import { listGit, look, nameLine, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
-import { indexEntries, PIECE, type HashSize } from './index-file.ts';
+import { PIECE, type HashSize } from './index-file.ts';
 import { addToIndex, updateIndex } from './sparse-checkout.ts';
+import { findInTree, FOLDER, listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
+import { whenAllEnded } from './when-all-ended.ts';
 
 /**
  * Git can store a file in another form than it has on disk: with other line ends, in another encoding, through a filter
@@ -20,14 +23,17 @@ export interface OwnBytes {
   readonly raw: string;
   /** Files whose contents Git LFS keeps. It has them byte for byte, so they are not stored twice. */
   readonly lfs: readonly string[];
+  /** Files that only their owner may read, which Git doesn't know. */
+  readonly closed: readonly string[];
 }
 
-export const NO_OWN_BYTES: OwnBytes = { raw: '', lfs: [] };
+export const OwnBytesSchema = z.object({ raw: z.string(), lfs: z.array(z.string()), closed: z.array(z.string()) });
+
+export const NO_OWN_BYTES: OwnBytes = { raw: '', lfs: [], closed: [] };
 
 const FILE = '100644';
 const EXECUTABLE = '100755';
 const LINK = '120000';
-const SUBMODULE = 0o160000;
 /** Stands behind the contents of a file that Git LFS keeps. */
 const IN_LFS = ' lfs';
 
@@ -197,7 +203,7 @@ export async function storeOwnBytes(
   const own = new Map<string, string>();
   const modesDiffer = canDiffer.modes && keepsExecutableBit(tmpDir);
   if (canDiffer.contents || modesDiffer) {
-    const files = new Map(changed.flatMap((file) => (file.mode === SUBMODULE ? [] : [[file.name, file] as const])));
+    const files = new Map(changed.flatMap((file) => (file.mode === 0o160000 ? [] : [[file.name, file] as const])));
     const onDisk = await readOnDisk(worktree, [...files.keys()], canDiffer.contents ? undefined : (name) => files.get(name)!.sha);
     const toStore: string[] = [];
     for (const [name, content] of onDisk) {
@@ -216,7 +222,8 @@ export async function storeOwnBytes(
     }
     if (toStore.length > 0) for (const [name, content] of await storeAsTheyAre(worktree, toStore)) own.set(name, content);
   }
-  if (own.size === 0 && (!before.raw || touched.size === 0)) return { raw: before.raw, lfs };
+  const closed = [...before.closed.filter((name) => !touched.has(name)), ...await findClosed(worktree, changed)];
+  if (own.size === 0 && (!before.raw || touched.size === 0)) return { raw: before.raw, lfs, closed };
 
   const options = optionsFor(worktree, 'own-index');
   if (before.raw) {
@@ -225,75 +232,117 @@ export async function storeOwnBytes(
   }
   await addToIndex(top, own, options);
   const raw = await run(top, ['write-tree'], options);
-  return { raw: raw === createHash(algorithmOf(hashSize)).update('tree 0\0').digest('hex') ? '' : raw, lfs };
+  return { raw: raw === createHash(algorithmOf(hashSize)).update('tree 0\0').digest('hex') ? '' : raw, lfs, closed };
 }
 
-/** The files of a tree or commit, each with its mode and the name of its contents. `below` is a folder in it. */
-export async function listTree(top: string, tree: string, c: VcsContainmentOptions, below = ''): Promise<Map<string, string>> {
-  const files = new Map<string, string>();
-  await listGit(top, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', tree, ...(below ? [nameText(below)] : [])], c, (entry) => {
-    const tab = entry.indexOf('\t');
-    const [mode, , sha] = entry.slice(0, tab).split(' ');
-    files.set(entry.slice(tab + 1), `${mode} ${sha}`);
-  });
-  return files;
-}
+const FOR_OTHERS = 0o077;
 
-/** The same for how files are on disk, for those that are in `files`. */
-async function applyOwnBytes(files: Map<string, string>, { raw, lfs }: OwnBytes, worktree: Worktree): Promise<void> {
-  if (raw) {
-    for (const [name, content] of await listTree(worktree.top, raw, worktree.containment)) if (files.has(name)) files.set(name, content);
-  }
-  for (const name of lfs) {
-    const content = files.get(name);
-    if (content !== undefined) files.set(name, content + IN_LFS);
-  }
-}
-
-/** What of `names` is known to be on disk just as it was when the last checkpoint was made. */
-async function readKnown(worktree: Worktree, last: LastIndex, names: ReadonlyMap<string, string>): Promise<Map<string, string>> {
-  const known = new Map<string, string>();
+/** Those of the files that only their owner may read. None where every file is made like that. */
+async function findClosed({ top, tmpDir }: Worktree, changed: ChangedFiles['changed']): Promise<readonly string[]> {
+  if ((process.umask() & FOR_OTHERS) === FOR_OTHERS) return [];
+  const closed: string[] = [];
   const pace = new Pace();
-  for (const entry of indexEntries(last.file, worktree.hashSize)) {
-    const name = entry.name();
-    if (names.has(name)) known.set(name, `${entry.mode.toString(8)} ${entry.sha()}`);
+  for (const { name } of changed) {
+    const st = look(placeOf(top, name));
+    if (st?.isFile() && (st.mode & FOR_OTHERS) === 0) closed.push(name);
     if (pace.isDue()) await pace.rest();
   }
-  await applyOwnBytes(known, last.own, worktree);
-  await listGit(worktree.top, CHANGED_ON_DISK, { ...optionsFor(worktree), env: { GIT_INDEX_FILE: last.file } }, (name) => known.delete(name));
-  return known;
+  // Some disks have the same rights for all files.
+  return closed.length > 0 && keepsExecutableBit(tmpDir) ? closed : [];
 }
 
-/** Git says so by the times of a file alone. */
-const CHANGED_ON_DISK = ['diff-files', '--no-ext-diff', '--ignore-submodules=all', '--name-only', '-z'] as const;
+const isInLfs = (content: string): boolean => content.endsWith(IN_LFS);
+
+/** The two alike for a disk that doesn't keep the executable bit. */
+const comparable = (content: string | null | undefined, keepsBit: boolean): string | null =>
+  (keepsBit || !content?.startsWith(EXECUTABLE) ? content ?? null : FILE + content.slice(FILE.length));
 
 /**
- * Puts the files of a checkpoint back, as they were, and leaves alone those that are like that already. `files` are
- * the ones to put back, as `listTree` has them for its commit. Checkpoints of before version 4.5.0 have no `own`: then
- * each file that differs from what Git has stored comes back the way that Git writes it.
+ * Finds the files below the folder `below` that are otherwise now than in a checkpoint: `head` is how it has them. Both
+ * are how the file is on disk, for `putFilesBack`. Checkpoints of before version 4.5.0 have no `own`: they only know what
+ * Git had stored of a file, so only those count of which Git has stored something else now.
  */
-export async function putFilesBack(
+export async function compareWithCheckpoint(
   worktree: Worktree,
-  { commit, files, own, last }: { readonly commit: string; readonly files: ReadonlyMap<string, string>; readonly own: OwnBytes | undefined; readonly last: LastIndex | undefined },
-): Promise<void> {
-  const { top, tmpDir, hashSize } = worktree;
+  checkpoint: { readonly commit: string; readonly own: OwnBytes | undefined },
+  now: { readonly tree: string; readonly own: OwnBytes },
+  below: string,
+): Promise<Differences> {
+  const { top, tmpDir, hashSize, containment: c } = worktree;
+  const { commit, own } = checkpoint;
+  const none = createHash(algorithmOf(hashSize)).update('tree 0\0').digest('hex');
+  const [stored, raw] = await whenAllEnded([
+    listDifferences(top, ['diff-tree', '-r', commit, now.tree], c, below),
+    !own || own.raw === now.own.raw ? new Map() as Differences : listDifferences(top, ['diff-tree', '-r', own.raw || none, now.own.raw || none], c, below),
+  ]);
+  const [lfsThen, lfsNow] = [new Set(own?.lfs), new Set(now.own.lfs)];
+  const names = new Set([...stored.keys(), ...raw.keys()]);
+  if (own) {
+    for (const name of [...own.lfs, ...now.own.lfs]) if (lfsThen.has(name) !== lfsNow.has(name) && (below === '' || name.startsWith(`${below}/`))) names.add(name);
+  }
+  // What is no difference in one of the two is the same in both.
+  const [storedAlike, rawAlike] = await whenAllEnded([
+    findInTree(top, commit, [...names].filter((name) => !stored.has(name)), c),
+    findInTree(top, now.own.raw, [...names].filter((name) => !raw.has(name)), c),
+  ]);
   const keepsBit = keepsExecutableBit(tmpDir);
-  const before = new Map<string, number>();
-  const write = async (names: readonly string[], how: (these: readonly (readonly [string, string])[]) => Promise<void>, wanted: ReadonlyMap<string, string>): Promise<void> => {
-    if (names.length === 0) return;
-    for (const name of names) {
+  // A folder can be there where the other has a file.
+  const isFile = (content: string | null | undefined): content is string => typeof content === 'string' && !content.startsWith(FOLDER);
+  const contentOf = (itsStored: string | null | undefined, itsRaw: string | null | undefined, isLfs: boolean): string | null => {
+    if (!isFile(itsStored)) return null;
+    return itsStored.startsWith(SUBMODULE) ? itsStored : `${isFile(itsRaw) ? itsRaw : itsStored}${isLfs ? IN_LFS : ''}`;
+  };
+  const differences = new Map<string, { head: string | null; now: string | null }>();
+  for (const name of names) {
+    const [itsStored, itsRaw] = [stored.get(name), raw.get(name)];
+    const how = {
+      head: contentOf(itsStored ? itsStored.head : storedAlike.get(name), own ? (itsRaw ? itsRaw.head : rawAlike.get(name)) : undefined, lfsThen.has(name)),
+      now: contentOf(itsStored ? itsStored.now : storedAlike.get(name), itsRaw ? itsRaw.now : rawAlike.get(name), lfsNow.has(name)),
+    };
+    if (!own || comparable(how.head, keepsBit) !== comparable(how.now, keepsBit)) differences.set(name, how);
+  }
+  return differences;
+}
+
+/** Those of these files that are not on disk like this. */
+export async function findOthers(worktree: Worktree, files: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+  const { top, tmpDir, hashSize } = worktree;
+  const inLfs = [...files].flatMap(([name, content]) => (isInLfs(content) ? [name] : []));
+  const there = await readOnDisk(worktree, [...files].flatMap(([name, content]) => (isInLfs(content) ? [] : [name])));
+  for (const [name, content] of await readOnDisk(worktree, inLfs, () => '')) {
+    if (!content.startsWith(LINK)) there.set(name, `${content}${await lfsPointerName(placeOf(top, name), hashSize)}${IN_LFS}`);
+  }
+  const keepsBit = keepsExecutableBit(tmpDir);
+  return new Map([...files].filter(([name, content]) => comparable(there.get(name), keepsBit) !== comparable(content, keepsBit)));
+}
+
+/**
+ * Writes files as `compareWithCheckpoint` has them. `own` is what is known of them beside what Git had stored: without it,
+ * each comes back the way that Git writes it.
+ */
+export async function putFilesBack(worktree: Worktree, files: ReadonlyMap<string, string>, own: OwnBytes | undefined): Promise<void> {
+  const { top, tmpDir, hashSize } = worktree;
+  const closed = new Set(own?.closed);
+  const keepsBit = keepsExecutableBit(tmpDir);
+  const pace = new Pace();
+  const write = async (these: readonly (readonly [name: string, content: string])[], how: (these: readonly (readonly [string, string])[]) => Promise<void>): Promise<void> => {
+    if (these.length === 0) return;
+    const before = new Map<string, number>();
+    for (const [name] of these) {
       const st = look(placeOf(top, name));
       if (st?.isFile()) before.set(name, st.mode);
+      if (pace.isDue()) await pace.rest();
     }
-    await how(names.map((name) => [name, wanted.get(name)!.slice(0, 7 + hashSize * 2)]));
-    for (const name of names) {
+    await how(these.map(([name, content]) => [name, content.slice(0, 7 + hashSize * 2)]));
+    for (const [name, content] of these) {
       const place = placeOf(top, name);
       const st = look(place);
       if (!st) throw new Error(`"${nameText(name)}" was not written`);
+      if (pace.isDue()) await pace.rest();
       if (!st.isFile() || !keepsBit) continue;
       // Git makes every file anew. One that only its owner may read stays like that.
-      const mode = (before.get(name) ?? st.mode) & 0o777;
-      const right = wanted.get(name)!.startsWith(EXECUTABLE) ? mode | ((mode & 0o444) >> 2) : mode & ~0o111;
+      const mode = (before.get(name) ?? st.mode) & (closed.has(name) ? 0o700 : 0o777);
+      const right = content.startsWith(EXECUTABLE) ? mode | ((mode & 0o444) >> 2) : mode & ~0o111;
       if (right !== (st.mode & 0o777)) chmodSync(place, right);
     }
   };
@@ -305,49 +354,35 @@ export async function putFilesBack(
   };
 
   if (!own) {
-    const options = optionsFor(worktree, 'index');
-    await beginIndex(top, commit, last, join(tmpDir, 'index'), options);
-    const findDifferent = async (): Promise<readonly string[]> => {
-      // This compares the contents of files whose times are other ones. It ends with an error when one differs.
-      await execHardenedGit(top, ['update-index', '-q', '--ignore-submodules', '--refresh'], options);
-      return (await listAllGit(top, CHANGED_ON_DISK, options)).filter((name) => files.has(name));
-    };
-    let different = await findDifferent();
-    // By what these say, others can be different or not. So they have to be there first.
-    const attributes = different.filter((name) => /(?:^|\/)\.gitattributes$/i.test(name));
+    const isAttributes = (name: string): boolean => /(?:^|\/)\.gitattributes$/i.test(name);
+    const attributes = [...files].filter(([name]) => isAttributes(name));
+    let others = [...files].filter(([name]) => !isAttributes(name));
     if (attributes.length > 0) {
-      await write(attributes, asGitWritesIt, files);
-      different = await findDifferent();
+      await write(attributes, asGitWritesIt);
+      // By what these say now, others can be right already.
+      const onDisk = await readOnDisk(worktree, others.map(([name]) => name), () => '');
+      const regular = [...onDisk].flatMap(([name, content]) => (content.startsWith(LINK) ? [] : [name]));
+      const shas = await hashObjects(top, [], regular, optionsFor(worktree));
+      const asStored = new Map(regular.map((name, i) => [name, `${onDisk.get(name)!}${shas[i] ?? ''}`]));
+      others = others.filter(([name, content]) => comparable(asStored.get(name), keepsBit) !== comparable(content, keepsBit));
     }
-    await write(different, asGitWritesIt, files);
+    await write(others, asGitWritesIt);
     return;
   }
 
-  const wanted = new Map(files);
-  await applyOwnBytes(wanted, own, worktree);
-  const isInLfs = (name: string): boolean => wanted.get(name)!.endsWith(IN_LFS);
-  const there = last ? await readKnown(worktree, last, wanted) : new Map<string, string>();
-  const unknown = [...wanted.keys()].filter((name) => !there.has(name));
-  for (const [name, content] of await readOnDisk(worktree, unknown.filter((name) => !isInLfs(name)))) there.set(name, content);
-  for (const [name, content] of await readOnDisk(worktree, unknown.filter(isInLfs), () => '')) {
-    if (!content.startsWith(LINK)) there.set(name, `${content}${await lfsPointerName(placeOf(top, name), hashSize)}${IN_LFS}`);
-  }
-  const comparable = (content: string | undefined): string | undefined => (keepsBit || !content?.startsWith(EXECUTABLE) ? content : FILE + content.slice(FILE.length));
-  const different = [...wanted.keys()].filter((name) => comparable(there.get(name)) !== comparable(wanted.get(name)));
-
-  await write(different.filter((name) => !isInLfs(name)), async (these) => {
+  await write([...files].filter(([, content]) => !isInLfs(content)), async (these) => {
     const { folder, options } = makePlainRepository(worktree);
     await addToIndex(folder, these, options);
     await run(folder, ['checkout-index', '-a', '-f', `--prefix=${top}/`], options);
-  }, wanted);
-  await write(different.filter(isInLfs), asGitWritesIt, wanted);
+  });
+  await write([...files].filter(([, content]) => isInLfs(content)), asGitWritesIt);
 }
 
 /** An empty repository that uses the contents of the real one, and in which Git writes all files as they are stored. */
 function makePlainRepository({ top, tmpDir, hashSize, containment }: Worktree): { readonly folder: string; readonly options: GitExecOptions } {
   const { commonDir, gitDir } = discoverRepoLayout(top);
   const contents = join(commonDir ?? gitDir ?? join(top, '.git'), 'objects');
-  const folder = join(tmpDir, 'plain');
+  const folder = mkdtempSync(join(tmpDir, 'plain-'));
   const git = join(folder, '.git');
   for (const part of [join('objects', 'info'), 'refs', 'info']) mkdirSync(join(git, part), { recursive: true });
   writeFileSync(join(git, 'HEAD'), 'ref: refs/heads/none\n');

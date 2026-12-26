@@ -21,6 +21,7 @@ import { CI_WATCH_NODE_PREFIX, type ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient, type Asker } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
@@ -217,6 +218,7 @@ export function AutomationView(props: {
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const wfRows = useRowKeys(wfSteps.length);
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -407,10 +409,11 @@ export function AutomationView(props: {
     setConfirmAction(null);
     if (state.connection === 'connected') setOffTab(undefined);
   }, [tab, state.connection, client]);
-  const ciNews = tab === 'ci'
+  /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
+  const news = tab === 'ci'
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
-    : undefined;
-  useReadingByItself(client, state.connection === 'connected', ciNews, (why) => void loadTab(why), tab);
+    : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
+  useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
 
   const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
     const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
@@ -512,7 +515,7 @@ export function AutomationView(props: {
                     setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
                   };
                   return (
-                    <div key={idx} className="gv-card" style={{ padding: 10, gap: 6 }}>
+                    <div key={wfRows.keys[idx]} className="gv-card" style={{ padding: 10, gap: 6 }}>
                       <div className="gv-row-between">
                         <strong style={{ fontSize: 12 }}>Step {idx + 1}</strong>
                         {wfSteps.length > 1 && (
@@ -522,6 +525,7 @@ export function AutomationView(props: {
                             aria-label={`Remove step ${step.id || idx + 1}`}
                             onClick={() => {
                               const removedId = step.id.trim();
+                              wfRows.drop(idx);
                               setWfSteps((prev) => prev
                                 .filter((_, i) => i !== idx)
                                 .map((s) => ({ ...s, dependsOn: s.dependsOn.filter((d) => d !== removedId) })));
@@ -1242,6 +1246,7 @@ export function AutomationView(props: {
             <HooksPanel
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.hooks}
               onNotify={onNotify}
               onModuleOff={() => setOffTab('hooks')}
             />

@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:f
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertSafeWorkspaceDir, removeTreeSync } from '@goodvibes/sandbox';
 import { isReadable } from './checkpoint-notes.ts';
-import { hashSizeOf } from './exact-files.ts';
+import { hashSizeOf, type Worktree } from './exact-files.ts';
 import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {
@@ -307,10 +307,11 @@ async function commitWorktree(
     await keepLeftOutFiles(worktree, c, options, true);
     const top = discoverRepoLayout(worktree).worktreeRoot ?? worktree;
     const hashSize = hashSizeOf(headSha ?? (await gitOutput(worktree, ['hash-object', '-t', 'tree', '/dev/null'], 'store the files', c)).trim());
-    const unreadable = new Set(await addAllFiles({ top, tmpDir: dir, hashSize, containment: c }, options, left.folders));
+    const from: Worktree = { top, tmpDir: dir, hashSize, containment: c };
+    const unreadable = new Set(await addAllFiles(from, options, left.folders));
     for (const path of ignored) if (!isReadable(placeOf(worktree, path))) unreadable.add(path);
     if (unreadable.size > 0) warnings.push(`Could not be read, so it stays behind: ${quoted([...unreadable].map(nameText))}.`);
-    await addIgnoredFiles(worktree, ignored.filter((path) => !unreadable.has(path)), options);
+    await addIgnoredFiles(from, ignored.filter((path) => !unreadable.has(path)), options);
     return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), headSha, c);
   });
 

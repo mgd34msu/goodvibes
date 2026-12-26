@@ -23,7 +23,6 @@ import {
   sameValues,
   unrefTimer,
   waitRowId,
-  withoutMiddle,
 } from '@goodvibes/contracts';
 import {
   detectUnverifiableCommand,
@@ -106,13 +105,11 @@ import {
 } from './attachment-files.ts';
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
-import { noteReadOutside, workflowSources } from './workflow-sources.ts';
+import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
-/** So much a workflow step is told of all the steps before it together. */
-const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 /** A program that starts faster is not worth a line in the chat. */
 const SHOW_START_AFTER_MS = 3_000;
 /** Everything else has its turn between the steps that end a longer reply. */
@@ -2895,9 +2892,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
-    const prior = Object.entries(priorOutputs);
-    const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
-    const priorSummary = prior.map(([k, v]) => `[${k}]: ${withoutMiddle(v, maxEach)}`).join('\n');
+    const priorSummary = Object.entries(readableOutputs(priorOutputs)).map(([k, v]) => `[${k}]: ${v}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;

@@ -4,6 +4,7 @@ import {
   type EventEnvelope,
   type SessionEvent,
 } from '@goodvibes/contracts';
+import { endsInHalf } from './whole-texts.ts';
 
 export type StreamingDeltaEvent = Extract<SessionEvent, { type: 'turn.delta' | 'turn.thinking_delta' }>;
 export type StreamingDeltaKind = StreamingDeltaEvent['type'];
@@ -304,7 +305,8 @@ export class StreamingDeltaCoalescer {
     for (const [key, item] of this.pendingDurable.entries()) {
       if (this.longFlushTimers.has(item.sessionId)) continue;
       keys.push(key);
-      if (!item.delta) continue;
+      const delta = endsInHalf(item.delta) ? item.delta.slice(0, -1) : item.delta;
+      if (!delta) continue;
       entries.push({
         sessionId: item.sessionId,
         at: item.at,
@@ -314,7 +316,7 @@ export class StreamingDeltaCoalescer {
               sessionId: item.sessionId,
               turnId: item.turnId,
               assistantMessageId: item.assistantMessageId,
-              delta: item.delta,
+              delta,
               offset: item.offset,
             }
           : {
@@ -322,7 +324,7 @@ export class StreamingDeltaCoalescer {
               sessionId: item.sessionId,
               turnId: item.turnId,
               assistantMessageId: item.assistantMessageId,
-              delta: item.delta,
+              delta,
               offset: item.offset,
             },
       });
@@ -337,9 +339,14 @@ export class StreamingDeltaCoalescer {
     return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta'))?.delta;
   }
 
+  /** These are stored, except for half a character at the end of one, which waits for its other half. */
   deleteDurableKeys(keys: readonly string[]): void {
     for (const key of keys) {
+      const item = this.pendingDurable.get(key);
       this.pendingDurable.delete(key);
+      if (!item || !endsInHalf(item.delta)) continue;
+      const stored = item.delta.length - 1;
+      this.pendingDurable.set(key, { ...item, offset: item.offset + stored, delta: item.delta.slice(stored) });
     }
   }
 

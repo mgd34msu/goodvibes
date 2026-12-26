@@ -21,14 +21,16 @@ interface BudgetPage {
   readonly total?: number | undefined;
 }
 
-export function CardBudget({ client, profileId, label, onClose }: {
+export function CardBudget({ client, changes, profileId, label, onClose }: {
   readonly client: GoodVibesClient | null;
+  /** Another number whenever something was bought or a purchase changed. */
+  readonly changes: number;
   readonly profileId: string;
   readonly label: string;
   readonly onClose: () => void;
 }) {
   const [spent, setSpent] = useState<BudgetPage>();
-  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, undefined, async (call, { limit, offset }) => {
+  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, changes, async (call, { limit, offset }) => {
     const page = await call('payments.budgetStatus', { profileId, limit, offset }) as BudgetPage;
     setSpent(page);
     return { items: page.recent, total: page.total ?? page.recent.length };

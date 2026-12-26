@@ -251,9 +251,9 @@ describe('All 12 Findings', () => {
 
       await readyPromise;
       await ctrl!.openWorkspaceModal('changes');
-      // Press 'r' twice (2-step destructive confirmation) to revert via git.revertHunk / git.revertFile against real daemon
-      ctrl!.feedInput('r');
-      ctrl!.feedInput('r');
+      // Press 'r' twice (2-step destructive confirmation) to revert via git.revertHunk / git.revertFile against real daemon.
+      // F9 in between: a key that is held down confirms nothing.
+      ctrl!.feedInput('r\x1b[20~r');
 
       // Wait reactively via polling the real git file without clock sleeps (use async git status check via promise ticks)
       let reverted = false;

@@ -388,6 +388,8 @@ export class MemoryStore {
   private vec0Available = false;
   private provider: EmbeddingProvider;
   private readonly nodeId: string;
+  /** Called when a memory comes, changes or goes, or when something was looked through or decided. Not when one is used. */
+  onListChanged: (() => void) | undefined;
   /** The order of the hits of the latest searches, for the pages that follow the first. */
   private readonly rankings = new Map<string, ReadonlyArray<Omit<MemorySearchHit, 'record'> & { readonly id: string }>>();
 
@@ -644,6 +646,7 @@ export class MemoryStore {
     if (scope !== 'session') {
       this.db.query('DELETE FROM mod_memory_tombstones WHERE memory_id = ?').run(id);
     }
+    this.onListChanged?.();
 
     const record = this.get(id)!;
     return record;
@@ -1267,6 +1270,7 @@ export class MemoryStore {
       return deleted;
     });
     const deleted = tx();
+    if (deleted) this.onListChanged?.();
     if (deleted && this.vec0Available) {
       try { this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(id); } catch { /* ignore */ }
     }
@@ -1291,6 +1295,7 @@ export class MemoryStore {
       ...options,
       vec0Available: this.vec0Available,
     });
+    if (res.applied) this.onListChanged?.();
     if (res.applied && res.needsReembed && options?.reembed !== false) {
       const rec = this.get(res.memoryId);
       if (rec) {
@@ -1301,7 +1306,9 @@ export class MemoryStore {
   }
 
   ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone, options?: { readonly authenticatedSenderId?: string | undefined }): MemoryReplicationIngestResult {
-    return ingestReplicatedTombstoneIntoDb(this.db, tombstone, { ...options, vec0Available: this.vec0Available });
+    const res = ingestReplicatedTombstoneIntoDb(this.db, tombstone, { ...options, vec0Available: this.vec0Available });
+    if (res.applied) this.onListChanged?.();
+    return res;
   }
 
   recordInjected(ids: readonly string[], now = Date.now()): void {
@@ -1940,7 +1947,9 @@ export class MemoryStore {
       this.pruneConsolidationProposals();
       return { receipt: persistedReceipt, proposals: freshProposals };
     });
-    return runTx.immediate();
+    const result = runTx.immediate();
+    this.onListChanged?.();
+    return result;
   }
 
   /** The runs and what waits for a decision, each newest first and page by page, with how many there are. */
@@ -2094,6 +2103,7 @@ export class MemoryStore {
       this.pruneConsolidationProposals();
       return { ok: true, status: 'kept' };
     })();
+    this.onListChanged?.();
 
     if (deletedVecId && this.vec0Available) {
       try { this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(deletedVecId); } catch { /* ignore */ }
@@ -2178,6 +2188,7 @@ export function createMemoryModule(
       scheduler?.stop();
       usageTracker?.dispose();
       const s = getStore();
+      s.onListChanged = () => ctx.listChanged?.('memory');
       const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
       const untilStopped = (call: RpcCall | undefined): AbortSignal =>
         call ? AbortSignal.any([activeDisposeController.signal, call.signal]) : activeDisposeController.signal;

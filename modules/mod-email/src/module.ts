@@ -10,12 +10,12 @@ import type {
 import { attachmentView } from './attachment-view.ts';
 import {
   EMAIL_FOLDERS,
-  MAX_ATTACHMENTS_PER_EMAIL,
   normalizeEmailSessionId,
   type EmailFolder,
   type EmailSenderFn,
   type EmailTransportOptions,
 } from './headers-and-attachments.ts';
+import { MailEndUnknownError } from './mail-handover.ts';
 import { EmailService } from './service.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
@@ -50,7 +50,7 @@ export function createEmailModule(
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
         'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
-        'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
+        'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
     },
     setup(ctx) {
@@ -194,12 +194,12 @@ export function createEmailModule(
             filename: z.string().trim().min(1).max(255),
             contentType: z.string().trim().min(1).max(128),
             contentBase64: z.string().min(1),
-          })).max(MAX_ATTACHMENTS_PER_EMAIL).optional(),
+          })).optional(),
           draftId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertOwnerSession('email.send');
-          return getService().send(p);
+          return getService().send(p, { signal: call?.signal, onLastStep: call?.goesThrough });
         },
       });
       ctx.registerTool?.({
@@ -342,7 +342,13 @@ export function createEmailModule(
           const svc = getService();
           const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string; repliesTo?: string };
           const accountId = from ? await svc.senderNamed(from) : undefined;
-          const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) });
+          let sent: Awaited<ReturnType<typeof svc.send>>;
+          try {
+            sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) }, { signal: toolCtx?.signal });
+          } catch (err) {
+            if (!(err instanceof MailEndUnknownError)) throw err;
+            return { output: err.message, detail: mail.to };
+          }
           return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });
@@ -547,7 +553,9 @@ export function createEmailModule(
         }),
         handler: async (p) => {
           assertOwnerSession('email.expectations.add');
-          return getService().supervisor.addExpectation(p);
+          const expectation = getService().supervisor.addExpectation(p);
+          getService().mailsChanged();
+          return expectation;
         },
       });
       ctx.registerRpc({
@@ -558,6 +566,18 @@ export function createEmailModule(
         handler: async (p) => {
           assertOwnerSession('email.expectations.list');
           return { expectations: getService().supervisor.listExpectations(p?.includeMatched ?? false) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.expectations.remove',
+        riskClass: 'admin',
+        description: 'Stop waiting for a mail, or take one that has arrived or did not come off the list',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async ({ id }) => {
+          assertOwnerSession('email.expectations.remove');
+          const removed = getService().supervisor.removeExpectation(id);
+          if (removed) getService().mailsChanged();
+          return { removed };
         },
       });
       ctx.registerRpc({

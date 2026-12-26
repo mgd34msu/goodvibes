@@ -640,6 +640,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      onListChanged: (list) => {
+        if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list });
+      },
     });
     cleanupRefs.registry = registry;
 

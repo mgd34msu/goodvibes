@@ -73,6 +73,9 @@ function holdsTerms(bookmark: BookmarkRecord, terms: readonly string[]): boolean
 }
 
 export class BookmarkStore {
+  /** Called when a bookmark comes or goes. */
+  onListChanged: (() => void) | undefined;
+
   constructor(
     private readonly db: Database,
     private readonly options?: BookmarkStoreOptions,
@@ -173,6 +176,7 @@ export class BookmarkStore {
     this.db.query(
       'INSERT INTO mod_bookmarks (id, url, title, notes, tags_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(id, url, title, notes ?? null, JSON.stringify(tags), createdAt);
+    this.onListChanged?.();
     return { id, url, title, ...(notes !== undefined ? { notes } : {}), tags, createdAt };
   }
 
@@ -213,7 +217,9 @@ export class BookmarkStore {
 
   delete(id: string, sessionId?: string): boolean {
     this.assertWritable(sessionId);
-    return this.db.query('DELETE FROM mod_bookmarks WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_bookmarks WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 }
 
@@ -259,6 +265,7 @@ export function createBookmarksModule(
       generation += 1;
       const gen = generation;
       const activeStore = getStore();
+      activeStore.onListChanged = () => ctx.listChanged?.('bookmarks');
       const assertActive = (): BookmarkStore => {
         if (disposed || gen !== generation || !store) {
           throw new Error('Bookmarks module disposed');

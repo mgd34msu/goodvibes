@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Kanban, MessageSquare, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
+import { errMsg, failedLabel, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
@@ -80,7 +80,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
-        setResultTitle(`${label} (error)`);
+        setResultTitle(failedLabel(label, err));
         setResultJson(msg);
         onNotify(msg, 'error');
       }

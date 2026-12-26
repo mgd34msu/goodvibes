@@ -1,3 +1,4 @@
+import { whyNotDone } from '@goodvibes/client-runtime';
 import { hasMoreRows, pluginLoadAction, pluginStateLabel } from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
@@ -493,7 +494,7 @@ function buildRenderedPanelContentLines(input: {
     return lines;
   }
   if (error) {
-    for (const seg of wrapSanitizedText(`The page could not be loaded: ${error}`, w)) {
+    for (const seg of wrapSanitizedText(whyNotDone('The page could not be loaded', error), w)) {
       lines.push({ text: seg, style: { fg: tokens.error, bold: true } });
     }
     return lines;

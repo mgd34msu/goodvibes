@@ -516,7 +516,7 @@ export function handleModelModalKey(
       'providers',
       targetProv && targetProv !== 'multi' ? { initialQuery: targetProv } : undefined,
     ).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -919,7 +919,7 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'o') {
     clearModalConfirm(wm);
     void actions.openWorkspaceModal('model', provider ? { initialQuery: provider.id } : undefined).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -987,7 +987,7 @@ export function handleProvidersModalKey(
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);
     } else if (focused.localOnly) {
       void actions.openWorkspaceModal('model', { initialQuery: focused.id }).catch((err) => {
-        if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+        if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
       });
     } else {
       // Invalidate any in-flight OAuth start/poll and any concurrent openWorkspaceModal RPC before

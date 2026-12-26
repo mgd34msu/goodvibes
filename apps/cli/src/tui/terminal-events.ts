@@ -822,7 +822,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       if (fHit) {
         const safeOpenModal = (kind: Parameters<typeof actions.openWorkspaceModal>[0]): void => {
           void actions.openWorkspaceModal(kind).catch((err) => {
-            if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
           });
         };
         if (fHit.id === 'autonomy') safeOpenModal('autonomy');
@@ -1279,7 +1279,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'history.search') {
-    void actions.openHistorySearch().catch((err) => actions.setTransientStatus(`What you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}`));
+    void actions.openHistorySearch().catch((err) => actions.setTransientStatus(whyNotDone('What you wrote before could not be read', err)));
     return;
   }
   if (resolvedAction === 'transcript.search') {
@@ -1298,7 +1298,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
   const safeOpenWorkspace = (kind: Parameters<typeof actions.openWorkspaceModal>[0]): void => {
     void actions.openWorkspaceModal(kind).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
   };
   if (resolvedAction === 'modal.models') { safeOpenWorkspace('model'); return; }

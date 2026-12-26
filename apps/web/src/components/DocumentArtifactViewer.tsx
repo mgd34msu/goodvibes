@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import { fileSizeText } from '@goodvibes/contracts';
 import type { OfficeKind } from '@goodvibes/documents';
 import {
@@ -124,7 +125,7 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
       {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Parsing {kind.toUpperCase()} locally…</div>}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-          This {kind.toUpperCase()} can't be shown here: {error}
+          {whyNotDone(`This ${kind.toUpperCase()} can't be shown here`, error)}
         </div>
       )}
 

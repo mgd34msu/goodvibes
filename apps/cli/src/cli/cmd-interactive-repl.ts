@@ -436,7 +436,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const reason = stripAllAnsi(err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
         const start = sanitizeDisplayText(text.length > 80 ? `${firstChars(text, 80)}…` : text);
         writeInlineErr(unansweredMessage(activeClient, sessionId, text)
-          ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
+          ? `\n${whyNotDone(`No answer to "${start}"`, reason)}. If it is not in the conversation, send it again.\n`
           : `${failureText(err)}\n`);
         repaintPromptFn?.();
       },
@@ -1913,7 +1913,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (key.ctrl && key.name === 'r') {
         void openHistorySearchModal().catch((err) => {
-          writeInlineErr(`\nWhat you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine('What you wrote before could not be read', err)}`);
           safePrompt();
         });
         return;

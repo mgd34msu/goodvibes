@@ -16,6 +16,7 @@ import {
   NO_HOME_ACTION,
   runHomeAction,
   switchHomeDevice,
+  whyNotDone,
   whyNotLoaded,
   withNewStates,
   type HomeAccess,
@@ -135,7 +136,7 @@ class HomeScreen extends PagesScreen<Page> {
       },
     };
     const said = [
-      ...(problem === undefined ? [] : [{ text: `The devices could not be loaded: ${problem}`, isWarning: true }]),
+      ...(problem === undefined ? [] : [{ text: whyNotDone('The devices could not be loaded', problem), isWarning: true }]),
       ...(home === undefined && problem === undefined ? [{ text: 'Loading…' }] : []),
       ...(home && problem === undefined && home.isConfigured && this.devices.length === 0 ? [{ text: 'Home Assistant knows no devices.' }] : []),
     ];
@@ -147,7 +148,7 @@ class HomeScreen extends PagesScreen<Page> {
       title: '',
       lines: [
         ...said,
-        ...(this.devices.length > 0 && roomsProblem !== undefined ? [{ text: `Shown without their rooms: ${roomsProblem}` }] : []),
+        ...(this.devices.length > 0 && roomsProblem !== undefined ? [{ text: whyNotDone('Shown without their rooms', roomsProblem) }] : []),
         ...(this.devices.length > 0 && found.length === 0 ? [{ text: 'No device found.' }] : []),
       ],
       rows: [

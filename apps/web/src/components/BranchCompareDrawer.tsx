@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
@@ -364,7 +364,7 @@ export function BranchCompareDrawer(props: {
                   <div className="gv-muted" style={{ padding: 12 }}>Loading the other chat…</div>
                 ) : chatError !== null ? (
                   <div className="gv-banner-warn gv-row-between" role="alert" style={{ margin: 8 }}>
-                    <span>The other chat could not be loaded: {chatError}</span>
+                    <span>{whyNotDone('The other chat could not be loaded', chatError)}</span>
                     <button type="button" className="gv-btn" onClick={() => setChatRefreshNonce((n) => n + 1)}>
                       <RefreshCw size={12} /> Retry
                     </button>

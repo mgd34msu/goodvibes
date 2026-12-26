@@ -34,6 +34,7 @@ import {
   programState,
   secretPromptIn,
   suggestedNextMessage,
+  whyNotDone,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -1617,7 +1618,7 @@ export function ChatView(props: {
         {isLoading ? (
           loadError !== undefined && connection === 'connected' ? (
             <div className="gv-lazy-fallback gv-row-wrap" role="alert">
-              <span>The messages could not be loaded: {loadError}</span>
+              <span>{whyNotDone('The messages could not be loaded', loadError)}</span>
               {onLoadAgain && <button type="button" className="gv-btn" onClick={onLoadAgain}>Try again</button>}
             </div>
           ) : <div className="gv-lazy-fallback">Loading Chat…</div>

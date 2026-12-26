@@ -116,6 +116,9 @@ export function commitHooksLine(state: Pick<CommitState, 'hooks' | 'skippedHooks
   return lines.join(' ');
 }
 
+/** Said when only the waiting for what comes before a commit was ended, such as staging. That goes on, but no commit follows. */
+export const COMMIT_NOT_BEGUN = 'Not committed: you stopped waiting before the commit began. Its files may be staged now.';
+
 /** Why there is no commit, in one line, and apart from it what the hook or Git has printed. */
 export function splitCommitError(error: string): { readonly head: string; readonly output: string } {
   const [first = '', ...rest] = error.trim().split(/\n[ \t]*\n/);

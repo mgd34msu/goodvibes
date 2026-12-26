@@ -6,6 +6,7 @@ import {
   purchaseNote,
   purchaseStateText,
   waitsForUser,
+  whyNotDone,
   type Purchase,
   type PurchaseAction,
 } from '@goodvibes/client-runtime';
@@ -54,7 +55,7 @@ function selectionAfter(before: readonly Purchase[], now: readonly Purchase[], s
 function listView({ list }: PurchaseScreen): View {
   const { purchases, problem, hasOlder } = list;
   const lines = problem !== undefined
-    ? [{ text: `The purchases could not be loaded: ${problem}`, isWarning: true }]
+    ? [{ text: whyNotDone('The purchases could not be loaded', problem), isWarning: true }]
     : !purchases ? [{ text: 'Loading…' }] : purchases.length === 0 ? [{ text: 'The agent has bought nothing yet.' }] : [];
   return {
     title: '',

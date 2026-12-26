@@ -87,7 +87,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
+    return { problem: whyNotDone('The MCP servers could not be loaded', whyNotLoaded(err)) };
   }
 }
 
@@ -328,7 +328,7 @@ export async function loadResourceInspector(tui: TuiSessionState, resourceKind: 
     problem = whyNotLoaded(err);
     return value;
   });
-  return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };
+  return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: whyNotDone('This list could not be loaded', problem) };
 }
 
 async function readResourceInspector(

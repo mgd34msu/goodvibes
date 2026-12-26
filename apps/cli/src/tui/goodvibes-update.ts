@@ -1,5 +1,5 @@
 /** The version of GoodVibes and its update, in the settings and as `/update`. */
-import { beginUpdate, followUpdate, lookForUpdate, readUpdate, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { beginUpdate, followUpdate, lookForUpdate, readUpdate, whyNotDone, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import type { SettingsModalEntry } from './modals.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -91,7 +91,7 @@ class Visit {
       if (now.job?.status === 'running') await this.follow(now);
       else this.show(await lookForUpdate(this.call, isFresh));
     } catch (err) {
-      this.show({ installed: 'not known', isNewer: false, ...now, newest: undefined }, `The newest version could not be found out: ${reasonOf(err)}`);
+      this.show({ installed: 'not known', isNewer: false, ...now, newest: undefined }, whyNotDone('The newest version could not be found out', err));
     }
   }
 

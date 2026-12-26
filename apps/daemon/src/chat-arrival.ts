@@ -284,8 +284,9 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       const { at } = folders;
       placeOf = (sentId) => {
         const place = sent.sessions[sentId]?.place;
-        if (!place) throw new Error('The session did not arrive as a whole.');
-        return at(place);
+        const here = place && (at(place) ?? at({ ...place, inside: '' }));
+        if (!here) throw new Error('The session did not arrive as a whole.');
+        return here;
       };
     } else {
       // Nothing says which folders it worked in.
@@ -322,7 +323,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
 
       const checkpoints = sessions.flatMap(({ id: sessionId, sent }) =>
         (head.folders?.sessions[sent.session.id]?.checkpoints ?? []).flatMap(({ place, ...checkpoint }) => {
-          const { repoRoot, projectId, worktreePath } = folders!.at(place);
+          const { repoRoot, projectId, worktreePath } = folders!.at(place) ?? {};
           if (!repoRoot || !worktreePath) return [];
           const id = `cp_${randomUUID().slice(0, 12)}`;
           return [{
@@ -345,17 +346,19 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         ...(warnings.size > 0 ? { warnings: [...warnings] } : {}),
       };
       const attachedTo = ({ sent }: ArrivingSession): NonNullable<SessionRecord['workspaceRoots']> =>
-        (head.folders?.sessions[sent.session.id]?.attached ?? []).map(({ place, readOnly }) => {
-          const { path, projectId, worktreePath, branchName } = folders!.at(place);
-          return {
+        (head.folders?.sessions[sent.session.id]?.attached ?? []).flatMap(({ place, readOnly }) => {
+          const here = folders!.at(place);
+          if (!here) return [];
+          const { path, projectId, worktreePath, branchName } = here;
+          return [{
             path,
-            role: 'attached',
+            role: 'attached' as const,
             ...(projectId ? { projectId } : {}),
             ...(worktreePath && worktreePath !== path ? { worktreePath } : {}),
             ...(branchName ? { branchName } : {}),
             ...(readOnly !== undefined ? { readOnly } : {}),
             attachedAt: now,
-          };
+          }];
         });
       // From here to the limits of each session nothing else runs in between.
       call?.goesThrough();

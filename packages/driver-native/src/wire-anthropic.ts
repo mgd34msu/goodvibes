@@ -4,6 +4,7 @@ import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
+import { answerBlocks, bindsThinking, bindThinking, isReplayable, isThinkingRefused, readRequest, type AnthropicTurn } from './bound-thinking.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
 import {
   buildVertexAnthropicUrl,
@@ -347,29 +348,14 @@ function anthropicPart(part: WirePart): Record<string, unknown> {
     : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
 }
 
-export async function callAnthropic(
-  endpoint: NativeProviderEndpoint,
-  model: string,
+/** The conversation in Anthropic's form, without the `leftOut` oldest blocks of thinking. `thinking` has the others, in their order. */
+function anthropicTurns(
   messages: readonly WireMessage[],
-  tools: readonly CoreToolDefinition[],
-  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
-  signal: AbortSignal,
-  fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
-  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: {
-    readonly config?: CacheStrategyConfig | undefined;
-    readonly recentCacheHitRate?: number | undefined;
-    readonly noCacheWrite?: boolean | undefined;
-    readonly providerId?: string | undefined;
-    readonly maxTokensOverride?: number | undefined;
-    readonly customProviderIds?: ReadonlySet<string> | undefined;
-    readonly maxOutputTokens?: number | undefined;
-  },
-  secretValues?: readonly string[] | undefined,
-): Promise<ParsedLlmResponse> {
-  const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-  const wireMessages: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
+  leftOut: number,
+): { readonly wireMessages: AnthropicTurn[]; readonly thinking: ReadonlyMap<object, ThinkingBlockRecord> } {
+  const wireMessages: AnthropicTurn[] = [];
+  const thinking = new Map<object, ThinkingBlockRecord>();
+  let toLeaveOut = leftOut;
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
@@ -394,51 +380,24 @@ export async function callAnthropic(
         wireMessages.push({ role: 'user', content: [block] });
       }
     } else if (m.role === 'assistant') {
-      const replayableThinking = (m.thinkingBlocks ?? []).filter(
-        (tb) => (tb.redacted && Boolean(tb.data)) || Boolean(tb.signature),
-      );
-      if ((m.toolCalls && m.toolCalls.length > 0) || replayableThinking.length > 0) {
-        const blocks: Array<Record<string, unknown>> = [];
-        // Preserve signed thinking and redacted_thinking blocks verbatim on assistant turns (Anthropic API rejects unsigned thinking blocks with HTTP 400)
-        for (const tb of replayableThinking) {
-          if (tb.redacted && tb.data) {
-            blocks.push({ type: 'redacted_thinking', data: tb.data });
-          } else if (tb.signature) {
-            blocks.push({
-              type: 'thinking',
-              thinking: tb.thinking,
-              signature: tb.signature,
-            });
-          }
-        }
-        if (m.content) blocks.push({ type: 'text', text: m.content });
-        for (const tc of m.toolCalls ?? []) {
+      const signed = (m.thinkingBlocks ?? []).filter(isReplayable);
+      if ((m.toolCalls && m.toolCalls.length > 0) || signed.length > 0) {
+        const calls = (m.toolCalls ?? []).map((tc) => {
           let input: Record<string, unknown> = {};
           try { input = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
-          blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
-        }
-        if (blocks.length > 0) {
-          const prev = wireMessages[wireMessages.length - 1];
-          if (prev && prev.role === 'assistant') {
-            const prevBlocks = Array.isArray(prev.content)
-              ? prev.content
-              : (prev.content ? [{ type: 'text', text: prev.content }] : []);
-            // Anthropic requires all thinking / redacted_thinking blocks to precede non-thinking
-            // (text / tool_use) blocks in an assistant message; keep both groups in relative order.
-            const combined = [...prevBlocks, ...blocks];
-            const thinkingFirst: Array<Record<string, unknown>> = [];
-            const nonThinking: Array<Record<string, unknown>> = [];
-            for (const b of combined) {
-              if (b['type'] === 'thinking' || b['type'] === 'redacted_thinking') {
-                thinkingFirst.push(b);
-              } else {
-                nonThinking.push(b);
-              }
-            }
-            prev.content = [...thinkingFirst, ...nonThinking];
-          } else {
-            wireMessages.push({ role: 'assistant', content: blocks });
-          }
+          return { id: tc.id, name: tc.name, input };
+        });
+        const blocks = answerBlocks(m.content, calls, signed, toLeaveOut, (block, record) => thinking.set(block, record));
+        toLeaveOut = Math.max(0, toLeaveOut - signed.length);
+        if (blocks.length === 0) continue;
+        const prev = wireMessages[wireMessages.length - 1];
+        if (prev && prev.role === 'assistant') {
+          const prevBlocks = Array.isArray(prev.content)
+            ? prev.content
+            : (prev.content ? [{ type: 'text', text: prev.content }] : []);
+          prev.content = [...prevBlocks, ...blocks];
+        } else {
+          wireMessages.push({ role: 'assistant', content: blocks });
         }
       } else if (m.content) {
         const prev = wireMessages[wireMessages.length - 1];
@@ -481,6 +440,65 @@ export async function callAnthropic(
       wireMessages.push({ role: m.role, content: m.content });
     }
   }
+  return { wireMessages, thinking };
+}
+
+const signedBlocks = (messages: readonly WireMessage[]): number =>
+  messages.reduce((sum, m) => sum + (m.thinkingBlocks ?? []).filter(isReplayable).length, 0);
+
+/** Sends a request. When it is refused because of the thinking in it, it goes out once more without any. */
+export async function callAnthropic(...request: Parameters<typeof askAnthropic>): Promise<ParsedLlmResponse> {
+  try {
+    return await askAnthropic(...request);
+  } catch (error) {
+    const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
+    if (!isThinkingRefused(error) || options?.isWithoutThinking || signedBlocks(messages) === 0) throw error;
+    options?.onThinkingRefused?.();
+    return askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, { ...options, isWithoutThinking: true }, secrets);
+  }
+}
+
+async function askAnthropic(
+  endpoint: NativeProviderEndpoint,
+  model: string,
+  messages: readonly WireMessage[],
+  tools: readonly CoreToolDefinition[],
+  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
+  signal: AbortSignal,
+  fetchImpl: FetchLike,
+  reasoningEffort?: ReasoningEffort,
+  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
+  cacheOpts?: {
+    readonly config?: CacheStrategyConfig | undefined;
+    readonly recentCacheHitRate?: number | undefined;
+    readonly noCacheWrite?: boolean | undefined;
+    readonly providerId?: string | undefined;
+    readonly maxTokensOverride?: number | undefined;
+    readonly customProviderIds?: ReadonlySet<string> | undefined;
+    readonly maxOutputTokens?: number | undefined;
+    /** None of the thinking in the messages goes along. */
+    readonly isWithoutThinking?: boolean | undefined;
+    /** The thinking in the messages is of no use any more. */
+    readonly onThinkingRefused?: (() => void) | undefined;
+  },
+  secretValues?: readonly string[] | undefined,
+): Promise<ParsedLlmResponse> {
+  const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const toolPayload: AnthropicToolWire[] = tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: getToolJsonSchema(t),
+  }));
+  const isBound = bindsThinking(model, cacheOpts?.customProviderIds);
+  let leftOut = signedBlocks(cacheOpts?.isWithoutThinking ? messages : messages.slice(0, Math.max(0, messages.findLastIndex((m) => m.isEarlierThinkingRefused))));
+  let { wireMessages, thinking } = anthropicTurns(messages, leftOut);
+  let whole = isBound && thinking.size > 0 ? readRequest(systemText, toolPayload, wireMessages, thinking) : undefined;
+  while (whole && whole.stale > 0) {
+    // An answer that was nothing but thinking goes with it, so what is left is read again.
+    leftOut += whole.stale;
+    ({ wireMessages, thinking } = anthropicTurns(messages, leftOut));
+    whole = readRequest(systemText, toolPayload, wireMessages, thinking);
+  }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
   const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
@@ -504,11 +522,6 @@ export async function callAnthropic(
     if (hasImages) headers['Copilot-Vision-Request'] = 'true';
   }
 
-  const toolPayload: AnthropicToolWire[] = tools.map((t) => ({
-    name: t.name,
-    description: t.description,
-    input_schema: getToolJsonSchema(t),
-  }));
   const systemBlocks: AnthropicSystemBlock[] | undefined = systemText
     ? [{ type: 'text', text: systemText }]
     : undefined;
@@ -704,8 +717,25 @@ export async function callAnthropic(
       const kept = new KeptInMemory(WHOLE_REPLY);
       const thinkingBlocks: ThinkingBlockRecord[] = [];
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
+      let last: 'thinking' | 'text' | 'call' | undefined;
+      /** Two texts in a row go back as one, and calls after the text. */
+      let isInOtherOrder = false;
+      const textBegins = (): void => {
+        isInOtherOrder ||= last === 'text' || last === 'call';
+        last = 'text';
+      };
+      /** Where a block of thinking that begins now stands in the answer. */
+      const placeOfThinking = (): Pick<ThinkingBlockRecord, 'textBefore' | 'callsBefore' | 'before'> => {
+        last = 'thinking';
+        return {
+          ...(text ? { textBefore: text.length } : {}),
+          ...(toolCalls.length > 0 ? { callsBefore: toolCalls.length } : {}),
+          // No fingerprint is empty: it stays out.
+          ...(isInOtherOrder ? { before: '' } : {}),
+        };
+      };
       type ActiveAnthropicBlock =
-        | { readonly kind: 'thinking'; thinking: string; signature: string }
+        | { readonly kind: 'thinking'; readonly place: ReturnType<typeof placeOfThinking>; thinking: string; signature: string }
         | {
             readonly kind: 'tool_use';
             readonly id: string;
@@ -732,7 +762,7 @@ export async function callAnthropic(
           if (existing?.kind === 'thinking') return existing;
           // Never overwrite an active `tool_use` block from a mismatched thinking/signature delta.
           if (!existing) {
-            const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+            const created: ActiveAnthropicBlock = { kind: 'thinking', place: placeOfThinking(), thinking: '', signature: '' };
             setActiveBlock(explicitIndex, created);
             return created;
           }
@@ -745,7 +775,7 @@ export async function callAnthropic(
         if (latestThinking) return latestThinking;
         const synthIdx = nextSyntheticThinkingIndex;
         nextSyntheticThinkingIndex -= 1;
-        const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+        const created: ActiveAnthropicBlock = { kind: 'thinking', place: placeOfThinking(), thinking: '', signature: '' };
         setActiveBlock(synthIdx, created);
         return created;
       };
@@ -754,6 +784,7 @@ export async function callAnthropic(
           thinkingBlocks.push({
             thinking: block.thinking,
             ...(block.signature ? { signature: block.signature } : {}),
+            ...block.place,
           });
         } else {
           let args: Record<string, unknown> = {};
@@ -850,12 +881,14 @@ export async function callAnthropic(
           if (initialSig) kept.add(initialSig.length);
           setActiveBlock(idx, {
             kind: 'thinking',
+            place: placeOfThinking(),
             thinking: initialThinking,
             signature: initialSig,
           });
           if (initialThinking) emitThinkingDelta(initialThinking);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'text') {
           const initialText = typeof blockRec['text'] === 'string' ? blockRec['text'] : '';
+          textBegins();
           if (initialText) {
             kept.add(initialText.length);
             text += initialText;
@@ -865,7 +898,7 @@ export async function callAnthropic(
           const redactedData = nonEmptyString(blockRec['data']);
           if (redactedData) {
             kept.add(redactedData.length);
-            thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData });
+            thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData, ...placeOfThinking() });
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'tool_use') {
           const rawInitialInput = blockRec['input'];
@@ -896,6 +929,7 @@ export async function callAnthropic(
               initialInputMalformed = true;
             }
           }
+          last = 'call';
           setActiveBlock(idx, {
             kind: 'tool_use',
             id: nonEmptyString(blockRec['id']) ?? randomUUID(),
@@ -925,6 +959,7 @@ export async function callAnthropic(
             const textChunk = nonEmptyString(deltaRec['text']);
             if (textChunk) {
               kept.add(textChunk.length);
+              if (last !== 'text') textBegins();
               text += textChunk;
               emitDelta(textChunk);
             }
@@ -987,19 +1022,21 @@ export async function callAnthropic(
           const blockRec = asRecord(rawBlock);
           if (!blockRec) continue;
           const blockType = typeof blockRec['type'] === 'string' ? blockRec['type'] : '';
-          if (blockType === 'thinking' && typeof blockRec['thinking'] === 'string') {
-            const thinkingText = blockRec['thinking'];
+          if (blockType === 'thinking') {
+            const thinkingText = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
             const sig = typeof blockRec['signature'] === 'string' && blockRec['signature'] ? blockRec['signature'] : undefined;
             if (thinkingText || sig) {
               thinkingBlocks.push({
                 thinking: thinkingText,
                 ...(sig ? { signature: sig } : {}),
+                ...placeOfThinking(),
               });
               if (thinkingText) emitThinkingDelta(thinkingText);
             }
           } else if (blockType === 'redacted_thinking' && typeof blockRec['data'] === 'string' && blockRec['data']) {
-            thinkingBlocks.push({ thinking: '', redacted: true, data: blockRec['data'] });
+            thinkingBlocks.push({ thinking: '', redacted: true, data: blockRec['data'], ...placeOfThinking() });
           } else if (blockType === 'text' && typeof blockRec['text'] === 'string' && blockRec['text']) {
+            textBegins();
             text += blockRec['text'];
             emitDelta(blockRec['text']);
           } else if (blockType === 'tool_use' && typeof blockRec['name'] === 'string' && blockRec['name']) {
@@ -1027,6 +1064,7 @@ export async function callAnthropic(
                 malformedArgs = true;
               }
             }
+            last = 'call';
             toolCalls.push({
               id: typeof blockRec['id'] === 'string' && blockRec['id'] ? blockRec['id'] : randomUUID(),
               name: blockRec['name'],
@@ -1039,9 +1077,16 @@ export async function callAnthropic(
       }
 
       const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+      const bound = (): ThinkingBlockRecord[] => bindThinking(
+        (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
+        [...thinking.values()].at(-1),
+        text,
+        toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),
+        thinkingBlocks,
+      );
       return {
         text,
-        ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
+        ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
         usage: {

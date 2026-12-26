@@ -50,6 +50,19 @@ export interface ChannelDeadLetterRecord {
   readonly updatedAt: number;
 }
 
+interface DeadLetterRow {
+  readonly id: string;
+  readonly channel_id: string;
+  readonly original_target: string;
+  readonly original_target_hash: string | null;
+  readonly text: string;
+  readonly error_reason: string;
+  readonly attempts: number;
+  readonly status: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
 const MAX_DLQ_ROWS = 1_000;
 const MAX_DLQ_TEXT_CHARS = 32_768;
 
@@ -109,10 +122,7 @@ export class ChannelDeadLetterStore {
     this.db.query('DELETE FROM mod_channel_dlq WHERE channel_id = ?').run(channelId);
   }
 
-  private mapRow(r: {
-    id: string; channel_id: string; original_target: string; original_target_hash: string | null;
-    text: string; error_reason: string; attempts: number; status: string; created_at: number; updated_at: number;
-  }): ChannelDeadLetterRecord {
+  private mapRow(r: DeadLetterRow): ChannelDeadLetterRecord {
     return {
       id: r.id,
       channelId: r.channel_id,
@@ -127,24 +137,16 @@ export class ChannelDeadLetterStore {
     };
   }
 
-  list(status?: 'queued' | 'replayed' | 'discarded'): ChannelDeadLetterRecord[] {
-    const rows = status
-      ? this.db.query<
-          { id: string; channel_id: string; original_target: string; original_target_hash: string | null; text: string; error_reason: string; attempts: number; status: string; created_at: number; updated_at: number },
-          [string]
-        >('SELECT * FROM mod_channel_dlq WHERE status = ? ORDER BY created_at DESC, rowid DESC LIMIT 100').all(status)
-      : this.db.query<
-          { id: string; channel_id: string; original_target: string; original_target_hash: string | null; text: string; error_reason: string; attempts: number; status: string; created_at: number; updated_at: number },
-          []
-        >('SELECT * FROM mod_channel_dlq ORDER BY created_at DESC, rowid DESC LIMIT 100').all();
-    return rows.map((r) => this.mapRow(r));
+  /** The newest 100, of all channels or of one. */
+  list(status?: 'queued' | 'replayed' | 'discarded', channelId?: string): ChannelDeadLetterRecord[] {
+    return this.db.query<DeadLetterRow, [string | null, string | null]>(
+      `SELECT * FROM mod_channel_dlq WHERE status = COALESCE(?, status) AND channel_id = COALESCE(?, channel_id)
+       ORDER BY created_at DESC, rowid DESC LIMIT 100`,
+    ).all(status ?? null, channelId ?? null).map((r) => this.mapRow(r));
   }
 
   get(id: string): ChannelDeadLetterRecord | null {
-    const r = this.db.query<
-      { id: string; channel_id: string; original_target: string; original_target_hash: string | null; text: string; error_reason: string; attempts: number; status: string; created_at: number; updated_at: number },
-      [string]
-    >('SELECT * FROM mod_channel_dlq WHERE id = ?').get(id);
+    const r = this.db.query<DeadLetterRow, [string]>('SELECT * FROM mod_channel_dlq WHERE id = ?').get(id);
     return r ? this.mapRow(r) : null;
   }
 

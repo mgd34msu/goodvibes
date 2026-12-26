@@ -1,7 +1,6 @@
 import {
-  CLIENT_RELAY_CODE_HEADER,
-  DefaultRelayTunnelDialer,
   parseRelayPairingPayload,
+  relayDialer,
   validateClientRelayUrl,
   type ClientRelaySocket,
   type ParsedRelayPairingPayload,
@@ -10,6 +9,7 @@ import {
   type RelayTunnelConnection,
   type RelayTunnelDialer,
 } from './relay-client.ts';
+import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 
 export interface RedeemPairingCodeOverRelayOptions {
   readonly pairing: ParsedRelayPairingPayload | string;
@@ -113,7 +113,7 @@ export async function redeemPairingCodeOverRelay(
 
   let succeeded = false;
   try {
-    const dialer = opts.dialer ?? new DefaultRelayTunnelDialer();
+    const dialer = opts.dialer ?? relayDialer;
     tunnel = await dialer.dial(
       {
         relayUrl: parsedPairing.relayUrl,
@@ -140,7 +140,7 @@ export async function redeemPairingCodeOverRelay(
 
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      [CLIENT_RELAY_CODE_HEADER]: cleanRelayCode,
+      [RELAY_CODE_HEADER]: cleanRelayCode,
     };
     const cleanOrigin = opts.origin?.trim();
     if (cleanOrigin) {

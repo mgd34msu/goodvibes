@@ -14,6 +14,7 @@ import {
   matchesBoolLongOpt,
   matchesLongOpt,
   matchLongOpt,
+  ownFolders,
   recordProgramWriteRedirects,
   recordProgramWritesForScriptCheck,
   stateHomesFor,
@@ -144,7 +145,7 @@ export function detectRunByItselfMutation(
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const searchPath = parseSearchPath(process.env['PATH']);
-  const ownWorktree = stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir).ownWorktree;
+  const own = ownFolders(stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir, req.sessionId)).flat();
   const rawExtracted = extractRawInputPaths(req.rawInput);
   const workingDirSet = new Set(rawExtracted.workingDirs);
   const nonWorkingDirRawPaths = rawExtracted.paths.filter((p) => !workingDirSet.has(p));
@@ -153,7 +154,7 @@ export function detectRunByItselfMutation(
     const directPaths = [...(req.targetPaths ?? []), ...nonWorkingDirRawPaths];
     if (directPaths.length > 0) {
       for (const cwd of candidateCwds) {
-        const hit = writesRunByItself(directPaths, cwd, searchPath, homeDir, false, ownWorktree);
+        const hit = writesRunByItself(directPaths, cwd, searchPath, homeDir, false, own);
         if (hit) return hit;
       }
     }
@@ -175,7 +176,7 @@ export function detectRunByItselfMutation(
           if (!trimmed) return undefined;
           const exp = expandShellAssignedVars(trimmed, assignedMap, homeDir, cwd);
           const candidates = [...new Set([trimmed, ...exp.values])];
-          const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree, ownWorktree);
+          const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree, own);
           if (hit) return hit;
           if (
             built

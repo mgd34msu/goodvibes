@@ -471,7 +471,6 @@ describe('driver-acp', () => {
     const t0 = Date.now();
     const brokenInit = new AcpAgentDriver({
       command: ['fake-acp'],
-      handshakeTimeoutMs: 60_000,
       spawnImpl: () => {
         let resolveExit!: (code: number) => void;
         const exited = new Promise<number>((r) => { resolveExit = r; });

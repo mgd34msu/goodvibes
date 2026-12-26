@@ -3,6 +3,7 @@ import { spawn as spawnChildProcess } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -23,7 +24,7 @@ import {
   type RunningDaemon,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { EventSink, HomeLockBusyError } from '@goodvibes/kernel';
+import { EventSink, homeHolder, HomeLockBusyError, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
   parseManagedPolicyObject,
@@ -229,6 +230,61 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
     // Stale or invalid discovery file from dead/untrusted daemon
   }
   return null;
+}
+
+export type SayWaiting = (line: string) => void;
+
+const LOOK_MS = 50;
+/** Whoever waits for less than this needs no explanation. */
+const SAY_AFTER_MS = 1_000;
+
+/** Says why nothing happens yet, and says it again only when there is another reason. */
+export function waitingLines(say: SayWaiting = (line) => { process.stderr.write(`${line}\n`); }): (why: string) => void {
+  const since = Date.now();
+  let said: string | undefined;
+  return (why) => {
+    if (why === said || Date.now() - since < SAY_AFTER_MS) return;
+    said = why;
+    say(why);
+  };
+}
+
+const isStarting = (pid: number | undefined): string => `GoodVibes is starting${pid ? ` (process ${pid})` : ''}…`;
+
+export function whyWaiting({ pid, service }: HomeOwnerClaim): string {
+  const which = pid > 0 ? ` (process ${pid})` : '';
+  if (service === 'starting') return isStarting(pid);
+  if (service === 'ending') return `GoodVibes${which} is ending. Waiting until it has stored everything…`;
+  if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
+  return `Another GoodVibes program${which} is at work on the data. Waiting until it is done…`;
+}
+
+function hasSaidWhereItIs(dataDir: string, pid: number): boolean {
+  try {
+    return (JSON.parse(readFileSync(join(dataDir, 'daemon.json'), 'utf8')) as Partial<DiscoveryFile>).pid === pid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The service that runs. One that is only starting is waited for as long as it lives, as its database may be large, and
+ * so is one that is ending, or a command that works on the data. Undefined when nothing has the home folder. Throws when
+ * a running service has it and has not said where it can be reached.
+ */
+export async function runningService(dataDir: string, say?: SayWaiting): Promise<DiscoveryFile | undefined> {
+  const tell = waitingLines(say);
+  while (true) {
+    const service = await readLiveDiscovery(dataDir);
+    if (service) return service;
+    const holder = homeHolder(dataDir);
+    if (!holder) return undefined;
+    if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
+      throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
+    }
+    tell(whyWaiting(holder));
+    await pause(LOOK_MS);
+  }
 }
 
 export interface PersistedPolicyState {
@@ -719,7 +775,7 @@ export async function handleDaemonOrWebCommand(input: {
     }
   };
   if (parsed.command === 'web' && !parsed.standalone && !isStartCheck()) {
-    const existing = await readLiveDiscovery(dataDir);
+    const existing = await runningService(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
       out(`GoodVibes v4 daemon is already running on ${cleanWebUrl}\n`);
@@ -1319,6 +1375,32 @@ export function spawnDetachedSharedDaemon(
   };
 }
 
+/** Starts the service, and waits for as long as what was started lives. Undefined when it ended without having answered. */
+async function untilStartedAnswers(
+  dataDir: string,
+  start: () => DetachedDaemonSpawnResult | Promise<DetachedDaemonSpawnResult>,
+  say: SayWaiting | undefined,
+  lookMs = LOOK_MS,
+): Promise<DiscoveryFile | undefined> {
+  const tell = waitingLines(say);
+  let started: DetachedDaemonSpawnResult;
+  try {
+    started = await start();
+    while (true) {
+      const hasEnded = started.isAlive?.() !== true;
+      const service = await readLiveDiscovery(dataDir);
+      if (service) return service;
+      await pause(lookMs);
+      if (hasEnded && !started.wantsRestart?.()) return undefined;
+      if (hasEnded) started = await start();
+      tell(isStarting(started.pid));
+    }
+  } catch {
+    // The one who asked for it starts it in this process then, and gets the reason there.
+    return undefined;
+  }
+}
+
 export interface BootstrappedDaemonConnection {
   readonly wsUrl: string;
   readonly token: string;
@@ -1334,16 +1416,14 @@ export async function bootstrapDaemonConnection(input: {
   readonly startDaemonImpl?: typeof startDaemon | undefined;
   readonly allowDetachedDaemonSpawn?: boolean | undefined;
   readonly detachedDaemonCommand?: readonly string[] | undefined;
-  /** Ready timeout (ms) when spawned daemon PID is unknown (default 4_000). */
-  readonly detachedReadyTimeoutMs?: number | undefined;
-  /** Maximum boot wait ceiling (ms) while spawned daemon PID remains alive (default 30_000). */
-  readonly detachedBootCeilingMs?: number | undefined;
   /** Discovery polling interval (ms) while waiting for spawned daemon readiness (default 50). */
   readonly detachedPollIntervalMs?: number | undefined;
   readonly spawnDetachedDaemonImpl?: ((
     cmd: readonly string[],
     env: Readonly<Record<string, string | undefined>>,
-  ) => void | number | DetachedDaemonSpawnResult | Promise<void | number | DetachedDaemonSpawnResult>) | undefined;
+  ) => DetachedDaemonSpawnResult | Promise<DetachedDaemonSpawnResult>) | undefined;
+  /** Gets a line when connecting takes a moment. Without it, the line goes to stderr. */
+  readonly say?: SayWaiting | undefined;
 }): Promise<BootstrappedDaemonConnection> {
   const { standalone, sshTarget, dataDir, standaloneDaemonOptions } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
@@ -1416,11 +1496,8 @@ export async function bootstrapDaemonConnection(input: {
     token = embeddedDaemon.token;
   } else {
     const effectiveDataDir = standaloneDaemonOptions?.dataDir ?? dataDir;
-    const existing = await readLiveDiscovery(effectiveDataDir);
-    if (existing) {
-      wsUrl = existing.wsUrl;
-      token = existing.token;
-    } else {
+    let service = await runningService(effectiveDataDir, input.say);
+    if (!service) {
       // Spawn a detached shared daemon process by default for non-standalone CLI invocations so
       // quitting the first terminal never tears down the daemon that other CLIs or WebUI clients
       // attached to. Keep isolated test runs (`GOODVIBES_TEST_ISOLATED=1`) and explicit embedded
@@ -1440,106 +1517,26 @@ export async function bootstrapDaemonConnection(input: {
             ...process.env,
             GOODVIBES_HOME: effectiveDataDir,
           };
-          let spawned = false;
-          let spawnedPid: number | undefined;
-          let isSpawnedAlive: (() => boolean) | null = null;
-          let launched: DetachedDaemonSpawnResult | undefined;
-          try {
-            if (input.spawnDetachedDaemonImpl) {
-              const res = await input.spawnDetachedDaemonImpl(detachedCmd, spawnEnv);
-              if (typeof res === 'number' && Number.isInteger(res) && res > 0) {
-                spawnedPid = res;
-                isSpawnedAlive = () => isSpawnedPidAlive(res);
-              } else if (res && typeof res === 'object') {
-                if (typeof res.pid === 'number' && Number.isInteger(res.pid) && res.pid > 0) {
-                  spawnedPid = res.pid;
-                }
-                if (typeof res.isAlive === 'function') {
-                  isSpawnedAlive = res.isAlive;
-                } else if (spawnedPid !== undefined) {
-                  const capturedPid = spawnedPid;
-                  isSpawnedAlive = () => isSpawnedPidAlive(capturedPid);
-                }
-              }
-            } else {
-              launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
-              isSpawnedAlive = launched.isAlive ?? null;
-            }
-            spawned = true;
-          } catch {
-            spawned = false;
-          }
-          if (spawned) {
-            const pollIntervalMs = Math.max(1, Math.floor(input.detachedPollIntervalMs ?? 50));
-            const unknownPidTimeoutMs = Math.max(0, Math.floor(input.detachedReadyTimeoutMs ?? 4_000));
-            const bootCeilingMs = Math.max(
-              0,
-              Math.floor(input.detachedBootCeilingMs ?? input.detachedReadyTimeoutMs ?? 30_000),
-            );
-            const maxWaitMs = isSpawnedAlive ? bootCeilingMs : unknownPidTimeoutMs;
-            const deadline = Date.now() + maxWaitMs;
-            let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
-            while (!discovered && Date.now() < deadline) {
-              const hasEnded = isSpawnedAlive !== null && !isSpawnedAlive();
-              await new Promise<void>((resolveWait) => setTimeout(resolveWait, pollIntervalMs));
-              if (hasEnded && launched?.wantsRestart?.()) {
-                launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
-                isSpawnedAlive = launched.isAlive ?? null;
-              } else if (hasEnded) {
-                // Child exited before discovery appeared; perform one final probe before falling back.
-                discovered = await readLiveDiscovery(effectiveDataDir);
-                break;
-              }
-              discovered = await readLiveDiscovery(effectiveDataDir);
-            }
-            if (discovered) {
-              return {
-                wsUrl: discovered.wsUrl,
-                token: discovered.token,
-                embeddedDaemon: null,
-                ephemeralStandaloneDir: null,
-              };
-            }
-          }
+          const start = input.spawnDetachedDaemonImpl ?? ((cmd, env) => spawnDetachedSharedDaemon(cmd, { env }));
+          service = await untilStartedAnswers(effectiveDataDir, () => start(detachedCmd, spawnEnv), input.say, input.detachedPollIntervalMs);
         }
       }
-      try {
-        embeddedDaemon = await startDaemonFn({
-          port: 0,
-          dataDir: effectiveDataDir,
-          writeDiscoveryFile: true,
-          ...standaloneDaemonOptions,
-        });
-        wsUrl = embeddedDaemon.wsUrl;
-        token = embeddedDaemon.token;
-      } catch (startErr) {
-        if (!isHomeLockBusyError(startErr)) {
-          throw startErr;
-        }
-        // Race recovery: another CLI/daemon holds the single-writer home lock on this dataDir.
-        // Re-probe `daemon.json` briefly so we attach seamlessly once the holder finishes booting.
-        const deadline = Date.now() + 3_000;
-        let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
-        while (!discovered && Date.now() < deadline) {
-          await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
-          discovered = await readLiveDiscovery(effectiveDataDir);
-        }
-        if (discovered) {
-          wsUrl = discovered.wsUrl;
-          token = discovered.token;
-        } else {
-          // The holder may have been a short-lived CLI that released the lock; retry once before failing.
+      while (!service && !embeddedDaemon) {
+        try {
           embeddedDaemon = await startDaemonFn({
             port: 0,
             dataDir: effectiveDataDir,
             writeDiscoveryFile: true,
             ...standaloneDaemonOptions,
           });
-          wsUrl = embeddedDaemon.wsUrl;
-          token = embeddedDaemon.token;
+        } catch (startErr) {
+          if (!isHomeLockBusyError(startErr)) throw startErr;
+          // Another program was faster. When it ends without having become the service, this one starts it.
+          service = await runningService(effectiveDataDir, input.say);
         }
       }
     }
+    ({ wsUrl, token } = (service ?? embeddedDaemon)!);
   }
 
   return { wsUrl, token, embeddedDaemon, ephemeralStandaloneDir };
@@ -1558,8 +1555,7 @@ export async function withDaemonRpcSession<T>(
 ): Promise<T> {
   const { standalone, dataDir, standaloneDaemonOptions, requireLiveDaemon, reconnect } = input;
   if (requireLiveDaemon && !standalone && !standaloneDaemonOptions) {
-    const existing = await readLiveDiscovery(dataDir);
-    if (!existing) {
+    if (!await runningService(dataDir)) {
       throw new Error('GoodVibes daemon is not running. Start it with `goodvibes daemon` or pass `--standalone`.');
     }
   }

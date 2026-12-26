@@ -459,7 +459,11 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   if (res.clearedHostBoundTables.length > 0) {
     lines.push(`  Cleared host tables: ${res.clearedHostBoundTables.join(', ')}`);
   }
-  lines.push(...formatLeftOut(res.leftOut), '');
+  lines.push(
+    ...formatLeftOut(res.leftOut),
+    '  Work under way:      What was at work, due or still to be sent when the backup was made does not go on by itself, and says so where you see it',
+    '',
+  );
   return lines.join('\n');
 }
 

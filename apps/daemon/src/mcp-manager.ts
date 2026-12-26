@@ -974,8 +974,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const assertIsNew = ({ id, persist, replace }: McpConnectConfig): void => {
     if (replace) return;
-    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
     if (persist !== false && loadSavedMcpServerRow(id)) throw new Error(`MCP server already configured: ${id}`);
+    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
   };
 
   const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> => {

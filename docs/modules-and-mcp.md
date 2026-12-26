@@ -47,7 +47,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-calendar` | `@goodvibes/mod-calendar` | CalDAV / local calendar events and scheduling |
+| `mod-calendar` | `@goodvibes/mod-calendar` | Your own events, and those of the Google, Outlook and CalDAV calendars and calendar feeds you connect. These are kept up to date by themselves: GoodVibes asks each one every 15 minutes whether something has changed, and right after you connect it. That changes nothing there |
 | `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. The newest mails are fetched by themselves, and older ones come from the mail server as you scroll down to them: all folders of a Gmail account, and the inbox of an IMAP or Outlook account. The search looks through every mail of a folder, the texts and the names of the files too, also those that are still only on the mail server, and so can the agent. A reply, yours or the agent's, stays in the conversation of the mail it answers and goes to where that mail wants its answers. What you type into a mail in the web app stays in that browser until you send or discard it, or sign out. A mail is shown with all its texts, and its pictures and files stand between them where they were put. Attached files stay in the mail account until you or the agent open or save one. A file you open from a mail in the terminal is kept with what you change in it, and opening it again shows your version; saving it puts the file as it was sent into your downloads, under a name that is still free. The pictures of a mail you open in the web app are fetched with it, HEIC, AVIF and TIFF ones too. A file that is only linked from OneDrive or SharePoint is a link |
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
@@ -72,6 +72,8 @@ What you write while GoodVibes is off is answered when it starts again, each mes
 - **ntfy**: As long as the ntfy server still has it (12 hours on ntfy.sh).
 
 After you restore a backup, the same goes for what was written since the backup was made. But if GoodVibes went on after the backup and wrote in a Slack, Discord, or ntfy channel, your messages from before that are left out, because they may have been carried out already. The session of the channel says how many there were and from when to when. While the channel has no session yet, the channel says it in **Places** → **Channels**.
+
+A message that had arrived and had no answer yet when the backup was made is not answered by itself. It waits in **Places** → **Channels**, and on the channel's page in the terminal app, until you have it answered or remove it. A reply that was still to be sent is there too, among the messages that did not arrive.
 
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 

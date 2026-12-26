@@ -15,7 +15,7 @@ import {
   emitUsageError,
   type ParsedCliArgs,
 } from '../cli-args.ts';
-import { readLiveDiscovery } from '../cli-daemon-bootstrap.ts';
+import { runningService } from '../cli-daemon-bootstrap.ts';
 import { handleDoctorCommand } from '../cli-management-commands.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -140,8 +140,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
     && !options.standaloneDaemonOptions
     && (parsed.subArgs[0] === undefined || parsed.subArgs[0] === 'list')
   ) {
-    const live = await readLiveDiscovery(dataDir);
-    if (!live) {
+    if (!await runningService(dataDir)) {
       if (parsed.output === 'json') out(`${JSON.stringify({ daemonRunning: false, nodes: [] }, null, 2)}\n`);
       else if (!parsed.quiet) out('Daemon is not running (0 active fleet nodes).\n');
       return 0;

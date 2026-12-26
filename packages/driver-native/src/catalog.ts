@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { OwnPrice } from '@goodvibes/contracts/usage';
+import type { Cost, OwnPrice } from '@goodvibes/contracts/usage';
+import type { RequestTokens } from '@goodvibes/driver-core';
 import { listedPrice, modelKey, priceOrigin, ratesForRequest, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
 
 /**
@@ -17,6 +18,7 @@ export interface ModelPrice {
   readonly cacheReadPerMTok?: number | undefined;
   readonly cacheWritePerMTok?: number | undefined;
   readonly longRequests?: ListedPrice['longRequests'];
+  readonly fast?: ListedPrice['fast'];
 }
 
 export interface DetailedModelPricing extends ModelPrice {
@@ -38,6 +40,7 @@ export interface UsageCostInput {
   readonly cacheReadTokens?: number | undefined;
   readonly cacheWriteTokens?: number | undefined;
   readonly cacheWriteLongTokens?: number | undefined;
+  readonly isFast?: boolean | undefined;
 }
 
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
@@ -226,8 +229,8 @@ export interface ResolvePricingOptions {
   readonly localProviderIds?: ReadonlySet<string> | undefined;
 }
 
-export function modelPrice({ input, output, cacheRead, cacheWrite, longRequests }: ListedPrice): ModelPrice {
-  return { inputPerMTok: input, outputPerMTok: output, cacheReadPerMTok: cacheRead, cacheWritePerMTok: cacheWrite, longRequests };
+export function modelPrice({ input, output, cacheRead, cacheWrite, longRequests, fast }: ListedPrice): ModelPrice {
+  return { inputPerMTok: input, outputPerMTok: output, cacheReadPerMTok: cacheRead, cacheWritePerMTok: cacheWrite, longRequests, fast };
 }
 
 /** The prices the user gave, also those taken from another model. */
@@ -380,12 +383,21 @@ function defaultCacheMultipliers(provider?: string): { readonly read: number; re
   return { read: 1.0, write: 1.0 };
 }
 
-/** Some makers take more for a request above a certain size. */
-function priceForSize(price: ModelPrice, inputTokens: number): ModelPrice {
-  const { inputPerMTok: input, outputPerMTok: output, longRequests } = price;
-  if (!longRequests) return price;
-  const { rates } = ratesForRequest({ input, output, cacheRead: price.cacheReadPerMTok, cacheWrite: price.cacheWritePerMTok, longRequests }, inputTokens, 'standard');
+/** Some makers take more for a request above a certain size, or for a faster answer. */
+function priceForRequest(price: ModelPrice, inputTokens: number, isFast: boolean): ModelPrice {
+  const { inputPerMTok: input, outputPerMTok: output, longRequests, fast } = price;
+  if (!longRequests && !(isFast && fast)) return price;
+  const { rates } = ratesForRequest(
+    { input, output, cacheRead: price.cacheReadPerMTok, cacheWrite: price.cacheWritePerMTok, longRequests, fast }, inputTokens, isFast ? 'fast' : 'standard',
+  );
   return modelPrice(rates);
+}
+
+/** What requests come to that nobody said the cost of. */
+export function costOfRequests(requests: readonly RequestTokens[], options: ResolvePricingOptions): Cost {
+  const costs = requests.map((request) => computeUsageCostUsd(request.model, request, options)).filter((cost) => cost !== null);
+  if (costs.length === 0) return {};
+  return { costUsd: costs.reduce((sum, cost) => sum + cost, 0), costIs: costs.length < requests.length ? 'incomplete' : 'estimated' };
 }
 
 /**
@@ -405,7 +417,7 @@ export function computeUsageCostUsd(
   const output = Math.max(0, usage.outputTokens);
   const cacheRead = Math.max(0, usage.cacheReadTokens ?? 0);
   const cacheWrite = Math.max(0, usage.cacheWriteTokens ?? 0);
-  const rates = priceForSize(resolved.rates, freshInput + cacheRead + cacheWrite);
+  const rates = priceForRequest(resolved.rates, freshInput + cacheRead + cacheWrite, usage.isFast === true);
   const longWrite = mult.writeLong === undefined
     ? 0
     : Math.min(cacheWrite, Math.max(0, usage.cacheWriteLongTokens ?? 0));

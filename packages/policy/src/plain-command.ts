@@ -230,11 +230,17 @@ function knownOutput(call: string, cwd: string | undefined): string | undefined 
   if (/^pwd(?: -P)?$/.test(words)) return cwd;
   if (words !== 'git rev-parse --show-toplevel') return undefined;
   let folder = cwd;
-  while (!existsSync(join(folder, '.git'))) {
+  while (!isTopOfRepository(folder)) {
     if (dirname(folder) === folder) return undefined;
     folder = dirname(folder);
   }
   return folder;
+}
+
+/** `.git` is a folder or a file. Git passes over an empty folder of that name and looks further up. */
+function isTopOfRepository(folder: string): boolean {
+  const own = join(folder, '.git');
+  return existsSync(join(own, 'HEAD')) || (existsSync(own) && !existsSync(`${own}/`));
 }
 
 const GIT_MESSAGE_RE = /^(?:commit|tag|merge|stash|notes|commit-tree)$/;

@@ -183,10 +183,14 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     return basename(top) !== '.git' && ['HEAD', 'objects', 'refs'].every((name) => existsSync(join(top, name))) ? null : undefined;
   }
   try {
-    if (statSync(pointer).isDirectory()) {
+    const found = statSync(pointer, { throwIfNoEntry: false });
+    if (!found) return undefined; // A link to nothing
+    if (found.isDirectory()) {
       const own = realpathSync(pointer);
       if (!isPathAtOrInside(own, top)) return null;
-      return existsSync(join(own, 'HEAD')) ? (isGitFolder(own) ? { project: own, own } : null) : undefined;
+      const [head, common, objects, refs] = ['HEAD', 'commondir', 'objects', 'refs'].map((name) => existsSync(join(own, name)));
+      if (!head || (!common && !(objects && refs))) return undefined;
+      return isGitFolder(own) ? { project: own, own } : null;
     }
     const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];
     if (!target) return null;

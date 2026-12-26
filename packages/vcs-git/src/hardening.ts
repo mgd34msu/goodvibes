@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { freeMemory, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
@@ -761,14 +761,16 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
 
     if (st !== null) {
       if (st.isSymbolicLink()) {
-        throw new GitHardeningError(`Refusing symlinked .git entry at "${dotGit}"`);
-      }
-      if (st.isDirectory()) {
+        // Git passes over a link to nothing.
+        if (existsSync(dotGit)) throw new GitHardeningError(`Refusing symlinked .git entry at "${dotGit}"`);
+      } else if (st.isDirectory()) {
         // Always inspect commondir + config files on `.git/` directories, and only terminate
         // the upward walk when `.git/` is a genuine Git directory (preventing empty/decoy `.git/`
         // subdirectories from masking an enclosing parent repository's `.git/config`).
-        collect(dotGit);
-        if (isValidGitDirectory(dotGit)) {
+        // Git passes over one that it can't open as well, such as one that another user has in `/tmp`.
+        const isOpen = isSearchableEntry(dotGit);
+        if (isOpen) collect(dotGit);
+        if (isOpen && isValidGitDirectory(dotGit)) {
           const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
           return {
             configFiles: [...collected],

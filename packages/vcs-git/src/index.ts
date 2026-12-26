@@ -1124,7 +1124,7 @@ function assertSafeGitArg(value: string, label: string): string {
  * submodule goes next to the project around it, where it would be a new folder to commit.
  */
 async function placeBesideRepository(cwd: string, branchName: string, containment: VcsContainmentOptions): Promise<string> {
-  const top = await resolveGitRepoRoot(cwd, containment);
+  const top = await findGitRepoRoot(cwd, containment);
   if (!top) throw new Error(`This folder is not in a Git repository: ${cwd}`);
   let outer = top;
   for (;;) {

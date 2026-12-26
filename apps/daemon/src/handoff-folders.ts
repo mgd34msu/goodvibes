@@ -8,6 +8,7 @@ import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
+  findGitRepoRoot,
   importGitBundle,
   materializeHandoffWorktree,
   MissingCommitsError,
@@ -290,9 +291,14 @@ export async function describeHandoffFolders(
   const placeAt = async (folder: string, owner: string, project: ProjectRecord | undefined): Promise<HandoffPlace> => {
     const place = { project: await projectAt(owner, project), inside: below(real(owner), real(folder)) ?? '' };
     if (!opts.includeGit) return place;
-    const root = await resolveGitRepoRoot(folder, c);
+    let why = '';
+    const root = await findGitRepoRoot(folder, c).catch((err: unknown) => {
+      why = ` ${err instanceof Error ? err.message : String(err)}`;
+      return null;
+    });
     if (!root) {
-      warnings.add(`"${project?.name ?? (basename(folder) || folder)}" is not a Git repository, so its files do not go along: the session works with the ones on the computer where it goes on.`);
+      const name = project?.name ?? (basename(folder) || folder);
+      warnings.add(`"${name}" is not a Git repository${why && ' that can be used'}, so its files do not go along: the session works with the ones on the computer where it goes on.${why}`);
       return place;
     }
     const top = real(root);

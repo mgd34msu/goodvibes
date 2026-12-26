@@ -43,9 +43,9 @@ import {
   buildMcpWorkspaceModal,
   buildModelWorkspaceModal,
   buildOnboardingWizardModal,
-  buildSteerMessageFromReviewComments,
   filterBookmarks,
   groupModelCatalog,
+  withReviewComment,
 } from './modals.ts';
 import {
   buildOscPaletteProbeBatch,
@@ -513,7 +513,8 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       rows: 30,
     });
     expect(chgLayer.lines.length).toBeGreaterThan(4);
-    expect(buildSteerMessageFromReviewComments([{ path: 'src/a.ts', line: 10, comment: 'Rename' }])).toContain('src/a.ts:10');
+    const commented = withReviewComment(withReviewComment('What I typed', 'src/a.ts', 'Rename'), 'b.ts', 'Drop it');
+    expect(commented).toBe('What I typed\n\nPlease address these diff review comments:\n1. src/a.ts — Rename\n2. b.ts — Drop it');
 
     const bmLayer = buildBookmarksModal({ items: [], query: '', selectedIndex: 0, cols: 100, rows: 30 });
     expect(bmLayer.dim).toBe(true);

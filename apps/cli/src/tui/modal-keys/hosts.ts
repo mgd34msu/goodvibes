@@ -473,6 +473,7 @@ export function handleHostsModalHit(
   const wm = tui.activeWorkspaceModal;
   if (!wm || wm.kind !== 'hosts') return false;
   if (hitId.startsWith('host:')) {
+    if (wm.confirmRemoveId) return true;
     const idx = Number.parseInt(hitId.slice('host:'.length), 10);
     const filtered = filterHostModalEntries(wm.hosts, wm.query);
     if (Number.isInteger(idx) && idx >= 0 && idx < filtered.length) {

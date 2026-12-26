@@ -768,7 +768,7 @@ export function buildPanelsModal(input: {
   const formEditing = Boolean(input.formEditing);
 
   const hints: KitHint[] = formEditing
-    ? [['⏎', 'done'], ['esc', 'cancel edit']]
+    ? [['⏎/esc', 'done']]
     : [
         ['↑↓', 'page'],
         ['tab', 'button or field'],

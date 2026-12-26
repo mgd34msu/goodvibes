@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { z } from 'zod';
-import { SseFrameParser } from './mcp/messages.ts';
+import { SseFrameParser } from '@goodvibes/sandbox';
 import {
   assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,

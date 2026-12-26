@@ -31,9 +31,11 @@ import {
   isFullAccessLevel,
   isListedModel,
   sessionAutonomyLevel,
+  readJsonLine,
   readTaskList,
   showTaskList,
   spawnExternalProgram,
+  tooLargeText,
   PROGRAM_STOP_GRACE_MS,
   ProgramNotInstalledError,
   SteerNotPossibleError,
@@ -54,7 +56,7 @@ import {
   type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
@@ -130,9 +132,7 @@ interface PendingReq {
   readonly onRejectSync?: ((refused?: boolean) => void) | undefined;
 }
 
-const MAX_MUSE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_MUSE_ITEM_PREFIX_BYTES = 64 * 1024;
-const MAX_MUSE_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_MUSE_TRACKED_ITEMS = 256;
 /** For what is asked beside a running reply, which goes on without the answer. */
 const SIDE_REQUEST_MS = 15_000;
@@ -598,7 +598,6 @@ export class MuseAgentDriver implements AgentDriver {
       signal: AbortSignal;
       turnAbort: AbortController;
       output: string;
-      outputTruncated: boolean;
       usage?: DriverTurnUsage | undefined;
       /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
       readonly isCompaction: boolean;
@@ -1094,13 +1093,7 @@ export class MuseAgentDriver implements AgentDriver {
       const appendMuseDelta = (chunk: string): void => {
         if (!chunk || !activeTurn) return;
         const turnRef = activeTurn;
-        if (turnRef.output.length + chunk.length <= MAX_MUSE_OUTPUT_BYTES) {
-          turnRef.output += chunk;
-        } else if (!turnRef.outputTruncated) {
-          const rem = Math.max(0, MAX_MUSE_OUTPUT_BYTES - turnRef.output.length);
-          if (rem > 0) turnRef.output += chunk.slice(0, rem);
-          turnRef.outputTruncated = true;
-        }
+        turnRef.output += chunk;
         safeInvokeCallback(() => {
           turnRef.callbacks.onDelta(chunk);
         });
@@ -1412,10 +1405,27 @@ export class MuseAgentDriver implements AgentDriver {
       for (const { method, params } of kept) handleNotification(method, params);
     };
 
+    /** Everything after a line that has no room goes on. Who waits for what was in it hears why it doesn't come. */
+    const leaveOut = (line: TooLargeMessage): void => {
+      heardAt = Date.now();
+      const { answers, asks } = line;
+      const reason = tooLargeText('Muse', line);
+      if (asks !== undefined) writeMsg({ jsonrpc: '2.0', id: asks, error: { code: -32000, message: 'The request is too large.' } });
+      if (answers === undefined) {
+        safeInvokeCallback(() => activeTurn?.callbacks.onNote?.(reason));
+        return;
+      }
+      const asked = pending.get(answers);
+      pending.delete(answers);
+      if (asked?.timer) clearTimeout(asked.timer);
+      asked?.onRejectSync?.();
+      asked?.reject(new TooLargeError(reason));
+    };
+
     const readLoop = async (): Promise<void> => {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
-      const lineBuf = new NdjsonLineBuffer(MAX_MUSE_NDJSON_LINE_CHARS);
+      const lineBuf = new NdjsonLineBuffer(leaveOut);
       let cancelPromise: Promise<void> | null = null;
       const cancelReaderOnce = (): Promise<void> => {
         if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
@@ -1430,9 +1440,7 @@ export class MuseAgentDriver implements AgentDriver {
         return;
       }
       streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
-      const processLine = (line: string): void => {
-        let parsed: unknown;
-        try { parsed = JSON.parse(line); } catch { return; }
+      const takeMessage = (parsed: unknown): void => {
         const msg = asRecord(parsed);
         if (!msg) return;
         heardAt = Date.now();
@@ -1461,18 +1469,12 @@ export class MuseAgentDriver implements AgentDriver {
       try {
         while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
-          if (done) {
-            const tail = decoder.decode();
-            if (tail) {
-              for (const line of lineBuf.push(tail)) processLine(line);
-            }
-            for (const line of lineBuf.flush()) processLine(line);
-            break;
+          const lines = done ? [...lineBuf.push(decoder.decode()), ...lineBuf.flush()] : lineBuf.push(decoder.decode(value, { stream: true }));
+          for (const line of lines) {
+            const reading = readJsonLine(line, takeMessage);
+            if (reading) await reading;
           }
-          if (!value) continue;
-          for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            processLine(line);
-          }
+          if (done) break;
         }
       } catch (err) {
         if (!streamAbort.signal.aborted && !closed && !stopping) {
@@ -1649,7 +1651,6 @@ export class MuseAgentDriver implements AgentDriver {
           signal,
           turnAbort,
           output: '',
-          outputTruncated: false,
           isCompaction: false,
           resolve: (result) => { cleanup(); resolve(result); },
           reject: (error) => { cleanup(); reject(error); },
@@ -1771,7 +1772,6 @@ export class MuseAgentDriver implements AgentDriver {
             signal,
             turnAbort,
             output: '',
-            outputTruncated: false,
             isCompaction,
             resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); resolve(r); },
             reject: (e) => { activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); reject(e); },

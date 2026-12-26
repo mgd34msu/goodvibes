@@ -24,6 +24,7 @@ import {
   newIdempotencyKey,
   readUpdate,
   versionLine,
+  withNewestVersion,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -40,6 +41,7 @@ import {
   type KeyHold,
   type PermissionMode,
   type ProgramModels,
+  type ProgramSetup,
   type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
@@ -634,9 +636,15 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'status' && sub !== 'list') {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list|models <program>|install <program>|update <program>]`, parsed.output, out, errOut);
     }
+    const newestKnown = async (): Promise<readonly ProgramSetup[]> => {
+      const read = await loadProgramSetups(call);
+      if (parsed.output !== 'json' && read.some(({ isLooking }) => isLooking)) errOut('Looking for newer versions…\n');
+      const known = await Promise.all(read.map((setup) => withNewestVersion(call, setup)));
+      return known.filter((setup) => setup !== undefined);
+    };
     const [res, setups] = await Promise.all([
       client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {}),
-      loadProgramSetups(call).catch(() => []),
+      newestKnown().catch(() => []),
     ]);
     const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
     const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();

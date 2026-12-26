@@ -102,7 +102,6 @@ import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
 import { claudeMcpResult, claudeToolLabel, claudeToolOutput } from './tool-display.ts';
 
-const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 /** How long Claude has to end a stopped reply before its program is closed anyway. */
 const STOP_WAIT_MS = 10_000;
 /** How long a request may go without any answer. */
@@ -224,7 +223,6 @@ interface Turn extends TokenCounts {
   running: Running | null;
   promptWritten: boolean;
   output: string;
-  outputTruncated: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
   /** The requests Claude Code has not said the cost of, or not yet. */
@@ -904,9 +902,7 @@ export class ClaudeConversation implements DriverSession {
     const delta = turn.separatorDue && turn.output.length > 0 ? `\n\n${said}` : said;
     turn.separatorDue = false;
     turn.segmentHasText = true;
-    const room = MAX_OUTPUT_BYTES - turn.output.length;
-    if (!turn.outputTruncated) turn.output += delta.slice(0, Math.max(0, room));
-    if (delta.length > room) turn.outputTruncated = true;
+    turn.output += delta;
     isolated(() => { turn.callbacks.onDelta(delta); });
   }
 
@@ -1851,7 +1847,6 @@ export class ClaudeConversation implements DriverSession {
         running: alreadyIn ?? null,
         promptWritten: isOwn,
         output: '',
-        outputTruncated: false,
         sawStreamDelta: false,
         withoutCost: [],
         seen: new SeenRequests(),

@@ -40,6 +40,7 @@ describe('mod-tailscale', () => {
     await expect(svc.serveEnable({ port: 4410, path: '/../escape' })).rejects.toThrow();
     const served = await svc.serveEnable({ port: 4410, httpsPort: 443, path: '/app' });
     expect(served.enabled).toBe(true);
+    expect(served.address).toBe('https://workstation.tail.ts.net/app/');
     expect(calls[1]).toEqual(['status', '--json']);
     expect(calls[2]).toEqual(['serve', 'status', '--json']);
     expect(calls[3]).toEqual(['serve', '--bg', '--https=443', '--set-path=/app', 'http://127.0.0.1:4410']);

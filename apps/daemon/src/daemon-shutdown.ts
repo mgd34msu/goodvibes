@@ -137,6 +137,26 @@ function endServer(server: ReturnType<typeof Bun.serve<WsData>>): void {
   close();
 }
 
+/**
+ * Ends the plugins. The function it returns settles when each has saved what it wants to keep, and tells which of them take
+ * their time for it: here, and to whoever asks what the service does.
+ */
+function endPlugins(host: DaemonPluginHost, say: (line: string) => void, homeLock: HeldHomeLock | null): () => Promise<void> {
+  const saved = host.dispose().catch(() => {});
+  return async () => {
+    const tell = setTimeout(() => {
+      const names = host.stillSaving.map((name) => `"${name}"`);
+      const line = names.length === 1
+        ? `Waiting until the plugin ${names[0]} has saved what it wants to keep…`
+        : `Waiting until these plugins have saved what they want to keep: ${names.join(', ')}…`;
+      say(line);
+      try { homeLock?.noteService('ending', line); } catch { /* ignore */ }
+    }, SAY_AFTER_MS);
+    await saved;
+    clearTimeout(tell);
+  };
+}
+
 export function createDaemonStopper(deps: {
   readonly options: DaemonOptions;
   readonly discoveryPath: string;
@@ -290,7 +310,7 @@ export function createDaemonStopper(deps: {
       try { endServer(server); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
       deviceRequests.stop();
-      try { pluginHost.dispose(); } catch { /* ignore */ }
+      const pluginsSaved = endPlugins(pluginHost, say, cleanupRefs.homeLock);
       try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
       idleDriverSessions.clear();
@@ -347,6 +367,7 @@ export function createDaemonStopper(deps: {
       try { server.stop(true); } catch { /* ignore */ }
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
+      await pluginsSaved();
       try { await sink.closeAsync(); } catch { /* ignore */ }
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
@@ -461,7 +482,8 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.activePreviewTunnels.clear();
   }
   cleanupRefs.deviceRequests?.stop();
-  try { cleanupRefs.pluginHost?.dispose(); } catch { /* ignore */ }
+  const say = onceEach((line) => console.error(line));
+  const pluginsSaved = cleanupRefs.pluginHost && endPlugins(cleanupRefs.pluginHost, say, cleanupRefs.homeLock);
   try { cleanupRefs.engine?.dispose(); } catch { /* ignore */ }
   if (cleanupRefs.activeDriverSessions) {
     for (const ds of [...cleanupRefs.activeDriverSessions.values()]) {
@@ -507,7 +529,6 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.codeIndexStores.clear();
   }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
-  const say = onceEach((line) => console.error(line));
   const commandsFinished = letCommandsFinish(say);
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
@@ -515,6 +536,7 @@ export async function cleanupFailedStartup(deps: {
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }
   try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
+  await pluginsSaved?.();
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
   cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }

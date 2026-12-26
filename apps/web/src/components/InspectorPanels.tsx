@@ -288,8 +288,6 @@ export function InspectorPanels(props: {
       // Host switched: tear down any open PreviewTunnel WS and reset host-scoped inspector state
       closePreviewTunnel();
       setSelectedPreviewUrl('');
-      setRelayedPreviewDoc(null);
-      setRelayedPreviewLoading(false);
       setSelectedPluginPanelKey('');
       setConfirmPluginAction(null);
       setPtyTabs([]);

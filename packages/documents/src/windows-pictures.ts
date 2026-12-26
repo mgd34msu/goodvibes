@@ -1,5 +1,5 @@
 /** Reads BMP files and icons, in all the ways Windows has written them. */
-import { ofUnknownKind, type Pixels } from './pixels.ts';
+import { checkSize, ofUnknownKind, type Pixels } from './pixels.ts';
 
 const BITFIELDS = 3;
 const ALPHA_BITFIELDS = 6;
@@ -53,13 +53,14 @@ function pixelsOf(data: Uint8Array, pixelsAt?: number): Pixels {
   const width = isFirstKind ? view.getUint16(4, true) : view.getInt32(4, true);
   const lines = isFirstKind ? view.getUint16(6, true) : view.getInt32(8, true);
   // The height of an icon counts its mask too.
-  const height = isIcon ? lines / 2 : Math.abs(lines);
+  const height = isIcon ? Math.floor(lines / 2) : Math.abs(lines);
   const bits = view.getUint16(isFirstKind ? 10 : 14, true);
   const packing = isFirstKind ? 0 : view.getUint32(16, true);
   const isPacked = (packing === 1 && bits === 8) || (packing === 2 && bits === 4);
   const hasMasks = (packing === BITFIELDS || packing === ALPHA_BITFIELDS) && (bits === 16 || bits === 32);
   if (![1, 2, 4, 8, 16, 24, 32].includes(bits) || (packing !== 0 && !isPacked && !hasMasks)) throw ofUnknownKind();
-  if (width <= 0 || width * height > data.length * 1024) throw new Error('It is damaged.');
+  checkSize(width, height);
+  if (width * height > data.length * 1024) throw new Error('It is damaged.');
 
   const [red, green, blue] = hasMasks
     ? [view.getUint32(40, true), view.getUint32(44, true), view.getUint32(48, true)] as const

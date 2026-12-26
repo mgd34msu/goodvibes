@@ -360,8 +360,8 @@ const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [rea
 // Whether something came after the command had begun. Not every disk says when.
 const isNew = ({ second, part }) => second === 0n || second > began[0] || second === began[0] && part >= began[1];
 // A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
-// and is looked after as well.
-const adopt = (path, isChanged = false) => {
+// and is looked after as well. changed is what the command wants to change in it.
+const adopt = (path, changed) => {
   let above = path ?? "";
   for (let cut; (cut = above.lastIndexOf("/")) > 0;) {
     const top = above;
@@ -372,7 +372,7 @@ const adopt = (path, isChanged = false) => {
       const name = top.slice(cut + 1);
       const its = f.never.has(name) ? null : idOf(top);
       if (!its || given.has(its.id)) return;
-      if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (isChanged) tellTaken(f, name); return; }
+      if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (changed) tellTaken(f, name, changed); return; }
       if (!isNew(its)) return;
     }
     lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
@@ -406,7 +406,7 @@ const placeIn = (folder, path) => {
   const [above, name] = cutPath(folder, path) ?? [];
   const dir = above === undefined ? null : openFolder(above);
   const s = dir ? stat(dir) : null;
-  const f = s ? known.get(folderKey(s)) ?? adopt(readlink(dir), true) : undefined;
+  const f = s ? known.get(folderKey(s)) ?? adopt(readlink(dir), readlink(dir) + "/" + name) : undefined;
   return f ? { f, name, dir, closed: f.never.get(name) } : null;
 };
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
@@ -450,11 +450,16 @@ const isThere = (found) => {
 // Another session or program has something of that name. The kernel doesn't say more than "Permission denied", so GoodVibes
 // says it with what the command has said.
 const toldTaken = new Set();
-const tellTaken = (f, name) => {
-  if (!f.own || takenAt === undefined || toldTaken.has(name) || toldTaken.size > 20) return;
+const tellTaken = (f, name, path = f.path + "/" + name) => {
+  // Everybody shares the last ones.
+  if (!f.own || takenAt === undefined || toldTaken.has(name) || toldTaken.size >= 20 || /^\.[\w-]+-unix$/.test(name)) return;
+  // The project or another folder of the command can lie in there too.
+  const its = [...rules.filter(([kind]) => kind === "ro" || kind === "rw").map(([, path]) => path), ...held.filter(({ own }) => !own).map(({ path }) => path)];
+  if (its.some((one) => (path + "/").startsWith(one + "/") || (one + "/").startsWith(path + "/"))) return;
+  // Whoever it belongs to: no folder is made where one is, and nothing deleted where nothing is.
+  const [number, s] = [request.readInt32LE(16), lstat(path)];
+  if ((s ? s.isFolder ? [n.mkdir, n.mkdirat] : [] : [n.unlink, n.unlinkat, n.rmdir]).includes(number)) return;
   toldTaken.add(name);
-  // Everybody shares these, and the project can lie in there too.
-  if (/^\.[\w-]+-unix$/.test(name) || mayWrite(f.path + "/" + name)) return;
   const out = call("open", takenAt, 0o2002101, 0o600);
   const line = Buffer.from(written(name) + "\n", "latin1");
   if (out >= 0) { call("write", out, line, line.length); call("close", out); }
@@ -599,7 +604,7 @@ const placeOfOpen = (open, isChanged) => {
   const real = readlink("/proc/self/fd/" + open) ?? "";
   const cut = real.lastIndexOf("/");
   const above = real.slice(0, Math.max(cut, 0));
-  const f = folderAt.get(above) ?? adopt(above, isChanged);
+  const f = folderAt.get(above) ?? adopt(above, isChanged && real);
   const name = real.slice(cut + 1);
   // Everything in some of them can be read anyway.
   if (!f || f.never.has(name) || !isChanged && !f.isUnread && !f.own) return null;

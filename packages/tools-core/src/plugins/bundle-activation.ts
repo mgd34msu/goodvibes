@@ -13,6 +13,14 @@ import {
   type BundleManifestV1,
   type InstalledBundleReceipt,
 } from './bundles.ts';
+import {
+  ALL_REFUSED_BY_POLICY,
+  filesNotRead,
+  FOLDER_ELSEWHERE,
+  notTrusted,
+  REFUSED_BY_POLICY,
+  UNLOADED,
+} from './not-running.ts';
 import { nearForms, pathFits } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
@@ -1162,7 +1170,7 @@ export class BundleActivationLoader {
         version: rec.version,
         trustTier: rec.trustTier,
         state: 'disabled',
-        reason: 'unloaded_by_owner',
+        reason: UNLOADED,
         hooks: [],
       });
     }
@@ -1200,7 +1208,7 @@ export class BundleActivationLoader {
           version: receipt.version,
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: 'managed_policy_disabled',
+          reason: ALL_REFUSED_BY_POLICY,
           hooks: [],
         });
       }
@@ -1236,7 +1244,7 @@ export class BundleActivationLoader {
       if (!isBundleAllowedByPolicy(receipt.id, receipt.kind, this.allowedPluginsSet)) {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
-        setQuarantined('managed_policy_not_allowed');
+        setQuarantined(REFUSED_BY_POLICY);
         continue;
       }
 
@@ -1244,7 +1252,7 @@ export class BundleActivationLoader {
       if (!installDir) {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
-        setQuarantined('unsafe_install_dir');
+        setQuarantined(FOLDER_ELSEWHERE);
         continue;
       }
 
@@ -1280,17 +1288,7 @@ export class BundleActivationLoader {
       } catch (err) {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
-        this.statuses.set(key, {
-          id: receipt.id,
-          name: receipt.id,
-          displayName: receipt.name,
-          kind: receipt.kind,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
-          hooks: [],
-        });
+        setQuarantined(filesNotRead(err));
         continue;
       }
 
@@ -1327,7 +1325,7 @@ export class BundleActivationLoader {
           version: manifest.version,
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: runtimeCheck.reason ?? 'min_runtime_version_not_met',
+          reason: runtimeCheck.reason,
           hooks: [],
         });
         continue;
@@ -1337,14 +1335,6 @@ export class BundleActivationLoader {
       if (resolvedTrust.effectiveTier === 'untrusted') {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
-        const quarantineReason =
-          resolvedTrust.unappliedTier === 'files-changed'
-            ? 'tampered_files'
-            : resolvedTrust.unappliedTier === 'moved'
-              ? 'plugin_moved'
-              : resolvedTrust.unappliedTier === 'unbound'
-                ? 'trust_unbound'
-                : 'untrusted';
         this.statuses.set(key, {
           id: manifest.id,
           name: manifest.id,
@@ -1353,7 +1343,7 @@ export class BundleActivationLoader {
           version: manifest.version,
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: quarantineReason,
+          reason: notTrusted(resolvedTrust),
           hooks: [],
         });
         continue;
@@ -1376,7 +1366,7 @@ export class BundleActivationLoader {
           version: manifest.version,
           trustTier: effectiveTier,
           state: 'quarantined',
-          reason: plan.quarantine.reason ?? 'high_risk_capabilities_withheld',
+          reason: plan.quarantine.reason,
           hooks: [],
         });
         continue;

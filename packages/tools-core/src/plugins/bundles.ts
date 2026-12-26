@@ -258,11 +258,9 @@ export interface BundleActivationPlan {
   readonly manifest: BundleManifestV1;
   readonly trustTier: PluginTrustTier;
   readonly activeCapabilities: BundleCapabilities;
-  readonly quarantine: {
-    readonly required: boolean;
-    readonly revokedCapabilities: readonly PluginCapability[];
-    readonly reason?: string | undefined;
-  };
+  readonly quarantine:
+    | { readonly required: false; readonly revokedCapabilities: readonly PluginCapability[]; readonly reason?: undefined }
+    | { readonly required: true; readonly revokedCapabilities: readonly PluginCapability[]; readonly reason: string };
 }
 
 export function planBundleActivation(
@@ -271,7 +269,6 @@ export function planBundleActivation(
 ): BundleActivationPlan {
   const trustTier: PluginTrustTier = opts?.trustTier ?? 'untrusted';
   const resolved = resolveCapabilityManifest(manifest.capabilities.runtime, trustTier);
-  const quarantined = resolved.highRiskWithheld.length > 0;
   return {
     manifest,
     trustTier,
@@ -282,15 +279,13 @@ export function planBundleActivation(
       configDomains: manifest.capabilities.configDomains,
       channels: resolved.granted.includes('register.channel') ? manifest.capabilities.channels : [],
     },
-    quarantine: {
-      required: quarantined,
-      revokedCapabilities: resolved.withheld,
-      ...(quarantined
-        ? {
-            reason: `Bundle "${manifest.id}" requests high-risk capabilities (${resolved.highRiskWithheld.join(', ')}) unavailable at trust tier "${trustTier}".`,
-          }
-        : {}),
-    },
+    quarantine: resolved.highRiskWithheld.length === 0
+      ? { required: false, revokedCapabilities: resolved.withheld }
+      : {
+          required: true,
+          revokedCapabilities: resolved.withheld,
+          reason: `It asks for ${resolved.highRiskWithheld.join(', ')}, which only a trusted one gets.`,
+        },
   };
 }
 

@@ -198,7 +198,7 @@ WHERE json_valid(conversation_json)
 `;
 
 /** What the setting holds; nothing when it isn't there or can't be read. */
-function settingValue(db: Database, key: string): unknown {
+export function settingValue(db: Database, key: string): unknown {
   const row = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
   try {
     return row ? JSON.parse(row.value_json) : undefined;
@@ -244,21 +244,31 @@ function hasOwnSettings({ fields = {}, variables = [], storedFields = {}, models
 
 /**
  * Up to 4.3 a setting could name the one account of a program, and 4.4 made an account of that name of it. Where
- * it is still the one in use, and nothing was set for the other but where it is off, it is the one that stays.
+ * it is still the one in use, and nothing was set for the other but where it is off, it is the one that stays. In a
+ * database of 4.4.
  */
+export function namedAccountOf(
+  db: Database,
+  driverId: (typeof PROGRAMS_WITH_NAMED_ACCOUNT)[number],
+): { readonly id: string; readonly rowid: number; readonly stored: StoredAccount } | undefined {
+  const id = settingValue(db, `drivers.${driverId}.account`);
+  if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) return undefined;
+  const accounts = accountsOf44(db).filter(({ program }) => program === `${driverId} `);
+  const named = accounts.find((account) => account.id === id);
+  const first = accounts.find((account) => account.id === 'default');
+  if (!named || (first && hasOwnSettings(first.stored)) || (named.stored.isOff && !first?.stored.isOff)) return undefined;
+  return named;
+}
+
 function keepNamedAccounts(db: Database): void {
-  const accounts = accountsOf44(db);
   for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
-    const id = settingValue(db, `drivers.${driverId}.account`);
-    if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
-    const find = (wanted: string) => accounts.find((account) => account.program === `${driverId} ` && account.id === wanted);
-    const named = find(id);
-    const first = find('default');
-    if (!named || (first && hasOwnSettings(first.stored)) || (named.stored.isOff && !first?.stored.isOff)) continue;
+    const named = namedAccountOf(db, driverId);
+    if (!named) continue;
+    const { id, rowid, stored } = named;
     // Also one that can't be read.
     db.query("DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = '' AND account_id = 'default'").run(driverId);
     db.query("UPDATE daemon_program_accounts SET account_id = 'default', account_json = ? WHERE rowid = ?")
-      .run(JSON.stringify({ ...named.stored, profile: id } satisfies StoredAccount), named.rowid);
+      .run(JSON.stringify({ ...stored, profile: id } satisfies StoredAccount), rowid);
     const rename = db.query('UPDATE OR REPLACE settings SET key = ? WHERE key = ?');
     rename.run(`drivers.${driverId}.model`, `drivers.${driverId}.model.${id}`);
     rename.run(`drivers.${driverId}.options.default`, `drivers.${driverId}.options.${id}`);
@@ -296,8 +306,8 @@ function turnOffWhereProgramsWereOff(db: Database, off: ReturnType<typeof whereP
 }
 
 /**
- * That account goes on in its folder: Claude Code is given the folder itself, Antigravity the name. Its secrets are
- * stored under the name still, so it is one of the former accounts until they have moved.
+ * That account goes on in its folder: Claude Code is given the folder itself, Antigravity the name. It stays one of the
+ * former accounts until the version before can't come back any more, which looks for its secrets under the name.
  */
 function goOnWithNamedAccounts(db: Database): void {
   const dataDir = db.filename === ':memory:' ? undefined : dirname(db.filename);
@@ -319,16 +329,14 @@ function goOnWithNamedAccounts(db: Database): void {
       .get(driverId);
     let stored: StoredAccount = {};
     try {
-      if (row) stored = JSON.parse(row.account_json) as StoredAccount;
+      if (row) stored = (JSON.parse(row.account_json) as StoredAccount | null) ?? {};
     } catch {
       // Said where the accounts are read.
     }
     const { profile, ...others } = stored;
     if (!row || profile === undefined) continue;
-    if (stored.storedFields || stored.variables?.some(({ isStored }) => isStored)) {
-      db.query("INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json) VALUES (?, '', ?, ?)")
-        .run(driverId, profile, row.account_json);
-    }
+    db.query("INSERT OR REPLACE INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json) VALUES (?, '', ?, ?)")
+      .run(driverId, profile, row.account_json);
     if (driverId === 'antigravity') continue;
     const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
     const next: StoredAccount = { ...others, ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}) };

@@ -225,15 +225,17 @@ function keepCounting(db: Database, tables: ReadonlyMap<string, Table>): void {
 }
 
 /** Takes over into the older database what was done in the newer one, or only lists it; says whether something is left there. */
-function takeOverChanges(olderPath: string, basePath: string, newerPath: string, isOnlyListed = false): boolean {
+function takeOverChanges(olderPath: string, basePath: string, newerPath: string, giveBack: KnownDatabase['giveBack'], isOnlyListed = false): boolean {
   const db = new Database(olderPath);
   try {
     runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN;
       DROP TABLE IF EXISTS newer.${LEFT};
       CREATE TABLE newer.${LEFT} (table_name TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));`);
     const [main, base, newer] = [tablesOf(db, 'main'), tablesOf(db, 'base'), tablesOf(db, 'newer')];
+    const finish = isOnlyListed ? undefined : giveBack?.(db);
     for (const [table, from] of newer) takeOverTable(db, table, from, main.get(table), base.get(table), isOnlyListed);
     if (!isOnlyListed) {
+      finish?.();
       removeOrphans(db, main, base, newer);
       keepCounting(db, main);
     }
@@ -406,7 +408,7 @@ function missingRoom(dbPath: string, basePath: string): string {
 function listChanges(database: KnownDatabase, basePath: string, copyPath: string): boolean {
   const list = (base: () => string): boolean => {
     try {
-      takeOverChanges(basePath, base(), database.path, true);
+      takeOverChanges(basePath, base(), database.path, undefined, true);
       return true;
     } catch {
       remove(copyPath);
@@ -426,7 +428,7 @@ function exchange(database: KnownDatabase, basePath: string, version: string): P
   try {
     intoOneFile(dbPath);
     copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
-    isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath);
+    isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath, database.giveBack);
   } catch (err) {
     for (const file of [older, copy]) remove(file);
     problem = isDiskFull(err) ? missingRoom(dbPath, basePath) : err instanceof Error ? err.message : String(err);

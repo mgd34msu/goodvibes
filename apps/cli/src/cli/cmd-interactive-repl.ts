@@ -89,6 +89,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -98,7 +99,7 @@ import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts'
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
 import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
-import { CHANGES_OVER_SSH, FILES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
+import { CHANGES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
@@ -118,7 +119,6 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
-import { expandAtFileMentions } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -622,17 +622,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
   // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
   if (parsed.prompt?.trim()) {
-    let promptToSend = parsed.prompt.trim();
-    if (parsed.sshTarget) {
-      if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptToSend)) {
-        writeInlineErr(`${FILES_OVER_SSH}\n`);
-      }
-    } else {
-      const expanded = expandAtFileMentions(promptToSend, folderHereOf(state.activeSessionId));
-      for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
-      promptToSend = expanded.expanded;
-    }
-    await sendMessage(activeClient, 'turn.send', { sessionId: state.activeSessionId, content: promptToSend }, messageHooksFor(parsed.prompt));
+    const sessionId = state.activeSessionId;
+    const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
+    const { content } = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`));
+    await sendMessage(activeClient, 'turn.send', { sessionId, content }, messageHooksFor(parsed.prompt));
   }
 
   await new Promise<void>((resolveLoop) => {

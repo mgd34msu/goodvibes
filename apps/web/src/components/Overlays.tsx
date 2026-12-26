@@ -1167,17 +1167,18 @@ export function ConnectionGate(props: {
               <button type="button" className="gv-btn" disabled={refreshingDiagnostics || startingDaemon || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
                 <RefreshCw size={12} /> {refreshingDiagnostics ? 'Loading…' : 'Load the Log Again'}
               </button>
-              {!bootDiagnostics?.daemonAlive && (
-                <button type="button" className="gv-btn" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('start_local_daemon')}>
+              {bootDiagnostics?.daemonAlive ? (
+                <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
+                  <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
+                </button>
+              ) : (
+                <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('start_local_daemon')}>
                   <Play size={13} /> {startingDaemon ? 'Starting…' : 'Start the Service'}
                 </button>
               )}
-              <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
-                <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
-              </button>
             </div>
           </div>
-          {recoveryError && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
+          {recoveryError && recoveryError !== NOT_REACHED && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
           {bootDiagnostics?.logPath && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>Log: {bootDiagnostics.logPath}</div>}
           {recoveryTailLines.length > 0 ? (
             <pre className="gv-mono" data-testid="desktop-boot-log-tail" style={{ margin: 0, padding: '8px 10px', maxHeight: 150, overflow: 'auto', fontSize: 11, lineHeight: 1.45, borderRadius: 6, background: 'rgba(0, 0, 0, 0.25)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>

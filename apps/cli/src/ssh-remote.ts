@@ -1005,6 +1005,9 @@ try:
     if req.get("method") == "goodbye":
       OUTPUTS["are_done"] = True
       break
+    if req.get("method") == "exec/taken":
+      output_taken(**req["params"])
+      continue
     if req.get("method") == "exec":
       COMMANDS[req.get("id")] = new_command()
     threading.Thread(target=handle, args=(req,), daemon=True).start()
@@ -1078,6 +1081,9 @@ export type SshToolMethod =
 /** So long the connection may say nothing after a stop. Then the command is ended over another one. */
 const ANSWERS_A_STOP_WITHIN_MS = 10_000;
 
+/** After so much of an output has been taken, the program there is told. It sends no more than 2 MB ahead of that. */
+const TELLS_AFTER_BYTES = 256 * 1024;
+
 /** One connection to the other machine. */
 interface Line {
   readonly proc: ContainedProcessHandle;
@@ -1094,6 +1100,10 @@ interface PendingCall {
   readonly reject: (e: Error) => void;
   readonly isCommand: boolean;
   readonly onOutput?: RemoteOutputListener | undefined;
+  /** Until the listener has taken all that came so far. */
+  passed: Promise<void>;
+  /** How much it has taken that the program there has not been told of. */
+  taken: number;
 }
 
 class LostLineError extends Error {}
@@ -1224,11 +1234,7 @@ export class SshToolShimClient {
         this.takePending(answer.answers)?.reject(new Error(`${tooLargeText(this.target.destination, answer)} Ask it for less at once.`));
       }
     });
-    const passing: Array<Promise<void>> = [];
-    const take = (message: unknown): void => {
-      const passed = this.take(message);
-      if (passed) passing.push(passed);
-    };
+    const take = (message: unknown): void => this.take(message);
     try {
       while (!this.closed && this.line === line) {
         const { value, done } = await reader.read();
@@ -1237,8 +1243,6 @@ export class SshToolShimClient {
         for (const said of buffer.push(decoder.decode(value, { stream: true }))) {
           const reading = readJsonLine(said, take);
           if (reading) await reading;
-          // What comes is not read faster than it is taken
-          for (const passed of passing.splice(0)) await passed;
           line.lastHeardAt = Date.now();
         }
       }
@@ -1263,9 +1267,9 @@ export class SshToolShimClient {
     return asked;
   }
 
-  /** Takes a message of the other computer. Other lines it writes, such as a greeting, are none. A piece of an output is waited for. */
-  private take(message: unknown): Promise<void> | undefined {
-    if (!message || typeof message !== 'object') return undefined;
+  /** Takes a message of the other computer. Other lines it writes, such as a greeting, are none. */
+  private take(message: unknown): void {
+    if (!message || typeof message !== 'object') return;
     const { id, method, params, result, error } = message as {
       readonly id?: unknown;
       readonly method?: unknown;
@@ -1278,20 +1282,35 @@ export class SshToolShimClient {
       if (error) asked?.reject(new Error(error.message ?? 'SSH remote tool error'));
       else asked?.resolve(result);
     } else if (method === 'exec/chunk') {
-      return this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
+      this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
     } else if (typeof method === 'string') {
       const note: SshNotification = { method, params: params && typeof params === 'object' ? params as Record<string, unknown> : {} };
       for (const fn of [...this.notificationListeners]) {
         try { fn(note); } catch { /* isolate listener errors */ }
       }
     }
-    return undefined;
   }
 
-  private async passOn({ requestId, stream, base64 }: { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string }): Promise<void> {
-    try {
-      await this.pending.get(requestId)?.onOutput?.(Buffer.from(base64, 'base64'), stream);
-    } catch { /* the command goes on when its listener fails */ }
+  /**
+   * Each listener gets its pieces one after the other. A slow one holds up only its own command: that one waits there
+   * once so much is under way, because nothing here would keep a program from writing faster than it is read.
+   */
+  private passOn({ requestId, stream, base64 }: { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string }): void {
+    const call = this.pending.get(requestId);
+    if (!call?.onOutput) return;
+    const { line, onOutput } = call;
+    const piece = Buffer.from(base64, 'base64');
+    call.passed = call.passed
+      .then(() => onOutput(piece, stream))
+      .catch(() => { /* the command goes on when its listener fails */ })
+      .then(() => {
+        call.taken += piece.length;
+        if (call.taken < TELLS_AFTER_BYTES) return;
+        try {
+          line.proc.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'exec/taken', params: { requestId, bytes: call.taken } })}\n`);
+        } catch { /* the connection is gone, and with it this command */ }
+        call.taken = 0;
+      });
   }
 
   /** Sends a call and says under which number. A command gets its output passed on, and its answer waits for its end. */
@@ -1304,7 +1323,17 @@ export class SshToolShimClient {
     if (!line?.proc.stdin) throw new Error('SSH remote tool transport is not started.');
     const id = this.nextId++;
     const answer = new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { line, resolve, reject, isCommand: how.isCommand ?? false, onOutput: how.onOutput });
+      const call: PendingCall = {
+        line,
+        // The listener has all of the output before the end is told
+        resolve: (result) => void call.passed.then(() => resolve(result)),
+        reject: (err) => void call.passed.then(() => reject(err)),
+        isCommand: how.isCommand ?? false,
+        onOutput: how.onOutput,
+        passed: Promise.resolve(),
+        taken: 0,
+      };
+      this.pending.set(id, call);
     });
     try {
       line.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
@@ -1352,7 +1381,7 @@ export class SshToolShimClient {
         this.send('cancel', { requestId: id }).answer.catch(() => {});
       } catch { /* the connection is gone, and with it this command */ }
       silence = setInterval(() => {
-        if (Date.now() - Math.max(stoppedAt, line.lastHeardAt) > ANSWERS_A_STOP_WITHIN_MS) line.proc.kill('SIGKILL');
+        if (this.pending.has(id) && Date.now() - Math.max(stoppedAt, line.lastHeardAt) > ANSWERS_A_STOP_WITHIN_MS) line.proc.kill('SIGKILL');
       }, 1_000);
       unrefTimer(silence);
     };

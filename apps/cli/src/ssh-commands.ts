@@ -10,8 +10,20 @@ RUN_ID = os.urandom(8).hex()
 HAS_PROC = os.path.isdir("/proc/self")
 OUTPUTS = {"folder": None, "are_done": False}
 
+# So much of an output is sent before the other side has taken it
+AHEAD = 2 * 1024 * 1024
+
 def new_command():
-  return {"proc": None, "begun": threading.Event(), "ended_by": None, "over": threading.Event(), "has_ended": None}
+  return {
+    "proc": None, "begun": threading.Event(), "ended_by": None, "over": threading.Event(), "has_ended": None,
+    "sent": 0, "taken": 0, "more": threading.Event(),
+  }
+
+def output_taken(requestId, bytes):
+  entry = COMMANDS.get(requestId)
+  if entry:
+    entry["taken"] += bytes
+    entry["more"].set()
 
 def mark_of(run_id, rid):
   return "%s:%s" % (run_id, rid)
@@ -310,6 +322,11 @@ def run_command(rid, params):
         except subprocess.TimeoutExpired:
           pass
         continue
+      if until is None and entry["sent"] - entry["taken"] > AHEAD:
+        # The command waits until its output is taken
+        entry["more"].wait(wait)
+        entry["more"].clear()
+        continue
       ready, _, _ = select.select(list(pipes), [], [], wait)
       for pipe in ready:
         try:
@@ -322,6 +339,7 @@ def run_command(rid, params):
         if until is not None and now >= until:
           late += len(piece)
         if is_streamed:
+          entry["sent"] += len(piece)
           send({"jsonrpc": "2.0", "method": "exec/chunk", "params": {"requestId": rid, "stream": pipes[pipe], "base64": base64.b64encode(piece).decode()}})
         else:
           outputs[pipes[pipe]].add(piece)

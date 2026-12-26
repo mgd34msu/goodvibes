@@ -1,4 +1,5 @@
 import type { ShellNode, ShellRedirect } from './parser.ts';
+import type { KnownFolders } from './temporary-folder.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 
 export const MAX_WALK_DEPTH = 10;
@@ -52,6 +53,8 @@ export interface CommandWalkOptions {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly readScripts?: boolean | undefined;
+  /** What the scripts find in TMPDIR, TEMP and TMP. In the command itself they are written out already. */
+  readonly knownFolders?: KnownFolders | undefined;
   readonly maxDepth?: number | undefined;
   readonly maxScriptBytes?: number | undefined;
 }
@@ -209,7 +212,9 @@ export interface WalkContext {
   readonly reconstructedCommands: string[];
   readonly allAssignments: string[];
   readonly binaryExecutables: string[];
-  readonly visitedScripts: Set<string>;
+  readonly visitedScripts: Map<string, KnownFolders | undefined>;
+  /** For the text that is being walked. */
+  knownFolders: KnownFolders | undefined;
   readonly activeScripts: Set<string>;
   totalScriptReads: number;
   totalWalkSteps: number;

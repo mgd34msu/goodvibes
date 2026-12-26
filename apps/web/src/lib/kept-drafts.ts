@@ -16,6 +16,9 @@ export function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectSto
   return withBrowserStore('goodvibes-drafts', 'files', mode, run);
 }
 
+/** Resolves once every file is kept that a window of this app has in a message. The browser writes them one after the other, and a large one takes a while. */
+export const untilFilesAreKept = (): Promise<unknown> => withFiles('readwrite', (store) => store.count());
+
 /** What the names that begin with `prefix` go on with. */
 export function storedIn(prefix: string): readonly string[] {
   try {

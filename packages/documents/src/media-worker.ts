@@ -1,5 +1,5 @@
 /**
- * Starts the process that reads pictures and PDFs. A broken file can keep a decoder busy for ever, and a thread that is told
+ * Starts the process that reads pictures, PDFs and Office files. A broken file can keep a decoder busy for ever, and a thread that is told
  * to end goes on with such a loop: only a process can be ended.
  */
 import { existsSync, readFileSync } from 'node:fs';

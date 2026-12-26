@@ -5,6 +5,7 @@ import { onSchemaMigrated, runSchemaMigrations, runStatements, type SchemaMigrat
 import { isDiskFull, syncDirectoryBestEffort, whyDiskFull } from '@goodvibes/sandbox';
 import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
 import type { KnownDatabase } from './known-databases.ts';
+import { logProblem } from './log-problem.ts';
 
 /*
  * What happens to a database when a newer version of GoodVibes has changed it and the version before comes back.
@@ -614,7 +615,7 @@ export class KeptDatabases {
         if (hasUpdated && existsSync(backupPath)) this.writeDown(tables, updatedByModules(backupPath));
         for (const table of tables) ready.add(table);
       } catch (err) {
-        console.warn(`[goodvibes-daemon] The update of ${namespace} could not be written down: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem(`The update of ${namespace} could not be written down`, err, dirname(this.database.path));
       }
       this.takeOver(db, ready);
     });
@@ -644,7 +645,7 @@ export class KeptDatabases {
           this.files.delete(file);
         }
       } catch (err) {
-        console.warn(`[goodvibes-daemon] What is kept in ${file} could not be taken over: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem(`What is kept in ${file} could not be taken over`, err, dirname(file));
       }
     }
   }

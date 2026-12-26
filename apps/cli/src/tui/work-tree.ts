@@ -129,7 +129,7 @@ export interface RowFacts {
 interface LaneName extends RowFacts {
   readonly id: string;
   readonly label: string;
-  /** What it was asked to do. */
+  /** What an agent was asked to do, or the machine a workflow step runs on. */
   readonly note?: string | undefined;
   /** The session it works in, which opens from its row. */
   readonly agentId?: string | undefined;
@@ -1240,6 +1240,11 @@ export class WorkTreeFoldStore {
     this.pending.splice(0, due.length);
   }
 
+  /** Whether this window has found or left this draft in the session, and nothing was changed in it since. */
+  isUntouched(sessionId: string, draft: string): boolean {
+    return (this.known.get(sessionId) ?? '') === draft;
+  }
+
   /** The same as `loadView`, for a session whose draft is taken up in this window. */
   takeView(sessionId: string): SessionView {
     const view = this.loadView(sessionId);
@@ -1279,25 +1284,35 @@ export class WorkTreeFoldStore {
 
   /**
    * Keep where a session was left; the end of it with nothing written is where a session opens anyway. A draft that another
-   * window has left there meanwhile stays in its place.
+   * window has left there meanwhile stays in its place, and one that was only shown here counts for nothing.
    */
   saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [], service }: SessionView): () => Steps {
     const known = this.known.get(sessionId) ?? '';
     this.known.set(sessionId, draft);
+    const wasOnlyShown = draft === known;
     const own: SessionView = {
-      ...(draft ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}),
+      ...(draft && !wasOnlyShown ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}),
       ...(service ? { service } : {}),
     };
-    return this.change((left) => {
+    const save = this.change((left) => {
       const { views = {} } = left;
       const { [sessionId]: there, ...others } = views;
-      const isOfOther = there?.draft && there.draft !== known && there.draft !== draft;
-      const { scroll: _before, ...written } = isOfOther ? there : own;
+      const stays = there?.draft && (wasOnlyShown || (there.draft !== known && there.draft !== draft));
+      const { scroll: _before, ...written } = stays ? there : own;
       if (scroll > 0 || written.draft) {
         return { ...left, views: { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...written } } };
       }
       return there ? { ...left, views: others } : left;
     });
+    /** With another one in its place this draft was not left there. */
+    const look = (): void => {
+      if (this.known.get(sessionId) === draft && (this.loadView(sessionId).draft ?? '') !== draft) this.known.set(sessionId, known);
+    };
+    look();
+    return function* () {
+      yield* save();
+      look();
+    };
   }
 
   /** Load only folds scoped to `sessionId`, preserving other sessions' persisted fold states. */

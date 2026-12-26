@@ -26,6 +26,8 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'apps/daemon/src/relaunch.ts',
   // Starts this program itself after an update, and stays until the new version runs.
   'apps/daemon/src/start-watched.ts',
+  // Puts the desktop app's package of the version before back with the system's own installer, while a start goes back to it.
+  'apps/daemon/src/desktop-package.ts',
   // Starts this program itself to read pictures and PDFs, without any of the user's environment.
   'packages/documents/src/media-worker.ts',
   // Starts the finishing of an update that was cut off, before any package can be loaded.

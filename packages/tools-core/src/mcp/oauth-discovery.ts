@@ -688,6 +688,31 @@ export function buildMcpOAuthPkceAuthorization(params: {
   return { authorizationUrl: url.toString(), state, codeVerifier, codeChallenge, resource };
 }
 
+/** The sign-in service doesn't let apps register themselves: the user registers one there by hand. */
+export class McpOAuthNoRegistrationError extends Error {
+  constructor(readonly issuer: string) {
+    super(`${new URL(issuer).host} does not let apps register by themselves.`);
+  }
+}
+
+/** Some services name the address for it and let nobody in there, or only the apps they know. */
+const refusesToRegister = (status: number): boolean => status >= 400 && status < 500 && status !== 408 && status !== 429;
+
+/** A client that the user registered by hand, with its secret if it has one. */
+export function ownMcpOAuthClient(
+  { token_endpoint_auth_methods_supported: ways }: AuthorizationServerMetadata,
+  { clientId, clientSecret, redirectUri }: { readonly clientId: string; readonly clientSecret?: string | undefined; readonly redirectUri: string },
+): McpOAuthClientRegistration {
+  // A service that names no way takes the secret in the header (RFC 8414).
+  const isInForm = ways?.includes('client_secret_post') === true && !ways.includes('client_secret_basic');
+  return {
+    clientId,
+    ...(clientSecret ? { clientSecret } : {}),
+    tokenEndpointAuthMethod: !clientSecret ? 'none' : isInForm ? 'client_secret_post' : 'client_secret_basic',
+    redirectUris: [redirectUri],
+  };
+}
+
 /**
  * RFC 7591 Dynamic Client Registration.
  */
@@ -701,9 +726,7 @@ export async function registerMcpOAuthClient(
   },
   opts?: OAuthFetchOptions,
 ): Promise<McpOAuthClientRegistration> {
-  if (!asMetadata.registration_endpoint) {
-    throw new Error(`${asMetadata.issuer} doesn't let programs register themselves, and GoodVibes can't sign in there without that. If the server also takes a key, give it one.`);
-  }
+  if (!asMetadata.registration_endpoint) throw new McpOAuthNoRegistrationError(asMetadata.issuer);
   if (!Array.isArray(params.redirectUris) || params.redirectUris.length === 0) {
     throw new Error('OAuth dynamic client registration requires at least one valid redirect_uri.');
   }
@@ -729,7 +752,10 @@ export async function registerMcpOAuthClient(
       token_endpoint_auth_method: preferredMethod,
       ...(params.scope ? { scope: params.scope } : {}),
     }),
+  }).catch((err: unknown) => {
+    throw err instanceof OAuthAnswerError && refusesToRegister(err.status) ? new McpOAuthNoRegistrationError(asMetadata.issuer) : err;
   });
+  if (refusesToRegister(status)) throw new McpOAuthNoRegistrationError(asMetadata.issuer);
   if (status !== 200 && status !== 201) {
     throw new Error(`${asMetadata.issuer} refused to register GoodVibes for a sign-in (HTTP ${status}): ${formatSafeOAuthError(json)}`);
   }
@@ -868,11 +894,13 @@ export async function exchangeMcpOAuthCode(
     headers,
     body: form.toString(),
   });
-  if (status !== 200) {
-    throw new Error(`${params.asMetadata.issuer} did not finish the sign-in (HTTP ${status}): ${formatSafeOAuthError(json)}`);
+  const tokenHost = hostOf(params.asMetadata.token_endpoint);
+  // Some services answer a refusal with HTTP 200.
+  if (status !== 200 || typeof json['error'] === 'string') {
+    const isAboutClient = json['error'] === 'invalid_client';
+    throw new Error(`${tokenHost} refused the sign-in: ${isAboutClient ? 'the client ID or the client secret is wrong or missing. It said ' : ''}${formatSafeOAuthError(json)} (HTTP ${status})`);
   }
   const validated = parseValidatedOAuthTokenFields(json, 'Bearer');
-  const tokenHost = hostOf(params.asMetadata.token_endpoint);
   return {
     accessToken: validated.accessToken,
     tokenType: validated.tokenType,

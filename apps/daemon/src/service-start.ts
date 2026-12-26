@@ -18,6 +18,7 @@ import {
   writeLifecycle,
   type LifecycleMarker,
 } from './lifecycle-marker.ts';
+import { logProblem } from './log-problem.ts';
 import { isStartCheck, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
 import { START_AGAIN } from './supervised.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -43,8 +44,6 @@ export interface ServiceStart {
   drop(): void;
 }
 
-const problem = (what: string, err: unknown): void => console.warn(`[goodvibes-daemon] ${what}: ${err instanceof Error ? err.message : String(err)}`);
-
 /** Ends the program as the signal does by itself. What says that it has the data folder, and where it can be reached, goes first. */
 function endBy(signal: NodeJS.Signals, dataDir: string): void {
   for (const name of ['daemon.json', 'owner.json']) {
@@ -63,9 +62,13 @@ async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: Hel
   if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir);
+    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why) => {
+      console.warn(`[goodvibes-daemon] ${why}`);
+      lock.noteService('waiting', why);
+    });
+    lock.noteService('starting');
   } catch (err) {
-    problem('Could not look whether the last update has to be undone; continuing startup', err);
+    logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
   if (message === undefined) return;
   console.error(`[goodvibes-daemon] ${message}`);
@@ -111,7 +114,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       if (isOnTrial(dataDir, before)) thread = watch();
       return true;
     } catch (err) {
-      problem('The start could not be noted', err);
+      logProblem('The start could not be noted', err, dataDir);
       return false;
     }
   };
@@ -126,7 +129,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     try {
       writeLifecycle(file, withoutStart(readLifecycle(file, GOODVIBES_VERSION)));
     } catch (err) {
-      problem('That this start has not failed could not be noted', err);
+      logProblem('That this start has not failed could not be noted', err, dataDir);
     }
   };
   const end = (): void => {

@@ -1,5 +1,5 @@
 import type { AttachmentRecord, ToolActivitySummary } from './core-records.ts';
-import type { MessagePart } from './transcript.ts';
+import type { MessagePart, ReplyDivision } from './transcript.ts';
 
 /**
  * How the daemon and its clients keep a message's parts as things happen. Apart from the schemas,
@@ -15,14 +15,18 @@ export function endThinking(parts: Parts, now: number): Parts {
   return [...parts.slice(0, -1), { ...last, endedAt: now }];
 }
 
+/** Whether what is at a place of the text or the thinking has its part already: one begins there, or behind it. */
+const beginsLater = (parts: Parts, kind: 'text' | 'thinking', at: number): boolean =>
+  parts.some((p) => p.kind === kind && p.at >= at);
+
 /** Text `delta` arrived when the content was `at` long. The same parts come back when it carries on the text before it. */
 export function addTextPart(parts: Parts, at: number, delta: string, now: number): Parts {
-  if (parts.at(-1)?.kind === 'text' || !delta.trim()) return parts;
+  if (parts.at(-1)?.kind === 'text' || !delta.trim() || beginsLater(parts, 'text', at)) return parts;
   return [...endThinking(parts, now), { kind: 'text', at }];
 }
 
 export function addThinkingPart(parts: Parts, at: number, delta: string, now: number): Parts {
-  if (parts.at(-1)?.kind === 'thinking' || !delta.trim()) return parts;
+  if (parts.at(-1)?.kind === 'thinking' || !delta.trim() || beginsLater(parts, 'thinking', at)) return parts;
   return [...parts, { kind: 'thinking', at, startedAt: now }];
 }
 
@@ -46,6 +50,16 @@ export function putPart(parts: Parts, part: MessagePart, now: number): Parts {
     return sessionId ? { ...s, sessionId } : s;
   });
   return parts.with(at, { kind: 'workflow', run: { ...part.run, steps } });
+}
+
+/** The parts of a reply when the service says how it is divided. That may be ahead of the text that is here, or behind it. */
+export function withDivision(parts: Parts, division: ReplyDivision): Parts {
+  const ids = new Set(division.parts.map(partId));
+  const isLater = (p: MessagePart): boolean => {
+    if (p.kind !== 'text' && p.kind !== 'thinking') return !ids.has(partId(p));
+    return p.at >= division[p.kind] && !beginsLater(division.parts, p.kind, p.at);
+  };
+  return [...division.parts, ...parts.filter(isLater)];
 }
 
 /** The attachments of a reply with those a call brought, each once: a call can report its result again. */
@@ -114,82 +128,6 @@ export function settleParts(parts: Parts, streamed: string, final: string | unde
   if (streamed === final) return ended;
   const texts = partTexts(ended, streamed);
   return ended.map((p) => (p.kind === 'text' ? { ...p, text: texts.get(p) ?? '' } : p));
-}
-
-/** Where the parts point once `clean` took secrets out of what they point into. */
-export function movePartsForCleaning(parts: Parts, content: string, thinking: string, clean: (text: string) => string): Parts {
-  const inThinking = cleanedPositions(parts.flatMap((p) => (p.kind === 'thinking' ? [p.at] : [])), thinking, clean);
-  const inContent = cleanedPositions(parts.flatMap((p) => (p.kind === 'text' ? [p.at] : [])), content, clean);
-  return parts.map((p) => {
-    if (p.kind === 'thinking') return { ...p, at: inThinking(p.at) };
-    if (p.kind !== 'text') return p;
-    return { ...p, at: inContent(p.at), ...(p.text !== undefined ? { text: clean(p.text) } : {}) };
-  });
-}
-
-/** The pieces of its text and thinking that `movePartsForCleaning` cleans on their own when something in the whole of it is hidden. */
-export function piecesForCleaning(parts: Parts, content: string, thinking: string): readonly string[] {
-  return (['text', 'thinking'] as const).flatMap((kind) => {
-    const own = parts.filter((p): p is Extract<MessagePart, { at: number }> => p.kind === kind);
-    const whole = kind === 'text' ? content : thinking;
-    const cuts = cutsAt(own.map((p) => p.at));
-    return [
-      ...(cuts.length > 1 ? cuts.map((cut, i) => whole.slice(cut, cuts[i + 1])) : []),
-      ...own.flatMap((p) => (p.kind === 'text' && p.text !== undefined ? [p.text] : [])),
-    ];
-  });
-}
-
-const cutsAt = (positions: readonly number[]): readonly number[] => [...new Set([0, ...positions])].sort((a, b) => a - b);
-
-function cleanedPositions(positions: readonly number[], text: string, clean: (text: string) => string): (at: number) => number {
-  if (!positions.some((at) => at > 0)) return (at) => at;
-  const whole = clean(text);
-  if (whole === text) return (at) => at;
-  const cuts = cutsAt(positions);
-  // Each piece begins where the one before it ends, unless something that is taken out crosses from one into the other:
-  // then neither has its place at the cut, and the next piece begins where its own words do.
-  const begins: number[] = [];
-  let next = 0;
-  let foundUpTo = 0;
-  for (const [i, cut] of cuts.entries()) {
-    const piece = clean(text.slice(cut, cuts[i + 1]));
-    const found = findPiece(whole, piece, next, foundUpTo);
-    begins.push(found?.start ?? next);
-    if (found) foundUpTo = found.end;
-    next = Math.min(whole.length, found ? found.next : next + piece.length);
-  }
-  for (let i = begins.length - 2; i >= 0; i -= 1) begins[i] = Math.min(begins[i]!, begins[i + 1]!);
-  const moved = new Map(cuts.map((cut, i) => [cut, cut === 0 ? 0 : begins[i]!]));
-  return (at) => moved.get(at) ?? at;
-}
-
-/** Fewer characters can stand anywhere in a text. */
-const TELLING_CHARS = 6;
-
-/** Of all the places from `from` on where the words stand, the one nearest to `expected`. */
-function nearestIndexOf(whole: string, words: string, expected: number, from: number): number {
-  const after = whole.indexOf(words, Math.max(expected, from));
-  const inFront = whole.slice(from, expected + words.length).lastIndexOf(words);
-  if (inFront < 0) return after;
-  return after < 0 || expected - (from + inFront) <= after - expected ? from + inFront : after;
-}
-
-/** Where a piece is in `whole`, which it is not at `expected` when the cleaning changed one of its ends: then its middle or its other half is there. */
-function findPiece(whole: string, piece: string, expected: number, from: number): { start: number; end: number; next: number } | undefined {
-  const { length } = piece;
-  if (whole.startsWith(piece, expected)) return { start: expected, end: expected + length, next: expected + length };
-  const half = length >> 1;
-  for (const [begin, end] of [[0, half], [half, length], [half >> 1, (half >> 1) + half]] as const) {
-    const at = end - begin < TELLING_CHARS ? -1 : nearestIndexOf(whole, piece.slice(begin, end), expected + begin, from);
-    if (at < 0) continue;
-    let before = 0;
-    while (before < begin && at - before > from && whole[at - before - 1] === piece[begin - before - 1]) before += 1;
-    let after = end;
-    while (after < length && whole[at + after - begin] === piece[after]) after += 1;
-    return { start: at - before, end: at + after - begin, next: at + length - begin };
-  }
-  return undefined;
 }
 
 /** Parts for a copy of a session. A workflow under way goes on only in the session it was started in. */

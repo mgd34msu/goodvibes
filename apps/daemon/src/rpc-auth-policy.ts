@@ -342,6 +342,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'email.accounts.register': ADMIN_FORBIDDEN,
   'email.accounts.remove': ADMIN_FORBIDDEN,
   'email.accounts.sync': ADMIN_FORBIDDEN,
+  'email.attachments.close': ADMIN_FORBIDDEN,
   'email.attachments.get': ADMIN_FORBIDDEN,
   'email.attachments.list': ADMIN_FORBIDDEN,
   'email.attachments.pdf': ADMIN_FORBIDDEN,

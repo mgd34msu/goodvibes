@@ -52,6 +52,7 @@ import {
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
+import { TakenBackMessages } from '../taken-back.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
@@ -236,7 +237,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     ?? (typeof savedThemeSetting.value === 'string' && allThemeIds.includes(savedThemeSetting.value) ? savedThemeSetting.value : 'goodvibes-dark');
   const getEffectiveTheme = (tid: string = state.themeId, probedMode?: 'light' | 'dark') =>
     resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode);
-  const undoStack: string[] = [];
+  const takenBack = new TakenBackMessages();
   const shellOutputs = new ShellOutputs(dataDir);
   const commands = createBuiltinSlashCommands();
   const slashMap = buildSlashCommandMap(commands);
@@ -658,8 +659,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               setTheme: (nextTheme) => { state.themeId = nextTheme; io.setThemeId(nextTheme); },
               onModeChanged: (nextMode) => setLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
               onAutonomyChanged: setLevel,
-              pushUndoPrompt: (p) => { undoStack.push(p); },
-              popUndoPrompt: () => undoStack.pop(),
+              takenBack,
+              holdMessage: io.holdMessage,
               openPalette: io.openPalette,
               openWorkspaceModal: io.openWorkspaceModal,
               clearScreen: io.clearTranscript,
@@ -740,7 +741,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchInteractiveHost,
       getEffectiveTheme,
       executeSharedInteractiveLine,
-      undoStack,
+      takenBack,
       commands,
       slashMap,
       persistedHistory,

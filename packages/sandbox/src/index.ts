@@ -41,8 +41,11 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { carryOver } from './carry-over.ts';
 export { fileAsItWas } from './file-as-it-was.ts';
-export { openFolder, openInPlace, openOrMakeFolder, putWholeIn, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export {
+  openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
+} from './held-folder.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
@@ -53,7 +56,8 @@ export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
-export { freeSpaceIn, freeText, isDiskFull, liesInMemory, sizeText, whyDiskFull, whyNoRoom } from './free-space.ts';
+export { exchangePaths } from './exchange-paths.ts';
+export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {
@@ -106,6 +110,7 @@ export {
   isPathEqual,
   isV4GoodVibesWorktreePath,
   isWindowsStylePath,
+  leadsElsewhere,
   listGoodVibesProductHomes,
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
@@ -189,17 +194,19 @@ export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
-export { folderOfGitFolder, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
+export { folderOfGitFolder, gitFoldersToShow, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
-  CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
+  CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
+export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-box.ts';
+export { thatStays } from './git-relay.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
-export { inDataFolder } from './private-folder.ts';
+export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';
+export { gitIgnoreFolder, gitSettings, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';

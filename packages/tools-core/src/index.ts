@@ -14,6 +14,7 @@ import {
   buildSanitizedEnv,
   carryOverNewFiles,
   ContainmentUnavailableError,
+  detectBubblewrapPath,
   endCommand,
   fetchSafePublicText,
   hasFinished,
@@ -353,6 +354,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   /**
    * Human-readable activity label shown live in WebUI/Desktop/CLI.
    * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   * `temporaryFolders`: what the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that
+   * isn't known.
    */
   describeActivity(input: TInput, context?: ToolActivityContext): {
     readonly label: string;
@@ -360,6 +363,7 @@ export interface CoreToolDefinition<TInput = unknown> {
     readonly command?: string | undefined;
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
+    readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
   };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
@@ -669,7 +673,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
@@ -702,6 +706,24 @@ export function createBuiltinCoreTools(options?: {
   const undoStacks = sessionState.undoStacks;
   const todoLists = sessionState.todoLists;
   const bgProcesses = sessionState.bgProcesses;
+
+  /** For `describeActivity` of a command. Without the sandbox only one in the background gets the session's folder. */
+  const temporaryFoldersFor = (
+    { requireSandbox, isolateNetwork }: { readonly requireSandbox?: boolean | undefined; readonly isolateNetwork?: boolean | undefined },
+    sessionId: string | undefined,
+    isBackground: boolean,
+  ) => (isSandboxed: boolean): Readonly<Record<string, string>> | undefined => {
+    const isInSandbox = isSandboxed || requireSandbox === true || isolateNetwork === true;
+    if (!isInSandbox && !isBackground) {
+      const { TMPDIR = '', TEMP = '', TMP = '' } = process.env;
+      return { TMPDIR, TEMP, TMP };
+    }
+    const folder = sessionId && sessionState.folderOf(sessionId);
+    if (!folder) return undefined;
+    // With Bubblewrap that folder is `/tmp`.
+    const given = isInSandbox && detectBubblewrapPath() ? '/tmp' : temporaryPath(folder);
+    return { TMPDIR: given, TEMP: given, TMP: given };
+  };
 
   type BoundedNoFollowReadResult =
     | { readonly ok: true; readonly bytes: Buffer }
@@ -821,7 +843,7 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
-        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
+        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length), ctx.signal);
         if (!file) return { ok: false, output: '', error: notAttached(input.path) };
         return 'file' in file
           ? showFile(input, largeFile(file, rangeOf(input), ctx.signal), ctx.signal)
@@ -1062,9 +1084,14 @@ export function createBuiltinCoreTools(options?: {
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
-    describeActivity(input) {
+    describeActivity(input, context) {
       const command = input.command.replace(/\s+/g, ' ').trim();
-      return { label: `Running ${shortCommand(command)}`, detail: command, command: input.command };
+      return {
+        label: `Running ${shortCommand(command)}`,
+        detail: command,
+        command: input.command,
+        temporaryFolders: temporaryFoldersFor(input, context?.sessionId, false),
+      };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'exec tool input');
@@ -1621,10 +1648,11 @@ export function createBuiltinCoreTools(options?: {
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
-    describeActivity(input) {
+    describeActivity(input, context) {
       return {
         label: input.action === 'start' ? `Starting background: ${shortCommand((input.command ?? '').replace(/\s+/g, ' ').trim())}` : `Background process: ${input.action}`,
         ...(input.command ? { command: input.command } : {}),
+        temporaryFolders: temporaryFoldersFor(input, context?.sessionId, true),
       };
     },
     async execute(input, ctx) {

@@ -69,7 +69,7 @@ export class ChannelReplies {
     /** Whether the session's program still works on something after its reply. */
     private readonly hasWork: (sessionId: string) => boolean,
   ) {
-    sink.subscribe(({ event }) => this.follow(event));
+    sink.keepWithEvents((event) => this.follow(event));
     engine.onLateReply(({ sessionId, turnId, text }) => {
       const chat = this.chatOf(sessionId, LATER);
       if (chat) this.say(chat, text, sessionId, turnId);
@@ -84,13 +84,18 @@ export class ChannelReplies {
     ).all();
     for (const { sessionId, messageId, ...chat } of asked) {
       const turnId = this.sink.getMessage(messageId)?.turnId;
-      const reply = turnId && this.cutOffIn(sessionId, turnId)?.reply;
-      // It was finished, and GoodVibes ended before the chat's turn came.
-      if (!reply || reply.deliveryState !== 'sent') continue;
-      this.sink.db.transaction(() => {
-        this.forget(sessionId, messageId);
-        this.say(chat, reply.content, sessionId, turnId);
-      })();
+      if (turnId === undefined) continue;
+      const reply = this.cutOffIn(sessionId, turnId)?.reply;
+      if (reply?.deliveryState === 'sent') {
+        // It was finished, and GoodVibes ended before the chat's turn came.
+        this.sink.db.transaction(() => {
+          this.forget(sessionId, messageId);
+          this.say(chat, reply.content, sessionId, turnId);
+        })();
+      } else {
+        // One that was still to begin when GoodVibes ended begins now.
+        this.turns.set(turnId, { chat, messageId });
+      }
     }
     this.sendWaiting();
   }
@@ -152,7 +157,8 @@ export class ChannelReplies {
    * was last at work on. That is said where the reply was to be said, after what had been written of it.
    */
   goOn<T>(sessionId: string, cutOff: CutOffReply | undefined, send: () => T): T {
-    return this.answerIn(sessionId, cutOff ? this.sayCutOff(sessionId, cutOff) : this.chatOf(sessionId, LATER), send);
+    const chat = cutOff ? this.sink.db.transaction(() => this.sayCutOff(sessionId, cutOff))() : this.chatOf(sessionId, LATER);
+    return this.answerIn(sessionId, chat, send);
   }
 
   /** The channel of the chat this session, or the one that started it, goes on in; none when the user goes on in the app. */
@@ -217,8 +223,7 @@ export class ChannelReplies {
       case 'turn.completed':
       case 'turn.failed':
       case 'turn.cancelled':
-        // In one step: a reply is expected until its text waits to be sent.
-        this.sink.db.transaction(() => this.sayEnd(event))();
+        this.sayEnd(event);
         return;
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);

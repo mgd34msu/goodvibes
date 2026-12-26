@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { placesOfOlderKeys, signInFor } from '@goodvibes/contracts';
+import { isAtServerOf, placesOfOlderKeys, signInFor } from '@goodvibes/contracts';
 import {
   decryptSecretEntryValue,
   EncryptedSecretsStore,
@@ -139,6 +139,25 @@ describe('@goodvibes/secrets', () => {
         GITLAB_TOKEN: 'https://gitlab.com',
         BITBUCKET_TOKEN: '',
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a channel token stays with its server, whether that was entered in the form or by hand', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      store.setAll({ MATRIX_ACCESS_TOKEN: 'mine', 'channels.target.origin:matrix': 'https://matrix.example.test' });
+      store.set('MATRIX_HOMESERVER_URL', 'https://other.example.test');
+      expect(store.savedFor('MATRIX_ACCESS_TOKEN')).toBe('https://matrix.example.test');
+      store.set('MATRIX_ACCESS_TOKEN', 'for-the-other');
+      expect(store.savedFor('MATRIX_ACCESS_TOKEN')).toBe('https://other.example.test');
+
+      store.setAll({ IRC_PASSWORD: 'mine', IRC_SERVER_URL: 'ircs://irc.example.test:6697' });
+      const server = store.savedFor('IRC_PASSWORD');
+      expect(isAtServerOf('ircs://irc.example.test:6697', server)).toBe(true);
+      expect(isAtServerOf('ircs://other.example.test:6697', server)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

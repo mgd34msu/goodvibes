@@ -1,7 +1,7 @@
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient, MailFileOpening } from '@goodvibes/client-runtime';
 import type { AttachmentRecord, PdfQuestion } from '@goodvibes/contracts';
 import { loadPart } from './lazy-part.ts';
-import { askingInTurn, unwrapStepUpRawClient, type Asker } from './step-up-rpc.ts';
+import { unwrapStepUpRawClient, workInTurn, type Asker } from './step-up-rpc.ts';
 
 export type AskAboutPdf = <T>(question: PdfQuestion) => Promise<T>;
 
@@ -26,17 +26,22 @@ export interface ShownPdf {
 type Client = GoodVibesClient | null | undefined;
 
 /** A large file from a slow mail account, or with many pages on a slow computer, takes as long as it takes. */
-function askAbout(client: Client, method: string, which: Readonly<Record<string, string>>): AskPdf | undefined {
+function askAbout(client: Client, ask: <T>(from: Asker, question: PdfQuestion) => Promise<T>): AskPdf | undefined {
   if (!client) return undefined;
-  const askWith = (from: Asker): AskAboutPdf => (question) => from.call(method, { ...which, ...question });
-  return { quietly: askWith(unwrapStepUpRawClient(client)), byPress: () => askWith(askingInTurn(client)) };
+  return {
+    quietly: (question) => ask(unwrapStepUpRawClient(client), question),
+    byPress: () => {
+      const inTurn = workInTurn(client);
+      return (question) => inTurn((from) => ask(from, question));
+    },
+  };
 }
 
 export const pdfOfMessage = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): ShownPdf => ({
   id: `${messageId} ${file.id}`,
   name: file.name,
   file,
-  ask: askAbout(client, 'session.attachedPdf', { sessionId, messageId, attachmentId: file.id }),
+  ask: askAbout(client, (from, question) => from.call('session.attachedPdf', { sessionId, messageId, attachmentId: file.id, ...question })),
 });
 
 /** An attached file that is too large to stand in its message. */
@@ -56,9 +61,9 @@ export const storedFileOf = (client: Client, sessionId: string, messageId: strin
     },
   } : undefined;
 
-export const pdfOfMail = (client: Client, file: { readonly id: string; readonly filename: string }): ShownPdf => ({
+export const pdfOfMail = (client: Client, file: { readonly id: string; readonly filename: string }, opening: MailFileOpening): ShownPdf => ({
   id: file.id,
   name: file.filename,
   file,
-  ask: askAbout(client, 'email.attachments.pdf', { attachmentId: file.id }),
+  ask: askAbout(client, (from, question) => opening.ask(from, 'email.attachments.pdf', { attachmentId: file.id, ...question })),
 });

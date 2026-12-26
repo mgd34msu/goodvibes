@@ -1,5 +1,5 @@
-import { closeSync, fstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
@@ -21,9 +21,9 @@ import {
 import { resolveSafeNonSymlinkFile } from './file-in-place.ts';
 import { WHOLE_FILE_BYTES } from './file-pieces.ts';
 import { buildIndex, errorText, indexFile, vectorsOfProvider, type CodeIndexBuildReport } from './index-build.ts';
-import { askIndex, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion } from './index-search.ts';
-import { CODE_INDEX_SCHEMA_VERSION, IndexTables, type PieceRow } from './index-tables.ts';
-import { askIndexInThread, buildInThread, indexFileInThread } from './index-thread.ts';
+import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
+import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
+import { askIndexInThread, buildInThread, countsInThread, indexFileInThread, openIndexInThread, stateInThread } from './index-thread.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
 import {
   buildCodebaseForContext,
@@ -41,8 +41,6 @@ export { CODE_INDEX_SCHEMA_VERSION };
 export type { CodeIndexBuildReport, CodeIndexSkipReport } from './index-build.ts';
 export const MAX_EMBED_QUERY_CHARS = 4_096;
 export const DEFAULT_REINDEX_DEBOUNCE_MS = 300;
-/** Through more pieces than this a search goes in a thread. */
-const MOST_HERE = 5_000;
 const STALE_MTIME_TOLERANCE_MS = 1;
 const SNIPPET_CHARS = 600;
 const MAX_RERANK_CHUNK_CHARS = 24_000;
@@ -120,15 +118,17 @@ export class CodeIndexStore {
   readonly workspaceRoot: string;
   readonly dbPath: string;
   readonly embeddings: EmbeddingProviderRegistry;
-  private db: Database | undefined;
-  private tables: IndexTables | undefined;
-  private epoch = 0;
+  /** An index that is not on the disk. All others are only touched in the threads. */
+  private readonly memory: { readonly db: Database; readonly tables: IndexTables } | undefined;
+  private opening: Promise<void> | undefined;
+  private isClosed = false;
   private build: Build | undefined;
   /** Single files are taken one after the other. */
   private singles: Promise<unknown> = Promise.resolve();
   /** Ends the one that is being taken. */
   private single = new AbortController();
   private lastBuild?: CodeIndexBuildReport | undefined;
+  /** Known here before the index says it, which it can't when the disk is full. */
   private lacks: string | undefined;
   private keepCurrentFlag: boolean;
 
@@ -137,55 +137,42 @@ export class CodeIndexStore {
     this.dbPath = opts.dbPath === ':memory:' ? ':memory:' : resolve(opts.dbPath);
     this.embeddings = opts.embeddings ?? new EmbeddingProviderRegistry(HASHED_EMBEDDING_PROVIDER);
     this.keepCurrentFlag = opts.keepCurrent ?? false;
-    this.open();
+    if (this.dbPath === ':memory:') {
+      const db = new Database(this.dbPath);
+      this.memory = { db, tables: new IndexTables(db, this.embeddings.getActive().dimensions) };
+    }
+    void this.open().catch(() => {});
   }
 
-  private open(): void {
-    if (this.dbPath !== ':memory:') {
-      mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
-    }
-    let db = new Database(this.dbPath, { create: true });
-    let isBuiltAgain = false;
+  /** Fails when the index can't be opened. The next question tries it again. */
+  private async open(): Promise<void> {
+    if (!this.memory && !this.isClosed) await (this.opening ??= this.openOnDisk());
+    if (this.isClosed) throw new Error('CodeIndexStore is closed.');
+  }
+
+  private async openOnDisk(): Promise<void> {
+    const isOutdated = await this.answered(openIndexInThread({ dbPath: this.dbPath, dims: this.embeddings.getActive().dimensions }));
+    if (isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+  }
+
+  /** When something is wrong with the index, or it has been deleted, it is opened again before the next question. */
+  private async answered<T>(answer: Promise<T>): Promise<T> {
     try {
-      if (db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version > CODE_INDEX_SCHEMA_VERSION) {
-        // From a later version. Everything in it can be read from the files again, which begins at once.
-        isBuiltAgain = this.wasBuilt(db);
-        db.close();
-        for (const file of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) rmSync(file, { force: true });
-        db = new Database(this.dbPath, { create: true });
-      }
-      db.exec('PRAGMA busy_timeout = 5000;');
-      db.exec('PRAGMA journal_mode = WAL;');
-      db.exec('PRAGMA synchronous = NORMAL;');
-      this.tables = new IndexTables(db, this.embeddings.getActive().dimensions);
-      this.lacks = this.tables.meta('lacks');
-      this.db = db;
+      return await answer;
     } catch (err) {
-      try { db.close(); } catch { /* ignore */ }
+      this.opening = undefined;
       throw err;
     }
-    // So does an index of an earlier version, which lacks some things.
-    if (isBuiltAgain || (this.tables.meta('built_at') !== undefined && this.tables.meta('complete') === undefined)) {
-      void this.buildFull().catch(() => {});
-    }
   }
 
-  /** For an index of a later version, which may keep this somewhere else: then it counts as built. */
-  private wasBuilt(db: Database): boolean {
-    try {
-      return db.query('SELECT value FROM code_index_meta WHERE key = \'built_at\'').get() !== null;
-    } catch {
-      return true;
-    }
+  private async state(): Promise<IndexState> {
+    await this.open();
+    return this.memory ? stateOf(this.memory.db) : this.answered(stateInThread(this.dbPath));
   }
 
-  private requireTables(): IndexTables {
-    if (!this.tables) throw new Error('CodeIndexStore is closed.');
-    return this.tables;
-  }
-
-  getVectorBackend(): VectorBackend {
-    return this.requireTables().backend;
+  private async ask(state: IndexState, question: IndexQuestion): Promise<IndexAnswer> {
+    await this.open();
+    return this.memory ? askIndex(this.memory.db, question) : this.answered(askIndexInThread(this.dbPath, state, question));
   }
 
   setKeepCurrent(enabled: boolean): void {
@@ -197,30 +184,29 @@ export class CodeIndexStore {
   }
 
   /** True once `buildFull()` has completed at least once (or for pre-existing populated DBs). */
-  hasCompletedBuild(): boolean {
-    return this.tables !== undefined && (this.tables.meta('built_at') !== undefined || this.tables.holdsPieces());
+  async hasCompletedBuild(): Promise<boolean> {
+    const { isBuilt, piecesAtMost } = await this.state();
+    return isBuilt || piecesAtMost > 0;
   }
 
   close(): void {
-    this.epoch += 1;
+    this.isClosed = true;
     this.single.abort();
     this.build?.stop.abort();
-    this.tables = undefined;
-    this.db?.close();
-    this.db = undefined;
+    this.memory?.db.close();
   }
 
-  status(): CodeIndexStatus {
-    const tables = this.requireTables();
+  async status(): Promise<CodeIndexStatus> {
+    const state = await this.state();
+    const { chunks, files } = this.memory ? countsOf(this.memory.db) : await this.answered(countsInThread(this.dbPath, state));
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
-    const storedSpace = tables.meta('embedding_space') ?? null;
-    const { chunks, files } = tables.counts();
-    const lacks = this.whatIsMissing(tables);
+    const storedSpace = state.space ?? null;
+    const lacks = this.whatIsMissing(state);
     return {
       dbPath: this.dbPath,
       schemaVersion: CODE_INDEX_SCHEMA_VERSION,
-      vectorBackend: tables.backend,
+      vectorBackend: state.backend,
       storedEmbeddingSpace: storedSpace,
       activeEmbeddingSpace: activeSpace,
       semanticReady: provider.semanticRetrievalAvailable && storedSpace === activeSpace && chunks > 0,
@@ -233,11 +219,12 @@ export class CodeIndexStore {
   }
 
   /** What can't be found yet, and why, in a sentence. */
-  private whatIsMissing(tables: IndexTables): string | undefined {
-    if (tables.meta('complete') !== undefined) return this.lacks;
+  private whatIsMissing({ isComplete, isBuilt, piecesAtMost, lacks }: IndexState): string | undefined {
+    const known = this.lacks ?? lacks;
+    if (isComplete) return known;
     if (this.build) return `The index is still being built: ${this.build.files} files so far.`;
-    if (tables.meta('built_at') !== undefined) return FORMER;
-    return this.lacks ?? (tables.holdsPieces() ? NOT_DONE : NOT_MADE);
+    if (isBuilt) return FORMER;
+    return known ?? (piecesAtMost > 0 ? NOT_DONE : NOT_MADE);
   }
 
   /**
@@ -250,8 +237,8 @@ export class CodeIndexStore {
   }
 
   private async runSingleFile(relPathRaw: string, options: Parameters<CodeIndexStore['indexSingleFile']>[1]): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
+    await this.open();
     if (this.build) return 'skipped';
-    const tables = this.requireTables();
     const stop = this.single = new AbortController();
     const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
     const provider = this.embeddings.getActive();
@@ -271,11 +258,10 @@ export class CodeIndexStore {
       signal,
     };
     const isAnew = options?.forceReembed === true;
-    const { outcome, path, lacks } = this.dbPath === ':memory:'
-      ? await indexFile({ ...work, tables }, relPathRaw, isAnew)
-      : await indexFileInThread(work, relPathRaw, isAnew);
-    if (this.tables !== tables) return 'skipped';
-    tables.readDims();
+    const { outcome, path, lacks } = this.memory
+      ? await indexFile({ ...work, tables: this.memory.tables }, relPathRaw, isAnew)
+      : await this.answered(indexFileInThread(work, relPathRaw, isAnew));
+    if (this.isClosed) return 'skipped';
     this.lacks ??= lacks;
     if (outcome === 'changed') throw new CodeSourceChangedError(path);
     return outcome;
@@ -288,6 +274,12 @@ export class CodeIndexStore {
    * far it is.
    */
   async buildFull(signal?: AbortSignal, said?: (text: string) => void): Promise<CodeIndexBuildReport> {
+    await this.open();
+    return this.takePart(signal, said);
+  }
+
+  /** In the build that runs, or in a new one. */
+  private async takePart(signal?: AbortSignal, said?: (text: string) => void): Promise<CodeIndexBuildReport> {
     while (this.build?.stop.signal.aborted) await this.build.done.catch(() => undefined);
     const build = this.build ?? this.beginBuild();
     build.callers += 1;
@@ -322,13 +314,12 @@ export class CodeIndexStore {
   /** After a tool has written a file. A build that runs just then may have read it before. */
   async refresh(path: string): Promise<void> {
     while (this.build) await this.build.done.catch(() => undefined);
-    if (!this.tables) return;
+    if (this.isClosed) return;
     if ((IGNORE_LISTS as readonly string[]).includes(basename(path))) await this.buildFull();
     else await this.indexSingleFile(path);
   }
 
   private async runBuild(build: Build): Promise<CodeIndexBuildReport> {
-    const tables = this.requireTables();
     const { signal } = build.stop;
     const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: vectorsOfProvider(this.embeddings.getActive(), signal), signal };
     const said = (files: number): void => {
@@ -336,27 +327,15 @@ export class CodeIndexStore {
       for (const tell of build.listeners) tell(`${files} files so far`);
     };
     try {
-      const report = this.dbPath === ':memory:' ? await buildIndex({ ...work, tables }, said) : await buildInThread(work, said);
+      const report = this.memory ? await buildIndex({ ...work, tables: this.memory.tables }, said) : await this.answered(buildInThread(work, said));
       this.lacks = report.lacks;
       if (!report.aborted) this.lastBuild = report;
       return report;
     } catch (err) {
-      if (this.tables === tables) this.lacks = tables.meta('lacks');
+      // Only the index itself knows it now.
+      this.lacks = undefined;
       throw err;
-    } finally {
-      if (this.tables === tables) tables.readDims();
     }
-  }
-
-  private async ask(tables: IndexTables, question: IndexQuestion): Promise<IndexAnswer> {
-    return this.dbPath === ':memory:' || !this.db || tables.piecesAtMost() <= MOST_HERE
-      ? askIndex(this.requireDb(), question)
-      : askIndexInThread(this.dbPath, question);
-  }
-
-  private requireDb(): Database {
-    if (!this.db) throw new Error('CodeIndexStore is closed.');
-    return this.db;
   }
 
   /**
@@ -372,20 +351,15 @@ export class CodeIndexStore {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<CodeIndexSearchResult> {
-    const startEpoch = this.epoch;
-    const tables = this.requireTables();
+    const state = await this.state();
     const rawLimit = options?.limit;
     const normalizedLimit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10;
     const limit = Math.max(1, Math.min(50, normalizedLimit));
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
-    const isComparable = (): boolean => {
-      // A build may just have begun for another model.
-      tables.readDims();
-      return tables.meta('embedding_space') === activeSpace && provider.dimensions === tables.dims;
-    };
+    const byWordsOnly = (): ReturnType<CodeIndexStore['searchLexical']> => this.searchLexical(state, query, limit, options?.judgmentPort, options?.signal);
     const result = (found: Omit<CodeIndexSearchResult, 'reason'>, reason?: string): CodeIndexSearchResult => {
-      const reasons = [reason, this.whatIsMissing(tables)].filter((one) => one !== undefined);
+      const reasons = [reason, this.whatIsMissing(state)].filter((one) => one !== undefined);
       return {
         hits: found.hits,
         retrieval: found.retrieval,
@@ -394,11 +368,10 @@ export class CodeIndexStore {
       };
     };
 
-    if (!isComparable()) {
-      const storedSpace = tables.meta('embedding_space');
+    if (state.space !== activeSpace || state.dims !== provider.dimensions) {
       return result(
-        await this.searchLexical(tables, query, limit, options?.judgmentPort, options?.signal, startEpoch),
-        storedSpace === undefined ? undefined : `Embedding space mismatch (index=${storedSpace}, active=${activeSpace}); degraded to lexical search.`,
+        await byWordsOnly(),
+        state.space === undefined ? undefined : `Embedding space mismatch (index=${state.space}, active=${activeSpace}); degraded to lexical search.`,
       );
     }
 
@@ -410,42 +383,35 @@ export class CodeIndexStore {
     } catch (err) {
       problem = errorText(err);
     }
-    this.expectOpen(startEpoch, options?.signal);
+    this.expectOpen(options?.signal);
     if (problem !== undefined) {
-      return result(
-        await this.searchLexical(tables, query, limit, options?.judgmentPort, options?.signal, startEpoch),
-        `Only the words were searched, because the embedding provider failed: ${problem}.`,
-      );
-    }
-    if (embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace || !isComparable()) {
-      return result(
-        await this.searchLexical(tables, query, limit, options?.judgmentPort, options?.signal, startEpoch),
-        'Embedding space or index dimensions changed during search; degraded to lexical search.',
-      );
+      return result(await byWordsOnly(), `Only the words were searched, because the embedding provider failed: ${problem}.`);
     }
 
-    const found = await this.ask(tables, {
+    const found = await this.ask(state, {
       words: wordsToFind(query),
-      ...(queryVec ? { vector: { bytes: encodeEmbeddingBlob(queryVec, tables.dims), backend: tables.backend } } : {}),
+      ...(queryVec ? { vector: { bytes: encodeEmbeddingBlob(queryVec, state.dims), space: activeSpace } } : {}),
       most: limit,
     });
-    this.expectOpen(startEpoch, options?.signal);
+    this.expectOpen(options?.signal);
+    // A build for another model may have begun meanwhile.
+    if (embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace || (queryVec && !found.byVector)) {
+      return result(await byWordsOnly(), 'Embedding space or index dimensions changed during search; degraded to lexical search.');
+    }
     const knowsMeaning = provider.semanticRetrievalAvailable;
-    const byMeaning = new Set(knowsMeaning ? found.byVector.map(({ rowid }) => rowid) : []);
+    const byMeaning = new Set(knowsMeaning ? found.byVector?.map(({ piece }) => piece.rowid) : []);
     const hits: CodeIndexSearchHit[] = [];
-    for (const { rowid, score } of bestOf(found, limit, knowsMeaning)) {
-      const piece = tables.piece(rowid);
-      if (!piece) continue;
+    for (const { piece, score } of bestOf(found, limit, knowsMeaning)) {
       const text = await this.textOf(piece);
-      this.expectOpen(startEpoch);
-      hits.push(hitOf(piece, text, query, score, byMeaning.has(rowid) ? 'semantic' : 'lexical'));
+      this.expectOpen();
+      hits.push(hitOf(piece, text, query, score, byMeaning.has(piece.rowid) ? 'semantic' : 'lexical'));
     }
     return result({ hits, retrieval: knowsMeaning ? 'semantic' : 'lexical', files: found.files });
   }
 
-  private expectOpen(startEpoch: number, signal?: AbortSignal): void {
+  private expectOpen(signal?: AbortSignal): void {
     if (signal?.aborted) throw new Error('Code index search aborted.');
-    if (this.epoch !== startEpoch || !this.tables) throw new Error('CodeIndexStore was closed during search.');
+    if (this.isClosed) throw new Error('CodeIndexStore was closed during search.');
   }
 
   /** What stands in a piece now. `isAsRead`: only when its file hasn't changed since it was read. */
@@ -482,22 +448,19 @@ export class CodeIndexStore {
   }
 
   private async searchLexical(
-    tables: IndexTables,
+    state: IndexState,
     query: string,
     limit: number,
     judgmentPort: JudgmentPort | undefined,
     signal: AbortSignal | undefined,
-    startEpoch: number,
   ): Promise<Omit<CodeIndexSearchResult, 'reason'>> {
-    this.expectOpen(startEpoch, signal);
-    const { byWords, files } = await this.ask(tables, { words: wordsToFind(query), most: judgmentPort ? limit * 5 : limit });
-    this.expectOpen(startEpoch, signal);
+    this.expectOpen(signal);
+    const { byWords, files } = await this.ask(state, { words: wordsToFind(query), most: judgmentPort ? limit * 5 : limit });
+    this.expectOpen(signal);
     const entries: Array<{ readonly piece: PieceRow; readonly text: string; score: number }> = [];
-    for (const { rowid, score } of byWords) {
-      const piece = tables.piece(rowid);
-      if (!piece) continue;
+    for (const { piece, score } of byWords) {
       const text = await this.textOf(piece, true) ?? `${piece.path}:${piece.symbol}`;
-      this.expectOpen(startEpoch, signal);
+      this.expectOpen(signal);
       entries.push({ piece, text, score });
     }
 
@@ -520,7 +483,7 @@ export class CodeIndexStore {
         let maxProb = 0;
         for (const snippet of slices) {
           if (totalRerankCalls >= MAX_RERANK_CALLS_PER_SEARCH) break;
-          this.expectOpen(startEpoch, signal);
+          this.expectOpen(signal);
           totalRerankCalls += 1;
           try {
             const run = await withBatteryAbortSignal(
@@ -537,7 +500,7 @@ export class CodeIndexStore {
           } catch {
             // Fall back to the words on a judgment error
           }
-          this.expectOpen(startEpoch, signal);
+          this.expectOpen(signal);
         }
         if (maxProb > 0) entry.score = maxProb;
       }
@@ -556,10 +519,11 @@ export class CodeIndexStore {
  * The best of both ways of searching. A provider that knows meanings and the words of the query each give their best ones.
  * The built-in vectors hardly tell pieces apart, so they only fill the places that the words leave.
  */
-function bestOf({ byWords, byVector }: IndexAnswer, limit: number, knowsMeaning: boolean): readonly FoundPiece[] {
-  const scores = new Map<number, number>();
+function bestOf({ byWords, byVector = [] }: IndexAnswer, limit: number, knowsMeaning: boolean): readonly FoundPiece[] {
+  const best = new Map<number, FoundPiece>();
   const add = (found: FoundPiece | undefined): void => {
-    if (found && (scores.size < limit || scores.has(found.rowid))) scores.set(found.rowid, Math.max(found.score, scores.get(found.rowid) ?? 0));
+    const known = found && best.get(found.piece.rowid);
+    if (found && (known ? known.score < found.score : best.size < limit)) best.set(found.piece.rowid, found);
   };
   if (knowsMeaning) {
     for (let i = 0; i < limit; i += 1) {
@@ -568,10 +532,10 @@ function bestOf({ byWords, byVector }: IndexAnswer, limit: number, knowsMeaning:
     }
   } else {
     byWords.forEach(add);
-    const least = Math.min(1, ...scores.values());
-    for (const { rowid, score } of byVector) add({ rowid, score: Math.min(score, least) });
+    const least = Math.min(1, ...byWords.map(({ score }) => score));
+    for (const { piece, score } of byVector) add({ piece, score: Math.min(score, least) });
   }
-  return [...scores].map(([rowid, score]) => ({ rowid, score })).sort((a, b) => b.score - a.score);
+  return [...best.values()].sort((a, b) => b.score - a.score);
 }
 
 const hitOf = (piece: PieceRow, text: string | undefined, query: string, score: number, retrieval: CodeIndexSearchHit['retrieval']): CodeIndexSearchHit => ({
@@ -645,15 +609,18 @@ export class CodeIndexReindexScheduler {
     this.paused = false;
     if (this.missedEdits.size > 0) {
       this.missedEdits.clear();
-      if (this.store.isKeepCurrent() && this.store.hasCompletedBuild()) {
-        void this.store.buildFull().catch(() => {});
-      }
+      this.keepCurrent(() => this.store.buildFull());
     }
+  }
+
+  /** Only an index that has been built once is kept current. */
+  private keepCurrent(bringUpToDate: () => Promise<unknown>): void {
+    if (!this.store.isKeepCurrent()) return;
+    void this.store.hasCompletedBuild().then((isBuilt) => (isBuilt ? bringUpToDate() : undefined)).catch(() => {});
   }
 
   notifyToolWrite(toolInput: unknown): void {
     if (!this.store.isKeepCurrent()) return;
-    if (!this.store.hasCompletedBuild()) return;
     const paths = extractReindexPaths(toolInput);
     for (const p of paths) {
       if (this.paused) {
@@ -664,8 +631,7 @@ export class CodeIndexReindexScheduler {
       if (prev) clearTimeout(prev);
       const timer = setTimeout(() => {
         this.timers.delete(p);
-        if (!this.store.isKeepCurrent() || !this.store.hasCompletedBuild()) return;
-        void this.store.refresh(p).catch(() => {});
+        this.keepCurrent(() => this.store.refresh(p));
       }, this.debounceMs);
       if (typeof timer.unref === 'function') timer.unref();
       this.timers.set(p, timer);
@@ -692,7 +658,7 @@ export function createCodebaseTools(
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Checking codebase index status' }),
     async execute(_input, ctx) {
-      const { status, summary } = getCodebaseStatusForContext(storeOrResolver, ctx);
+      const { status, summary } = await getCodebaseStatusForContext(storeOrResolver, ctx);
       return { ok: true, output: JSON.stringify(status, null, 2), summary };
     },
   };

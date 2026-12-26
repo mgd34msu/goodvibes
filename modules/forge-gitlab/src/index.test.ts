@@ -139,10 +139,10 @@ describe('forge-gitlab', () => {
     // Forged sessionId is refused on create and cannot pollute exposure/taint on read
     await expect(
       rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'f', targetBranch: 'main', title: 'Hijack', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     await expect(
       rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     expect(exposed.has('sess-forged')).toBe(false);
     expect(taintReads).toEqual([]);
     expect(calls).toBe(0);
@@ -151,7 +151,7 @@ describe('forge-gitlab', () => {
     callerSid = 'sess-exposed';
     await expect(
       rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'f', targetBranch: 'main', title: 'Mismatch', sessionId: 'sess-clean' }),
-    ).rejects.toThrow(/does not match caller session/i);
+    ).rejects.toThrow(/only act in its own name/);
     expect(calls).toBe(0);
   });
 

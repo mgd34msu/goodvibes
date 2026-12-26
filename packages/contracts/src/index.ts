@@ -37,7 +37,7 @@ import {
 } from './execution-schemas.ts';
 import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
-import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
+import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
@@ -83,6 +83,7 @@ export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
+  assertAddresses,
   KEYS_FOR_SERVERS,
   noteAfter,
   placesOfOlderKeys,
@@ -278,6 +279,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     delta: z.string(),
     offset: z.number().int().nonnegative().optional(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.thinking_delta'),
@@ -286,6 +288,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     delta: z.string(),
     offset: z.number().int().nonnegative().optional(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.delta_ack'),
@@ -295,6 +298,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     deltaKind: z.enum(['text', 'thinking']),
     offset: z.number().int().nonnegative(),
     length: z.number().int().nonnegative(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.usage'),

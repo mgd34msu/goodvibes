@@ -31,6 +31,7 @@ import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-c
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractEngine } from '@goodvibes/mod-contracts';
+import type { FileOpenings } from '@goodvibes/mod-email';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
@@ -444,6 +445,8 @@ export interface DaemonLiveServices {
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   /** The dictations that are kept, while the voice module is on. */
   recordings: Recordings | null;
+  /** Which files of mails are open on which device, while the email module is on. */
+  mailFiles: FileOpenings | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -487,6 +490,8 @@ export interface SpawnDelegatedSessionResult {
   readonly hostNodeId?: string | undefined;
   /** What the machine it works on is called. */
   readonly hostName?: string | undefined;
+  /** Why it runs here although it was meant for another machine. */
+  readonly whyHere?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }
@@ -634,6 +639,8 @@ export interface DaemonContext {
     readonly prompt: string;
     readonly reason?: string | undefined;
   }>;
+  /** Aborted when the running reply of this session is stopped or paused. */
+  readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly syncClusterDevices: () => void;

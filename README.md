@@ -19,7 +19,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete v4.4.0 release notes.
 
 ## Install
 
-Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the Tauri desktop shell). Supports Linux and macOS (`x64` / `arm64`), and Windows via WSL2.
+Runs on Linux and macOS (`x64` / `arm64`), and on Windows via WSL2. A release needs nothing else to be installed.
 
 ### From a Release (SHA-256 Verified)
 
@@ -27,9 +27,11 @@ Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the 
 curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh
 ```
 
-The same command brings an existing installation to the newest release.
+The same command brings an existing installation to the newest release. From then on you update GoodVibes [from within its apps](docs/installation.md#updating), and the [desktop app](docs/web-desktop-and-remote.md#packaged-desktop-install-images) as well.
 
 ### From a Git Checkout
+
+Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only for building the desktop app).
 
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git

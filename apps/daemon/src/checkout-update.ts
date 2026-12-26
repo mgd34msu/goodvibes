@@ -5,11 +5,12 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
-import { acquireHomeSingleWriterLock, HomeLockBusyError, waitsForRoom, type HeldHomeLock } from '@goodvibes/kernel';
-import { isDiskFull, removeTree, removeTreeSync, SILENCE_MS, STUCK_AFTER_MS, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
+import { isDiskFull, removeTree, removeTreeSync, roomAndWhy, SILENCE_MS, STUCK_AFTER_MS, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { holdUntil, REST_AFTER_TRY } from './hold-until.ts';
 import { whatIsKept } from './kept-database.ts';
+import { logProblem } from './log-problem.ts';
 import {
   byHand,
   CHECK_START_ENV,
@@ -447,7 +448,7 @@ export class CheckoutUpdate {
       this.noRoom = this.noRoomFor(err, plan.dataDir);
       const next = this.noRoom === undefined
         ? `Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`
-        : `${old.label} comes back as soon as there is room${why?.reason === this.noRoom ? '' : ` on the disk: ${this.noRoom}`}.`;
+        : `${old.label} comes back as soon as there is ${why?.reason === this.noRoom ? 'room' : roomAndWhy(this.noRoom)}.`;
       return this.tell(bootRollback, 'update-error', `${why?.message}. ${next}`, failed);
     }
     if (isRollback) bootRollback.noteCheckoutBack(why.needsRoom ? undefined : newest.label);
@@ -463,7 +464,7 @@ export class CheckoutUpdate {
     try {
       if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told, failed });
     } catch (err) {
-      console.warn(`[goodvibes-daemon] ${told} That could not be written down: ${messageOf(err)}`);
+      logProblem(`${told} That could not be written down`, err, dirname(bootRollback.markerPath));
     }
     return told;
   }

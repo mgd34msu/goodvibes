@@ -1,5 +1,5 @@
 /** What a file has besides its content goes along when a new one takes its place: its group, its access list and its attributes. */
-import { fchmodSync, fchownSync, fstatSync } from 'node:fs';
+import { fchmodSync, fchownSync, fstatSync, lstatSync, type Stats } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 
@@ -12,7 +12,12 @@ const MOST_BYTES = 64 * 1024;
 const { i32, u32, u64, ptr } = FFIType;
 const named = (name: string): Buffer => Buffer.from(`${name}\0`);
 
+/** What SELinux knows a file by. Each new one gets it from the folder it is made in. */
+const LABEL = 'security.selinux';
+
 interface Attributes {
+  /** Those of whatever is at a path, also when that is a link. */
+  readonly namesAt: (path: string | Buffer) => readonly string[];
   readonly names: (fd: number) => readonly string[];
   readonly get: (fd: number, name: string) => Buffer | undefined;
   readonly set: (fd: number, name: string, value: Buffer) => boolean;
@@ -25,13 +30,15 @@ function attributesOf(library: string): Attributes {
     fgetxattr: { args: [i32, ptr, ptr, u64], returns: i32 },
     fsetxattr: { args: [i32, ptr, ptr, u64, i32], returns: i32 },
     fremovexattr: { args: [i32, ptr], returns: i32 },
+    llistxattr: { args: [ptr, ptr, u64], returns: i32 },
   });
   const room = Buffer.alloc(MOST_BYTES);
+  const end = Buffer.alloc(1);
+  // A drive that has no attributes says that this can't be done.
+  const namesIn = (length: number): readonly string[] => (length > 0 ? room.toString('utf8', 0, length - 1).split('\0') : []);
   return {
-    names: (fd) => {
-      const length = symbols.flistxattr(fd, room, MOST_BYTES);
-      return length > 0 ? room.toString('utf8', 0, length - 1).split('\0') : [];
-    },
+    namesAt: (path) => namesIn(symbols.llistxattr(Buffer.concat([Buffer.from(path), end]), room, MOST_BYTES)),
+    names: (fd) => namesIn(symbols.flistxattr(fd, room, MOST_BYTES)),
     get: (fd, name) => {
       const length = symbols.fgetxattr(fd, named(name), room, MOST_BYTES);
       return length < 0 ? undefined : Buffer.from(room.subarray(0, length));
@@ -140,6 +147,17 @@ function giveAccessList(from: number, to: number, keepsGroup: boolean): 'given' 
   if (list) return calls.set(to, ACCESS_LIST, keepsGroup ? list : withoutGroup(list)) ? 'given' : 'lost';
   // One that the folder gives to each new file in it
   return calls.get(to, ACCESS_LIST) === undefined || calls.remove(to, ACCESS_LIST) ? 'none' : 'lost';
+}
+
+/**
+ * What is at a path, as `lstat` says it, when that is all there is to be said of its rights. Null where nothing is. Undefined
+ * for what has an access list or attributes, which for a folder can be some that new files in it get, and always on macOS.
+ */
+export function onlyRights(path: string | Buffer): Stats | null | undefined {
+  if (process.platform !== 'linux') return undefined;
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return null;
+  return attributes()?.namesAt(path).some((name) => name !== LABEL) ? undefined : st;
 }
 
 /**

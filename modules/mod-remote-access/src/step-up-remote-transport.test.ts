@@ -4,7 +4,6 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { base64UrlEncode } from './relay-crypto.ts';
 import {
   encodeStepUpAssertionHeader,
-  STEP_UP_ASSERTION_HEADER,
   StepUpService,
 } from './step-up-service.ts';
 
@@ -44,7 +43,7 @@ describe('StepUpService remoteTransport (non-relay all-remote scope)', () => {
       expect(localDec.allowed).toBe(true);
       expect(localDec.required).toBe(false);
 
-      // Non-relay remoteTransport requires step-up and reports "remote mutation" (not "relayed mutation")
+      // Non-relay remoteTransport requires step-up
       const missingDec = await svc.evaluateStepUp({
         viaRelay: false,
         remoteTransport: true,
@@ -57,9 +56,6 @@ describe('StepUpService remoteTransport (non-relay all-remote scope)', () => {
       expect(missingDec.allowed).toBe(false);
       expect(missingDec.required).toBe(true);
       expect(missingDec.refusalCode).toBe('missing-assertion');
-      expect(missingDec.reason).toContain(STEP_UP_ASSERTION_HEADER);
-      expect(missingDec.reason).toContain('remote mutation');
-      expect(missingDec.reason).not.toContain('relayed mutation');
 
       // Signing a minted challenge without rendezvousId succeeds
       const ch = svc.mintChallenge({

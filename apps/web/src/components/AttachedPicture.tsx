@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, Paperclip } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { useActiveClientStore } from '../lib/client-store.ts';
@@ -23,11 +23,8 @@ export function attachedPictureType({ mimeType, dataBase64, storedAs }: Pick<Att
   return isSafeAttachmentImageMime(mimeType) ? mimeType.trim() : undefined;
 }
 
-interface PicturePage {
-  readonly mimeType: string;
-  readonly dataBase64: string;
-  readonly pageCount: number;
-}
+/** A page, or why it can't be shown. */
+type PicturePage = { readonly pageCount: number } & ({ readonly mimeType: string; readonly dataBase64: string } | { readonly problem: string });
 
 /** A picture the service has, which makes a PNG or JPEG of each of its pages. */
 export interface ServicePicture {
@@ -109,16 +106,18 @@ export function PictureFromService({ client, picture, maxHeight }: {
   if (!shown) {
     return (
       <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-        <Paperclip size={11} style={{ flexShrink: 0 }} /> {name}{problem === null ? '' : ` can't be shown here: ${problem}`}
+        <Paperclip size={11} style={{ flexShrink: 0 }} /> {problem === null ? name : whyNotDone(`${name} can't be shown here`, problem)}
       </span>
     );
   }
-  const onError = (): void => {
-    setShown(null);
-    setProblem('It is damaged.');
-  };
-  const image = <Picture {...shown} name={name} maxHeight={maxHeight} onError={onError} />;
-  if (shown.pageCount === 1) return image;
+  const { pageCount } = shown;
+  const onError = (): void => { setShown({ page: shown.page, pageCount, problem: 'It is damaged.' }); };
+  const image = 'problem' in shown ? (
+    <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+      <Paperclip size={11} style={{ flexShrink: 0 }} /> {pageCount === 1 ? name : `Page ${shown.page} of ${name}`} can't be shown here: {shown.problem}
+    </span>
+  ) : <Picture {...shown} name={name} maxHeight={maxHeight} onError={onError} />;
+  if (pageCount === 1) return image;
   return (
     <div className="gv-dest-stack" style={{ gap: 6, alignItems: 'flex-start' }} aria-busy={shown.page !== page}>
       {image}
@@ -126,12 +125,12 @@ export function PictureFromService({ client, picture, maxHeight }: {
         <button type="button" className="gv-btn" aria-label={`Previous page of ${name}`} disabled={page <= 1} onClick={() => setPage(page - 1)}>
           <ChevronLeft size={12} /> Prev
         </button>
-        <span className="gv-pill gv-mono">Page {page} of {shown.pageCount}</span>
-        <button type="button" className="gv-btn" aria-label={`Next page of ${name}`} disabled={page >= shown.pageCount} onClick={() => setPage(page + 1)}>
+        <span className="gv-pill gv-mono">Page {page} of {pageCount}</span>
+        <button type="button" className="gv-btn" aria-label={`Next page of ${name}`} disabled={page >= pageCount} onClick={() => setPage(page + 1)}>
           Next <ChevronRight size={12} />
         </button>
       </div>
-      {problem !== null && <span className="gv-text-danger">Page {page} can't be shown here: {problem}</span>}
+      {problem !== null && <span className="gv-text-danger">{whyNotDone(`Page ${page} can't be shown here`, problem)}</span>}
     </div>
   );
 }

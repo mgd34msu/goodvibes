@@ -1,5 +1,6 @@
 /** The usage history of the terminal: what it asks for, and what its keys and clicks do. */
 import { join } from 'node:path';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import {
   countUsageModel, draftedUsagePrice, joinUsage, loadUsagePrices, NO_USAGE_PRICES, saveUsagePrice, usagePriceDraft, usageView,
   type UsageMachine, type UsagePriceDraft, type UsagePriceWay, type UsageSaving,
@@ -156,7 +157,7 @@ function openConversation(
   const title = sanitizeDisplayText(name);
   const fail = (err: unknown): void => {
     if (tui.closed) return;
-    const words = `"${title}" cannot be opened: ${err instanceof Error ? err.message : String(err)}`;
+    const words = whyNotDone(`"${title}" could not be opened`, err);
     if (tui.activeWorkspaceModal === screen) screen.notice = words;
     else actions.setTransientStatus(words);
     draw(actions, screen);

@@ -5,6 +5,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
+import type { FileOpenings } from './file-openings.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
@@ -96,14 +97,18 @@ export interface EmailTransportOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-  /** Reads the text in an Office file. */
-  readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
+  /** Reads the text in an Office file; `undefined` when it is another kind of file. Fails with the reason when it can't be read. */
+  readonly officeText?: ((filename: string, bytes: Uint8Array, signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
   /** Gives a viewer one page of a picture as PNG or JPEG. */
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
   readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
+  /** The device whose call is being worked on. */
+  readonly device?: (() => string) | undefined;
+  /** Gets, at the start, which files are open where. */
+  readonly onOpenings?: ((openings: FileOpenings) => void) | undefined;
   /** Writes much into the database, a small piece at a time. */
   readonly writeInSteps?: WriteInSteps | undefined;
   /** Does one large write, so that nothing else waits for the disk because of it. */

@@ -4,10 +4,10 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
-use crate::{sanitize_notification_text, NEXT_WINDOW_SEQ};
+use crate::{outside, sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 pub const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -375,7 +375,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
 
     let status_res = match backend {
         ScreenshotBackend::GrimSlurp => {
-            let slurp_out = Command::new("slurp")
+            let slurp_out = outside::command("slurp")
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|e| format!("Failed launching slurp: {e}"))?;
@@ -388,20 +388,20 @@ pub(crate) fn capture_desktop_screenshot_blocking(
             if !is_valid_slurp_geometry(&geom) {
                 return Err("Screenshot selection returned invalid geometry".to_string());
             }
-            Command::new("grim")
+            outside::command("grim")
                 .args(["-g", &geom])
                 .arg(&out_path)
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|e| format!("Failed launching grim: {e}"))?
         }
-        ScreenshotBackend::GrimFull => Command::new("grim")
+        ScreenshotBackend::GrimFull => outside::command("grim")
             .arg(&out_path)
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("Failed launching grim: {e}"))?,
         ScreenshotBackend::Spectacle => {
-            let mut cmd = Command::new("spectacle");
+            let mut cmd = outside::command("spectacle");
             cmd.args(["-b", "-n"]);
             match mode {
                 ScreenshotMode::Region => cmd.arg("-r"),
@@ -414,7 +414,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
                 .map_err(|e| format!("Failed launching spectacle: {e}"))?
         }
         ScreenshotBackend::GnomeScreenshot => {
-            let mut cmd = Command::new("gnome-screenshot");
+            let mut cmd = outside::command("gnome-screenshot");
             if matches!(mode, ScreenshotMode::Region) {
                 cmd.arg("-a");
             }
@@ -425,7 +425,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
                 .map_err(|e| format!("Failed launching gnome-screenshot: {e}"))?
         }
         ScreenshotBackend::ImageMagickImport => {
-            let mut cmd = Command::new("import");
+            let mut cmd = outside::command("import");
             if matches!(mode, ScreenshotMode::Screen) {
                 cmd.args(["-window", "root"]);
             }
@@ -435,7 +435,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
                 .map_err(|e| format!("Failed launching import: {e}"))?
         }
         ScreenshotBackend::Scrot => {
-            let mut cmd = Command::new("scrot");
+            let mut cmd = outside::command("scrot");
             cmd.arg("--overwrite");
             if matches!(mode, ScreenshotMode::Region) {
                 cmd.arg("-s");
@@ -446,7 +446,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
                 .map_err(|e| format!("Failed launching scrot: {e}"))?
         }
         ScreenshotBackend::MacOsScreencapture => {
-            let mut cmd = Command::new("screencapture");
+            let mut cmd = outside::command("screencapture");
             match mode {
                 ScreenshotMode::Region => cmd.args(["-i", "-x"]),
                 ScreenshotMode::Screen => cmd.arg("-x"),

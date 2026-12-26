@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -242,9 +242,6 @@ export interface AcquireHomeLockOptions {
    */
   readonly waitsFor?: string | undefined;
 }
-
-/** For a service that waits for room on the disk. `why` is what `whyNoRoom` says. */
-export const waitsForRoom = (why: string): string => `GoodVibes waits for room on the disk, as ${why}. As soon as there is room, it starts by itself.`;
 
 function isSqliteBusyError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;

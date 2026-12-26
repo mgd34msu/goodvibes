@@ -1,6 +1,6 @@
 /** The pages of the connected MCP servers, opened without a call. */
 import { Suspense, useEffect, useState } from 'react';
-import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
@@ -58,7 +58,7 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <strong>Pages of MCP servers</strong>
-      {problem && <span role="alert" className="gv-text-danger" style={{ fontSize: 12 }}>They could not be loaded: {problem}</span>}
+      {problem && <span role="alert" className="gv-text-danger" style={{ fontSize: 12 }}>{whyNotDone('They could not be loaded', problem)}</span>}
       {pages === undefined ? !problem && <span className="gv-muted" style={{ fontSize: 12 }}>Loading…</span>
         : pages.length === 0 && !open ? <span className="gv-muted" style={{ fontSize: 12 }}>None of the connected MCP servers has a page.</span>
           : (

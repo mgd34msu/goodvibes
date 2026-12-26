@@ -12,6 +12,7 @@ import {
   sendToChannel,
   typedAccountIds,
   undeliveredMessages,
+  whyNotDone,
   type HeldMessage,
   type MessagingChannel,
   type UndeliveredMessage,
@@ -301,7 +302,7 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
   return {
     title,
     lines: problem !== undefined
-      ? [{ text: `The messages could not be loaded: ${problem}`, isWarning: true }]
+      ? [{ text: whyNotDone('The messages could not be loaded', problem), isWarning: true }]
       : !rows
         ? [{ text: 'Loading…' }]
         : total === 0 ? [{ text: whenNone }] : [],

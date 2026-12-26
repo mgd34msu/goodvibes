@@ -72,7 +72,11 @@ async function untilItRuns(first: Service, dataDir: string): Promise<void> {
     if (code !== START_AGAIN) {
       const isCounted = failedStarts().some((at) => at >= service.at);
       // It has said itself what is wrong, and would say so again. Without room on the disk, its next start waits.
-      if (!isCounted && whyNoRoom(dataDir) === undefined) return;
+      if (!isCounted && whyNoRoom(dataDir) === undefined) {
+        // A terminal does not hear it.
+        if (process.stderr.isTTY) console.error('[goodvibes-daemon] GoodVibes has ended right after its start. Start it again to see why.');
+        return;
+      }
       if (isCounted) failed += 1;
       if (failed === MOST_FAILED_STARTS) {
         console.error(`[goodvibes-daemon] GoodVibes has failed ${failed} times right after its start, so it is not started again.`);

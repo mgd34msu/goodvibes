@@ -1,4 +1,5 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
+import { StoppedWaitingError } from './not-reached.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
 
@@ -87,6 +88,8 @@ export interface WorkingMachine {
   readonly id: string;
   readonly label: string;
   readonly draining: boolean;
+  /** How busy it is, in percent. */
+  readonly loadScore: number;
 }
 
 export interface Machines {
@@ -238,20 +241,37 @@ async function joinInOneGo(newMachine: ProgramRpcCall, member: ProgramRpcCall, j
   await joinWithAnswer(newMachine, text, joinKey);
 }
 
-export async function joinGroupOf(call: ProgramRpcCall, member: ProgramRpcCall, group: string, joinKey: string): Promise<string> {
-  await joinInOneGo(call, member, joinKey);
+/** Another machine the app is connected with. */
+export interface KnownMachine {
+  readonly name: string;
+  readonly call: ProgramRpcCall;
+}
+
+/** Asks another machine. What goes wrong there says which machine that was. */
+const askThere = ({ name, call }: KnownMachine): ProgramRpcCall => async (method, params, options) => {
+  try {
+    return await call(method, params, options);
+  } catch (err) {
+    if (err instanceof StoppedWaitingError) throw err;
+    throw new Error(`"${name}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+};
+
+export async function joinGroupOf(call: ProgramRpcCall, member: KnownMachine, group: string, joinKey: string): Promise<string> {
+  await joinInOneGo(call, askThere(member), joinKey);
   return `This machine is in the group "${group}" now.`;
 }
 
-export async function letMachineIn(call: ProgramRpcCall, newMachine: { readonly name: string; readonly call: ProgramRpcCall; readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
+export async function letMachineIn(call: ProgramRpcCall, newMachine: KnownMachine & { readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
+  const there = askThere(newMachine);
   const switchGroups = async (enabled: boolean): Promise<void> => {
-    if (newMachine.isSwitchedOff) await newMachine.call('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled });
+    if (newMachine.isSwitchedOff) await there('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled });
   };
   await switchGroups(true);
   try {
-    await joinInOneGo(newMachine.call, call, joinKey);
+    await joinInOneGo(there, call, joinKey);
   } catch (err) {
-    if (!isUnknownMethod(err)) throw err;
+    if (!(err instanceof Error && isUnknownMethod(err.cause))) throw err;
     await switchGroups(false);
     throw new Error(aboutOlderNewMachine(newMachine.name));
   }
@@ -272,7 +292,7 @@ export async function disconnectMachine(call: ProgramRpcCall, { id, name }: Grou
 
 export async function changeTakesWork(call: ProgramRpcCall, { id, draining }: WorkingMachine, name: string): Promise<string> {
   await call('cluster.setDraining', { id, draining: !draining });
-  return draining ? `"${name}" takes work again.` : `"${name}" gets no new work.`;
+  return draining ? `"${name}" takes work again.` : `"${name}" takes no new work.`;
 }
 
 export async function removeMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {

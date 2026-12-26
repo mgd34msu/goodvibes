@@ -527,14 +527,14 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
       try {
         const rep = await store.buildFull();
         expect(rep.indexedFiles).toBe(2);
-        expect(store.status().fileCount).toBe(2);
+        expect((await store.status()).fileCount).toBe(2);
 
         expect(await store.indexSingleFile('other.ts/../innocent.ts')).toBe('skipped');
         expect(await store.indexSingleFile('nonexistent/../innocent.ts')).toBe('skipped');
         expect(await store.indexSingleFile('symdir/../innocent.ts')).toBe('skipped');
 
         // innocent.ts MUST still be indexed and searchable
-        expect(store.status().fileCount).toBe(2);
+        expect((await store.status()).fileCount).toBe(2);
         const searchRes = await store.search('keepMeSafe');
         expect(searchRes.hits.some((h) => h.path === 'innocent.ts')).toBe(true);
       } finally {
@@ -615,7 +615,7 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
     }
   });
 
-  test('CodeIndexStore.open clears built_at on vector backend switch and closes db handle on init error', async () => {
+  test('an index whose vectors were made for another backend is emptied, and one that is damaged says so', async () => {
     const dir = makeTempDir('gv-idx-open-');
     try {
       const ws = join(dir, 'ws');
@@ -625,8 +625,8 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
 
       const store1 = new CodeIndexStore({ workspaceRoot: ws, dbPath });
       await store1.buildFull();
-      expect(store1.hasCompletedBuild()).toBe(true);
-      const originalBackend = store1.getVectorBackend();
+      expect(await store1.hasCompletedBuild()).toBe(true);
+      const { vectorBackend: originalBackend } = await store1.status();
       store1.close();
 
       // Simulate a persisted DB built under the opposite vector backend
@@ -637,17 +637,17 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
 
       const store2 = new CodeIndexStore({ workspaceRoot: ws, dbPath });
       try {
-        expect(store2.status().chunkCount).toBe(0);
-        expect(store2.status().storedEmbeddingSpace).toBeNull();
-        expect(store2.hasCompletedBuild()).toBe(false);
+        expect(await store2.status()).toMatchObject({ chunkCount: 0, storedEmbeddingSpace: null });
+        expect(await store2.hasCompletedBuild()).toBe(false);
       } finally {
         store2.close();
       }
 
-      // Corrupt DB file throws cleanly during open() without leaking handle
       const badDbPath = join(dir, 'not-a-db.sqlite');
       writeFileSync(badDbPath, 'this is not a valid sqlite database file!', 'utf8');
-      expect(() => new CodeIndexStore({ workspaceRoot: ws, dbPath: badDbPath })).toThrow();
+      const badStore = new CodeIndexStore({ workspaceRoot: ws, dbPath: badDbPath });
+      await expect(badStore.status()).rejects.toThrow('not a database');
+      badStore.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -712,7 +712,7 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
         const report = await buildPromise;
         expect(report.aborted).toBe(false);
         expect(report.embeddingSpace).toBe('slow16:m16:16');
-        expect(store.status().storedEmbeddingSpace).toBe('slow16:m16:16');
+        expect((await store.status()).storedEmbeddingSpace).toBe('slow16:m16:16');
 
         // Switch back to provider16 and confirm search succeeds without dimension mismatch
         reg.setActive('slow16');

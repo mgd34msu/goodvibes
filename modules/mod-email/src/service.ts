@@ -1003,6 +1003,16 @@ export class EmailService {
     return row && row.emailId !== NO_MAIL ? { name: row.filename, sizeBytes: row.sizeBytes } : undefined;
   }
 
+  /** Those of `others` that came with the same mail as this file. */
+  filesOfSameMail(id: string, others: readonly string[]): readonly string[] {
+    if (others.length === 0) return [];
+    return this.db.query<{ id: string }, [string, string]>(
+      `SELECT id FROM mod_email_attachments
+       WHERE email_id = (SELECT email_id FROM mod_email_attachments WHERE id = ? AND email_id <> '${NO_MAIL}')
+         AND id IN (SELECT value FROM json_each(?))`,
+    ).all(id, JSON.stringify(others)).map((file) => file.id);
+  }
+
   /**
    * Files that a mail takes along, held until they are let go. One that only waits for a mail, or is in the draft this mail
    * goes on with, is given to it by `listFile`; of any other it gets a copy, which is `written` in the meantime.
@@ -1091,7 +1101,7 @@ export class EmailService {
 
   private attachmentRow(attachmentId: string): AttachmentRow {
     const row = this.findAttachment(attachmentId);
-    if (!row) throw new Error(`Email attachment not found: ${attachmentId}`);
+    if (!row) throw new Error('This file is not here.');
     return row;
   }
 
@@ -1331,7 +1341,7 @@ export class EmailService {
   ): Promise<{ readonly draftId: string; readonly accountId: string; readonly mailbox: string; readonly appended: boolean }> {
     const draft = this.readRawRow(draftId);
     if (!draft || draft.folder !== 'drafts') {
-      throw new Error(`Email draft not found: ${draftId}`);
+      throw new Error('This draft is not in Drafts.');
     }
     const targetAccountId = accountId?.trim() || (draft.accountId && draft.accountId !== 'default' ? draft.accountId : undefined);
     let host: string;
@@ -1342,7 +1352,7 @@ export class EmailService {
 
     if (targetAccountId) {
       const account = this.accounts.getAccount(targetAccountId);
-      if (!account) throw new Error(`Unknown email account: ${targetAccountId}`);
+      if (!account) throw new Error('This mailbox is not connected.');
       if (account.provider !== 'imap-smtp') {
         throw new Error(`IMAP draft sync requires an imap-smtp account (got "${account.provider}")`);
       }
@@ -1664,7 +1674,7 @@ export class EmailService {
       key,
       async (sharedSignal) => {
         const account = this.accounts.getAccount(accountId);
-        if (!account) throw new Error(`Unknown email account: ${accountId}`);
+        if (!account) throw new Error('This mailbox is not connected.');
         return this.noting(accountId, async () => {
           const mailbox = await this.mailboxOfAccount(account);
           return { provider: account.provider, ...(await this.syncMailbox(mailbox, limit, AbortSignal.any([this.disposeController.signal, sharedSignal]))) };
@@ -2303,7 +2313,7 @@ export class EmailService {
       },
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
-    if (!r) throw new Error(`Email not found: ${id}`);
+    if (!r) throw new Error('This email is not here.');
     const mail = this.mailsFor([r], normalizeEmailSessionId(sessionId))[0]!;
     return isIncompleteMail(this.db, id) ? { ...mail, isIncomplete: true } : mail;
   }
@@ -2367,7 +2377,7 @@ export class EmailService {
 
   private answeredMail(id: string): EmailMessageRecord {
     const mail = this.readRawRow(id.trim());
-    if (!mail) throw new Error(`Email not found: ${id}`);
+    if (!mail) throw new Error('This email is not here.');
     if (mail.folder === 'drafts') throw new Error(`"${id}" is a draft. Name the mail that is answered.`);
     return mail;
   }
@@ -2447,7 +2457,7 @@ export class EmailService {
     }
     let targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
     if (input.accountId && !targetAccount) {
-      throw new Error(`Unknown email account: ${input.accountId}`);
+      throw new Error('This mailbox is not connected.');
     }
     const explicitFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : undefined;
     if (explicitFrom !== undefined && !SINGLE_EMAIL_RE.test(explicitFrom)) {

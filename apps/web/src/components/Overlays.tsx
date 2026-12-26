@@ -64,6 +64,10 @@ const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
 );
 
+const DesktopAppUpdate = lazy(() =>
+  import('./DesktopAppUpdate.tsx').then((m) => ({ default: m.DesktopAppUpdate })),
+);
+
 export { ErrorBoundary, ToastStack, useModalPortalTarget, type ToastItem };
 
 export interface PaletteAction {
@@ -1187,6 +1191,8 @@ export function ConnectionGate(props: {
           ) : (
             <div className="gv-muted" style={{ fontSize: 12 }}>The log is empty.</div>
           )}
+          {/* A newer version may be what starts here, such as when the data was used by one already. */}
+          <Suspense fallback={null}><DesktopAppUpdate /></Suspense>
         </section>
       )}
       {scannerOpen && (

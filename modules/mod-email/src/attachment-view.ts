@@ -18,15 +18,22 @@ export async function attachmentView(
   { filename, contentType, bytes }: OpenedFile,
   offset: number,
   officeText: EmailTransportOptions['officeText'],
+  signal?: AbortSignal,
 ): Promise<{ readonly output: string; readonly images?: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string; readonly path: string }> }> {
   const head = `${filename} (${contentType}, ${fileSizeText(bytes.length)})`;
   const seen = mediaTypeOf(bytes);
   if (seen && bytes.length <= MAX_SHOWN_BYTES) {
     return { output: head, images: [{ mimeType: seen, dataBase64: bytes.toString('base64'), path: filename }] };
   }
-  const text = seen ? undefined : (await officeText?.(filename, bytes)) ?? fileText(bytes, contentType);
+  let why = 'This file holds no text that can be shown.';
+  const read = seen ? undefined : await officeText?.(filename, bytes, signal).catch((err: unknown) => {
+    signal?.throwIfAborted();
+    why = `Its text can't be read: ${(err instanceof Error ? err.message : String(err)).replace(/\.?$/, '.')}`;
+    return undefined;
+  });
+  const text = seen ? undefined : read ?? fileText(bytes, contentType);
   if (text === undefined) {
-    return { output: `${head}\n[${seen ? 'This file is too large to be shown' : 'This file holds no text that can be shown'}. Save it with email_save_attachment to work with it.]` };
+    return { output: `${head}\n[${seen ? 'This file is too large to be shown.' : why} Save it with email_save_attachment to work with it.]` };
   }
   return { output: `${head}\n\n${textPiece(text, offset, TEXT_PIECE_CHARS, (next) => `Go on with offset ${next}, or save the file with email_save_attachment.`)}` };
 }

@@ -14,6 +14,7 @@ import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
 import { pathRunsByItself } from './run-by-itself.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
+import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import { parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
@@ -46,14 +47,31 @@ export function plainCommand(command: string, cwd: string | undefined): string {
 }
 
 /** The request with its one command in plain form. */
-export function plainRequest(req: PolicyRequest): PolicyRequest {
+export const plainRequest = (req: PolicyRequest): PolicyRequest =>
+  withCommand(req, (written) => plainCommand(written, resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs.at(-1)));
+
+/** The request with the folders for temporary files written out in its one command, and what its scripts can know about them. */
+export function withFoldersWrittenOut(req: PolicyRequest): { readonly req: PolicyRequest; readonly knownFolders?: KnownFolders | undefined } {
+  if (!req.temporaryFolders) return { req };
+  let folders: TemporaryFolders | undefined;
+  let knownFolders: KnownFolders | undefined;
+  const next = withCommand(req, (written) => {
+    const { text, known } = withTemporaryFolders(written, () => (folders ??= req.temporaryFolders?.(req.sandboxed === true)));
+    knownFolders = known;
+    return text;
+  }, true);
+  return { req: next, knownFolders };
+}
+
+/** `isTrimmed`: a line break at the end of the command makes no difference. */
+function withCommand(req: PolicyRequest, change: (written: string) => string, isTrimmed = false): PolicyRequest {
   const commands = new Set([
-    ...(req.command ? [req.command] : []),
+    ...(req.command ? [isTrimmed ? req.command.trim() : req.command] : []),
     ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
   ]);
   const [written] = commands;
   if (commands.size !== 1 || written === undefined) return req;
-  const plain = plainCommand(written, resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs.at(-1));
+  const plain = change(written);
   if (plain === written) return req;
   const rawInput = req.rawInput && Object.fromEntries(Object.entries(req.rawInput)
     .map(([key, value]) => [key, typeof value === 'string' && value.trim() === written.trim() ? plain : value]));

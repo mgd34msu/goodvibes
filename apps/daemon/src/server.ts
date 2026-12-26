@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
@@ -252,6 +253,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   if (postCreateCustodyRefusal) {
     throw new Error(postCreateCustodyRefusal);
   }
+  markWhatIsStarted(dataDir);
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');
@@ -1536,6 +1538,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      pty,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),

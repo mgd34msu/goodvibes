@@ -149,13 +149,14 @@ export {
   DARWIN_TCP_LPORT_OFFSET,
   DARWIN_TCP_STATE_OFFSET,
   DARWIN_TCP_VFLAG_OFFSET,
-  isLoopbackPeerSameOwner,
   normalizeLoopbackAddress,
+  ownLoopbackPeerSockets,
   parseDarwinSocketFdInfo,
   type DarwinLoopbackSocketProbe,
   type LoopbackPeerOwnerOptions,
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
+export { isHeldByUser, markWhatIsStarted } from './connection-holder.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
@@ -185,6 +186,7 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
+  keepLauncher,
   launchDetachedCommand,
   readPieces,
   readStreamBounded,

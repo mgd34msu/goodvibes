@@ -21,7 +21,6 @@ import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
-  isLoopbackPeerSameUid,
   isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
@@ -41,7 +40,6 @@ import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 const IDLE_SECONDS = 10;
 
 export {
-  isLoopbackPeerSameUid,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   MAX_RPC_BODY_BYTES,
@@ -242,7 +240,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
+      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext)) {
         return null;
       }
       const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);

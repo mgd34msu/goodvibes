@@ -309,6 +309,7 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
       writeDiscoveryFile: false,
       webDistDir: webDist,
       managedPolicy: null,
+      ownRequestsAreUsers: true,
     });
 
     try {

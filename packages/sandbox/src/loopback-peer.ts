@@ -15,6 +15,8 @@ export interface LoopbackTcpSocketRecord {
   readonly state: 'ESTABLISHED' | string;
   readonly ownerUid?: number | undefined;
   readonly ownerPid?: number | undefined;
+  /** Linux: the number under which the processes that hold the socket show it. */
+  readonly inode?: string | undefined;
   readonly sameOwner?: boolean | undefined;
 }
 
@@ -255,6 +257,7 @@ function parseProcNetTcpTable(
 
     const uid = Number.parseInt(cols[7]!, 10);
     if (!Number.isInteger(uid) || uid < 0) continue;
+    const inode = cols[9];
 
     records.push({
       family: localNorm.family,
@@ -264,6 +267,7 @@ function parseProcNetTcpTable(
       remotePort,
       state: 'ESTABLISHED',
       ownerUid: uid,
+      ...(inode && inode !== '0' ? { inode } : {}),
     });
   }
   return records;
@@ -277,14 +281,14 @@ function readProcFileSafe(path: string): string | null {
   }
 }
 
-function verifyLinuxLoopbackPeerOwner(
+function ownLinuxLoopbackSockets(
   targetRemote: NormalizedLoopbackAddress,
   remotePort: number,
   boundPort: number,
   currentUid: number,
   readProcFile: (path: string) => string | null,
   byteOrder: 'LE' | 'BE',
-): boolean {
+): readonly LoopbackTcpSocketRecord[] {
   const procPaths: ReadonlyArray<{ readonly path: string; readonly isIpv6: boolean }> =
     targetRemote.family === 'ipv6'
       ? [{ path: '/proc/net/tcp6', isIpv6: true }]
@@ -293,23 +297,23 @@ function verifyLinuxLoopbackPeerOwner(
           { path: '/proc/net/tcp6', isIpv6: true },
         ];
 
-  let foundMatch = false;
+  const found: LoopbackTcpSocketRecord[] = [];
   for (const entry of procPaths) {
     let raw: string | null;
     try {
       raw = readProcFile(entry.path);
     } catch {
-      return false;
+      return [];
     }
     if (!raw) continue;
     const records = parseProcNetTcpTable(raw, entry.isIpv6, byteOrder);
     for (const rec of records) {
       if (!matchesClientLoopbackSocket(rec, targetRemote, remotePort, boundPort)) continue;
-      if (rec.ownerUid !== currentUid) return false;
-      foundMatch = true;
+      if (rec.ownerUid !== currentUid) return [];
+      found.push(rec);
     }
   }
-  return foundMatch;
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +328,15 @@ const DARWIN_PROX_FDTYPE_SOCKET = 2;
 const DARWIN_PROC_FDINFO_SIZE = 8;
 const DARWIN_PROC_BSDINFO_SIZE = 136;
 const DARWIN_PROC_BSDINFO_UID_OFFSET = 20;
+/** `struct proc_bsdshortinfo`. Unlike the long one it can be read for the processes of every user. */
+const DARWIN_PROC_PIDT_SHORTBSDINFO = 13;
+const DARWIN_SHORTBSDINFO_SIZE = 64;
+const DARWIN_SHORTBSDINFO_PPID_OFFSET = 4;
+const DARWIN_SHORTBSDINFO_COMM_OFFSET = 16;
+const DARWIN_SHORTBSDINFO_COMM_SIZE = 16;
+/** `struct proc_pidcoalitioninfo`: the numbers of the two groups in which launchd starts each job, then three that are not used. */
+const DARWIN_PROC_PIDCOALITIONINFO = 20;
+const DARWIN_COALITIONINFO_SIZE = 40;
 
 export const DARWIN_SOCKET_FDINFO_SIZE = 792;
 export const DARWIN_SOI_FAMILY_OFFSET = 184;
@@ -414,6 +427,7 @@ interface DarwinLibProcFfi {
   proc_listpids(type: number, typeinfo: number, buffer: Uint8Array | null, buffersize: number): number;
   proc_pidinfo(pid: number, flavor: number, arg: bigint, buffer: Uint8Array | null, buffersize: number): number;
   proc_pidfdinfo(pid: number, fd: number, flavor: number, buffer: Uint8Array, buffersize: number): number;
+  getsid(pid: number): number;
 }
 
 let cachedDarwinLibProc: DarwinLibProcFfi | null | undefined;
@@ -438,17 +452,36 @@ function loadDarwinLibProc(): DarwinLibProcFfi | null {
         args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32],
         returns: FFIType.i32,
       },
+      getsid: { args: [FFIType.i32], returns: FFIType.i32 },
     });
     cachedDarwinLibProc = {
       proc_listpids: (t, ti, b, sz) => lib.symbols.proc_listpids(t, ti, b, sz),
       proc_pidinfo: (p, fl, arg, b, sz) => lib.symbols.proc_pidinfo(p, fl, arg, b, sz),
       proc_pidfdinfo: (p, fd, fl, b, sz) => lib.symbols.proc_pidfdinfo(p, fd, fl, b, sz),
+      getsid: (p) => lib.symbols.getsid(p),
     };
     return cachedDarwinLibProc;
   } catch {
     cachedDarwinLibProc = null;
     return null;
   }
+}
+
+/** What macOS says about a process: see `ProcessFacts`. */
+export function darwinProcess(pid: number): { readonly name: string; readonly parent: number; readonly session: number; readonly job?: bigint } | null {
+  const lib = loadDarwinLibProc();
+  if (!lib) return null;
+  const facts = new Uint8Array(DARWIN_SHORTBSDINFO_SIZE);
+  if (lib.proc_pidinfo(pid, DARWIN_PROC_PIDT_SHORTBSDINFO, 0n, facts, facts.byteLength) !== facts.byteLength) return null;
+  const name = facts.subarray(DARWIN_SHORTBSDINFO_COMM_OFFSET, DARWIN_SHORTBSDINFO_COMM_OFFSET + DARWIN_SHORTBSDINFO_COMM_SIZE);
+  const job = new Uint8Array(DARWIN_COALITIONINFO_SIZE);
+  const hasJob = lib.proc_pidinfo(pid, DARWIN_PROC_PIDCOALITIONINFO, 0n, job, job.byteLength) === job.byteLength;
+  return {
+    name: new TextDecoder().decode(name).split('\0', 1)[0]!,
+    parent: new DataView(facts.buffer).getInt32(DARWIN_SHORTBSDINFO_PPID_OFFSET, true),
+    session: lib.getsid(pid),
+    ...(hasJob ? { job: new DataView(job.buffer).getBigUint64(0, true) } : {}),
+  };
 }
 
 function queryNativeDarwinLoopbackSockets(currentUid: number): readonly LoopbackTcpSocketRecord[] | null {
@@ -517,30 +550,23 @@ function queryNativeDarwinLoopbackSockets(currentUid: number): readonly Loopback
   }
 }
 
-function verifyDarwinLoopbackPeerOwner(
+function ownDarwinLoopbackSockets(
   targetRemote: NormalizedLoopbackAddress,
   remotePort: number,
   boundPort: number,
   currentUid: number,
   probe?: DarwinLoopbackSocketProbe,
-): boolean {
+): readonly LoopbackTcpSocketRecord[] {
   let records: readonly LoopbackTcpSocketRecord[] | null;
   try {
     records = probe
       ? probe({ remoteAddress: targetRemote.canonical, remotePort, boundPort, currentUid })
       : queryNativeDarwinLoopbackSockets(currentUid);
   } catch {
-    return false;
+    return [];
   }
-  if (!records) return false;
-
-  let foundMatch = false;
-  for (const rec of records) {
-    if (!matchesClientLoopbackSocket(rec, targetRemote, remotePort, boundPort)) continue;
-    if (rec.ownerUid !== currentUid) return false;
-    foundMatch = true;
-  }
-  return foundMatch;
+  const found = records?.filter((rec) => matchesClientLoopbackSocket(rec, targetRemote, remotePort, boundPort)) ?? [];
+  return found.every((rec) => rec.ownerUid === currentUid) ? found : [];
 }
 
 // ---------------------------------------------------------------------------
@@ -548,8 +574,9 @@ function verifyDarwinLoopbackPeerOwner(
 // ---------------------------------------------------------------------------
 
 /**
- * Synchronously verify that a loopback TCP peer `(remoteAddress, remotePort)` connected
- * to local server port `boundPort` belongs to the SAME OS user/owner as the current process.
+ * The other end of a loopback TCP connection `(remoteAddress, remotePort)` to local server port `boundPort`,
+ * once for every socket (Linux) or process (macOS) that shows it, when it belongs to the SAME OS user/owner as
+ * the current process. Otherwise empty.
  *
  * - **Linux (including WSL2)**: parses `/proc/net/tcp` and `/proc/net/tcp6` matching
  *   `state=01` (ESTABLISHED) and `uid === process.getuid()`.
@@ -557,26 +584,26 @@ function verifyDarwinLoopbackPeerOwner(
  *   `bun:ffi` with zero subprocesses.
  *
  * Strictly fail-closed: non-loopback addresses, invalid ports, probe/FFI errors, and
- * unsupported platforms always return `false`.
+ * unsupported platforms always give nothing.
  */
-export function isLoopbackPeerSameOwner(
+export function ownLoopbackPeerSockets(
   remoteAddress: string | undefined,
   remotePort: number | undefined,
   boundPort: number,
   opts?: LoopbackPeerOwnerOptions,
-): boolean {
+): readonly LoopbackTcpSocketRecord[] {
   const normalized = normalizeLoopbackAddress(remoteAddress);
   if (!normalized || !isValidPort(remotePort) || !isValidPort(boundPort)) {
-    return false;
+    return [];
   }
 
   const platform = opts?.platform ?? process.platform;
 
   if (platform === 'linux') {
     const uid = opts?.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
-    if (!Number.isInteger(uid) || uid < 0) return false;
+    if (!Number.isInteger(uid) || uid < 0) return [];
     const byteOrder = opts?.byteOrder ?? endianness();
-    return verifyLinuxLoopbackPeerOwner(
+    return ownLinuxLoopbackSockets(
       normalized,
       remotePort,
       boundPort,
@@ -588,8 +615,8 @@ export function isLoopbackPeerSameOwner(
 
   if (platform === 'darwin') {
     const uid = opts?.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
-    if (!Number.isInteger(uid) || uid < 0) return false;
-    return verifyDarwinLoopbackPeerOwner(
+    if (!Number.isInteger(uid) || uid < 0) return [];
+    return ownDarwinLoopbackSockets(
       normalized,
       remotePort,
       boundPort,
@@ -598,5 +625,5 @@ export function isLoopbackPeerSameOwner(
     );
   }
 
-  return false;
+  return [];
 }

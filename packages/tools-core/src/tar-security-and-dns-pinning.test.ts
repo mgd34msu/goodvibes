@@ -771,9 +771,9 @@ describe('tar security and dns pinning', () => {
         const store = new CodeIndexStore({ workspaceRoot: ws, dbPath: join(parent, 'index.sqlite') });
         try {
           store.setKeepCurrent(true);
-          expect(store.hasCompletedBuild()).toBe(false);
+          expect(await store.hasCompletedBuild()).toBe(false);
 
-          // Unbuilt-index guard: notifyToolWrite must NOT schedule or fabricate a 1-file index
+          // Unbuilt-index guard: notifyToolWrite must NOT fabricate a 1-file index
           let indexSingleCalls = 0;
           const origIndexSingle = store.indexSingleFile.bind(store);
           store.indexSingleFile = async (relPath, opts) => {
@@ -782,15 +782,14 @@ describe('tar security and dns pinning', () => {
           };
           const unbuiltSched = new CodeIndexReindexScheduler(store, 0);
           unbuiltSched.notifyToolWrite({ path: 'src/a.ts' });
-          await Promise.resolve();
+          expect((await store.status()).chunkCount).toBe(0);
           expect(indexSingleCalls).toBe(0);
-          expect(store.status().chunkCount).toBe(0);
           unbuiltSched.dispose();
 
           // Complete initial buildFull()
           await store.buildFull();
-          expect(store.hasCompletedBuild()).toBe(true);
-          expect(store.status().fileCount).toBe(2);
+          expect(await store.hasCompletedBuild()).toBe(true);
+          expect((await store.status()).fileCount).toBe(2);
 
           // Pause transfer: edit pending in debounce timer when pause() is called MUST trigger buildFull() on resume()
           writeFileSync(join(ws, 'src', 'a.ts'), 'export function alphaUpdatedAfterPause() { return 99; }\n', 'utf8');

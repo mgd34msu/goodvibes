@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectBubblewrapPath, runContained } from './index.ts';
 
-test('a command commits as the person would in that folder, and sees none of their other Git settings', async () => {
+test('a command commits as the person would in that folder, and sees nothing private of their Git settings', async () => {
   if (detectBubblewrapPath() === null) return;
   const names = ['HOME', 'XDG_CONFIG_HOME', 'GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME', 'GIT_CONFIG_GLOBAL'];
   const before = names.map((name) => [name, process.env[name]] as const);

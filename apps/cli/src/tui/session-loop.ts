@@ -74,7 +74,7 @@ import {
   openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
-import { keepMcpModalUpToDate, readMcpServers } from './modal-keys/loaders.ts';
+import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
@@ -736,8 +736,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           isConnection?: boolean;
           defaultModels?: readonly string[];
         }>;
-      }>('providers.list', {}).catch(() => ({ providers: [] })),
-      tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
+      }>('providers.list', { waitForPlugins: false }).catch(() => ({ providers: [] })),
+      tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
       // A host of an older version has none, and through the relay they are not told.
       loadConnections((method, params) => tui.client.call(method, params)).catch(() => undefined),
     ]);
@@ -784,6 +784,28 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const screen = tui.activeWorkspaceModal;
     if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
     return [...own, ...entries, ...knownProgramAccounts(tui)];
+  };
+
+  /** An open list of models or providers follows the plugins that come up, change and go. */
+  const refreshOpenModelList = async (): Promise<void> => {
+    const { hostGen, activeWorkspaceModal: wm } = tui;
+    if (wm?.kind !== 'model' && wm?.kind !== 'providers') return;
+    const ticket = wm.loadTicket;
+    const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket;
+    if (wm.kind === 'model') {
+      const res = await tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null);
+      if (isPast() || !res?.models?.length) return;
+      const curModel = getActiveSession(tui).model;
+      wm.models = res.models.map((m) => mapRpcModelToEntry(m, curModel));
+      clampModelWorkspaceSelection(wm);
+    } else {
+      const providers = await loadProvidersForModal();
+      if (isPast()) return;
+      const selected = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
+      wm.providers = providers;
+      reconcileProviderSelection(wm, selected);
+    }
+    renderNow();
   };
 
   const openUrlInBrowserBestEffort = (url: string | undefined): void => {
@@ -1151,7 +1173,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
         tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
-        tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
+        tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
         Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
           const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
@@ -1588,8 +1610,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
       const curModel = getActiveSession(tui).model;
       const [catRes, provListRes] = await Promise.all([
-        tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-        tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', {}).catch(() => null),
+        tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
+        tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       const providerNames: Record<string, string> = {};
@@ -2680,6 +2702,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     closeModal,
     openWorkspaceModal,
     refreshPluginCommands,
+    refreshOpenModelList,
     openShortcutsModal,
     openApprovalDetailModal,
     applyAutonomyLevel,

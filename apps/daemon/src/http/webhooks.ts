@@ -704,13 +704,17 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         ),
       );
     }
-    const matchedPluginChannel = pluginHost.findChannelByWebhookPath(url.pathname);
-    if (!matchedPluginChannel || (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'PUT')) {
-      return null;
-    }
+    if (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'PUT') return null;
+    const known = pluginHost.findChannelByWebhookPath(url.pathname);
+    if (!known && !pluginHost.isLoading(['register.channel'])) return null;
     return (async () => {
+      if (!known) await pluginHost.whenLoaded(['register.channel'], req.signal);
+      const matchedPluginChannel = known ?? pluginHost.findChannelByWebhookPath(url.pathname);
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
+      }
+      if (!matchedPluginChannel) {
+        return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
       }
       if (live.daemonStopped || sink.isClosed()) {
         return withCors(new Response('Service Unavailable', { status: 503 }));

@@ -3,7 +3,7 @@
  * again from what is stored whenever the agent opens the session anew.
  */
 import { z } from 'zod';
-import { partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { isWaitRow, partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { boundToolImages, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
@@ -233,7 +233,7 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
   const all: readonly MessagePart[] = partsOf({ ...reply, content });
   const texts = partTexts(all, content);
   const parts = all.slice(all.findLastIndex((p) => p.kind === 'tool' && keptCalls.has(p.callId)) + 1);
-  const calls = new Map((reply.tools ?? []).map((t) => [t.callId, t]));
+  const calls = new Map((reply.tools ?? []).filter((t) => !isWaitRow(t)).map((t) => [t.callId, t]));
   const said: ConversationMessage[] = [];
   let text = '';
   let round: ToolActivitySummary[] = [];

@@ -35,6 +35,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  isWaitRow,
   modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
@@ -147,7 +148,8 @@ export interface PostHookOutcome {
 export type CutOffFor = 'pause' | 'message';
 
 export interface SessionLifecycleHooks {
-  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  /** `signal` is aborted when the turn is stopped. */
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string; readonly signal: AbortSignal }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
@@ -1251,7 +1253,7 @@ export class SessionEngine {
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    this.markTurnExecutedTool(sessionId, turnId);
+    if (!isWaitRow(tool)) this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
     const prev = this.activeToolMeta.get(metaKey);
     this.activeToolMeta.set(metaKey, {
@@ -2618,6 +2620,7 @@ export class SessionEngine {
             turnId,
             prompt,
             cwd: session.worktreePath ?? project?.path ?? '',
+            signal: controller.signal,
           });
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
@@ -2707,7 +2710,7 @@ export class SessionEngine {
       // because repeating the turn would duplicate non-idempotent tool side effects.
       const hasExecutedTools =
         this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
-        || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
+        || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
       const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(

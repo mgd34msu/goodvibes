@@ -75,6 +75,14 @@ export const modelFailureNoteId = (at: number): string => `${MODEL_FAILURE_NOTE}
 /** What GoodVibes says about a reply while it runs. It belongs to the reply, so it is shown with it. */
 export const isReplyNote = ({ id }: { readonly id: string }): boolean => id.startsWith(RULE_NOTE) || id.startsWith(MODEL_FAILURE_NOTE);
 
+const WAIT_ROW = 'wait_';
+
+/** The id of the row that says what a turn waits for before its message goes to the model. */
+export const waitRowId = (turnId: string, what: string): string => `${WAIT_ROW}${turnId}_${what}`;
+
+/** Such a row stands among the calls of a reply without being one: the model made none, and nothing was done. */
+export const isWaitRow = ({ callId }: { readonly callId: string }): boolean => callId.startsWith(WAIT_ROW);
+
 /** How the note begins that stands in the terminal for an app of an MCP server. The web app shows the app itself. */
 export const MCP_APP_NOTE = '[MCP App UI Fallback]';
 

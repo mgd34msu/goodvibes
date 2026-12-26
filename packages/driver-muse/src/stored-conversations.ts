@@ -15,9 +15,10 @@ import {
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
 import { addedIn, positionOf } from './added-turns.ts';
+import { record, records, time, words, type Json } from './fields.ts';
 import type { MuseSubprocessLike } from './index.ts';
 import { filesOfMessages } from './stored-files.ts';
-import { putItem, record, records, time, words, type Json } from './stored-items.ts';
+import { putItem } from './stored-items.ts';
 
 /** Takes over a Muse that was just started, ready to be asked. It has ended when this throws. */
 export async function openMuse(program: MuseSubprocessLike, signal: AbortSignal | undefined): Promise<AskedProgram> {
@@ -56,6 +57,7 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
     const about = record(read['session']);
     return { read, about, readAt: await writtenAt(words(about['path'])) };
   };
+  const outputsOf = (sessionId: string) => (params: Json): Promise<Json> => ask('item/readOutput', { sessionId, ...params });
   return {
     list: async ({ cwd, cursor, limit }): Promise<StoredConversationPage> => {
       const page = await ask('session/list', {
@@ -79,7 +81,7 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
       const pace = new Pace();
       for (const item of items) {
         if (item['kind'] === 'userMessage') requests += 1;
-        await putItem(said, item, `plan-${requests}`, filesOf);
+        await putItem(said, item, `plan-${requests}`, { filesOf, readOutput: outputsOf(id) });
         if (pace.isDue()) await pace.rest();
       }
       return said.finish({
@@ -91,7 +93,7 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
     },
     readAdded: async ({ sessionId, cwd, left, known }): Promise<AddedMessages> => {
       const { read, readAt } = await readWhole(left.sessionId);
-      return addedIn(read, { sessionId, cwd, known, readAt });
+      return addedIn(read, { sessionId, cwd, known, readAt, readOutput: outputsOf(left.sessionId) });
     },
     isOver: () => muse.isOver,
     close: () => muse.close(),

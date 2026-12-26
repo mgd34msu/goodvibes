@@ -15,7 +15,7 @@ import {
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
-import { channelListener, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
+import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -327,11 +327,21 @@ export function PlacesView(props: {
   const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
+  const channelReadingRef = useRef({ last: 0, shown: 0 });
+  /** Answers `false` when a later reading of the channels is shown already. */
+  const showChannels = (profiles: MessagingChannel[], reading: number): boolean => {
+    if (reading < channelReadingRef.current.shown) return false;
+    channelReadingRef.current.shown = reading;
+    setChannels(profiles);
+    return true;
+  };
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
   const [telegramReviews, setTelegramReviews] = useState<TelegramQuarantineReviewView[]>([]);
   const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
   const [tgAllowedSenders, setTgAllowedSenders] = useState('');
   const [channelAllowedSendersById, setChannelAllowedSendersById] = useState<Record<string, string>>({});
+  const accountDraftsRef = useRef(channelAllowedSendersById);
+  accountDraftsRef.current = channelAllowedSendersById;
   const [channelListenerBusyId, setChannelListenerBusyId] = useState<string | null>(null);
   const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'matrix' | 'teams' | 'mattermost' | 'irc'>('webhook');
   const [chLabel, setChLabel] = useState('');
@@ -618,6 +628,7 @@ export function PlacesView(props: {
         setDefaultTimeZone(res.defaultTimeZone ?? '');
         setScheduleRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : []);
       } else if (targetTab === 'channels') {
+        const reading = ++channelReadingRef.current.last;
         const [res, dlqRes, reviewsRes] = await Promise.all([
           reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {}),
           reqClient.call<{ items?: ChannelDlqItemView[] }>('channels.dlq.list', { status: 'queued' }).catch(() => ({ items: [] })),
@@ -625,7 +636,7 @@ export function PlacesView(props: {
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = res.profiles ?? [];
-        setChannels(profiles);
+        showChannels(profiles, reading);
         const nextAllowedById: Record<string, string> = {};
         let firstTelegram: (typeof profiles)[number] | undefined;
         for (const p of profiles) {
@@ -804,29 +815,28 @@ export function PlacesView(props: {
     });
   };
 
-  // While a one-time code is waiting to be sent, look whether it has arrived and show the account it added.
-  const waitsForAccountCode = tab === 'channels' && state.connection === 'connected' && channels.some((c) => c.enabled && c.accountCode);
+  // A channel begins to listen or stops, gets an account through its one-time code, or is changed elsewhere. What is being typed stays.
   useEffect(() => {
-    if (!waitsForAccountCode || !client) return undefined;
     const reqClient = client;
+    if (!reqClient || tab !== 'channels' || state.channelChanges === undefined) return;
     const reqHostGen = hostGenRef.current;
-    const timer = setInterval(() => {
-      const reqGen = loadGenRef.current;
-      void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
-        const profiles = res.profiles ?? [];
-        for (const before of channelsRef.current) {
-          const now = profiles.find((p) => p.id === before.id);
-          if (before.accountCode && now && !now.accountCode && (now.allowedSenderIds?.length ?? 0) > 0) {
-            dropAccountDraft(now.id);
-            onNotify(`Your account was added to ${now.label}`, 'success');
-          }
-        }
-        setChannels(profiles);
-      }).catch(() => {});
-    }, 3_000);
-    return () => clearInterval(timer);
-  }, [waitsForAccountCode, client]);
+    const reading = ++channelReadingRef.current.last;
+    void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
+      if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
+      const profiles = res.profiles ?? [];
+      const before = channelsRef.current;
+      if (!showChannels(profiles, reading)) return;
+      for (const now of profiles) {
+        const { accountCode, allowedSenderIds = [] } = before.find(({ id }) => id === now.id) ?? {};
+        const ids = now.allowedSenderIds ?? [];
+        if (!accountCode || now.accountCode || ids.length <= allowedSenderIds.length) continue;
+        const typed = accountDraftsRef.current[now.id];
+        if (typed !== undefined && typedAccountIds(now.kind, typed).join(',') === ids.join(',')) continue;
+        dropAccountDraft(now.id);
+        onNotify(`Your account was added to ${now.label}`, 'success');
+      }
+    }).catch(() => {});
+  }, [state.channelChanges]);
 
   const giveMcpServerToProject = async (id: string, project: string): Promise<void> => {
     const reqClient = client;
@@ -1524,6 +1534,7 @@ export function PlacesView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
                     const listenerMethods = channelListener(c);
+                    const missing = missingSecretsText(c);
                     const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
                     const senderIdsInput = (
@@ -1555,7 +1566,9 @@ export function PlacesView(props: {
                     <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
-                        {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
+                        {c.enabled && listenerMethods && !missing && (
+                          <span className={`gv-pill ${c.listenerActive ? 'gv-pill-ok' : ''}`} style={{ marginLeft: 6 }}>{c.listenerActive ? 'listening' : 'not listening'}</span>
+                        )}
                         {c.kind === 'telegram' && c.quarantineNonOwner && (
                           <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
@@ -1662,6 +1675,7 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
+                      {missing && <div style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{missing}</span></div>}
                       <div style={{ flexBasis: '100%' }}>
                         <select
                           aria-label={`Target project of ${c.label}`}

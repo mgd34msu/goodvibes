@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { ArrivedMessage, MessageSharing, MessageTaker } from '@goodvibes/mod-channels';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
-import { MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
+import { machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
 
 const ASK_KIND = 'message.ask';
 const TEXT_KIND = 'message.text';
@@ -36,6 +36,8 @@ const AskSchema = z.discriminatedUnion('what', [
     textId: z.string().max(64).optional(),
     isGroup: z.boolean().optional(),
     isDirect: z.boolean().optional(),
+    writtenAt: z.string().max(64).optional(),
+    isClaimed: z.boolean().optional(),
   }),
   AboutSchema.extend({ what: z.literal('claim') }),
   z.object({ what: z.literal('reply'), place: DigestSchema, textId: z.string().max(64), isOneOfSeveral: z.boolean() }),
@@ -47,6 +49,8 @@ const AnswerSchema = z.object({
   has: z.boolean().optional(),
   /** That machine comes first, or is answering it. */
   isBusy: z.boolean().optional(),
+  /** One of the machines that are linked has claimed the message at the chat service, so nobody else answers it. */
+  isClaimed: z.boolean().optional(),
   /** A purchase there waits for the user's answer. */
   awaitsReply: z.boolean().optional(),
 });
@@ -78,6 +82,8 @@ export class SharedMessages implements MessageSharing {
   private readonly claims = new Map<string, Claim>();
   /** The messages of one place are answered one after the other. */
   private readonly turns = new Map<string, Promise<unknown>>();
+  /** The messages this machine, or one that is linked, has claimed at the chat service. */
+  private readonly claimed = new Set<string>();
   /** The machine that led the group when its link was lost. */
   private lostLeader: string | undefined;
 
@@ -121,6 +127,12 @@ export class SharedMessages implements MessageSharing {
     const order = this.order(svc, digestOf(account), 'accounts');
     // The messages wait at the service that has them until it is clear which machine fetches them.
     return !this.firstUnclear(svc, order) && (order[0] ?? svc.group.nodeId) === svc.group.nodeId;
+  }
+
+  placeAmongUnreached(account: string): number | undefined {
+    const { svc } = this;
+    const unreached = svc ? this.unreached(svc, digestOf(account), 'accounts') : [];
+    return svc && unreached.length > 0 ? unreached.filter((nodeId) => nodeId < svc.group.nodeId).length : undefined;
   }
 
   placesChanged(): void {
@@ -234,6 +246,7 @@ export class SharedMessages implements MessageSharing {
       const linked = others.filter((nodeId) => this.isLinked(svc, nodeId));
       const answers = await Promise.all(linked.map(async (nodeId) =>
         ({ nodeId, ...await this.ask(nodeId, () => ({ what: 'claim', place: digest, id: message.id })) })));
+      if (answers.some(({ isClaimed }) => isClaimed)) this.noteClaimed(digest, message.id);
       if (answers.some(({ has }) => has)) {
         taker.noteTaken(message);
         return true;
@@ -245,10 +258,27 @@ export class SharedMessages implements MessageSharing {
         return true;
       }
       claim.isWon = true;
-      const isTaken = await this.takeHere(message, taker, claim.isLast, answers.filter(({ awaitsReply }) => awaitsReply).map(({ nodeId }) => nodeId));
+      const isTaken = await this.isAnsweredElsewhere(svc, message, digest, taker)
+        || await this.takeHere(message, taker, claim.isLast, answers.filter(({ awaitsReply }) => awaitsReply).map(({ nodeId }) => nodeId));
       if (isTaken) for (const nodeId of linked) this.send(nodeId, TAKEN_KIND, { place: digest, id: message.id });
       return isTaken;
     }
+  }
+
+  /** Another machine that has the chat may be there although it can't be reached. The chat service knows whether that one answers. */
+  private async isAnsweredElsewhere(svc: ClusterService, message: ArrivedMessage, digest: string, taker: MessageTaker): Promise<boolean> {
+    if (!taker.claimAtService || this.claimed.has(`${digest}\0${message.id}`) || this.unreached(svc, digest, 'places').length === 0) return false;
+    const { nodeId } = svc.group;
+    // When the service can't be asked, it is answered here: twice is better than not at all.
+    const isMine = await taker.claimAtService(message, { nodeId, name: machineName(svc, nodeId) }).catch(() => true);
+    if (isMine) this.noteClaimed(digest, message.id);
+    else taker.noteTaken(message);
+    return !isMine;
+  }
+
+  private noteClaimed(digest: string, id: string): void {
+    if (this.claimed.size >= 1_000) this.claimed.clear();
+    this.claimed.add(`${digest}\0${id}`);
   }
 
   /**
@@ -275,13 +305,15 @@ export class SharedMessages implements MessageSharing {
 
   /** Hands the message to another machine; false when that one can't answer it or isn't there. */
   private async offer(nodeId: string, message: ArrivedMessage, place: string): Promise<boolean> {
-    const { id, content, isGroup, isDirect } = message;
+    const { id, content, isGroup, isDirect, writtenAt } = message;
     const about = {
       what: 'offer', place, id, sender: message.sender.slice(0, MAX_SENDER_CHARS),
-      ...(isGroup ? { isGroup } : {}), ...(isDirect ? { isDirect } : {}),
+      ...(isGroup ? { isGroup } : {}), ...(isDirect ? { isDirect } : {}), ...(writtenAt ? { writtenAt } : {}),
+      ...(this.claimed.has(`${place}\0${id}`) ? { isClaimed: true } : {}),
     };
     const answer = await this.ask(nodeId, () =>
       ({ ...about, ...(content.length > PART_CHARS ? { textId: this.sendText(nodeId, content) } : { content }) }));
+    if (answer?.isClaimed) this.noteClaimed(place, id);
     return answer?.has === true;
   }
 
@@ -313,17 +345,19 @@ export class SharedMessages implements MessageSharing {
     const { id } = ask;
     if (taker.isTaken({ place, id })) return { has: true };
     const claim = this.claims.get(`${ask.place}\0${id}`);
+    const isClaimed = (): Answer => (this.claimed.has(`${ask.place}\0${id}`) ? { isClaimed: true } : {});
     if (ask.what === 'offer') {
-      const { sender, isGroup, isDirect } = ask;
+      const { sender, isGroup, isDirect, writtenAt } = ask;
+      if (ask.isClaimed) this.noteClaimed(ask.place, id);
       const content = ask.content ?? this.textOf(nodeId, ask.textId);
       // Asked for the second time, its text is no longer there, but it is still being answered.
-      if (claim) return { has: await claim.done };
-      return { has: content !== undefined && await this.claim({ place, id, sender, content, isGroup, isDirect }, ask.place) };
+      const has = await (claim ? claim.done : content !== undefined && this.claim({ place, id, sender, content, isGroup, isDirect, writtenAt }, ask.place));
+      return { has, ...isClaimed() };
     }
     // Both want it at the same time: the one with the first id goes on.
     if (claim && (claim.isWon || (this.svc?.group.nodeId ?? '') < nodeId)) return { isBusy: true };
     if (claim) claim.leftTo = nodeId;
-    return awaitsReply;
+    return { ...awaitsReply, ...isClaimed() };
   }
 
   /**
@@ -379,6 +413,12 @@ export class SharedMessages implements MessageSharing {
   private firstUnclear(svc: ClusterService, order: readonly string[]): string | undefined {
     const candidates = svc.isLookingForPeers() ? order : order.slice(0, 1);
     return candidates.find((nodeId) => nodeId !== svc.group.nodeId && !this.isLinked(svc, nodeId));
+  }
+
+  /** The machines that have this place or account and can't be asked: they are off, or there without a way to this one. */
+  private unreached(svc: ClusterService, digest: string, kind: keyof Places): string[] {
+    return [...this.knownPlaces()].filter(([nodeId, known]) => known[kind].includes(digest) && this.isMember(nodeId) && !this.isLinked(svc, nodeId))
+      .map(([nodeId]) => nodeId);
   }
 
   private isLinked(svc: ClusterService, nodeId: string): boolean {

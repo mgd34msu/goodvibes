@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
-import { isDesktopShell, transcribeDesktopSpeech } from '../lib/desktop-bridge.ts';
+import { transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';

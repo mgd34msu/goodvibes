@@ -1,10 +1,5 @@
 /** Reads BMP files and icons, in all the ways Windows has written them. */
-
-export interface Pixels {
-  readonly width: number;
-  readonly height: number;
-  readonly rgba: Uint8Array;
-}
+import { ofUnknownKind, type Pixels } from './pixels.ts';
 
 const BITFIELDS = 3;
 const ALPHA_BITFIELDS = 6;
@@ -63,7 +58,7 @@ function pixelsOf(data: Uint8Array, pixelsAt?: number): Pixels {
   const packing = isFirstKind ? 0 : view.getUint32(16, true);
   const isPacked = (packing === 1 && bits === 8) || (packing === 2 && bits === 4);
   const hasMasks = (packing === BITFIELDS || packing === ALPHA_BITFIELDS) && (bits === 16 || bits === 32);
-  if (![1, 2, 4, 8, 16, 24, 32].includes(bits) || (packing !== 0 && !isPacked && !hasMasks)) throw new Error('It is of a rare kind.');
+  if (![1, 2, 4, 8, 16, 24, 32].includes(bits) || (packing !== 0 && !isPacked && !hasMasks)) throw ofUnknownKind();
   if (width <= 0 || width * height > data.length * 1024) throw new Error('It is damaged.');
 
   const [red, green, blue] = hasMasks

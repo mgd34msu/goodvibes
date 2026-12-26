@@ -94,19 +94,19 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     arch: 0xc000003e,
     numbers: {
       read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, umask: 95, setpgid: 109, getppid: 110,
-      capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, fchown: 93, umask: 95, setpgid: 109, getppid: 110,
+      capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, clock_gettime: 228, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
-      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, statx: 332,
+      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, execveat: 322, copy_file_range: 326, statx: 332,
     },
   },
   arm64: {
     arch: 0xc00000b7,
     numbers: {
       llistxattr: 12, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
-      ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
-      capset: 91, exit_group: 94, unshare: 97, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socketpair: 199, bind: 200,
-      connect: 203, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, statx: 291,
+      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socketpair: 199, bind: 200,
+      connect: 203, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, execveat: 281, copy_file_range: 285, statx: 291,
     },
   },
 };
@@ -128,10 +128,10 @@ const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
 const O_PATH = 0o10000000;
 
 /**
- * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags.
- * Every other call goes on without a detour.
+ * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags, or
+ * every one. Every other call goes on without a detour.
  */
-function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags: number): string {
+function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags: number | 'all'): string {
   const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
   const steps: number[][] = [];
   const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
@@ -144,7 +144,8 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
     if (number === undefined) continue;
-    steps.push([IF_EQUAL, 0, 5, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 2, 0, O_PATH], [IF_SET, 0, 1, openFlags], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+    const isAsked = openFlags === 'all' ? [IF_SET, 0, 0, 0] : [IF_SET, 0, 1, openFlags];
+    steps.push([IF_EQUAL, 0, 5, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 2, 0, O_PATH], isAsked, [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   steps.push([RETURN, 0, 0, ALLOW]);
   const code = Buffer.alloc(steps.length * 8);
@@ -157,13 +158,16 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
   return code.toString('hex');
 }
 
-/** What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. */
-export function callsForLandlock(): { readonly numbers: string; readonly filter: string } | null {
+/**
+ * What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. `reading`
+ * lets a file that is only read go by: for a command that reads many and makes none.
+ */
+export function callsForLandlock(): { readonly numbers: string; readonly filter: string; readonly reading: string } | null {
   const calls = CALLS[process.arch];
   if (!calls) return null;
-  const more = ['link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'bind', 'connect'];
-  const opened = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
-  return { numbers: numbersOf(calls), filter: filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...more], opened) };
+  const names = [...LEAVE_OR_MOVE, ...MAKE, 'link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', 'execve', 'execveat', 'bind', 'connect'];
+  const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
+  return { numbers: numbersOf(calls), filter: filterFor(calls, names, 'all'), reading: filterFor(calls, names, changing) };
 }
 
 export interface MountHelper {

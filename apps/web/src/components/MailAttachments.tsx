@@ -1,12 +1,15 @@
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { fileSizeText, fileText, mailPieces, pictureType } from '@goodvibes/contracts';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
+import { pictureTypeOf } from '@goodvibes/documents/picture-types';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { pdfOfMail } from '../lib/shown-pdf.ts';
+import { PictureFromService, readPage, type ServicePicture } from './AttachedPicture.tsx';
+import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
@@ -48,21 +51,45 @@ function TextOfFile({ text }: { readonly text: string }) {
   );
 }
 
-function Picture({ name, type, bytes }: { readonly name: string; readonly type: string; readonly bytes: FileBytes }) {
+const PICTURE_NAME = /\.(?:png|jpe?g|gif|webp|hei[cf]|avif|tiff?|bmp)$/i;
+
+/** Some mail programs send every file without its kind. */
+const isWithoutKind = ({ contentType }: MailAttachment): boolean => /^(?:application\/octet-stream|binary\/octet-stream)?(?:;|$)/i.test(contentType.trim());
+
+const isPicture = (file: MailAttachment): boolean =>
+  /^image\//i.test(file.contentType) || (isWithoutKind(file) && PICTURE_NAME.test(file.filename));
+
+/** A kind no browser shows, or only some: it stays with the service, which makes a PNG or JPEG of it. */
+const isForService = (file: MailAttachment): boolean =>
+  /^image\/(?:hei[cf]|(?:x-)?tiff?)\b/i.test(file.contentType) || (isWithoutKind(file) && /\.(?:hei[cf]|tiff?)$/i.test(file.filename));
+
+/** A large file from a slow mail account takes as long as it takes. */
+const fromService = (file: MailAttachment): ServicePicture => ({
+  name: file.filename,
+  file,
+  read: (client, page) => client.call('email.attachments.picture', { attachmentId: file.id, page }, { timeoutMs: 0 }),
+});
+
+function Picture({ client, file, bytes }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly bytes: FileBytes }) {
   const [url, setUrl] = useState<string>();
-  const [cannotShow, setCannotShow] = useState(false);
+  const [isRefused, setIsRefused] = useState(false);
+  const [picture] = useState(() => fromService(file));
+  const known = pictureTypeOf(bytes);
+  const type = known ?? /^image\/[\w.+-]+/i.exec(file.contentType)?.[0];
+  const isForBrowser = !isRefused && (known === undefined || isSafeAttachmentImageMime(known));
   useEffect(() => {
-    const made = URL.createObjectURL(new Blob([bytes], { type }));
+    if (!isForBrowser) return undefined;
+    const made = URL.createObjectURL(new Blob([bytes], type ? { type } : {}));
     setUrl(made);
     return () => URL.revokeObjectURL(made);
-  }, [bytes, type]);
-  if (cannotShow) return <div className="gv-muted">This picture can't be shown here.</div>;
-  return url ? <img src={url} alt={name} style={{ maxHeight: '60vh', maxWidth: '100%' }} onError={() => setCannotShow(true)} /> : null;
+  }, [bytes, type, isForBrowser]);
+  if (!isForBrowser) return <PictureFromService client={client} picture={picture} maxHeight="60vh" />;
+  return url ? <img src={url} alt={file.filename} style={{ maxHeight: '60vh', maxWidth: '100%' }} onError={() => setIsRefused(true)} /> : null;
 }
 
-function FileContent({ file, bytes }: { readonly file: MailAttachment; readonly bytes: FileBytes }) {
+function FileContent({ client, file, bytes }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly bytes: FileBytes }) {
   const kind = detectDocumentKind(file.contentType, file.filename);
-  const picture = pictureType(bytes) ?? /^image\/[\w.+-]+/i.exec(file.contentType)?.[0];
+  const picture = pictureTypeOf(bytes) !== undefined || /^image\//i.test(file.contentType);
   const text = useMemo(() => (kind || picture ? undefined : fileText(bytes, file.contentType)), [bytes, file.contentType, kind, picture]);
   if (kind) {
     return (
@@ -71,7 +98,7 @@ function FileContent({ file, bytes }: { readonly file: MailAttachment; readonly 
       </Suspense>
     );
   }
-  if (picture) return <Picture name={file.filename} type={picture} bytes={bytes} />;
+  if (picture) return <Picture client={client} file={file} bytes={bytes} />;
   return text === undefined ? <div className="gv-muted">This file holds no text that can be shown.</div> : <TextOfFile text={text} />;
 }
 
@@ -84,21 +111,22 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
 }) {
   const [bytes, setBytes] = useState<FileBytes>();
   const [error, setError] = useState<string>();
-  // Its pages come one by one, and the whole file only for a download.
   const isPdf = detectDocumentKind(file.contentType, file.filename) === 'pdf';
+  // Its pages come one by one, and the whole file only for a download.
+  const staysThere = isPdf || isForService(file);
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open: true, backdropRef, dialogRef, portalTarget, onEscape: onClose });
   useEffect(() => {
-    if (isPdf) return undefined;
+    if (staysThere) return undefined;
     let closed = false;
     readMailFile(client, file.id).then(
       (read) => { if (!closed) setBytes(read); },
       (err) => { if (!closed) setError(errMsg(err)); },
     );
     return () => { closed = true; };
-  }, [client, file.id, isPdf]);
+  }, [client, file.id, staysThere]);
   return renderInModalPortal(
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
       <div
@@ -116,7 +144,7 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={isPdf ? isDownloading : !bytes}
+              disabled={staysThere ? isDownloading : !bytes}
               onClick={() => (bytes ? download(file.filename, bytes) : onDownload())}
             >
               <Download size={12} /> Download
@@ -129,8 +157,9 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
             <Suspense fallback={<div className="gv-muted">Loading…</div>}>
               <DocumentArtifactViewer kind="pdf" title={file.filename} pdf={pdfOfMail(client, file)} />
             </Suspense>
-          ) : error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>
-            : bytes ? <FileContent file={file} bytes={bytes} />
+          ) : staysThere ? <PictureFromService client={client} picture={fromService(file)} maxHeight="60vh" />
+            : error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>
+            : bytes ? <FileContent client={client} file={file} bytes={bytes} />
             : <div className="gv-muted">Fetching the file…</div>}
         </div>
       </div>
@@ -145,25 +174,41 @@ let picturesOnTheWay: Promise<unknown> = Promise.resolve();
 /** A picture in a mail, fetched once it is scrolled to. Where that fails, its name and its buttons are still there. */
 function PictureInMail({ client, file }: { readonly client: GoodVibesClient; readonly file: MailAttachment }) {
   const [bytes, setBytes] = useState<FileBytes>();
+  const [isThere, setIsThere] = useState(false);
+  // The list of mails comes anew now and then, with the same files.
+  const [picture] = useState(() => fromService(file));
+  const staysThere = isForService(file);
   const placeRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     let closed = false;
+    const fetchIt = async (): Promise<void> => {
+      if (closed) return;
+      if (staysThere) {
+        // One that fails says why where it would stand.
+        await readPage(client, picture, 1).catch(() => {});
+        if (!closed) setIsThere(true);
+      } else {
+        const read = await readMailFile(client, file.id);
+        if (!closed) setBytes(read);
+      }
+    };
     const seen = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       seen.disconnect();
-      picturesOnTheWay = picturesOnTheWay.then(async () => {
-        const read = closed ? undefined : await readMailFile(client, file.id);
-        if (!closed) setBytes(read);
-      }).catch(() => {});
+      picturesOnTheWay = picturesOnTheWay.then(fetchIt).catch(() => {});
     });
     if (placeRef.current) seen.observe(placeRef.current);
     return () => {
       closed = true;
       seen.disconnect();
     };
-  }, [client, file.id]);
-  const type = bytes && pictureType(bytes);
-  return <div ref={placeRef}>{type && <Picture name={file.filename} type={type} bytes={bytes} />}</div>;
+  }, [client, file.id, staysThere, picture]);
+  return (
+    <div ref={placeRef}>
+      {isThere && <PictureFromService client={client} picture={picture} maxHeight="60vh" />}
+      {bytes && pictureTypeOf(bytes) && <Picture client={client} file={file} bytes={bytes} />}
+    </div>
+  );
 }
 
 /** A file that is kept online: the mail only has a link to it. */
@@ -214,7 +259,7 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
       <ul aria-label="Attachments" style={{ listStyle: 'none', margin: 0, padding: 0, fontSize: 12, display: 'grid', gap: 4 }}>
         {attachments.map((a) => (
           <li key={a.id}>
-            {showPictures && /^image\//i.test(a.contentType) && <PictureInMail client={client} file={a} />}
+            {showPictures && isPicture(a) && <PictureInMail client={client} file={a} />}
             <div className="gv-row-between">
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({a.link ? 'kept online' : fileSizeText(a.sizeBytes)})</span>

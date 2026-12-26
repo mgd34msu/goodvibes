@@ -339,9 +339,15 @@ export class NtfySubscriber {
       readonly since?: (() => number | undefined) | undefined;
       /** The stream has begun, at this time of the ntfy server in seconds. */
       readonly onOpen?: ((time: number) => void) | undefined;
+      /** The server no longer lets it in, and it has given up. */
+      readonly onRefused?: (() => void) | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
+
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.accessToken === token;
+  }
 
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();
@@ -549,6 +555,7 @@ export class NtfySubscriber {
         .catch((err) => {
           if (err instanceof NtfyFatalAuthError) {
             this.stopped = true;
+            this.options.onRefused?.();
             return;
           }
           if (!this.stopped && gen === this.startGen) this.scheduleReconnect();

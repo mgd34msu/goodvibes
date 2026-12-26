@@ -380,6 +380,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'email.attachments.get': ADMIN_FORBIDDEN_RELAY,
   'email.attachments.list': ADMIN_FORBIDDEN_RELAY,
   'email.attachments.pdf': ADMIN_FORBIDDEN_RELAY,
+  'email.attachments.picture': ADMIN_FORBIDDEN_RELAY,
   'email.diagnoseRefusal': ADMIN_FORBIDDEN_RELAY,
   'email.drafts.delete': ADMIN_FORBIDDEN_RELAY,
   'email.drafts.save': ADMIN_FORBIDDEN_RELAY,

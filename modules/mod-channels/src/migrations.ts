@@ -14,6 +14,16 @@ const MOD_CHANNEL_MESSAGES_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_channel_messages_received ON mod_channel_messages(received_at);
 `;
 
+/** What was taken from Telegram and is not answered yet. */
+const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_fetched_updates (
+    bot_id TEXT NOT NULL,
+    update_id INTEGER NOT NULL,
+    update_json TEXT NOT NULL,
+    PRIMARY KEY (bot_id, update_id)
+  );
+`;
+
 export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -81,6 +91,14 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
           FROM mod_channel_messages WHERE channel_id = mod_channel_profiles.id HAVING COUNT(*) > 0
         ) WHERE kind = 'ntfy' AND listener_enabled = 1
       `);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_channels_profiles_v5_fetched_updates',
+    checksumSource: MOD_CHANNEL_FETCHED_UPDATES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CHANNEL_FETCHED_UPDATES_DDL);
     },
   },
 ];

@@ -18,14 +18,17 @@ import { callsForLandlock } from './mounts.ts';
  *   as a whole either, so it is opened for the command when that wants to list it. `later`: a folder that is missing and will
  *   hold something closed. It can be made, and is `held` then.
  * - `shared`: a folder that belongs to nobody. What the commands of the session have made there is theirs, by the number
- *   and the time of birth of each thing, as `names` lists them. Everything else is closed.
+ *   and the time of birth of each thing, as `names` lists them. Everything else is closed. Names that the command wanted
+ *   to use and that are taken are written to `taken`.
  *
  * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
  *
- * A right belongs to a file or folder, not to its name, and all of them are given before the command starts. So that the
- * command can use what it makes in a folder that is closed otherwise, there is a store (`pool`) of empty files and folders
- * that it has the rights to already. They get their name when it makes one. That goes only on one disk, so there is another
- * store in `/tmp`, for as long as the command runs (`brief`): nothing deletes it there with the session.
+ * A right belongs to a file or folder, not to its name, and all of them are given before the command starts. What comes there
+ * later, from this command or another one, has none, so the second process opens it for the command. For what is quicker or
+ * only possible with a right, there is a store (`pool`) of empty folders, pipes and files that the command has the rights to
+ * already. A folder and a pipe get their name when the command makes one, and a new program gets a file from there when it is
+ * started. That goes only on one disk, so there is another store in `/tmp`, for as long as the command runs (`brief`):
+ * nothing deletes it there with the session.
  *
  * Arguments: the numbers of the system calls, the filter, how many parts the list has, these parts, and the command. The
  * list has one line for each thing: its kind, a space, and a path.
@@ -37,7 +40,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -49,6 +52,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'above') { push @above, [$value, ''] }
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
+  elsif ($kind eq 'taken') { $taken = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') { $rights |= 1 << 13 if $value >= 2; $rights |= 1 << 14 if $value >= 3 }
   elsif ($kind eq 'set') { my ($name, $text) = split /=/, $value, 2; $ENV{$name} = $text }
@@ -62,6 +66,18 @@ delete $ENV{PERL_BADLANG};
 syscall($n{prctl}, 1, 9, 0, 0, 0);
 become(-1) unless @held;
 
+# By the clock that the times of files are from.
+my $clock = "\0" x 16;
+syscall($n{clock_gettime}, 5, $clock);
+my @began = unpack 'q2', $clock;
+# Tells when something comes to a folder that can't be read as a whole, whoever makes it.
+my ($changes, $has_new, %told_of) = (syscall($n{inotify_init1}, 0x80800), 0);
+for (@held) {
+  my ($path, $what) = $_->{own} ? ($names =~ s{/[^/]*\z}{}r, 0x82) : $_->{unread} ? ($_->{path}, 0x180) : next;
+  my $told = $changes < 0 ? -1 : syscall($n{inotify_add_watch}, $changes, $path, $what);
+  # A folder that is missing comes to the one above it.
+  if ($told >= 0) { $told_of{$told} = $_ } elsif ($! != 2) { $has_new = 1 }
+}
 fill($_) for @pools;
 if (defined $names) { shorten_names(); read_names() }
 # HUP, INT, QUIT, USR1, USR2, TERM, CHLD.
@@ -95,7 +111,7 @@ open STDIN, '<', '/dev/null';
 open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
-my ($listener, $calls, $asker, $request, %untold, %known, %above, %given, @opened) = (-1);
+my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, %untold, %known, %folder_at, %above, %given, @opened) = (-1);
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
 {
@@ -121,18 +137,28 @@ $SIG{IO} = 'IGNORE';
     syscall($n{prlimit64}, 0, 7, $most, 0);
     look_after(open_exactly($_->{path}), $_) for @held;
     for (@above) { my @s = stat $_->[0]; $above{"$s[0] $s[1]"} = $_->[1] if @s }
+    # Where nothing is looked after, a path needs no second look.
+    my $all = join "\n", '', (map { $_->{path} } @held), (map { $_->[0] } @above), '';
+    $elsewhere = join '|', 'dev/(?:null|u?random|zero|tty)\z', map { "$_/" } grep { $all !~ m{\n/(?:$_)(?:/|\n)} } qw(usr etc lib lib64 bin sbin opt nix sys);
+    $elsewhere = qr{\A/(?:$elsewhere)};
+    $all = join '|', map { quotemeta((split m{/}, $_)[-1] // '') } split /\n/, $all;
+    $folder_name = qr{(?:\A|/)(?:\.|\.\.|$all)/*\z};
     syswrite $said, 'x';
   }
   close $said;
 }
 my ($ended, $junk) = (syscall($n{signalfd4}, -1, $signals, 8, 0x80000), "\0" x 128);
-my $poll = pack 'l s s l s s', $ended, 1, 0, $listener, 1, 0;
+my $poll = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $has_new ? -1 : $changes, 1, 0;
 while (1) {
-  my $count = syscall($n{ppoll}, $poll, 2, 0, 0, 0);
+  my $count = syscall($n{ppoll}, $poll, 3, 0, 0, 0);
   next if $count <= 0;
-  my (undef, undef, $signal, undef, undef, $asks) = unpack 'l s s l s s', $poll;
+  my (undef, undef, $signal, undef, undef, $asks, undef, undef, $tells) = unpack 'l s s l s s l s s', $poll;
+  if ($tells && !$has_new) {
+    $has_new = something_new();
+    if ($has_new) { substr($poll, 16, 4) = pack 'l', -1; syscall($n{close}, $changes) }
+  }
   if ($asks & 1) { answer(); syscall($n{close}, $_) for splice @opened }
-  elsif ($asks) { $poll = pack 'l s s l s s', $ended, 1, 0, -1, 1, 0 }
+  elsif ($asks) { substr($poll, 8, 4) = pack 'l', -1 }
   next unless $signal;
   syscall($n{read}, $ended, $junk, 128);
   # The first process is gone: whoever ended it wants the command to end.
@@ -154,8 +180,22 @@ while (1) {
 
 sub failed { print STDERR "goodvibes: the sandbox could not be set up: $_[0]: $!\n"; exit 126 }
 
+# Whether there is something now that the command has no rights to, and that isn't closed.
+sub something_new {
+  my $all = "\0" x 4096;
+  my $got = syscall($n{read}, $changes, $all, 4096);
+  for (my $at = 0; $at < $got;) {
+    my ($told, undef, undef, $length, $name) = unpack "x$at l L3 Z*", $all;
+    $at += 16 + $length;
+    my $f = $told_of{$told} or return 1;
+    return 1 if $f->{own} ? $names =~ m{/\Q$name\E\z} : ($f->{never}{$name} // 0) != 1;
+  }
+  return 0;
+}
+
 sub wait_for_command {
   close $tell_done;
+  syscall($n{close}, $changes);
   my ($ended, $which, $number) = (syscall($n{signalfd4}, -1, $signals, 8, 0x80000), "\0" x 128);
   my ($poll, $command) = (pack('l s s l s s', $ended, 1, 0, fileno $done, 1, 0), 0);
   while (1) {
@@ -304,13 +344,14 @@ sub fill {
   opendir my $all, $path or return;
   my ($new, %age) = (time);
   for (readdir $all) {
+    if (/\At(\d+)\z/ && is_over($1)) { unlink "$path/$_"; next }
     my ($closed, $by, $kind, $time, $number) = /\A(r(\d+)-)?([fdp])(\d+)-(\d+)/ or next;
     if ($closed && is_over($by)) { rmdir "$path/$_" or unlink "$path/$_"; next }
     if ($closed) { push @{$pool->{r}}, $_ } else { push @{$pool->{$kind}}, $_ }
     $age{$_} = $time * 1000 + $number;
     $new = $time + 1 if $time >= $new;
   }
-  for (['f', 128], ['d', 32], ['p', 4]) {
+  for (['f', 32], ['d', 32], ['p', 16]) {
     my ($kind, $count) = @$_;
     @{$pool->{$kind}} = sort { $age{$a} <=> $age{$b} } @{$pool->{$kind}};
     $count = 0 if @{$pool->{$kind}} + grep({ /-$kind/ } @{$pool->{r}}) > $count / 2;
@@ -330,7 +371,7 @@ sub fill {
 sub empty {
   my ($path) = @_;
   opendir my $all, $path or return;
-  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A[fdpr]\d/ }
+  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A[fdprt]\d/ }
   rmdir $path;
 }
 sub is_over { return !kill(0, $_[0]) && $! == 3 }
@@ -342,7 +383,8 @@ sub id_of {
   my $is_open = $at =~ /\A\d+\z/;
   return if syscall($n{statx}, $is_open ? $at + 0 : -100, $is_open ? $itself : $at, 0x1100, 0x901, $all) != 0;
   my ($mode, $number, $second, $part) = unpack 'x28 S x2 Q x40 q L', $all;
-  return ("$number.$second.$part", $mode);
+  my $id = "$number.$second.$part";
+  return wantarray ? ($id, $mode) : $id;
 }
 # What belongs to the session. Each command adds to the list.
 sub open_names {
@@ -406,6 +448,36 @@ sub look_after {
   my @s = stat "/proc/self/fd/$open";
   $f->{open} = $open;
   $known{"$s[0] $s[1]"} = $f;
+  $folder_at{readlink "/proc/self/fd/$open"} = $f;
+}
+# A folder that is looked after may have got another path.
+sub look_where { %folder_at = map { (readlink "/proc/self/fd/$_->{open}" => $_) } values %known }
+# Whether something came after the command had begun. Not every disk says when.
+sub is_new {
+  my (undef, $second, $part) = split /\./, $_[0];
+  return !$second || $second > $began[0] || $second == $began[0] && $part >= $began[1];
+}
+# A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
+# and is looked after as well.
+sub adopt {
+  my ($path, $changes) = @_;
+  my $above = $path;
+  while ((my $cut = rindex $above, '/') > 0) {
+    my $top = $above;
+    substr($above, $cut) = '';
+    my $f = $folder_at{$above} or next;
+    if (!$f->{new}) {
+      my $name = substr $top, $cut + 1;
+      return if $f->{never}{$name};
+      my $id = id_of($top) // return;
+      return if $given{$id};
+      if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name) if $changes; return }
+      return if !is_new($id);
+    }
+    look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
+    return $folder_at{$path};
+  }
+  return;
 }
 
 ${PERL_ANSWERS}
@@ -439,14 +511,12 @@ sub as_seen {
 }
 sub place_in {
   my ($above, $name) = cut(@_) or return;
-  my @s = stat $above or return;
-  my $f = $known{"$s[0] $s[1]"} or return;
   my $dir = syscall($n{openat}, -100, $above, 0x280000, 0);
   return if $dir < 0;
   push @opened, $dir;
   $dir = "/proc/self/fd/$dir";
-  @s = stat $dir or return;
-  return if ($known{"$s[0] $s[1]"} // 0) != $f;
+  my @s = stat $dir or return;
+  my $f = $known{"$s[0] $s[1]"} || adopt(readlink($dir) // '', 1) && $known{"$s[0] $s[1]"} or return;
   return ($f, $name, $dir, $f->{never}{$name});
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
@@ -491,9 +561,29 @@ sub is_own {
   return ($f->{own}{$name} // '') eq $id ? 1 : 0;
 }
 
-# Gives something from the store its name. 17 if there is one of that name, and nothing if there is nothing to take.
+# Whether there is something of that name already.
+sub is_there {
+  my ($f, $name, $dir) = @_;
+  lstat "$dir/$name" or return 0;
+  tell_taken($f, $name) unless is_own($f, $name, $dir);
+  return 1;
+}
+# Another session or program has something of that name. The kernel doesn't say more than "Permission denied", so GoodVibes
+# says it with what the command has said.
+my %told_taken;
+sub tell_taken {
+  my ($f, $name) = @_;
+  return if !$f->{own} || !defined $taken || $told_taken{$name}++ || keys %told_taken > 20;
+  # Everybody shares these, and the project can lie in there too.
+  return if $name =~ /\A\.[\w-]+-unix\z/ || may_write("$f->{path}/$name");
+  $name =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
+  open my $out, '>>', $taken or return;
+  print $out "$name\n";
+}
+
+# Gives a folder or a pipe from the store its name. 17 if there is one of that name, and nothing if there is nothing to take.
 sub take {
-  my ($kind, $mode, $f, $name, $dir, $use) = @_;
+  my ($kind, $mode, $f, $name, $dir) = @_;
   my $tries = 0;
   my @s = stat $dir;
   # What is made in such a folder belongs to its group.
@@ -506,9 +596,6 @@ sub take {
       my ($id) = id_of($path);
       # Another command of the session has taken it.
       if (!defined $id) { shift @{$pool->{$kind}}; next }
-      my $used = $use ? $use->($path) : 0;
-      next if $used == 2;
-      return $used if $used;
       chmod $mode, $path;
       utime undef, undef, $path;
       claim($f, $name, $id) or return 5;
@@ -615,84 +702,183 @@ sub open_folders {
   return \%used;
 }
 
-# Landlock can only let a folder be listed together with all that lies in it. So a folder that holds something closed is
-# opened here, and also the ones above it: Bun wants to see all of them.
-sub open_folder {
-  my ($id, $folder, $at, $flags) = @_;
+# Opens what a path of the command leads to, only to refer to it.
+sub refer {
+  my ($folder, $at, $flags) = @_;
   my $path = path_at($at);
-  return unless defined $path && $path ne '';
+  return if !defined $path || $path eq '' || $path =~ /$elsewhere/o && index($path, '/../') < 0;
   $path = as_seen($folder, $path);
-  my $instead = instead_of($path);
-  return unless defined $instead;
   my $open = syscall($n{openat}, -100, $path, 0x280000 | $flags & $n{nofollow}, 0);
   return if $open < 0;
   push @opened, $open;
-  $instead = instead_of("/proc/self/fd/$open");
-  return unless defined $instead;
-  $path = $instead eq '' ? "/proc/self/fd/$open" : $instead;
-  $open = syscall($n{openat}, -100, $path, $flags & ~$n{nofollow} | 0x80000, 0);
+  return $open;
+}
+# The folder that something open lies directly in, if it is one to look after and the command may use it, with its name there.
+sub place_of_open {
+  my ($open, $changes) = @_;
+  my $real = readlink("/proc/self/fd/$open") // return;
+  my $cut = rindex $real, '/';
+  my $above = substr $real, 0, $cut;
+  my $f = $folder_at{$above} || adopt($above, $changes) or return;
+  my $name = substr $real, $cut + 1;
+  # Everything in some of them can be read anyway.
+  return if $f->{never}{$name} || !$changes && !$f->{unread} && !$f->{own};
+  # A deleted one has another path than the one it had.
+  my $dir = "/proc/self/fd/$f->{open}";
+  my $is = id_of($open) // return;
+  return if $is ne (id_of("$dir/$name") // '');
+  return ($f, $name, $dir) if is_own($f, $name, $dir);
+  tell_taken($f, $name) if $changes;
+  return;
+}
+
+# What the command has made there has no rights of its own, and neither has what another one has made since it began. And
+# Landlock can only let a folder be listed together with all that lies in it. So one that holds something closed is opened
+# here, and also the ones above it: Bun wants to see all of them.
+sub open_here {
+  my ($id, $folder, $at, $flags) = @_;
+  if (!$has_new && !($flags & (3 | $n{directory}))) {
+    # As long as nothing has come, only the folders are left.
+    my $path = path_at($at) // return;
+    return unless $path =~ $folder_name;
+  }
+  my $open = refer($folder, $at, $flags) // return;
+  my $path = "/proc/self/fd/$open";
+  my @s = stat $path or return;
+  if (-d _) {
+    my $which = "$s[0] $s[1]";
+    return if $flags & 0103;
+    if (defined $above{$which}) { $path = $above{$which} if $above{$which} ne '' }
+    else {
+      my $f = $known{$which} || adopt(readlink($path) // '');
+      return unless $f && ($f->{unread} || $f->{own});
+    }
+  } else { return unless -f _ && (() = place_of_open($open, $flags & 3)) }
+  $open = syscall($n{openat}, -100, $path, $flags & ~($n{nofollow} | 0100) | 0x80000, 0);
   return $! + 0 if $open < 0;
   my $value = hand_over($id, $open, $flags);
   return defined $value ? (0, $value) : ();
-}
-# For a folder that is opened here: which one takes its place, or '' for none.
-sub instead_of {
-  my @s = stat $_[0] or return;
-  my $which = "$s[0] $s[1]";
-  return $above{$which} // ($known{$which} && $known{$which}{unread} ? '' : undef);
 }
 
 sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
   return if $flags & 010000000;
-  if (!($flags & (0103 | 020000000))) { return $flags & $n{directory} ? open_folder($id, $folder, $at, $flags) : () }
   if ($flags & 020000000) {
     # A file without a name can't be made here. Told that the disk can't do that, programs make one with a name.
     my $path = path_at($at);
     my ($f) = defined $path ? place_in($folder, "$path/name") : ();
     return $f ? 95 : undef;
   }
-  my ($f, $name, $dir) = allowed($folder, $at) or return;
-  my $path = "$dir/$name";
-  $mode = ($mode || 0) + 0;
-  for (1 .. 5) {
-    my ($open, $error, $is_new) = (-1, 0, 0);
-    if (lstat $path) {
-      return 17 if ($flags & 0300) == 0300;
-      return unless -f _ && is_own($f, $name, $dir);
-      $open = syscall($n{openat}, -100, $path, $flags & ~0100 | $n{nofollow} | 0x80000, 0);
-      $error = $! + 0;
-    } elsif (!($flags & 0100)) {
-      return 2;
-    } else {
-      my $umask = umask_of();
-      $is_new = 1;
-      # Where everything can be read, the command needs no more than what it gets here.
-      $error = $f->{own} || $f->{unread} ? take('f', $mode & 07777 & ~$umask, $f, $name, $dir, sub {
-        syscall($n{close}, $open) if $open >= 0;
-        $open = syscall($n{openat}, -100, $_[0], $flags & ~0300 | $n{nofollow} | 0x80000, 0);
-        return $open < 0 ? $! + 0 : 0;
-      }) : undef;
-      if (!defined $error) {
-        my $was = umask $umask;
-        $open = syscall($n{openat}, -100, $path, $flags | 0200 | $n{nofollow} | 0x80000, $mode);
-        $error = $open < 0 ? $! + 0 : 0;
-        umask $was;
-        claim($f, $name, id_of($open)) if !$error && $f->{own};
-      } elsif ($error && $open >= 0) {
-        syscall($n{close}, $open);
-        $open = -1;
-      }
-      next if $error == 17;
-    }
-    return $error if $open < 0;
+  for ($flags & 0100 ? 1 .. 5 : ()) {
+    my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
+    return if $is_closed;
+    my $path = "$dir/$name";
+    if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
+    my $was = umask umask_of();
+    my $open = syscall($n{openat}, -100, $path, $flags | 0200 | $n{nofollow} | 0x80000, ($mode || 0) + 0);
+    my $error = $open < 0 ? $! + 0 : 0;
+    umask $was;
+    next if $error == 17;
+    return $error if $error;
+    claim($f, $name, id_of($open)) if $f->{own};
     my $value = hand_over($id, $open, $flags);
     return (0, $value) if defined $value;
     # The program has ended meanwhile, or asks again. Its lock would stay for good.
-    unlink $path if $is_new;
+    unlink $path;
     return;
   }
-  return 17;
+  return $flags & 0200 ? () : open_here($id, $folder, $at, $flags);
+}
+
+sub shorten {
+  my ($at, $length) = @_;
+  my $open = refer(0xffffff9c, $at, 0) // return;
+  my $path = "/proc/self/fd/$open";
+  stat $path;
+  return unless -f _ && (() = place_of_open($open, 1));
+  return syscall($n{truncate}, $path, $length + 0) == 0 ? 0 : $! + 0;
+}
+
+# The kernel asks the file itself whether it may be started. So a program that the command has made is replaced with the
+# same one in a file from the store.
+sub start_program {
+  my ($folder, $at, $flags) = @_;
+  return unless $has_new;
+  my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
+  my ($f, $name, $dir) = place_of_open($open, 1) or return;
+  my $about = about($open) // return;
+  my ($links, $mode, $second, $part) = unpack 'x16 L x8 S x66 q L', $about;
+  return if ($mode & 0170000) != 0100000 || !($mode & 0111) || $links != 1;
+  # What was there when the command started has its rights. Something older that was put there since has changed too.
+  return if $given{id_of($open) // ''} || !is_new("0.$second.$part");
+  my $path = "/proc/self/fd/$open";
+  $open = syscall($n{openat}, -100, $path, 0x80000, 0);
+  return if $open < 0;
+  push @opened, $open;
+  # As long as somebody writes to it, it can't be started either.
+  return if syscall($n{fcntl}, $open, 1024, 0) != 0 && $! == 11;
+  syscall($n{fcntl}, $open, 1024, 2);
+  my $disk = (stat $dir)[0];
+  for my $pool (grep { defined $_->{disk} && $_->{disk} == $disk } @pools) {
+    while (@{$pool->{f}} || look_again($pool, 'f') || take_back($pool)) {
+      my $was = shift @{$pool->{f}};
+      my $next = "$pool->{path}/t$$";
+      # Another command of the session may have taken it.
+      rename "$pool->{path}/$was", $next or next;
+      my ($id) = id_of($next);
+      if (!copy($open, $next, $about) && claim($f, $name, $id) && !rename_with($next, "$dir/$name", 0)) {
+        $given{$id} = [$pool, $was, $f, $name];
+        return;
+      }
+      unlink $next;
+      last;
+    }
+  }
+  return;
+}
+# All that the kernel says about something open.
+sub about {
+  my $all = "\0" x 256;
+  return syscall($n{statx}, $_[0], $itself, 0x1000, 0x7ff, $all) == 0 ? $all : undef;
+}
+# Puts what is in a file into another one, with its rights, its group, and when it was read and changed.
+sub copy {
+  my ($from, $path, $about) = @_;
+  my $to = syscall($n{openat}, -100, $path, 0x80041 | $n{nofollow}, 0600);
+  return $! + 0 if $to < 0;
+  my ($at, $got) = (pack 'q', 0);
+  1 while ($got = syscall($n{copy_file_range}, $from, $at, $to, 0, 1 << 30, 0)) > 0;
+  my $error = $got < 0 ? $! + 0 : 0;
+  my ($group, $mode) = unpack 'x24 L S', $about;
+  chown -1, $group, $path;
+  chmod $mode & 07777, $path;
+  # Seconds and their parts.
+  my $times = pack 'q4', map { unpack "x$_ q L", $about } 64, 112;
+  syscall($n{utimensat}, $to, 0, $times, 0);
+  syscall($n{close}, $to);
+  return $error;
+}
+# When there is nothing left in the store: a program that isn't running gets a file of its own again.
+sub take_back {
+  my ($pool) = @_;
+  for my $id (keys %given) {
+    my ($from, undef, $f, $name) = @{$given{$id}};
+    next if $from != $pool || !$f;
+    my ($path, $next) = ("/proc/self/fd/$f->{open}/$name", "$pool->{path}/t$$");
+    next if (id_of($path) // '') ne $id;
+    my $open = syscall($n{openat}, -100, $path, 0x80000 | $n{nofollow}, 0);
+    next if $open < 0;
+    # Refused if it is open anywhere else.
+    my $error = syscall($n{fcntl}, $open, 1024, 1) != 0 || copy($open, $next, about($open));
+    syscall($n{close}, $open);
+    if (!$error && claim($f, $name, id_of($next)) && (my $aside = put_aside($path))) {
+      $error = rename_with($next, $path, 0);
+      after($error, @$aside);
+      return 1 if !$error && look_again($pool, 'f');
+    }
+    unlink $next;
+  }
+  return 0;
 }
 
 sub make_folder {
@@ -700,7 +886,7 @@ sub make_folder {
   my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or return;
   return if ($is_closed || 0) == 1;
   my ($path, $umask, $error, $next) = ("$dir/$name", umask_of());
-  return 17 if lstat $path;
+  return 17 if is_there($f, $name, $dir);
   if ($is_closed) { ($next) = grep { $_->{path} eq "$f->{path}/$name" } @held; return unless $next }
   else { $error = take('d', $mode & 07777 & ~$umask, $f, $name, $dir) }
   return $error if defined $error;
@@ -713,7 +899,7 @@ sub make_folder {
   my $open = open_exactly_in($dir, $name);
   return 0 if $open < 0;
   claim($f, $name, id_of($open)) if $f->{own};
-  look_after($open, $next || { never => {}, unread => $f->{unread} || $f->{own} });
+  look_after($open, $next || { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
   return 0;
 }
 sub open_exactly_in {
@@ -727,7 +913,7 @@ sub remove {
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $is_own = is_own($f, $name, $dir);
   return 2 unless defined $is_own;
-  return unless $is_own;
+  if (!$is_own) { tell_taken($f, $name); return }
   my $path = "$dir/$name";
   my @s = lstat $path;
   if ($flags & 0x200) {
@@ -740,8 +926,8 @@ sub remove {
     after($error, @{$aside || []});
     return $error;
   }
-  my $gone = @s && ($flags & 0x200) ? delete $known{"$s[0] $s[1]"} : undef;
-  syscall($n{close}, $gone->{open}) if $gone;
+  my $gone = @s ? delete $known{"$s[0] $s[1]"} : undef;
+  if ($gone) { look_where(); syscall($n{close}, $gone->{open}) }
   return 0;
 }
 
@@ -751,8 +937,9 @@ sub move {
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   return if $is_closed || $is_closed_to || !$f && !$g;
   if (!$f || !$g) {
-    # The rights of a folder stay behind when something leaves it. Told that it is another disk, programs copy.
-    return 18 if ($f || $g)->{own} || $flags & 2 || $g && $g->{unread};
+    # The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
+    # looked after with all that is in it. Told that it is another disk, programs copy.
+    return 18 if $flags & 2;
     if ($f) {
       ($to, $to_dir) = in_writable($to_folder, $to_at) or return 18;
       $g = {};
@@ -764,6 +951,7 @@ sub move {
   }
   my ($is_own, $is_own_to) = (is_own($f, $from, $dir), is_own($g, $to, $to_dir));
   return 2 unless defined $is_own;
+  tell_taken($g, $to) if defined $is_own_to && !$is_own_to;
   return if !$is_own || defined $is_own_to && !$is_own_to;
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   claim($g, $to, id_of($path)) or return 5 if $g->{own};
@@ -771,6 +959,7 @@ sub move {
   my $aside = $is_own_to && !$flags ? put_aside($path_to) : undef;
   my $error = rename_with($path, $path_to, $flags & 0xffffffff);
   after($error, @{$aside || []});
+  look_where() if !$error && -d $path_to;
   return $error;
 }
 
@@ -784,6 +973,9 @@ sub act_more {
   return make_node(@given) if $number == $n{mknodat};
   return make_node($here, @given) if defined $n{mknod} && $number == $n{mknod};
   return at_socket($number == $n{bind}, @given) if $number == $n{bind} || $number == $n{connect};
+  return start_program($here, $given[0], 0) if $number == $n{execve};
+  return start_program($given[0], $given[1], $given[4]) if $number == $n{execveat};
+  return shorten(@given) if $number == $n{truncate};
   return;
 }
 
@@ -797,7 +989,7 @@ sub make_link {
   my $is_own = is_own($f, $from, $dir);
   return 2 unless defined $is_own;
   return if !$is_own || $flags & 0x400 && -l $path;
-  return 17 if lstat $path_to;
+  return 17 if is_there($g, $to, $to_dir);
   claim($g, $to, id_of($path)) or return 5;
   return link($path, $path_to) ? 0 : $! + 0;
 }
@@ -807,6 +999,7 @@ sub make_pointer {
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $text = path_at($text_at);
   return unless defined $text;
+  return 17 if is_there($f, $name, $dir);
   my $path = "$dir/$name";
   symlink $text, $path or return $! + 0;
   claim($f, $name, id_of($path)) if $f->{own};
@@ -819,9 +1012,9 @@ sub make_node {
   my $letter = $kind == 0010000 ? 'p' : $kind == 0 || $kind == 0100000 ? 'f' : return;
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $path = "$dir/$name";
-  return 17 if lstat $path;
+  return 17 if is_there($f, $name, $dir);
   $mode &= 07777 & ~umask_of();
-  my $error = take($letter, $mode, $f, $name, $dir);
+  my $error = $letter eq 'p' ? take($letter, $mode, $f, $name, $dir) : undef;
   return $error if defined $error;
   $error = syscall($n{mknodat}, -100, $path, $kind | $mode, 0) == 0 ? 0 : $! + 0;
   claim($f, $name, id_of($path)) if !$error && $f->{own};
@@ -854,7 +1047,7 @@ sub at_socket {
   }
   my ($f, $name, $dir) = place_in(0xffffff9c, $path) or return;
   return if $f->{never}{$name};
-  return 98 if lstat "$dir/$name";
+  return 98 if is_there($f, $name, $dir);
   my $seen = readlink($dir) . "/$name";
   return if length $seen > 107;
   open my $status, '<', "/proc/$asker/status" or return;
@@ -881,14 +1074,31 @@ sub at_socket {
  * command's temporary files go.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
+  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
   value: string,
 ];
 
 export interface LandlockHelper {
   readonly before: readonly string[];
+  /** The same for a command that only searches: it is not asked about files that are only read. */
+  readonly reading: readonly string[];
   /** The same where there is nothing to look after, so that only the rights are taken away. */
   readonly alone: readonly string[];
+}
+
+const SEARCHES = /^\s*(?:(?:cat|cd|cut|echo|egrep|fd|fgrep|find|grep|head|ls|nl|rg|sort(?!.*\s-(?:\w*o|-o))|tail|tr|wc)|git\s+(?:blame|diff|grep|log|ls-files|show|status))(?:\s|$)/;
+const MAKES_SOMETHING = /[<>`(){}]|\s(?:-exec|-ok|-fprint|-fls|--exec|--output|--pre|-x|-X)/;
+
+/**
+ * Whether a command only searches, as far as its text tells: such a one can open many thousand files, and each time it is
+ * asked takes a hundredth of a millisecond. One that makes a file all the same could only read it with the next command.
+ */
+export function onlySearches(argv: readonly string[]): boolean {
+  const [program = '', option, text = ''] = argv;
+  if (!/(?:^|\/)(?:ba|da|z)?sh$/.test(program)) return SEARCHES.test(program.slice(program.lastIndexOf('/') + 1)) && !MAKES_SOMETHING.test(argv.join(' '));
+  if (option !== '-c' || argv.length !== 3 || text.includes('$(')) return false;
+  const plain = text.replace(/\\.|'[^']*'|"[^"`]*"/gs, '_').replace(/\d?>\s*\/dev\/null|\d>&\d/g, ' ');
+  return !MAKES_SOMETHING.test(plain) && plain.split(/\|\|?|&&?|[;\n]/).every((part) => part.trim() === '' || SEARCHES.test(part));
 }
 
 const PERL = '/usr/bin/perl';
@@ -896,7 +1106,7 @@ const PERL = '/usr/bin/perl';
 const PART_BYTES = 100 * 1024;
 
 /** The whole command. */
-export function landlockArgs({ before, alone }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[]): string[] {
+export function landlockArgs({ before, reading, alone }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[]): string[] {
   const parts: string[] = [];
   let part = '';
   let size = 0;
@@ -911,7 +1121,8 @@ export function landlockArgs({ before, alone }: LandlockHelper, list: readonly L
     size += length;
   }
   if (part) parts.push(part);
-  return [...(list.some(([kind]) => kind === 'held' || kind === 'shared') ? before : alone), String(parts.length), ...parts, ...argv];
+  const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
+  return [...(!isAsked ? alone : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
 }
 
 let found: LandlockHelper | null | undefined;
@@ -922,11 +1133,12 @@ export function detectLandlockHelper(abiVersion: number): LandlockHelper | null 
   found = null;
   const calls = callsForLandlock();
   if (!calls) return found;
-  const perl = [PERL, '-e', PERL_LANDLOCK, '--', calls.numbers, calls.filter];
-  const bun = [process.execPath, '-e', BUN_START, '--', BUN_LANDLOCK, calls.numbers, calls.filter];
-  const helpers = [
-    ...(existsSync(PERL) ? [{ before: perl, alone: perl }] : []),
-    { before: ['/bin/sh', '-c', SHELL_WAITS, 'sh', ...bun], alone: bun },
+  const perl = [PERL, '-e', PERL_LANDLOCK, '--', calls.numbers];
+  const bun = [process.execPath, '-e', BUN_START, '--', BUN_LANDLOCK, calls.numbers];
+  const waiting = ['/bin/sh', '-c', SHELL_WAITS, 'sh', ...bun];
+  const helpers: readonly LandlockHelper[] = [
+    ...(existsSync(PERL) ? [{ before: [...perl, calls.filter], reading: [...perl, calls.reading], alone: [...perl, calls.filter] }] : []),
+    { before: [...waiting, calls.filter], reading: [...waiting, calls.reading], alone: [...bun, calls.filter] },
   ];
   for (const helper of helpers) if (works(helper, abiVersion)) return (found = helper);
   return found;

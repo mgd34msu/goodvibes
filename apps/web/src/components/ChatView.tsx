@@ -83,11 +83,8 @@ import {
   useThinkingByMessage,
 } from '../lib/client-store.ts';
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
-import {
-  captureDesktopScreenshot,
-  isDesktopShell,
-  type DesktopScreenshotResult,
-} from '../lib/desktop-bridge.ts';
+import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';

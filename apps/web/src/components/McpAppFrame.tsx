@@ -14,6 +14,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+import { PageFrame } from './PageFrame.tsx';
 
 export interface McpAppFrameProps {
   readonly client: GoodVibesClient | null;
@@ -174,7 +175,7 @@ function extractMcpAppHtmlFromResource(res: unknown): string | null {
  * - Renders `<iframe sandbox="allow-scripts" />` (STRICTLY NO `allow-same-origin` or `allow-top-navigation`).
  * - Prefers direct opaque-origin `<iframe src="/api/mcp/apps/..." />` for same-origin cookie-authenticated
  *   daemon sessions so the browser enforces the daemon's authoritative HTTP CSP header.
- * - Falls back to authenticated `mcp.apps.readResource` into CSP-hardened `srcDoc` on Bearer, Tauri,
+ * - Falls back to authenticated `mcp.apps.readResource` into a `PageFrame` on Bearer, Tauri,
  *   cross-origin, and E2EE Relay connections so they never fail with 401 or inherit the parent WebUI CSP.
  * - Mediates `postMessage` JSON-RPC bridge calling `mcp.apps.readResource`, `mcp.apps.callTool`, and
  *   `mcp.apps.updateModelContext` with step-up support.
@@ -201,7 +202,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   const [pendingToolCall, setPendingToolCall] = useState<PendingMcpAppToolCall | null>(null);
   const [untrustedContextNotice, setUntrustedContextNotice] = useState<string | null>(null);
   const [resourcePreview, setResourcePreview] = useState<string>('');
-  const [frameSrcDoc, setFrameSrcDoc] = useState<string | null>(null);
+  const [frameHtml, setFrameHtml] = useState<string | null>(null);
   const [navigationViolation, setNavigationViolation] = useState(false);
   const [loadingFrameDoc, setLoadingFrameDoc] = useState(false);
   const [loadingResource, setLoadingResource] = useState(false);
@@ -232,7 +233,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
       return true;
     }
   })();
-  const needsSrcDocFallback = Boolean(
+  const needsFetchedHtml = Boolean(
     client && (
       isRelayTransport
       || Boolean(activeBearerToken)
@@ -243,9 +244,9 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   const directFrameKey = `${serverId}\u0000${normalizedUri}\u0000${normalizedSessionId ?? ''}\u0000${httpBaseUrl ?? ''}`;
   const directNavToken = useMemo(
-    () => (!needsSrcDocFallback && isValidUiUri ? createNavigationRevokeToken() : null),
+    () => (!needsFetchedHtml && isValidUiUri ? createNavigationRevokeToken() : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- regenerates token strictly on frame identity or host reset
-    [needsSrcDocFallback, isValidUiUri, directFrameKey, directNavEpoch],
+    [needsFetchedHtml, isValidUiUri, directFrameKey, directNavEpoch],
   );
   const frameSrc = isValidUiUri
     ? buildMcpAppFrameUrl(httpBaseUrl, serverId, normalizedUri, normalizedSessionId, directNavToken ?? undefined)
@@ -292,7 +293,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
     setPendingToolCall(null);
     setUntrustedContextNotice(null);
     setResourcePreview('');
-    setFrameSrcDoc(null);
+    setFrameHtml(null);
     setNavigationViolation(false);
     setLoadingFrameDoc(false);
     setLoadingResource(false);
@@ -301,7 +302,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
   });
 
   useEffect(() => {
-    if (!needsSrcDocFallback) {
+    if (!needsFetchedHtml) {
       closeAlivePort();
       frameLoadCountRef.current = 0;
       initializedRef.current = false;
@@ -310,11 +311,11 @@ export function McpAppFrame(props: McpAppFrameProps) {
       navigationRevokeTokenRef.current = directNavToken;
       setNavigationViolation(false);
     }
-  }, [closeAlivePort, directNavToken, frameSrc, needsSrcDocFallback]);
+  }, [closeAlivePort, directNavToken, frameSrc, needsFetchedHtml]);
 
   useEffect(() => {
-    if (!needsSrcDocFallback || !client || !isValidUiUri) {
-      if (needsSrcDocFallback) {
+    if (!needsFetchedHtml || !client || !isValidUiUri) {
+      if (needsFetchedHtml) {
         closeAlivePort();
         frameLoadCountRef.current = 0;
         initializedRef.current = false;
@@ -323,7 +324,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
         navigationRevokeTokenRef.current = null;
         setNavigationViolation(false);
       }
-      setFrameSrcDoc(null);
+      setFrameHtml(null);
       setLoadingFrameDoc(false);
       return;
     }
@@ -356,10 +357,10 @@ export function McpAppFrame(props: McpAppFrameProps) {
       alivePortBoundRef.current = false;
       navigationRevokeTokenRef.current = revokeToken;
       setNavigationViolation(false);
-      setFrameSrcDoc(hardened);
+      setFrameHtml(hardened);
     }).catch((err) => {
       if (!hostGuard.isCurrent(req)) return;
-      setFrameSrcDoc(null);
+      setFrameHtml(null);
       if (!isStepUpCancelledError(err)) {
         const msg = errMsg(err);
         setErrorText(msg);
@@ -368,7 +369,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
     }).finally(() => {
       if (hostGuard.isCurrent(req)) setLoadingFrameDoc(false);
     });
-  }, [callWithStepUp, client, closeAlivePort, hostGuard, isValidUiUri, needsSrcDocFallback, normalizedSessionId, normalizedUri, serverId]);
+  }, [callWithStepUp, client, closeAlivePort, hostGuard, isValidUiUri, needsFetchedHtml, normalizedSessionId, normalizedUri, serverId]);
 
   const triggerNavigationViolation = useCallback((): void => {
     if (navigationViolationRef.current) return;
@@ -436,10 +437,9 @@ export function McpAppFrame(props: McpAppFrameProps) {
 
   const handleFrameLoad = (): void => {
     if (navigationViolationRef.current) return;
-    frameLoadCountRef.current += 1;
-    if (frameLoadCountRef.current > 1) {
-      triggerNavigationViolation();
-    }
+    // Safari reports another load for a link to a mark in the page, so the page is asked whether it is still there.
+    if (frameLoadCountRef.current > 0) void verifyFrameAlive();
+    else frameLoadCountRef.current = 1;
   };
 
   const postToFrame = useCallback((payload: Record<string, unknown>): void => {
@@ -829,19 +829,18 @@ export function McpAppFrame(props: McpAppFrameProps) {
         </div>
       )}
 
-      {needsSrcDocFallback ? (
+      {needsFetchedHtml ? (
         loadingFrameDoc ? (
           <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
             Loading authenticated MCP App resource…
           </div>
-        ) : frameSrcDoc !== null && !navigationViolation ? (
-          <iframe
-            ref={iframeRef}
+        ) : frameHtml !== null && !navigationViolation ? (
+          <PageFrame
+            frameRef={iframeRef}
             title={`MCP App ${serverId} ${normalizedUri}`}
-            sandbox="allow-scripts"
-            srcDoc={frameSrcDoc}
-            referrerPolicy="no-referrer"
+            html={frameHtml}
             onLoad={handleFrameLoad}
+            onLeft={triggerNavigationViolation}
             style={{ width: '100%', minHeight: 240, border: '1px solid var(--gv-border)', borderRadius: 6 }}
           />
         ) : null

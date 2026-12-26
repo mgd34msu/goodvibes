@@ -1414,7 +1414,7 @@ export class CiWatchService {
 
     const matched: CiWatchTarget[] = [];
     const newlyFailing: CiWatchTarget[] = [];
-    let normalizedChecks: CiCheckRun[] = sanitizeCheckRuns(event.checks);
+    let normalizedChecks: readonly CiCheckRun[] = sanitizeCheckRuns(event.checks);
 
     const pipeline = event.forge === 'gitlab' ? event.pipeline ?? newestPipelineOf(event.checks) : undefined;
     const group = pipelinesOf(event.ref.trim(), pipeline?.mergeRequest);

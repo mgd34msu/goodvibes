@@ -160,7 +160,11 @@ async function restartDetached(dataDir: string, folder: string, old: RunningProg
 /** Says nothing when no service runs. */
 export async function refreshService(dataDir: string, say: Say): Promise<number> {
   const service = await readLiveDiscovery(dataDir);
-  if (service?.pid === undefined || service.version === GOODVIBES_VERSION) return 0;
+  if (service?.pid === undefined) {
+    new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION }).dropCutOffUndo();
+    return 0;
+  }
+  if (service.version === GOODVIBES_VERSION) return 0;
   const { pid } = service;
   const folder = dirname(realpathSync(process.execPath));
   const old = await lookAt(pid);

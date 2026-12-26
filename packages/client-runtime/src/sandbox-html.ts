@@ -370,7 +370,7 @@ export function buildNavigationRevokeBeaconTag(token: string): string {
 }
 
 /**
- * Build the `<meta http-equiv="Content-Security-Policy">` directive value for `<iframe srcDoc>`.
+ * Build the `<meta http-equiv="Content-Security-Policy">` directive value for a page that the web app puts into a frame.
  */
 export function buildSandboxedSrcDocCsp(options?: {
   readonly allowForms?: boolean | undefined;
@@ -573,8 +573,8 @@ export function hardenMcpAppServedHtml(
 }
 
 /**
- * Client-side CSP and size hardening for opaque-origin sandboxed `<iframe srcDoc>` HTML
- * rendered by `McpAppFrame`, `PluginPanelRenderer`, and `preview-tunnel-client`:
+ * Client-side CSP and size hardening for the HTML that `McpAppFrame`, `PluginPanelRenderer`, and
+ * `preview-tunnel-client` put into an opaque-origin sandboxed frame (`PageFrame`):
  * - Enforces the 2 MiB safety cap.
  * - Strips all untrusted `<base>` and `<meta http-equiv=...>` via `parse5` dual-mode
  *   sanitization and post-serialization verification under BOTH `scriptingEnabled: true`

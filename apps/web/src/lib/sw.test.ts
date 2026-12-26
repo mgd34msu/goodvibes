@@ -198,7 +198,7 @@ function createSwHarness(origin = 'https://gv.example'): SwHarness {
     fetchArg: (input: Request | string, init?: RequestInit) => Promise<Response>,
   ) => void;
   factory(selfObj, caches, (input: Request | string, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
+    const req = input instanceof Request ? input : new Request(new URL(input, origin), init);
     return fetchHandler(req);
   });
 
@@ -315,7 +315,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     await sw.dispatchInstall();
     expect(sw.skipWaitingCalled).toBe(true);
     const shell = await sw.caches.open('goodvibes-v4-shell-v3');
-    expect((await shell.keys()).length).toBe(4);
+    expect((await shell.keys()).length).toBe(5);
 
     await sw.dispatchActivate();
     expect(sw.claimedCalled).toBe(true);
@@ -429,6 +429,23 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     const cachedFallback = await sw.dispatchFetch('https://gv.example/places', { mode: 'navigate' });
     expect(cachedFallback.response?.status).toBe(200);
     expect(await cachedFallback.response?.text()).toContain('GoodVibes');
+  });
+
+  test('the page for panels is answered offline and never without the sandbox that keeps it apart', async () => {
+    for (const origin of ['https://gv.example', 'http://127.0.0.1:4878']) {
+      const sw = createSwHarness(origin);
+      sw.setFetchHandler(async () => makeBasicResponse('<!doctype html><title>frame</title>', { headers: { 'content-type': 'text/html' } }));
+      const uncached = await sw.dispatchFetch(`${origin}/frame.htm`, { mode: 'navigate' });
+      expect(uncached.response?.headers.get('content-security-policy')).toBe('sandbox allow-scripts');
+
+      sw.setFetchHandler(async () => { throw new Error('offline'); });
+      const panel = await sw.dispatchFetch(`${origin}/frame.htm`, { mode: 'navigate' });
+      expect(await panel.response?.text()).toContain('frame');
+      expect(panel.response?.headers.get('content-security-policy')).toBe('sandbox allow-scripts');
+      const preview = await sw.dispatchFetch(`${origin}/frame.htm?forms`, { mode: 'navigate' });
+      expect(preview.response?.headers.get('content-security-policy')).toBe('sandbox allow-scripts allow-forms');
+      expect(await (await sw.caches.open('goodvibes-v4-shell-v3')).match('/index.html')).toBeUndefined();
+    }
   });
 
   test('push handler preserves approval actions, coalescing tag, and escalation flags', async () => {

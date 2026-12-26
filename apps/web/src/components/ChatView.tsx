@@ -39,6 +39,7 @@ import {
   acpSelection,
   DRIVER_IDS,
   PROGRAM_NAMES,
+  programKey,
   type ApprovalRecord,
   type ApprovalAnswer,
   type ApprovalScope,
@@ -281,7 +282,8 @@ export function ChatView(props: {
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
   readonly onEnsureSession: () => Promise<string | undefined>;
-  readonly onOpenSettings: (section?: SettingsSection) => void;
+  /** `row`: the provider, connection or program that is brought into view there. */
+  readonly onOpenSettings: (section?: SettingsSection, row?: string) => void;
   readonly onOpenInspectorTab: (tab: InspectorTab) => void;
   readonly turnInjectionsOverride?: readonly TurnInjectionProvenanceRecord[] | undefined;
 }) {
@@ -1435,8 +1437,11 @@ export function ChatView(props: {
     // The service sends the accounts anew when an agent was added or removed.
   }, [client, activeDriverId, activeSessionId, programAccounts]);
 
+  /** In the settings: where the model of the chat comes from, or its program. */
+  const openProviderSettings = (): void =>
+    onOpenSettings('providers', activeDriverId === 'native' ? activeSession?.model?.split('/', 1)[0] : programKey(activeDriverId, program.acpAgentId));
   const signInToProgram = (): void => {
-    if (activeDriverId === 'native') onOpenSettings('providers');
+    if (activeDriverId === 'native') openProviderSettings();
     else setSignInTo(program);
   };
 
@@ -1803,7 +1808,7 @@ export function ChatView(props: {
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={signInToProgram}
-              onOpenSettings={onOpenSettings}
+              onOpenSettings={(section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section))}
             />
           );
         })()}
@@ -1814,7 +1819,7 @@ export function ChatView(props: {
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span>{programTrouble}</span>
-            <button type="button" className="gv-btn" onClick={() => onOpenSettings('providers')}>Settings</button>
+            <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>
           </div>
         </div>
       )}

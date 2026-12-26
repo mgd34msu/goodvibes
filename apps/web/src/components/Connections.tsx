@@ -291,7 +291,7 @@ function ConnectionRow({ client, connection, onEdit, onRemove }: {
     : connectionStateLine(connection);
 
   return (
-    <div style={COLUMN}>
+    <div style={COLUMN} data-row={id}>
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ minWidth: 0, fontSize: 12 }}>
           <strong>{name}</strong>

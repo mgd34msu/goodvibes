@@ -40,6 +40,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
+import { useWantedRow } from '../lib/use-wanted-row.ts';
 import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
@@ -104,6 +105,8 @@ const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic
 export function SettingsModal(props: {
   readonly open: boolean;
   readonly initialSection?: SettingsSection | undefined;
+  /** What it is opened for: a provider, a connection or the account of a program. */
+  readonly initialRow?: string | undefined;
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -229,6 +232,7 @@ export function SettingsModal(props: {
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
+  useWantedRow(dialogRef, portalTarget ? props.initialRow : undefined);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
@@ -799,6 +803,7 @@ export function SettingsModal(props: {
                   </div>
                 </div>
                 <SubscriptionCard
+                  row="openai-codex"
                   title="ChatGPT subscription for GoodVibes' own agent"
                   description="Apart from the sign-in of the program Codex."
                   isSignedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
@@ -815,6 +820,7 @@ export function SettingsModal(props: {
                   </>
                 )}
                 <SubscriptionCard
+                  row="github-copilot"
                   title="GitHub Copilot"
                   description="Uses the models of your Copilot subscription."
                   isSignedIn={providers.some((p) => p.id === 'github-copilot' && p.configured)}
@@ -829,7 +835,7 @@ export function SettingsModal(props: {
                   <strong>All providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>With your key, their models are in the model picker.</div>
                   {filteredProviders.map((p) => (
-                    <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div key={p.id} data-row={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div className="gv-row-between" style={{ fontSize: 12 }}>
                         <div>
                           <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}

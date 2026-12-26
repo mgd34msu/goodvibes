@@ -1899,7 +1899,9 @@ export class WorkflowEngine {
         const skipCancelled = (): void => {
           finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: 'Workflow cancelled', startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
         };
-        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        // A try that a restart cut off goes on, and those before it count.
+        const firstTry = Math.min(maxAttempts, Math.max(1, stepState.get(step.id)?.attempts ?? 0));
+        for (let attempt = firstTry; attempt <= maxAttempts; attempt += 1) {
           if (controller.signal.aborted) { skipCancelled(); return; }
           attemptsRun = attempt;
           finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
@@ -1919,7 +1921,7 @@ export class WorkflowEngine {
               ...(inputs ? { inputs } : {}),
               signal: controller.signal,
               ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
-              ...(attempt === 1 && sessionId !== undefined ? { continueIn: sessionId } : {}),
+              ...(attempt === firstTry && sessionId !== undefined ? { continueIn: sessionId } : {}),
               onSession: (id) => {
                 const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
                 this.stepSessions.set(runId, sessions.set(step.id, id));
@@ -1950,7 +1952,7 @@ export class WorkflowEngine {
               localExecute,
               remoteExecutor,
               initialMinFencingToken: lastFencingToken !== undefined ? lastFencingToken + 1 : 1,
-              ...(attempt === 1 && begunOn ? { begunOn } : {}),
+              ...(attempt === firstTry && begunOn ? { begunOn } : {}),
               onAssigned: (assigned) => {
                 lastNodeId = assigned.executedOnNodeId;
                 lastFencingToken = assigned.fencingToken;
@@ -1969,6 +1971,10 @@ export class WorkflowEngine {
             if (controller.signal.aborted) { skipCancelled(); return; }
             if (isStepLostError(err)) break;
             if (attempt < maxAttempts) {
+              // This try is over: after a restart the next one begins, instead of this one going on.
+              sessionId = undefined;
+              lastNodeId = undefined;
+              finishStep({ stepId: step.id, status: 'running', attempts: attempt + 1, startedAt: sStart, ...placementFields() });
               const delay = Math.min(maxBackoff, Math.round(baseBackoff * Math.pow(mult, attempt - 1)));
               try {
                 await sleepFn(delay, controller.signal);

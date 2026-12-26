@@ -45,7 +45,7 @@ export function createEmailModule(
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
-        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf',
+        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
@@ -385,6 +385,16 @@ export function createEmailModule(
         handler: async (p) => {
           assertOwnerSession('email.attachments.pdf');
           return getService().aboutPdf(p.attachmentId, p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.picture',
+        riskClass: 'admin',
+        description: 'Fetch one page of a picture attached to an email as PNG or JPEG, for clients that cannot show its kind',
+        inputSchema: z.object({ attachmentId: z.string().min(1), page: z.number().int().positive().optional() }),
+        handler: async (p) => {
+          assertOwnerSession('email.attachments.picture');
+          return getService().pictureToShow(p.attachmentId, p.page ?? 1);
         },
       });
       ctx.registerRpc({

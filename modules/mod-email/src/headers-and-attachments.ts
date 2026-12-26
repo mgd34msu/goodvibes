@@ -91,6 +91,8 @@ export interface EmailTransportOptions {
   readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
+  /** Gives a viewer one page of a picture as PNG or JPEG. */
+  readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

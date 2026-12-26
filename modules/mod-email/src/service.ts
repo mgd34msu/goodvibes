@@ -1236,10 +1236,10 @@ export class EmailService {
   }
 
   /** What the viewer in the web app asks about a PDF that came with a mail. */
-  async aboutPdf(attachmentId: string, question: PdfQuestion): Promise<object> {
+  async aboutPdf(attachmentId: string, question: PdfQuestion, signal?: AbortSignal): Promise<object> {
     const row = this.attachmentRow(attachmentId);
     if (!this.transport?.pdfAnswer) throw new Error('The pages of a PDF cannot be drawn here.');
-    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row, Infinity), question);
+    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row, Infinity, signal), question, signal);
   }
 
   /** One page of a picture that came with a mail, for a browser that does not show its kind. */

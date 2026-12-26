@@ -158,6 +158,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
 import { ModuleStartError } from './module-start.ts';
+import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
@@ -332,7 +333,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   /** A trial start and one that keeps nothing never bring the version before back. */
   const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError || isDiskFull(err)) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -407,9 +408,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             console.warn(`[goodvibes-daemon] The start could not be noted: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`);
           }
         }
-        // A trial start may be undone, so it leaves them alone.
-        keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       }
+      // Before anything is changed: the copy from before the update of the later version would be gone, too.
+      const usedBy = newerVersionIn(dataDir, dbPath);
+      if (usedBy !== undefined) throw new NewerDataError(usedBy);
+      // A trial start may be undone, so it leaves them alone.
+      if (isCounted) keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -2107,6 +2111,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 }
 
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
+export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { completeSearchPath } from './daemon-cli.ts';
 export {

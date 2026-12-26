@@ -1,12 +1,11 @@
-import { closeSync, existsSync, fstatSync, lstatSync, readSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, readSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
@@ -23,7 +22,6 @@ import {
   listenForPushes,
   markForCommand,
   openFolder,
-  openOrMakeFolder,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -37,20 +35,18 @@ import {
   startIn,
   startMarked,
   temporaryPath,
-  TO_READ,
   watchMemory,
   wrapContainedCommand,
-  writeWholeIn,
   type DnsLookupFn,
   type GitPush,
-  type HeldFolder,
   type ProgramMark,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
-import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
+import { changeFile, NotChanged, restore } from './change-files.ts';
+import type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
@@ -60,14 +56,14 @@ import {
   resolveContainedWorkspaceBinds,
   resolveMultiWorkspaceTarget,
   resolveWorkspaceRoots,
-  type MultiWorkspaceContextLike,
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { isNoAccessError } from './file-search.ts';
-import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
-import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, throughLink, type SessionFiles } from './files-to-read.ts';
+import { textToShow } from './file-text.ts';
+import { openToChange, putFile, readToChange } from './files-to-change.ts';
+import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel } from './long-answer.ts';
 import { writeNewFile } from './new-file.ts';
@@ -75,7 +71,7 @@ import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
-import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
+import type { UndoEntry } from './undo-change.ts';
 
 export {
   assertSafeWorkspaceRoots,
@@ -97,6 +93,8 @@ export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-fil
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { ChangedMeanwhile, changeFile, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './change-files.ts';
+export type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
 export type { FileOfConversation, SessionFiles } from './files-to-read.ts';
 export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
@@ -376,11 +374,6 @@ function describeChange(path: string, context: ToolActivityContext | undefined, 
   const { workspaceRoot, placeOf } = context ?? {};
   const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
   return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path] };
-}
-
-/** What changed in a file. */
-function shownChange(path: string, before: string, after: string): ToolOutput | undefined {
-  return diffOutput([{ path, hunks: diffText(before, after, 1, shownFileText) }]);
 }
 
 /** A wide window has room for this much of a command beside what came of it. */
@@ -707,27 +700,8 @@ export function createBuiltinCoreTools(options?: {
   const todoLists = sessionState.todoLists;
   const bgProcesses = sessionState.bgProcesses;
 
-  interface FileIdentity {
-    readonly dev: number;
-    readonly ino: number;
-    readonly size: number;
-    readonly mtimeMs: number;
-    readonly mode: number;
-  }
-
-  const fileIdentityFromStat = (st: ReturnType<typeof fstatSync>): FileIdentity => ({
-    dev: Number(st.dev),
-    ino: Number(st.ino),
-    size: Number(st.size),
-    mtimeMs: Number(st.mtimeMs),
-    mode: Number(st.mode) & 0o777,
-  });
-
-  const sameFileIdentity = (a: FileIdentity, b: FileIdentity): boolean =>
-    a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
-
   type BoundedNoFollowReadResult =
-    | { readonly ok: true; readonly bytes: Buffer; readonly identity: FileIdentity }
+    | { readonly ok: true; readonly bytes: Buffer }
     | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
 
   const readRegularFileNoFollowBounded = (
@@ -763,42 +737,15 @@ export function createBuiltinCoreTools(options?: {
         }
         chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
       }
-      return {
-        ok: true,
-        bytes: Buffer.concat(chunks, total),
-        identity: fileIdentityFromStat(st),
-      };
+      return { ok: true, bytes: Buffer.concat(chunks, total) };
     } finally {
       closeSync(fd);
     }
   };
 
-  /** What has become of a file in this folder since it was read, unless it is still the same. */
-  const changeSince = (expected: FileIdentity, folder: HeldFolder, name: string, label: string): string | undefined => {
-    let fd: number;
-    try {
-      fd = folder.open(name, TO_READ);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ELOOP') {
-        return `"${label}" was replaced with a symbolic link during edit; aborting write.`;
-      }
-      return `"${label}" became inaccessible during edit: ${err instanceof Error ? err.message : String(err)}`;
-    }
-    try {
-      const st = fstatSync(fd);
-      if (!st.isFile()) return `"${label}" is no longer a regular file; aborting write.`;
-      return sameFileIdentity(fileIdentityFromStat(st), expected) ? undefined : `"${label}" changed concurrently on disk during edit; re-read and retry.`;
-    } finally {
-      closeSync(fd);
-    }
-  };
-
-  const pushUndo = (sessionId: string, written: { readonly fullPath: string; readonly bytes: Buffer }, before: Buffer | null): void => {
+  const noteChange = (sessionId: string, path: string, change: UndoEntry['change']): string | undefined => {
     const stack = undoStacks.get(sessionId) ?? [];
-    const entry = undoEntry(written.fullPath, before, written.bytes, MAX_UNDO_BYTES_PER_SESSION);
-    if (!entry) return;
-    stack.push(entry);
+    stack.push({ path, change, bytes: typeof change === 'string' ? 0 : change.bytes });
     let sessionBytes = stack.reduce((acc, e) => acc + e.bytes, 0);
     while (stack.length > MAX_UNDO_PER_SESSION || (stack.length > 1 && sessionBytes > MAX_UNDO_BYTES_PER_SESSION)) {
       const evicted = stack.shift();
@@ -820,60 +767,13 @@ export function createBuiltinCoreTools(options?: {
         if (globalBytes <= MAX_UNDO_BYTES_GLOBAL) break;
       }
     }
+    return change === 'too large' ? 'This change is too large for `undo_edit` to take it back.' : undefined;
   };
 
-  const writeRegularFileSafely = (
-    workspaceOrCtx: string | MultiWorkspaceContextLike,
-    rawPath: string,
-    content: string | Buffer,
-    opts?: {
-      readonly displayPath?: string | undefined;
-      readonly actionLabel?: string | undefined;
-      readonly expectedIdentity?: FileIdentity | undefined;
-      readonly existingMode?: number | undefined;
-      /** Encoding for a text, UTF-8 without it. */
-      readonly encoding?: FileEncoding | undefined;
-    },
-  ): { readonly ok: true; readonly fullPath: string; readonly bytes: Buffer } | { readonly ok: false; readonly error: string } => {
-    const label = opts?.displayPath ?? rawPath;
-    const actionLabel = opts?.actionLabel ?? 'write';
-    const encoding = opts?.encoding ?? 'utf8';
-    const encoded = typeof content === 'string' ? encodeFileText(content, encoding) : { ok: true as const, bytes: content };
-    if (!encoded.ok) {
-      const some = encoded.missing.slice(0, 5).map((c) => `"${c}"`).join(', ');
-      return { ok: false, error: `"${label}" is saved as ${encodingName(encoding)}, which has no ${some}. Nothing was changed. Use other characters, or convert the file to UTF-8 first.` };
-    }
-    const wsCtx: MultiWorkspaceContextLike = typeof workspaceOrCtx === 'string'
-      ? { workspaceRoot: workspaceOrCtx }
-      : workspaceOrCtx;
-    const target = inspectMultiWorkspacePathNoSymlinks(wsCtx, rawPath, {
-      displayPath: label,
-      actionLabel,
-      requireWritable: true,
-    });
-    if (!target.ok) {
-      return { ok: false, error: target.error };
-    }
-    const mode = opts?.existingMode && opts.existingMode > 0
-      ? opts.existingMode
-      : (target.stat ? ((Number(target.stat.mode) & 0o777) || 0o644) : 0o644);
-    let folder: HeldFolder;
-    try {
-      folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ELOOP') return { ok: false, error: throughLink(label, actionLabel) };
-      throw err;
-    }
-    try {
-      const name = basename(target.realPath);
-      const change = opts?.expectedIdentity && changeSince(opts.expectedIdentity, folder, name, label);
-      if (change !== undefined) return { ok: false, error: change };
-      writeWholeIn(folder, name, encoded.bytes, mode);
-      return { ok: true, fullPath: target.fullPath, bytes: encoded.bytes };
-    } finally {
-      folder.close();
-    }
-  };
+  const change = (what: FileChange, ctx: ToolExecutionContext): Promise<ToolRunOutput> => changeFile(what, {
+    open: (isLastTry) => openToChange(ctx, what, isLastTry, (path, changed) => noteChange(ctx.sessionId, path, changed)),
+    maxKept: MAX_UNDO_BYTES_PER_SESSION,
+  }, ctx);
 
   /** What `read` gives of a file it has opened. */
   const readBytes = (input: ReadInput, bytes: Buffer, signal: AbortSignal, extracted?: string): Promise<ToolRunOutput> => showFile(input, {
@@ -945,7 +845,7 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const writeTool: CoreToolDefinition<{ path: string; content: string }> = {
+  const writeTool: CoreToolDefinition<WriteInput> = {
     name: 'write',
     riskClass: 'write',
     description: 'Create or overwrite a file inside the workspace (snapshots previous content for undo_edit).',
@@ -954,68 +854,10 @@ export function createBuiltinCoreTools(options?: {
       content: z.string().describe('Full text content to write'),
     }),
     describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`),
-    async execute(input, ctx) {
-      const inspected = inspectWorkspacePath(ctx, input.path, {
-        maxBytes: MAX_TEXT_READ_BYTES,
-        actionLabel: 'write',
-        requireWritable: true,
-      });
-      if (!inspected.ok) {
-        return { ok: false, output: '', error: inspected.error };
-      }
-      let existingPrev: Buffer | null = null;
-      let existingText = '';
-      let encoding: FileEncoding = 'utf8';
-      let existingMode: number | undefined;
-      if (inspected.stat) {
-        const prevRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'write');
-        if (!prevRead.ok) {
-          if (prevRead.reason !== 'missing') {
-            return { ok: false, output: '', error: prevRead.error };
-          }
-        } else {
-          existingPrev = prevRead.bytes;
-          existingMode = prevRead.identity.mode;
-          const previous = decodeFileText(prevRead.bytes);
-          existingText = previous.text;
-          // A whole new text may need characters the old encoding doesn't have. Then it becomes UTF-8.
-          if (previous.encoding !== 'utf8-mixed' && encodeFileText(input.content, previous.encoding).ok) encoding = previous.encoding;
-        }
-      }
-      const written = writeRegularFileSafely(ctx, inspected.fullPath, input.content, {
-        displayPath: input.path,
-        actionLabel: 'write',
-        existingMode,
-        encoding,
-      });
-      if (!written.ok) {
-        return { ok: false, output: '', error: written.error };
-      }
-      pushUndo(ctx.sessionId, written, existingPrev);
-      return {
-        ok: true,
-        output: `Wrote ${written.bytes.byteLength} bytes to ${input.path}${encoding === 'utf8' ? '' : ` (still as ${encodingName(encoding)})`}`,
-        summary: input.path,
-        shown: shownChange(input.path, existingText, input.content),
-      };
-    },
+    execute: (input, ctx) => change({ tool: 'write', input }, ctx),
   };
 
-  const editTool: CoreToolDefinition<{
-    path: string;
-    target?: string | undefined;
-    find_base64?: string | undefined;
-    replacement?: string | undefined;
-    replace_base64?: string | undefined;
-    replaceAll?: boolean | undefined;
-    occurrence?: EditOccurrence | undefined;
-    mode?: EditMatchMode | undefined;
-    caseSensitive?: boolean | undefined;
-    whitespaceSensitive?: boolean | undefined;
-    multiline?: boolean | undefined;
-    hints?: EditHints | undefined;
-    cellIndex?: number | undefined;
-  }> = {
+  const editTool: CoreToolDefinition<EditInput> = {
     name: 'edit',
     riskClass: 'write',
     description: 'Edit a workspace file using exact, whitespace-normalized, fuzzy, regex, AST-symbol, or ast_pattern matching (or edit a .ipynb cell).',
@@ -1042,285 +884,25 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity: (input, actCtx) =>
       describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`),
-    async execute(input, ctx) {
-      const inspected = inspectWorkspacePath(ctx, input.path, {
-        requireExisting: true,
-        requireWritable: true,
-        maxBytes: MAX_TEXT_READ_BYTES,
-        actionLabel: 'edit',
-      });
-      if (!inspected.ok) {
-        return { ok: false, output: '', error: inspected.error };
-      }
-      const origRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'edit');
-      if (!origRead.ok) {
-        return { ok: false, output: '', error: origRead.error };
-      }
-      const { text: original, encoding } = decodeFileText(origRead.bytes);
-      const originalIdentity = origRead.identity;
-      if (inspected.fullPath.toLowerCase().endsWith('.ipynb')) {
-        let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
-        try {
-          const parsed = parseJsonExactly(original);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { cells?: unknown }).cells)) {
-            parsedNotebook = parsed as { cells: Array<{ source?: string | string[] }> };
-          }
-        } catch {
-          // Malformed notebook JSON falls through to plain text edit below
-        }
-        if (parsedNotebook && Array.isArray(parsedNotebook.cells)) {
-          const nb = parsedNotebook;
-          const nbCells = parsedNotebook.cells;
-          const effOccurrence: EditOccurrence | undefined = input.occurrence ?? (input.replaceAll ? 'all' : undefined);
-          const findAllPositions = (haystack: string, needle: string): number[] => {
-            const positions: number[] = [];
-            if (!needle) return positions;
-            let from = 0;
-            while (from <= haystack.length) {
-              const p = haystack.indexOf(needle, from);
-              if (p < 0) break;
-              positions.push(p);
-              from = p + needle.length;
-            }
-            return positions;
-          };
-          const pickOccurrenceIndices = (total: number): { readonly ok: true; readonly indices: number[] } | { readonly ok: false; readonly error: string } => {
-            if (total === 0) return { ok: false, error: 'Target not found in notebook.' };
-            if (effOccurrence === 'all') return { ok: true, indices: Array.from({ length: total }, (_, i) => i) };
-            if (effOccurrence === 'first') return { ok: true, indices: [0] };
-            if (effOccurrence === 'last') return { ok: true, indices: [total - 1] };
-            if (typeof effOccurrence === 'number') {
-              if (effOccurrence < 1 || effOccurrence > total) {
-                return { ok: false, error: `Requested occurrence ${effOccurrence} out of range (matched ${total} times).` };
-              }
-              return { ok: true, indices: [effOccurrence - 1] };
-            }
-            if (total > 1) {
-              return { ok: false, error: `Ambiguous notebook edit: target matched ${total} times. Pass cellIndex, occurrence, or replaceAll: true.` };
-            }
-            return { ok: true, indices: [0] };
-          };
-          const sourceOf = (c: { source?: string | string[] }): string => (Array.isArray(c.source) ? c.source.join('') : (c.source ?? ''));
-          const replaceSelectedPositions = (src: string, positions: readonly number[], needleLen: number, repl: string): string => {
-            let out = src;
-            for (let i = positions.length - 1; i >= 0; i -= 1) {
-              const pos = positions[i]!;
-              out = `${out.slice(0, pos)}${repl}${out.slice(pos + needleLen)}`;
-            }
-            return out;
-          };
-
-          if (input.cellIndex !== undefined) {
-            const cell = nbCells[input.cellIndex];
-            if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nbCells.length - 1})` };
-            const hasTarget = input.target !== undefined || input.find_base64 !== undefined;
-            const resolvedTexts = resolveEditText({
-              find: hasTarget ? input.target : '__FULL_CELL__',
-              find_base64: hasTarget ? input.find_base64 : undefined,
-              replace: input.replacement,
-              replace_base64: input.replace_base64,
-            });
-            if (!resolvedTexts.ok) {
-              return { ok: false, output: '', error: resolvedTexts.error };
-            }
-            const replacementText = resolvedTexts.replace;
-            let nextSrc = replacementText;
-            if (hasTarget) {
-              const cellText = sourceOf(cell);
-              const positions = findAllPositions(cellText, resolvedTexts.find);
-              if (positions.length === 0) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
-              const picked = pickOccurrenceIndices(positions.length);
-              if (!picked.ok) return { ok: false, output: '', error: picked.error };
-              const selectedPos = picked.indices.map((i) => positions[i]!);
-              nextSrc = replaceSelectedPositions(cellText, selectedPos, resolvedTexts.find.length, replacementText);
-            }
-            cell.source = nextSrc.split(/(?<=\n)/);
-            const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
-            const written = writeRegularFileSafely(ctx, inspected.fullPath, nextNotebook, {
-              displayPath: input.path,
-              actionLabel: 'edit',
-              expectedIdentity: originalIdentity,
-              existingMode: originalIdentity.mode,
-              encoding,
-            });
-            if (!written.ok) return { ok: false, output: '', error: written.error };
-            pushUndo(ctx.sessionId, written, origRead.bytes);
-            return {
-              ok: true,
-              output: `Updated notebook ${input.path} cell ${input.cellIndex}`,
-              summary: `${input.path}[${input.cellIndex}]`,
-              shown: shownChange(input.path, original, nextNotebook),
-            };
-          }
-          if (!input.target && !input.find_base64) {
-            return { ok: false, output: '', error: 'target, find_base64, or cellIndex is required for notebook edits' };
-          }
-          const resolvedNb = resolveEditText({
-            find: input.target,
-            find_base64: input.find_base64,
-            replace: input.replacement,
-            replace_base64: input.replace_base64,
-          });
-          if (!resolvedNb.ok) {
-            return { ok: false, output: '', error: resolvedNb.error };
-          }
-          const nbFind = resolvedNb.find;
-          const nbReplace = resolvedNb.replace;
-          const allOccurrences: Array<{ readonly cellIdx: number; readonly pos: number }> = [];
-          for (let idx = 0; idx < nbCells.length; idx += 1) {
-            for (const pos of findAllPositions(sourceOf(nbCells[idx]!), nbFind)) {
-              allOccurrences.push({ cellIdx: idx, pos });
-            }
-          }
-          if (allOccurrences.length === 0) {
-            return { ok: false, output: '', error: `Target not found in notebook ${input.path} cells.` };
-          }
-          const picked = pickOccurrenceIndices(allOccurrences.length);
-          if (!picked.ok) {
-            return { ok: false, output: '', error: picked.error };
-          }
-          const byCell = new Map<number, number[]>();
-          for (const occIdx of picked.indices) {
-            const occ = allOccurrences[occIdx]!;
-            const list = byCell.get(occ.cellIdx) ?? [];
-            list.push(occ.pos);
-            byCell.set(occ.cellIdx, list);
-          }
-          for (const [cellIdx, positions] of byCell.entries()) {
-            const cell = nbCells[cellIdx]!;
-            cell.source = replaceSelectedPositions(sourceOf(cell), positions, nbFind.length, nbReplace).split(/(?<=\n)/);
-          }
-          const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
-          const written = writeRegularFileSafely(ctx, inspected.fullPath, nextNotebook, {
-            displayPath: input.path,
-            actionLabel: 'edit',
-            expectedIdentity: originalIdentity,
-            existingMode: originalIdentity.mode,
-            encoding,
-          });
-          if (!written.ok) return { ok: false, output: '', error: written.error };
-          pushUndo(ctx.sessionId, written, origRead.bytes);
-          const firstCell = allOccurrences[picked.indices[0]!]!.cellIdx;
-          const replCount = picked.indices.length;
-          return {
-            ok: true,
-            output: `Updated notebook ${input.path} (cell ${firstCell}, ${replCount} replacement${replCount === 1 ? '' : 's'})`,
-            summary: input.path,
-            shown: shownChange(input.path, original, nextNotebook),
-          };
-        }
-      }
-      if (!input.target && !input.find_base64) {
-        return { ok: false, output: '', error: 'target or find_base64 is required for non-notebook edits' };
-      }
-      const computed = await computeSingleEdit(
-        original,
-        {
-          path: input.path,
-          find: input.target,
-          find_base64: input.find_base64,
-          replace: input.replacement,
-          replace_base64: input.replace_base64,
-          occurrence: input.occurrence ?? (input.replaceAll ? 'all' : undefined),
-          hints: input.hints,
-          match: {
-            mode: input.mode,
-            case_sensitive: input.caseSensitive,
-            whitespace_sensitive: input.whitespaceSensitive,
-            multiline: input.multiline,
-          },
-        },
-        {
-          judgmentPort: ctx.judgmentPort,
-          signal: ctx.signal,
-        },
-      );
-      if (computed.status !== 'applied' || computed.updatedContent === undefined) {
-        return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
-      }
-      const written = writeRegularFileSafely(ctx, inspected.fullPath, computed.updatedContent, {
-        displayPath: input.path,
-        actionLabel: 'edit',
-        expectedIdentity: originalIdentity,
-        existingMode: originalIdentity.mode,
-        encoding,
-      });
-      if (!written.ok) {
-        return { ok: false, output: '', error: written.error };
-      }
-      pushUndo(ctx.sessionId, written, origRead.bytes);
-      const warnSuffix = computed.warnings.length > 0 ? `\nWarnings:\n- ${computed.warnings.join('\n- ')}` : '';
-      return {
-        ok: true,
-        output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
-        summary: input.path,
-        shown: shownChange(input.path, original, computed.updatedContent),
-      };
-    },
+    execute: (input, ctx) => change({ tool: 'edit', input }, ctx),
   };
 
-  const multiEditTool: CoreToolDefinition<{
-    path: string;
-    edits: Array<{ target: string; replacement: string; replaceAll?: boolean | undefined }>;
-  }> = {
+  const multiEditTool: CoreToolDefinition<MultiEditInput> = {
     name: 'multi_edit',
     riskClass: 'write',
     description: 'Atomically apply multiple exact text edits to a single workspace file (rolls back if any edit fails).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
       edits: z.array(z.object({
-        target: z.string().min(1),
-        replacement: z.string(),
+        target: z.string().min(1).optional().describe('Existing text to find (optional when find_base64 is provided)'),
+        find_base64: z.string().optional().describe('Base64-encoded find text (wins over target; refused if both are given and disagree)'),
+        replacement: z.string().optional().describe('Replacement text (optional when replace_base64 is provided; an empty string deletes the match)'),
+        replace_base64: z.string().optional().describe('Base64-encoded replacement text'),
         replaceAll: z.boolean().optional(),
       })).min(1).describe('Ordered list of edits to apply atomically'),
     }),
     describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`),
-    async execute(input, ctx) {
-      const inspected = inspectWorkspacePath(ctx, input.path, {
-        requireExisting: true,
-        requireWritable: true,
-        maxBytes: MAX_TEXT_READ_BYTES,
-        actionLabel: 'edit',
-      });
-      if (!inspected.ok) {
-        return { ok: false, output: '', error: inspected.error };
-      }
-      const origRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, input.path, 'edit');
-      if (!origRead.ok) {
-        return { ok: false, output: '', error: origRead.error };
-      }
-      const { text: original, encoding } = decodeFileText(origRead.bytes);
-      let working = original;
-      for (let i = 0; i < input.edits.length; i += 1) {
-        const e = input.edits[i]!;
-        const parts = working.split(e.target);
-        const count = parts.length - 1;
-        if (count === 0) {
-          return { ok: false, output: '', error: `Edit #${i + 1} target not found in ${input.path}; no edits applied.` };
-        }
-        if (count > 1 && !e.replaceAll) {
-          return { ok: false, output: '', error: `Edit #${i + 1} matched ${count} times in ${input.path}; add context or set replaceAll.` };
-        }
-        working = parts.join(e.replacement);
-      }
-      const written = writeRegularFileSafely(ctx, inspected.fullPath, working, {
-        displayPath: input.path,
-        actionLabel: 'edit',
-        expectedIdentity: origRead.identity,
-        existingMode: origRead.identity.mode,
-        encoding,
-      });
-      if (!written.ok) {
-        return { ok: false, output: '', error: written.error };
-      }
-      pushUndo(ctx.sessionId, written, origRead.bytes);
-      return {
-        ok: true,
-        output: `Applied ${input.edits.length} edits to ${input.path}`,
-        summary: `${input.path} (${input.edits.length} edits)`,
-        shown: shownChange(input.path, original, working),
-      };
-    },
+    execute: (input, ctx) => change({ tool: 'multi_edit', input }, ctx),
   };
 
   const undoEditTool: CoreToolDefinition<{ path?: string | undefined }> = {
@@ -1423,50 +1005,38 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       rel = relative(inspected.matchedRoot, entry.path);
-      if (entry.before === null) {
-        stack.splice(idx, 1);
+      const forget = (): void => {
+        const at = stack.indexOf(entry);
+        if (at >= 0) stack.splice(at, 1);
         if (stack.length === 0) undoStacks.delete(ctx.sessionId);
-        return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
-      }
-      const current = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, rel, 'restore');
-      if (!current.ok && current.reason !== 'missing') {
-        return { ok: false, output: '', error: current.error };
-      }
-      const now = current.ok ? decodeFileText(current.bytes) : undefined;
-      // Changed again since the edit: only the edit itself is taken back.
-      const keepLater = current.ok && !isUnchangedSince(entry, current.bytes);
-      let restored: string | Buffer = entry.before;
-      if (now && keepLater) {
-        const after = contentAfter(entry);
-        const merged = after && takeBackChange(decodeFileText(entry.before).text, decodeFileText(after).text, now.text);
-        if (merged === null) {
-          return {
-            ok: false,
-            output: '',
-            error: `The changes made to ${rel} since that edit touch the same lines or can't be told apart from it, so nothing was undone. Use \`edit\` to change it back by hand.`,
-          };
-        }
-        restored = merged;
-      }
-      const written = writeRegularFileSafely(ctx, entry.path, restored, {
-        displayPath: rel,
-        actionLabel: 'restore',
-        ...(current.ok ? { expectedIdentity: current.identity } : {}),
-        ...(now ? { encoding: now.encoding } : {}),
-      });
-      if (!written.ok) {
-        return { ok: false, output: '', error: written.error };
-      }
-      stack.splice(idx, 1);
-      if (stack.length === 0) undoStacks.delete(ctx.sessionId);
-      return {
-        ok: true,
-        output: keepLater
-          ? `Took back the last edit of ${rel} and kept what was changed since`
-          : `Restored previous content of ${rel}`,
-        summary: rel,
-        ...(now ? { shown: shownChange(rel, now.text, decodeFileText(written.bytes).text) } : {}),
       };
+      if (typeof entry.change === 'string') {
+        forget();
+        return {
+          ok: false,
+          output: '',
+          error: entry.change === 'made'
+            ? `File ${rel} did not exist before write; delete manually if desired.`
+            : `The last edit of ${rel} changed more than is kept, so it can't be taken back.`,
+        };
+      }
+      try {
+        const found = await readToChange(inspected, rel, 'restore');
+        const restored = await restore(rel, entry.change, found?.bytes, ctx.signal);
+        if (typeof restored === 'string') return { ok: false, output: '', error: restored };
+        const { bytes, isLater, shown } = restored;
+        await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });
+        forget();
+        return {
+          ok: true,
+          output: isLater ? `Took back the last edit of ${rel} and kept what was changed since` : `Restored previous content of ${rel}`,
+          summary: rel,
+          shown,
+        };
+      } catch (err) {
+        if (!(err instanceof NotChanged)) throw err;
+        return { ok: false, output: '', error: err.message };
+      }
     },
   };
 
@@ -2008,12 +1578,13 @@ export function createBuiltinCoreTools(options?: {
       } catch (err) {
         return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
       }
-      const written = writeRegularFileSafely(ctx, artifactRel, input.content ?? '', {
-        displayPath: safeName,
-        actionLabel: 'overwrite',
-      });
-      if (!written.ok) {
-        return { ok: false, output: '', error: written.error };
+      try {
+        await putFile(ctx, artifactRel, {
+          bytes: Buffer.from(input.content ?? ''), label: safeName, action: 'overwrite', signal: ctx.signal, found: undefined, isAnyway: true,
+        });
+      } catch (err) {
+        if (!(err instanceof NotChanged)) throw err;
+        return { ok: false, output: '', error: err.message };
       }
       return { ok: true, output: `Saved artifact .goodvibes-artifacts/${safeName}`, summary: safeName };
     },

@@ -127,11 +127,26 @@ export function movePartsForCleaning(parts: Parts, content: string, thinking: st
   });
 }
 
+/** The pieces of its text and thinking that `movePartsForCleaning` cleans on their own when something in the whole of it is hidden. */
+export function piecesForCleaning(parts: Parts, content: string, thinking: string): readonly string[] {
+  return (['text', 'thinking'] as const).flatMap((kind) => {
+    const own = parts.filter((p): p is Extract<MessagePart, { at: number }> => p.kind === kind);
+    const whole = kind === 'text' ? content : thinking;
+    const cuts = cutsAt(own.map((p) => p.at));
+    return [
+      ...(cuts.length > 1 ? cuts.map((cut, i) => whole.slice(cut, cuts[i + 1])) : []),
+      ...own.flatMap((p) => (p.kind === 'text' && p.text !== undefined ? [p.text] : [])),
+    ];
+  });
+}
+
+const cutsAt = (positions: readonly number[]): readonly number[] => [...new Set([0, ...positions])].sort((a, b) => a - b);
+
 function cleanedPositions(positions: readonly number[], text: string, clean: (text: string) => string): (at: number) => number {
   if (!positions.some((at) => at > 0)) return (at) => at;
   const whole = clean(text);
   if (whole === text) return (at) => at;
-  const cuts = [...new Set([0, ...positions])].sort((a, b) => a - b);
+  const cuts = cutsAt(positions);
   // Each piece begins where the one before it ends, unless something that is taken out crosses from one into the other:
   // then neither has its place at the cut, and the next piece begins where its own words do.
   const begins: number[] = [];

@@ -144,7 +144,7 @@ import { LongMarkdown } from './long-markdown.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
 import type { BlockStart } from './transcript-rows.ts';
-import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
+import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
@@ -864,14 +864,6 @@ export interface TuiSessionActions {
  */
 export function sanitizeTranscriptAnsi(raw: string): string {
   return sanitizeStyledAnsi(raw);
-}
-
-/** What became of copying `what`: its name, or how many characters it has. */
-export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
-  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
-  if (outcome === 'copied') return `Copied ${named}`;
-  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
-  return `Could not copy ${named}: this computer has no program for the clipboard`;
 }
 
 export function extractTranscriptActionBlocks(
@@ -2124,9 +2116,13 @@ function inErrorColour(s: TuiSessionState): (line: string) => string {
 function textRows(s: TuiSessionState, raw: string, isError = false): readonly TranscriptRow[] {
   if (!isLongText(raw)) return pushRenderedLines(s, raw, isError);
   const inColour = isError ? inErrorColour(s) : (line: string): string => line;
-  const text = stripDangerousAnsi(raw).replace(/\r\n?/g, '\n').replace(/\n$/, '');
   const { cols } = s.getSize();
-  return textGroups(text, 'text', { cols, width: Math.max(2, cols - 4) }, (piece) => piece.split('\n').map(inColour));
+  return textGroups(
+    raw.endsWith('\n') ? raw.slice(0, -1) : raw,
+    'text',
+    { cols, width: Math.max(2, cols - 4), text: stripDangerousAnsi },
+    (piece) => stripDangerousAnsi(piece).split('\n').map(inColour),
+  );
 }
 
 function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
@@ -2272,7 +2268,7 @@ export function showNote(
     s.shownNotes.add(id);
     appendTextToTranscript(s, text, isError);
   }
-  if (text.trim()) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
+  if (/\S/.test(text)) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
 }
 
 function putCommand(s: TuiSessionState, running: RunningCommand, text: string, hasEnded: boolean): void {

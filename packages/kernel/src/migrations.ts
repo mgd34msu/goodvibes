@@ -63,7 +63,7 @@ export class SchemaVersionAheadError extends Error {
 
   constructor(namespace: string, dbVersion: number, latestVersion: number) {
     super(
-      `Schema version for namespace "${namespace}" is ahead of this binary (db=${dbVersion}, supported=${latestVersion}); refusing to open fail-closed`,
+      `The data was used by a later version of GoodVibes than this one, which can't read it (${namespace} ${dbVersion}, known up to ${latestVersion})`,
     );
     this.name = 'SchemaVersionAheadError';
     this.namespace = namespace;

@@ -17,7 +17,6 @@ import {
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
-  holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RefusedError,
@@ -55,9 +54,10 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportText, redactKnownValues, redactValue } from '@goodvibes/redaction';
+import { redactExportInSteps, redactExportText, redactKnownValues, redactValue } from '@goodvibes/redaction';
 import {
   assertWithinWorkspace,
+  doInSteps,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
@@ -97,6 +97,7 @@ import {
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
+import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
@@ -731,28 +732,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
-        return {
-          format: 'json',
-          content: JSON.stringify(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction), null, 2),
-        };
+        const clean = await doInSteps(sanitizeSessionDetailForPrincipal(detail, principal, exportCtx, forceExportRedaction));
+        return { format: 'json', content: await doInSteps(chatAsJson(clean)) };
       }
-      const sanitize = (text: string): string => (forceExportRedaction ? redactExportText(text, exportCtx) : text);
-      const lines = [`# ${sanitize(detail.session.title)}`, ''];
-      for (const m of detail.messages) {
-        if (holdsOnlyStarted(m)) continue;
-        lines.push(`## ${m.role.toUpperCase()}`, '');
-        if (m.thinking) {
-          lines.push('<details><summary>Thinking</summary>', '', sanitize(m.thinking), '', '</details>', '');
-        }
-        lines.push(sanitize(m.content), '');
-        if (m.tools && m.tools.length > 0) {
-          for (const t of m.tools) {
-            lines.push(`- **${sanitize(t.toolName)}** (${t.status}): ${sanitize(t.label)}`);
-          }
-          lines.push('');
-        }
-      }
-      return { format: 'markdown', content: lines.join('\n') };
+      const sanitize = function* (text: string): Generator<void, string> {
+        return forceExportRedaction ? yield* redactExportInSteps(text, exportCtx) : text;
+      };
+      return { format: 'markdown', content: await doInSteps(chatAsMarkdown(detail, sanitize)) };
     },
   });
 
@@ -859,7 +845,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
-      return sanitizeSessionDetailForPrincipal(
+      return doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
           messages: detail.messages.map((message) => withFilesUpTo(message, room)),
@@ -874,7 +860,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         },
         caller,
         buildExportRedactionContext(),
-      );
+      ));
     },
   });
 

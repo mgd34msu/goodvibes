@@ -121,7 +121,7 @@ function whyNotWholeFolder(path: string, inTop: string): string | undefined {
 }
 
 /** What was cut off while it was written: a file of a mail, or one of a conversation. */
-const isUnfinished = (path: string): boolean => /^opened-files\/[^/]+\/[0-9a-f]{8}-[0-9a-f-]{27}\.part$/.test(path)
+const isUnfinished = (path: string): boolean => /^opened-files\/[^/]+\/(?:[0-9a-f]{8}-[0-9a-f-]{27}\.part|.*\.tmp\.\d+\.[0-9a-f]{12})$/s.test(path)
   || /^attachments\/[^/]+\/(?:unfinished-.*|seen-[0-9a-f]+\.new)$/s.test(path);
 
 const LeftOutSchema = z.object({

@@ -19,6 +19,8 @@ const PREPARING = '.import-preparing';
 const READY = '.import-ready';
 const PLAN = 'plan.json';
 const FILES = 'files';
+/** What a file from another disk is called after its name until it is whole. */
+const COPY = '.goodvibes-copy';
 const SQLITE_COMPANIONS = ['-wal', '-shm', '-journal'] as const;
 
 /** Names in the home folder that belong to the replacement itself. */
@@ -106,7 +108,9 @@ function moveTree(from: string, to: string): void {
     } catch (err) {
       // A folder of the home folder may lie on another disk.
       if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
-      const copy = `${target}.tmp.${randomUUID().slice(0, 8)}`;
+      // Always the same name, so that a copy that was cut off is written over.
+      const copy = `${target}${COPY}`;
+      rmSync(copy, { force: true });
       if (entry.isSymbolicLink()) {
         symlinkSync(readlinkSync(source), copy);
       } else {

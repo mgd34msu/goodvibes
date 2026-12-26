@@ -70,7 +70,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) (`goodvibes run` only) |
 | `--schema <json\|file>` | Enforce structured JSON output schema in headless mode (`goodvibes run` only) |
 | `--timeout <duration>` | Turn or wait deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
-| `--max-turns <1..500>` | Maximum turns per headless invocation (`goodvibes run` only) |
+| `--max-turns <number>` | End after this many steps (`goodvibes run` only) |
 | `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
 | `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |

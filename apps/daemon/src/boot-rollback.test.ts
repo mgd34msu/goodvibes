@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test';
 import { BootRollbackCoordinator, writePreviousVersionSidecar } from './boot-rollback.ts';
 import { resolveDefaultRollbackTargets } from './daemon-boot.ts';
 import { KeptDatabases } from './kept-database.ts';
+import { mainDatabase } from './known-databases.ts';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -409,7 +410,7 @@ describe('BootRollbackCoordinator hardening', () => {
         expect(rows.map((r) => r.body)).toEqual(['pre-upgrade-data', 'post-upgrade-row', 'colored']);
 
         // What v1 has no place for waits until a version has it, and leaves out what was deleted meanwhile
-        const kept = new KeptDatabases(dbPath);
+        const kept = new KeptDatabases(mainDatabase(dbPath));
         kept.follow(restoredDb, undefined);
         expect(existsSync(keptPath)).toBe(true);
         restoredDb.exec(`

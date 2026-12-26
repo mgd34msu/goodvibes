@@ -1,4 +1,5 @@
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { freeMemory } from '@goodvibes/sandbox';
 import {
   browserActionSafetyBattery,
   browserControlIdentityBattery,
@@ -6,7 +7,7 @@ import {
   pageContentBattery,
   pageSummaryBattery,
 } from './batteries.ts';
-import type { BrowserControllerHost, FrameAddress } from './controller-host.ts';
+import type { BrowserControllerHost, FrameAddress, KnownName } from './controller-host.ts';
 import { readOtherFrames } from './frames.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
@@ -16,13 +17,16 @@ import {
 } from './order-submission.ts';
 import {
   buildControlSnapshot,
-  COLLECT_CONTROLS_CDP_SCRIPT,
+  collectPageScript,
   FIND_ELEMENT_DEEP_HELPER,
   isFormSubmittingAction,
   keyCanSubmit,
   keyPressEvent,
+  leftOutOf,
+  NAME_NOW_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
+  type CollectedPage,
   type RawDomControl,
 } from './snapshot.ts';
 import {
@@ -37,12 +41,58 @@ import {
   type LiveNodeInspectInfo,
 } from './url-guard.ts';
 
+/** The beginning of a page's text, which is kept with the page. */
+export const KEPT_TEXT_CHARS = 32 * 1024;
+/** How often each character of a page is in memory while the page is read, in the browser and here. */
+const COPIES_OF_A_PAGE = 16;
+
+/** A control keeps its ref while it has its name and its place in the page, and its ref never goes to another control. */
+function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonly { readonly control: RawDomControl; readonly frame?: FrameAddress | undefined }[]): string[] {
+  const before = host.controlRefs.get(pageId);
+  let last = before?.last ?? 0;
+  const refs = new Map<string, string>();
+  const names = new Map<string, KnownName>();
+  const given = controls.map(({ control, frame }) => {
+    const key = JSON.stringify([frame, control.selector, control.tag, control.inputType, control.name]);
+    const ref = (refs.has(key) ? undefined : before?.refs.get(key)) ?? `e${last += 1}`;
+    refs.set(key, ref);
+    names.set(ref, { name: control.name });
+    return ref;
+  });
+  host.controlRefs.set(pageId, { last, refs, names });
+  return given;
+}
+
+/** Without what a stylesheet changes when a control comes into view. */
+const plainName = (name: string): string => name.toLowerCase().replace(/\s+/g, '');
+
+/**
+ * The page can put another control in the place of one that was shown, or give it another meaning ("Keep" became "Delete").
+ * Then nothing is done with it before the reader has been told, in the words this gives back. After that it counts by its new name.
+ */
+function noteNewName(host: BrowserControllerHost, page: BrowserPageSession, ref: string, now: unknown): string | undefined {
+  const names = host.controlRefs.get(page.pageId)?.names;
+  const known = names?.get(ref);
+  if (!names || !known || typeof now !== 'string') return undefined;
+  const [before, after] = [known.name, now].map((name) => (known.hasChanged ? plainName(name).replace(/\d+/g, '#') : plainName(name)));
+  if (before === after) return undefined;
+  names.set(ref, { name: now, hasChanged: true });
+  const [oldName, newName] = [known.name, now].map((name) => host.scrubForPage(name, page.pageId, page.sessionId));
+  const snap = host.controlSnapshots.get(page.pageId);
+  if (snap) host.controlSnapshots.set(page.pageId, { ...snap, controls: snap.controls.map((each) => (each.ref === ref ? { ...each, name: newName! } : each)) });
+  const called = (name: string): string => (name ? `“${name}”` : 'a control without a name');
+  return `Nothing was done: the page has changed. ${ref} was ${called(oldName!)} and is ${called(newName!)} now. Use ${ref} again if that is the one you want, or take a new snapshot (browser_snapshot).`;
+}
+
+/** `shownText` picks what of the page the reader gets to see. Without it that is the beginning and all controls. */
 export async function snapshotControlsInternalImpl(
   host: BrowserControllerHost,
-  
+
     pageId: string,
     readerSessionId: string | undefined,
     allowInternalContainedText: boolean,
+    shownText?: (snap: BrowserPageControlSnapshot) => string,
+    stop?: AbortSignal,
   ): Promise<BrowserPageControlSnapshot> {
     if (readerSessionId !== undefined) {
       host.assertPageOwnedBySession(pageId, readerSessionId);
@@ -59,7 +109,7 @@ export async function snapshotControlsInternalImpl(
         sessionId: host.resolveSnapshotSessionId(pageId, page.sessionId),
         url: page.url,
         title: page.title,
-        textExcerpt: secretContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : page.textExcerpt,
+        textExcerpt: secretContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : host.pageTexts.get(pageId) ?? page.textExcerpt,
         rawControls: [],
         guard: host.guard,
       });
@@ -72,31 +122,24 @@ export async function snapshotControlsInternalImpl(
         page.url,
         secretContained
           ? [redactedSnap.url, redactedSnap.title].filter(Boolean).join('\n')
-          : [rawSnap.url, rawSnap.title, rawSnap.textExcerpt].filter(Boolean).join('\n'),
+          : [rawSnap.url, rawSnap.title, shownText?.(rawSnap) ?? firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS)].filter(Boolean).join('\n'),
       );
-      host.controlSnapshots.set(pageId, redactedSnap);
+      host.controlSnapshots.set(pageId, { ...redactedSnap, textExcerpt: '' });
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
 
-    const { evalRes: res, frameUrl: authoritativeSnapUrl, frameTree } = await host.evaluateInIsolatedWorld(
-      cdp,
-      COLLECT_CONTROLS_CDP_SCRIPT,
-    );
+    const script = collectPageScript(Math.floor(freeMemory() / COPIES_OF_A_PAGE));
+    const { evalRes: res, frameUrl: authoritativeSnapUrl, frameTree } = await host.evaluateInIsolatedWorld(cdp, script, { reading: { stop } });
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
     }
     const rawStr = ((res['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
-    const parsed = JSON.parse(rawStr) as {
-      title?: string;
-      href?: string;
-      text?: string;
-      frameTexts?: string[];
-      controls?: RawDomControl[];
-    };
+    const parsed = JSON.parse(rawStr) as CollectedPage;
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
     // What a purchase is checked against is the shop's own page, never a frame in it.
     const readFrames = !allowInternalContainedText && !preContained;
-    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, frameTree) : [];
+    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, frameTree, script, stop) : { frames: [], missing: [] };
+    stop?.throwIfAborted();
 
     // Optionally run System One `browserControlIdentityBattery` on ambiguous unnamed text inputs.
     // NEVER send raw/unscrubbed control names to judgmentPort, and skip LLM control classification
@@ -167,43 +210,40 @@ export async function snapshotControlsInternalImpl(
     const rawLiveUrl = resolvedLive ? resolvedLive.safe.toString() : livePage.url;
     const storedPageUrl = resolvedLive ? resolvedLive.cleanUrl : host.scrubForPage(livePage.url, pageId, livePage.sessionId);
     const snapUrl = resolvedLive ? resolvedLive.markedUrl : storedPageUrl;
-    const shownFrames = postContained ? [] : otherFrames;
-    const controlFrames = new Map<string, FrameAddress>();
-    for (const frame of shownFrames) {
-      for (const ctrl of frame.controls) {
-        enrichedControls.push({ ...ctrl, frame: frame.host });
-        controlFrames.set(`e${enrichedControls.length}`, frame.address);
-      }
-    }
-    const frameText = readFrames
-      ? firstChars([
-          ...(parsed.frameTexts ?? []).map((text) => `[Frame]\n${text.trim()}`),
-          ...shownFrames.filter((frame) => frame.text).map((frame) => `[Frame from ${frame.host}]\n${frame.text}`),
-        ].join('\n\n'), 8_192)
-      : '';
-    const pageText = frameText
-      ? `${(parsed.text || '').slice(0, 16_384 - frameText.length - 2)}\n\n${frameText}`
-      : (parsed.text || '');
+    const shownFrames = postContained ? [] : otherFrames.frames;
+    const found: { readonly control: RawDomControl; readonly frame?: FrameAddress | undefined }[] = [
+      ...enrichedControls.map((control) => ({ control })),
+      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...control, frame: frame.host }, frame: frame.address }))),
+    ];
+    const refs = giveRefs(host, pageId, found);
+    const pageText = [
+      parsed.text ?? '',
+      ...(readFrames ? parsed.frameTexts ?? [] : []).map((text) => `[Frame]\n${text.trim()}`),
+      ...shownFrames.filter((frame) => frame.text).map((frame) => `[Frame from ${frame.host}]\n${frame.text}`),
+    ].join('\n\n');
+    const leftOut = [leftOutOf(parsed), ...shownFrames.map((frame) => frame.leftOut)];
+    const missing = {
+      textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
+      controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
+      frames: postContained || !readFrames ? [] : [...(parsed.waitingFrames ?? []), ...otherFrames.missing],
+    };
     const rawSnap = buildControlSnapshot({
       pageId,
       sessionId: host.resolveSnapshotSessionId(pageId, livePage.sessionId),
       url: snapUrl,
       title: parsed.title || livePage.title,
       textExcerpt: postContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : pageText,
-      rawControls: enrichedControls,
+      rawControls: found.map(({ control }) => control),
+      refs,
       guard: host.guard,
       secretContained: postContained,
       extraSensitiveSelectors: host.secretFilledSelectorsByPage.get(pageId),
+      ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 ? { missing } : {}),
     });
     // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so
     // CardFieldGuard CVV redaction on public snapshot selectors never breaks submitApprovedCheckoutRef.
-    const rawSelectorMap = new Map<string, string>();
-    for (let idx = 0; idx < enrichedControls.length; idx += 1) {
-      const rawCtrl = enrichedControls[idx];
-      if (rawCtrl) rawSelectorMap.set(`e${idx + 1}`, rawCtrl.selector);
-    }
-    host.internalControlSelectors.set(pageId, rawSelectorMap);
-    host.controlFrames.set(pageId, controlFrames);
+    host.internalControlSelectors.set(pageId, new Map(found.map(({ control }, i) => [refs[i]!, control.selector])));
+    host.controlFrames.set(pageId, new Map(found.flatMap(({ frame }, i) => (frame ? [[refs[i]!, frame]] : []))));
     const redactedSnap: BrowserPageControlSnapshot = postContained
       ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
       : rawSnap;
@@ -212,21 +252,17 @@ export async function snapshotControlsInternalImpl(
         ...livePage,
         url: storedPageUrl,
         title: rawSnap.title,
-        textExcerpt: rawSnap.textExcerpt,
+        textExcerpt: firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS),
         updatedAt: Date.now(),
       });
-      const controlTaintText = rawSnap.controls
-        .flatMap((c) => [c.name, c.selector, !c.sensitive ? (c.value ?? '') : ''])
-        .filter(Boolean)
-        .join('\n');
-      host.recordUntrustedRead(
-        livePage,
-        readerSessionId,
-        rawLiveUrl,
-        [rawSnap.url, rawSnap.title, rawSnap.textExcerpt, controlTaintText].filter(Boolean).join('\n'),
-      );
+      const read = shownText?.(rawSnap) ?? [
+        rawSnap.textExcerpt.slice(0, KEPT_TEXT_CHARS),
+        ...rawSnap.controls.flatMap((c) => [c.name, c.selector, !c.sensitive ? (c.value ?? '') : '']).filter(Boolean),
+      ].join('\n');
+      host.recordUntrustedRead(livePage, readerSessionId, rawLiveUrl, [rawSnap.url, rawSnap.title, read].filter(Boolean).join('\n'));
       for (const frame of shownFrames) {
-        host.recordUntrustedRead(livePage, readerSessionId, frame.url, host.scrubForPage(frame.text, pageId, livePage.sessionId));
+        const beginning = host.scrubForPage(frame.text, pageId, livePage.sessionId).slice(0, KEPT_TEXT_CHARS);
+        host.recordUntrustedRead(livePage, readerSessionId, frame.url, beginning);
       }
     } else {
       const containedControlMeta = redactedSnap.controls
@@ -243,7 +279,7 @@ export async function snapshotControlsInternalImpl(
         host.pages.set(pageId, { ...livePage, url: storedPageUrl, updatedAt: Date.now() });
       }
     }
-    host.controlSnapshots.set(pageId, redactedSnap);
+    host.controlSnapshots.set(pageId, { ...redactedSnap, textExcerpt: '' });
     return postContained && !allowInternalContainedText ? redactedSnap : rawSnap;
   }
 
@@ -394,11 +430,13 @@ export async function actRefInternalImpl(
         throw new Error('Refused checkout submit: expectedOrigin must be a valid https: origin without URL userinfo.');
       }
     }
+    /** Of an order it has to be known that it was not sent. */
+    const nothingDone = (why: string): Error => new Error(pinnedOrigin !== undefined ? `Refused checkout submit: ${why}` : why);
     const { page, cdp } = host.requireCdp(pageId);
     const snap = host.controlSnapshots.get(pageId) ?? (await host.snapshotControls(pageId));
     const ctrl = snap.controls.find((c) => c.ref === input.ref);
     if (!ctrl && input.action !== 'scroll') {
-      throw new Error(`Unknown snapshot ref "${input.ref}" on page "${pageId}"; call browser.snapshotControls first.`);
+      throw nothingDone(`No control on page "${pageId}" has the ref "${input.ref}" now. The page may have changed: take a new snapshot (browser_snapshot) and use the ref from it.`);
     }
 
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
@@ -472,6 +510,7 @@ export async function actRefInternalImpl(
         : '';
       const verifyExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
+        ${NAME_NOW_HELPER}
         ${DESCRIBE_DOM_ACTIVATION_HELPER}${originCheckPrefix}
         const el = findEl(${JSON.stringify(rawTargetSelector)});
         if (!el) return null;${ownerDocOriginCheck}
@@ -484,6 +523,7 @@ export async function actRefInternalImpl(
         /* JSON.stringify({ tag, inForm, submits, label }) */
         return JSON.stringify({
           tag,
+          name: nameNow(el),
           inForm,
           submits,
           label: selfInfo.label,
@@ -531,8 +571,10 @@ export async function actRefInternalImpl(
       }
       const liveTag = liveInfo?.tag;
       if (liveTag !== ctrl.tag) {
-        throw new Error(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
+        throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
       }
+      const newName = input.action === 'scroll' ? undefined : noteNewName(host, page, ctrl.ref, liveInfo?.name);
+      if (newName !== undefined) throw nothingDone(newName);
 
       if (isSubmitOrClickAction) {
         const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];

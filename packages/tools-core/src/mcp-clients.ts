@@ -1108,9 +1108,10 @@ export class McpStdioPluginClient extends McpClientBase {
       if (sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
-      const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      const { id, env, launcher = [] } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      const startedAt = Date.now();
       this.hasRunOut = watchMemory();
-      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
+      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...launcher, ...wrapped.cmd], {
         cwd,
         env,
         stdin: 'pipe',
@@ -1122,7 +1123,7 @@ export class McpStdioPluginClient extends McpClientBase {
       this.endProgram = async () => {
         try { proc.stdin.end(); } catch { /* ignore */ }
         const left = await endWholeProgram(
-          { id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          { id, pid, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);

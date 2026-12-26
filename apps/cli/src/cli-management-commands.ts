@@ -514,6 +514,7 @@ export type DaemonManagementResult =
 export async function handleDaemonManagementCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
+  readonly dataDir?: string | undefined;
   readonly wsUrl: string;
   readonly client: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
@@ -523,7 +524,7 @@ export async function handleDaemonManagementCommand(input: {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<DaemonManagementResult> {
-  const { parsed, cwd, wsUrl, client, snapshot, isTty, stdin, stdinText, out, errOut } = input;
+  const { parsed, cwd, dataDir, wsUrl, client, snapshot, isTty, stdin, stdinText, out, errOut } = input;
   const options = { isTty, stdin, stdinText };
 
   const run = async (): Promise<number | { readonly resumeTui: string } | null> => {
@@ -676,15 +677,17 @@ export async function handleDaemonManagementCommand(input: {
       if (err instanceof Error && err.message.startsWith('Session not found')) return null;
       throw err;
     });
+    const noSession = async (sessionId: string): Promise<number> => {
+      const where = dataDir ? (await import('./cli/default-host.ts')).onlyLookedHere(dataDir, wsUrl) : '';
+      return emitUsageError(`Session not found: ${sessionId}${where}`, parsed.output, out, errOut);
+    };
     if (sub === 'resume') {
       const targetId = parsed.subArgs[1];
       if (!targetId) {
         return emitUsageError('Usage: goodvibes sessions resume <sessionId>', parsed.output, out, errOut);
       }
-      const detail = await client.call<{ session?: SessionRecord }>('session.detail', { sessionId: targetId }).catch(() => null);
-      if (!detail) {
-        return emitUsageError(`Session not found: ${targetId}`, parsed.output, out, errOut);
-      }
+      const detail = await askAbout(client.call<{ session?: SessionRecord }>('session.detail', { sessionId: targetId }));
+      if (!detail) return noSession(targetId);
       if (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) {
         return { resumeTui: targetId };
       } else {
@@ -698,7 +701,7 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes sessions show <sessionId>', parsed.output, out, errOut);
       }
       const detail = await askAbout(client.call('session.detail', { sessionId: parsed.subArgs[1] }));
-      if (!detail) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
+      if (!detail) return noSession(parsed.subArgs[1]);
       out(`${JSON.stringify(detail, null, 2)}\n`);
       return 0;
     }
@@ -713,7 +716,7 @@ export async function handleDaemonManagementCommand(input: {
         ? (arg2 === 'json' ? 'json' : 'markdown')
         : (outFile?.toLowerCase().endsWith('.json') ? 'json' : 'markdown');
       const res = await askAbout(client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true }));
-      if (!res) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
+      if (!res) return noSession(parsed.subArgs[1]);
       if (outFile) {
         const dest = resolve(cwd, outFile);
         writeRestrictedExportFile(dest, `${res.content}\n`);

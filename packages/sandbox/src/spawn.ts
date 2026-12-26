@@ -97,6 +97,10 @@ export interface ContainedRunOptions {
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
   readonly homeFolder?: string | undefined;
+  /** For a command that starts no other program by its name. */
+  readonly noOtherPrograms?: boolean | undefined;
+  /** A folder of GoodVibes' own in place of the home folder and `XDG_CONFIG_HOME`: a program finds its settings there. */
+  readonly settingsFolder?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -398,6 +402,7 @@ export async function runContained(
       ...(options.homeFolder
         ? { HOME: options.homeFolder, XDG_CONFIG_HOME: undefined, XDG_DATA_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_STATE_HOME: undefined }
         : {}),
+      ...(options.settingsFolder ? { HOME: options.settingsFolder, XDG_CONFIG_HOME: options.settingsFolder } : {}),
     };
     const env = options.exactEnv
       ? definedEnv(given)
@@ -420,6 +425,8 @@ export async function runContained(
       isOwnBun: options.isOwnBun,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
+      settingsFolder: options.settingsFolder,
+      noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
       resourceLimits: options.resourceLimits,
     });

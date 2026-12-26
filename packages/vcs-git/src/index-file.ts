@@ -38,12 +38,22 @@ export interface IndexEntry {
   readonly at: number;
 }
 
+/** What an index says after its entries. */
+export interface IndexEnd {
+  /** An index can be split: then this is the name of the file beside it that has the other entries. */
+  readonly others?: string | undefined;
+  /** The tree that all its files make, as Git last wrote it down. It isn't there once a file has been staged. */
+  readonly tree?: string | undefined;
+}
+
+/** The part with the trees begins with the one of the top folder: an empty name, how many files and folders it has, and its hash. */
+const TOP_TREE = /^\0\d+ \d+\n/;
+
 /**
  * The entries of an index one after another, read in pieces of the file, so that its size doesn't matter. An entry is
- * only good until the next one. Nothing for a file that is no index; Git says what is wrong with it. An index can be
- * split: then this returns the name of the file beside it that has the other entries.
+ * only good until the next one. Nothing for a file that is no index; Git says what is wrong with it.
  */
-export function* indexEntries(file: string, hashSize: HashSize): Generator<IndexEntry, string | undefined, undefined> {
+export function* indexEntries(file: string, hashSize: HashSize): Generator<IndexEntry, IndexEnd | undefined, undefined> {
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
@@ -111,18 +121,26 @@ export function* indexEntries(file: string, hashSize: HashSize): Generator<Index
     }
 
     // After the entries come more parts, each with four letters and its length, and the hash of it all.
+    let others: string | undefined;
+    let tree: string | undefined;
     while (have(8 + hashSize)) {
-      if (piece.toString('latin1', at, at + 4) === 'link') {
-        const others = piece.toString('hex', at + 8, at + 8 + hashSize);
-        return /^0+$/.test(others) ? undefined : `sharedindex.${others}`;
+      const part = piece.toString('latin1', at, at + 4);
+      const length = piece.readUInt32BE(at + 4);
+      if (part === 'link') {
+        const name = piece.toString('hex', at + 8, at + 8 + hashSize);
+        if (!/^0+$/.test(name)) others = `sharedindex.${name}`;
+      } else if (part === 'TREE' && have(8 + Math.min(length, 64))) {
+        const [start] = TOP_TREE.exec(piece.toString('latin1', at + 8, at + 8 + Math.min(length, 64))) ?? [];
+        const from = at + 8 + (start?.length ?? 0);
+        if (start !== undefined && start.length + hashSize <= length) tree = piece.toString('hex', from, from + hashSize);
       }
-      at += 8 + piece.readUInt32BE(at + 4);
+      at += 8 + length;
       if (at > piece.length) {
         position += at - piece.length;
         [piece, at] = [Buffer.alloc(0), 0];
       }
     }
-    return undefined;
+    return { others, tree };
   } finally {
     closeSync(fd);
   }
@@ -159,7 +177,7 @@ export function readSubmodules(file: string, hashSize: HashSize): Submodules {
       // In a split index, one that takes the place of another has no name of its own.
       if (name !== '') submodules.set(Buffer.from(name, 'latin1').toString('utf8'), entry.isInConflict() ? '' : entry.sha());
     }
-    return step.value;
+    return step.value?.others;
   };
   const others = read(file);
   if (others !== undefined) {

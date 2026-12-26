@@ -675,7 +675,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     }
   });
 
-  test('F14: scoped push notifications isolate owner-only approvals from non-admin/write-only devices and leave the owner\'s personal data out', async () => {
+  test('F14: scoped push notifications isolate owner-only approvals from non-admin/write-only devices, and leave the owner\'s personal data out for a device with fewer rights', async () => {
     const dir = makeTempDir('gv-c10-f14-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
@@ -739,7 +739,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
 
         const approvalPushes = pushed.filter((p) => p.data?.['kind'] === 'approval');
         expect(approvalPushes.map((p) => p.deviceId)).toEqual([adminDevId]);
-        expect(approvalPushes[0]!.body).not.toContain('bob.owner@example.test');
+        expect(approvalPushes[0]!.body).toContain('bob.owner@example.test');
         expect(approvalPushes[0]!.body).toContain(vaultSecret);
 
         // 2. Trigger `turn.completed` containing owner PII & vault secret
@@ -759,9 +759,9 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         const completionDeviceIds = completionPushes.map((p) => p.deviceId).sort();
         expect(completionDeviceIds).toEqual([adminDevId, readerDevId].sort());
         expect(completionDeviceIds).not.toContain(writeOnlyDevId);
-        for (const cp of completionPushes) {
-          expect(cp.body).not.toContain('bob.owner@example.test');
-          expect(cp.body).toContain(vaultSecret);
+        for (const { deviceId, body } of completionPushes) {
+          expect(body.includes('bob.owner@example.test')).toBe(deviceId === adminDevId);
+          expect(body).toContain(vaultSecret);
         }
       } finally {
         RemoteAccessService.prototype.dispatchPush = origProtoDispatch;

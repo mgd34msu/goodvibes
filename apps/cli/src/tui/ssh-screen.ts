@@ -41,7 +41,8 @@ import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type SshPage =
-  | { readonly at: 'hosts' | 'new' }
+  | { readonly at: 'hosts' }
+  | { readonly at: 'new' }
   | { readonly at: 'host' | 'change' | 'remove' | 'forget' | 'run'; readonly id: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
@@ -383,9 +384,9 @@ class SshScreen extends PagesScreen<SshPage> {
       ],
       rows: [
         ...(hostKey ? this.keyRows(run.hostId, hostKey, { label: run.sessionId === undefined ? 'Trust this key and run it' : 'Trust this key', run: () => this.trustAndRun(run) }) : []),
-        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
+        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', decides: true, run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
         ...(text ? [{ id: 'save', label: 'Save the whole output', run: () => this.save(run) }] : []),
-        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, run: () => this.remove(run) }] : []),
+        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, decides: true, run: () => this.remove(run) }] : []),
       ],
       written: text ? output?.written : undefined,
     };

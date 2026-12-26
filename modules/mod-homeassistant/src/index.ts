@@ -7,9 +7,8 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
   readBoundedTextStream,
-  readBoundedTextStrict,
+  readFittingText,
   requestUntilSilent,
   resolveSafeServiceDestination,
   SILENCE_MS,
@@ -82,11 +81,8 @@ const SHOWN_AFTER_MS = 2_000;
 /** What a proxy in front of Home Assistant says when it got no answer from there, or gave up waiting for it. */
 const IN_BETWEEN_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520, 521, 522, 523, 524]);
 
-const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
 /** More than any reason why a request is refused. */
 const MAX_HA_REASON_BYTES = 64 * 1024;
-/** All states come in one answer, some hundred bytes each. */
-const MAX_HA_STATES_BYTES = 32 * 1024 * 1024;
 /** Devices the agent gets at a time. */
 const AGENT_DEVICE_ROWS = 60;
 /** Home Assistant tells which room a device is in only through a template. */
@@ -357,6 +353,14 @@ async function refusalOf(resp: Response): Promise<Error> {
 
 /** What the rooms template gives: each room's name with the entity_ids in it. */
 const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
+
+/** All of it, however long it is: a home with many devices has megabytes of states and actions. */
+const answerIn = (resp: Response): Promise<string> => readFittingText(resp, 'The answer of Home Assistant');
+
+async function readAnswer(resp: Response): Promise<unknown> {
+  const text = await answerIn(resp);
+  return text.trim() ? JSON.parse(text) as unknown : {};
+}
 
 function roomsIn(answer: string): z.infer<typeof roomListSchema> {
   try {
@@ -798,7 +802,7 @@ export class HomeAssistantClient {
         if (!resp.ok) {
           throw await refusalOf(resp);
         }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
+        const json = await readAnswer(resp);
         this.assertRequestActive(signal, gen);
         const states = Array.isArray(json) ? json.filter(isHomeAssistantState) : [];
         this.recordStateRead(sessionId, 'states', states);
@@ -828,7 +832,7 @@ export class HomeAssistantClient {
         if (!resp.ok) {
           throw await refusalOf(resp);
         }
-        const json = roomsIn(await readBoundedTextStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
+        const json = roomsIn(await answerIn(resp));
         this.assertRequestActive(signal, gen);
         this.recordResponseRead(sessionId, 'rooms', json);
         return new Map(json.flatMap(([room, ids]) => ids.map((id) => [id, room] as const)));
@@ -855,7 +859,7 @@ export class HomeAssistantClient {
         if (!resp.ok) {
           throw await refusalOf(resp);
         }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
+        const json = await readAnswer(resp);
         this.assertRequestActive(signal, gen);
         const state = isHomeAssistantState(json) ? json : null;
         if (state) this.recordStateRead(sessionId, safeEntityId, [state]);
@@ -878,7 +882,7 @@ export class HomeAssistantClient {
         if (!resp.ok) {
           throw await refusalOf(resp);
         }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
+        const json = await readAnswer(resp);
         this.assertRequestActive(signal, gen);
         const services = Array.isArray(json) ? json : [];
         this.recordResponseRead(sessionId, 'services', services);
@@ -969,7 +973,7 @@ export class HomeAssistantClient {
           throw new Error(`${name} failed in Home Assistant: ${why}`);
         }
         try {
-          return await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
+          return await readAnswer(resp);
         } catch (err) {
           throw new OpenEndError(`${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
         }

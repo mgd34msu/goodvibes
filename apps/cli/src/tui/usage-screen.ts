@@ -15,6 +15,7 @@ import {
   selectedUsageLine, shownUsageTables, usageItems, usagePriceFields, USAGE_TABLES,
   type UsageChoice, type UsagePriceField, type UsagePriceForm, type UsageTable,
 } from './modals/usage.ts';
+import { openChat } from './open-chat.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -162,19 +163,9 @@ function openConversation(
   };
   const machine = screen.machines.find(({ id }) => id === machineId);
   const isHere = machine?.client === tui.client || tui.deps.getActiveHostSummary?.()?.id === machineId || screen.machines.length < 2;
-  const show = async (): Promise<void> => {
-    const hostGen = tui.hostGen;
-    const switchGen = ++tui.sessionSwitchGen;
-    const detail = await tui.client.loadSessionDetail(sessionId);
-    if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-    if (tui.deps.sshActive && detail?.session?.driverId !== 'native') throw new Error('while --ssh is active only GoodVibes’ own agent can be used');
-    tui.activeModeOverride = undefined;
-    actions.setSessionId(sessionId);
-    actions.setTransientStatus(`Switched to "${title}"`);
-  };
   if (isHere) {
     actions.closeModal(null);
-    void show().catch(fail);
+    void openChat(tui, actions, { id: sessionId, title: name });
     return;
   }
   const { switchHost } = tui.deps;
@@ -185,10 +176,10 @@ function openConversation(
   screen.notice = `Going to ${machine?.name ?? machineId}…`;
   draw(actions, screen);
   void switchHost(machineId).then((result) => {
-    if (tui.closed) return undefined;
+    if (tui.closed) return;
     actions.closeModal(null);
     enterSwitchedHost(tui, actions, result);
-    return show();
+    void openChat(tui, actions, { id: sessionId, title: name });
   }).catch(fail);
 }
 

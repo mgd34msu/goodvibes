@@ -33,6 +33,7 @@ import { ProjectTag } from './ProjectTag.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { WatchedFiles, type WatcherExtent } from './WatchedFiles.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
 
 export type AutomationSubTab =
@@ -237,9 +238,10 @@ export function AutomationView(props: {
   const [grantConfirmedBy, setGrantConfirmedBy] = useState('owner');
 
   // Watchers
-  const [watchers, setWatchers] = useState<Array<{
+  const [watchers, setWatchers] = useState<Array<WatcherExtent & {
     id: string;
     projectId?: string;
+    workspaceRoot?: string;
     path: string;
     label?: string;
     state?: 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';
@@ -1000,6 +1002,7 @@ export function AutomationView(props: {
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>A folder is watched with everything in it, except .git, node_modules and .goodvibes.</div>
                 <input className="gv-input" aria-label="Path in the project" placeholder="Path in the project, such as package.json" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
                 <input className="gv-input" aria-label="Name of what is watched" placeholder="Name (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
                 <div className="gv-row">
@@ -1028,14 +1031,16 @@ export function AutomationView(props: {
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
                       async (c) => {
-                        const { changes = [] } = await c.call<{ changes?: Array<{ path: string }> }>('watchers.poll', {});
+                        const { changes = [], total = changes.length } = await c.call<{ changes?: Array<{ path: string }>; total?: number }>('watchers.poll', {});
                         const { recentChanges = [] } = await c.call<{ recentChanges?: WatcherChangeView[] }>('watchers.list', {});
-                        return { found: [...new Set(changes.map((change) => change.path))], last: recentChanges[0] };
+                        const found = [...new Set(changes.map((change) => change.path))];
+                        // Of many changes only the first are named
+                        return { found, count: total > changes.length ? total : found.length, last: recentChanges[0] };
                       },
-                      async ({ found, last }) => {
+                      async ({ found, count, last }) => {
                         onNotify(
                           found.length > 0
-                            ? `Changed: ${found.slice(0, 5).join(', ')}${found.length > 5 ? ` and ${found.length - 5} more` : ''}`
+                            ? `Changed: ${found.slice(0, 5).join(', ')}${count > 5 ? ` and ${(count - 5).toLocaleString()} more` : ''}`
                             : last
                               ? `Nothing new. Last change: ${last.path}, ${new Date(last.at).toLocaleString()}`
                               : 'Nothing new.',
@@ -1070,6 +1075,7 @@ export function AutomationView(props: {
                           {w.lastEventAt ? `Last change ${new Date(w.lastEventAt).toLocaleString()}` : 'No change yet'}
                         </div>
                         {w.lastError && <div className="gv-muted" style={{ fontSize: 11 }}>{w.lastError}</div>}
+                        {!isPaused && <WatchedFiles client={client} id={w.id} folder={w.workspaceRoot} extent={w} onNotify={onNotify} />}
                       </div>
                       <div className="gv-row" style={{ gap: 6 }}>
                         {isPaused ? (

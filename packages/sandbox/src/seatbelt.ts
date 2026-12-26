@@ -136,8 +136,8 @@ export function buildSeatbeltProfile(
     readonly around?: readonly string[] | undefined;
     /** The file of GoodVibes itself, for a command that it runs as Bun: it can lie in GoodVibes' own folder, which stays closed otherwise. */
     readonly ownProgram?: string | undefined;
-    /** The folder of `gitIdentityFolder`: it lies in there as well. */
-    readonly gitIdentity?: string | undefined;
+    /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
+    readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -616,9 +616,9 @@ export function buildSeatbeltProfile(
     ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map((p) =>
       `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`),
     ...ownReadable.map((p) => `(allow file-read* (subpath "${p}"))`),
-    ...(extra?.gitIdentity
-      ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
-      : []),
+    ...(extra?.settingsFolders ?? []).flatMap((folder) => (folder
+      ? [`(allow file-read* ${macPathVariants(folder).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+      : [])),
     ...otherDenyReadRules,
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,

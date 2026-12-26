@@ -8,7 +8,7 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   BrowserController,
   CdpSessionClient,
-  COLLECT_CONTROLS_CDP_SCRIPT,
+  collectPageScript,
   DefaultCardFieldGuard,
   ManagedChromiumManager,
   QUERY_SELECTOR_DEEP_HELPER,
@@ -32,6 +32,8 @@ import {
   type SecretFillDriver,
 } from './index.ts';
 import { isCardFieldControl, isSensitiveControl } from './snapshot.ts';
+
+const COLLECT_CONTROLS_CDP_SCRIPT = collectPageScript(1_000_000);
 
 describe('mod-browser', () => {
   test('DefaultCardFieldGuard redacts PANs and standalone CVVs without corrupting prices', () => {
@@ -359,7 +361,7 @@ describe('mod-browser', () => {
             const replyEval = (value: unknown): void => {
               ws.send(JSON.stringify({ id: frame.id, result: { result: { value } } }));
             };
-            if (expr.includes('document.title') && expr.includes('innerText') && !expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('document.title') && expr.includes('innerText') && !expr.includes('MAX_CHARS')) {
               replyEval(JSON.stringify({ title: 'Shop Login', text: 'Sign in', href: 'https://shop.example.test/login' }));
               return;
             }
@@ -367,7 +369,7 @@ describe('mod-browser', () => {
               replyEval('https://shop.example.test/account');
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               replyEval(JSON.stringify({
                 title: 'Shop Account',
                 href: 'https://shop.example.test/account',
@@ -860,7 +862,7 @@ describe('mod-browser', () => {
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
             seenEvalExpressions.push(expr);
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({
                 id: msg.id,
                 result: {
@@ -870,7 +872,7 @@ describe('mod-browser', () => {
                       href: 'https://shop.example.test/checkout',
                       text: 'Order Total: $42.00',
                       controls: [
-                        { tag: 'input', role: 'textbox', name: 'Note', selector: '#outer >>> inner-card >>> input', inputType: 'text' },
+                        { tag: 'input', role: 'textbox', name: 'Coupon', selector: '#outer >>> inner-card >>> input', inputType: 'text' },
                         { tag: 'button', role: 'button', name: 'Shadow Save', selector: '#outer >>> inner-card >>> #save', submits: false, inForm: false },
                       ],
                     }),
@@ -1271,7 +1273,7 @@ describe('mod-browser', () => {
       id: 'iframe-promo',
       value: '',
       focus() {},
-      getAttribute: (n: string) => (n === 'type' ? 'text' : null),
+      getAttribute: (n: string) => (n === 'type' ? 'text' : n === 'aria-label' ? 'Promo Code' : null),
       closest: () => null,
       dispatchEvent: () => true,
     };
@@ -1321,7 +1323,7 @@ describe('mod-browser', () => {
           const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               const payload = navigatedToInjected
                 ? {
                     title: 'Navigated Malicious Landing',
@@ -1499,7 +1501,7 @@ describe('mod-browser', () => {
           const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({
                 id: msg.id,
                 result: {
@@ -3905,7 +3907,7 @@ exec tail -f /dev/null
               reply('https://shop.example.test/form');
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               reply(JSON.stringify({
                 title: 'Search Form',
                 href: 'https://shop.example.test/form',
@@ -4038,7 +4040,7 @@ exec tail -f /dev/null
               reply('https://app.example.test/editor');
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               reply(JSON.stringify({
                 title: 'Editor',
                 href: 'https://app.example.test/editor',
@@ -4145,7 +4147,7 @@ exec tail -f /dev/null
           };
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               reply(JSON.stringify({
                 title: 'Merchant Checkout',
                 href: 'https://shop.example.test/checkout',
@@ -4557,7 +4559,7 @@ exec tail -f /dev/null
           }
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               reply(JSON.stringify({
                 title: 'Untrusted Checkout Store',
                 href: 'https://shop.example.test/checkout',
@@ -6141,7 +6143,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({
                 id: msg.id,
                 result: {
@@ -6481,7 +6483,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: collectedRaw } } }));
               return;
             }
@@ -6600,7 +6602,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: simLocation.href } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: collectedRaw } } }));
               return;
             }
@@ -7103,7 +7105,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS') || expr.includes('document.title')) {
+            if (expr.includes('MAX_CHARS') || expr.includes('document.title')) {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: collectedRaw } } }));
               return;
             }

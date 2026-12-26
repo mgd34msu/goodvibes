@@ -1,11 +1,13 @@
 /** Showing the hooks that run right now: they are read at once and after a lost connection, and the service tells what changes. */
-import { HOOKS_RUNNING, type RunningHook } from '@goodvibes/contracts/hook-runs';
+import { HOOKS_RUNNING, type HooksThatCannotRun, type RunningHook, type RunningHooksAnswer } from '@goodvibes/contracts/hook-runs';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './usage-machines.ts';
 
 export interface RunningHooksReader {
   readonly onHooks: (hooks: readonly RunningHook[]) => void;
+  /** Told each time they are read. */
+  readonly onCannotRun?: ((hooks: readonly HooksThatCannotRun[]) => void) | undefined;
   readonly onProblem: (error: unknown) => void;
   /** They are not shown any more. */
   readonly isGone?: (() => boolean) | undefined;
@@ -15,7 +17,7 @@ export interface RunningHooksReader {
 export function followRunningHooks(
   client: Pick<GoodVibesClient, 'getState' | 'subscribeEvents' | 'subscribeState'>,
   call: ProgramRpcCall,
-  { onHooks, onProblem, isGone }: RunningHooksReader,
+  { onHooks, onCannotRun, onProblem, isGone }: RunningHooksReader,
 ): () => void {
   let isOver = false;
   /** What is told while the answer to an older question is on its way is newer than the answer. */
@@ -30,7 +32,13 @@ export function followRunningHooks(
     reading += 1;
     const asked = reading;
     call('hooks.running', {}).then(
-      (answer) => { if (asked === reading && isStillShown()) onHooks((answer as { readonly hooks: readonly RunningHook[] }).hooks); },
+      (answer) => {
+        if (!isStillShown()) return;
+        const { hooks, cannotRun = [] } = answer as RunningHooksAnswer;
+        // What is told in between is only about those that run.
+        onCannotRun?.(cannotRun);
+        if (asked === reading) onHooks(hooks);
+      },
       // A service up to 4.4.0 doesn't tell them.
       (err: unknown) => { if (asked === reading && isStillShown() && !isUnknownMethod(err)) onProblem(err); },
     );

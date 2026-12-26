@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { removeTreeSync, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import type { EarlierPrompt, LongPrompt } from '../prompt-history.ts';
+import { readSentPrompt } from '../tui-helpers.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -62,7 +63,7 @@ interface UndoEntry {
 export interface PasteBlock {
   readonly token: string;
   readonly content: string;
-  /** A pasted image: its token stays in the text and the image is sent beside it. */
+  /** A pasted image, or a file of a message that is sent again: its token stays in the text and it is sent beside that. */
   readonly image?: AttachmentRecord | undefined;
   /** A long prompt from before. Its text is read when somebody asks for `content`. */
   readonly earlier?: LongPrompt | undefined;
@@ -195,8 +196,9 @@ function offsetForDisplayCol(line: string, targetCol: number): number {
 const UNDO_COALESCE_MS = 500;
 const MAX_UNDO_DEPTH = 100;
 const tokenFor = (lines: number, id: number): string => `[Pasted ${lines} lines #${id}]`;
-/** Such tokens, and those that `insertImage` writes. */
-const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image) #\d+\]/g;
+/** Such tokens, and those of files. */
+const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image|File) #\d+\]/g;
+const FILE_TOKENS = /\[(?:Image|File) #\d+\]/g;
 /** No token is as long as this. */
 const PASTE_TOKEN_REACH = 64;
 /** An empty line stands between messages that are put together. */
@@ -256,6 +258,33 @@ export function foldDraft(text: string): ComposerDraft {
   if (text.length <= MAX_SHOWN_CHARS) return { text, cursor: text.length, pasteBlocks: [] };
   const token = tokenFor(countLineBreaks(text) + 1, 1);
   return { text: token, cursor: token.length, pasteBlocks: [{ token, content: text }] };
+}
+
+/**
+ * A message that was sent, to be written again: with its pictures and other files, and with the output of commands that went
+ * along. The files that an @ in it names are read again when it goes out.
+ */
+export function draftOfSent({ content, attachments }: { readonly content: string; readonly attachments: readonly AttachmentRecord[] }): ComposerDraft {
+  const { text: typed, outputs } = readSentPrompt(content);
+  // A pasted picture has its place in the text, in the order they were sent.
+  const isLong = typed.length > MAX_SHOWN_CHARS;
+  const inText = isLong ? [] : [...new Set(typed.match(FILE_TOKENS))].slice(0, attachments.length);
+  const pasteBlocks: PasteBlock[] = inText.map((token, at) => ({ token, content: token, image: attachments[at] }));
+  const nextId = (): number => Math.max(0, ...pasteBlocks.map(pasteIdOf)) + 1;
+  const asPaste = (text: string): string => {
+    const token = tokenFor(countLineBreaks(text) + 1, nextId());
+    pasteBlocks.push({ token, content: text });
+    return token;
+  };
+  const files = attachments.slice(inText.length).map((image) => {
+    const token = `[${image.mimeType.startsWith('image/') ? 'Image' : 'File'} #${nextId()}]`;
+    pasteBlocks.push({ token, content: token, image });
+    return token;
+  });
+  const text = [outputs && asPaste(outputs), isLong ? asPaste(typed) : typed, files.join(' ')]
+    .filter((part) => part.trim())
+    .join(BETWEEN_DRAFTS);
+  return { text, cursor: text.length, pasteBlocks };
 }
 
 /** Several messages as one, each in a paragraph of its own. Of two pastes with the same number, the later one gets another. */
@@ -538,7 +567,7 @@ export class ComposerBuffer {
       token,
       content: token,
       image: {
-        id: `image-${id}`,
+        id: crypto.randomUUID(),
         name: `image-${id}.${mimeType.slice('image/'.length)}`,
         mimeType,
         sizeBytes: bytes.byteLength,

@@ -83,7 +83,9 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
+import {
+  draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
+} from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -2430,6 +2432,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       out: (s) => write(s, false),
       errOut: (s) => write(s, true),
       messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      holdMessage: (message) => {
+        const draft = draftOfSent(message);
+        // What is entered behind this line goes out after the message.
+        const waiting = tui.entered.findIndex(({ isQueued }) => !isQueued);
+        followMessage(line, draft, waiting < 0 ? tui.entered.length : waiting);
+        return { hooks: messageHooksFor(line, draft), letGo: () => endLine(line) };
+      },
       commandView: commandViewFor(line, hasBegun),
       getSessionId: () => line.sessionId,
       setSessionId: (id) => {
@@ -2809,8 +2818,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   /** Keeps a message from when it is entered until it is in its conversation. */
-  const followMessage = (line: EnteredLine, draft: ComposerDraft): void => {
-    tui.entered = [...tui.entered, { line, sessionId: line.sessionId, draft }];
+  const followMessage = (line: EnteredLine, draft: ComposerDraft, at = tui.entered.length): void => {
+    tui.entered = tui.entered.toSpliced(at, 0, { line, sessionId: line.sessionId, draft });
     noteUnsent(tui);
   };
   /** The line has ended, and what was no message after all is done with it. */
@@ -2969,7 +2978,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
     if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
-      setTransientStatus('A picture goes with a message, not with a command or an answer. Remove it, or send it as a message');
+      setTransientStatus('Pictures and files go with a message, not with a command or an answer. Remove them, or send them as a message');
       renderNow();
       return;
     }

@@ -130,16 +130,15 @@ export class DelegatedTelegramReviewQueue {
     this.db.query('DELETE FROM mod_channel_delegated_reviews WHERE channel_id = ?').run(channelId);
   }
 
-  list(state?: DelegatedReviewState): DelegatedReviewRecord[] {
-    const rows = state
-      ? this.db.query<
-          { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-          [string]
-        >('SELECT * FROM mod_channel_delegated_reviews WHERE state = ? ORDER BY created_at DESC LIMIT 100').all(state)
-      : this.db.query<
-          { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-          []
-        >('SELECT * FROM mod_channel_delegated_reviews ORDER BY created_at DESC LIMIT 100').all();
+  /** The newest 100, of all channels or of one. */
+  list(state?: DelegatedReviewState, channelId?: string): DelegatedReviewRecord[] {
+    const rows = this.db.query<
+      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
+      [string | null, string | null]
+    >(
+      `SELECT * FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)
+       ORDER BY created_at DESC LIMIT 100`,
+    ).all(state ?? null, channelId ?? null);
     return rows.map((r) => ({
       id: r.id,
       channelId: r.channel_id,
@@ -174,7 +173,7 @@ export class DelegatedTelegramReviewQueue {
       "UPDATE mod_channel_delegated_reviews SET state = ?, resolved_at = ? WHERE id = ? AND state = 'pending'",
     ).run(decision, now, id);
     if (res.changes === 0) {
-      throw new Error(`Delegated review "${id}" not found or already resolved`);
+      throw new Error('This message was already approved or rejected.');
     }
     const row = this.db.query<
       { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },

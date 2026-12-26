@@ -6,7 +6,7 @@ import type { ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure } from './modals/notice.ts';
-import { mostPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
+import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -31,6 +31,8 @@ export interface Pages<Page, Visit> {
   /** The pages gone through to the one shown, each with the row that was selected on it. */
   readonly path: Array<{ readonly page: Page; selectedIndex: number }>;
   selectedIndex: number;
+  /** The rows of a longer text that were scrolled past. */
+  scroll?: number | undefined;
   search: string;
   editor?: PageEditor<Visit> | undefined;
   statusNotice?: string | undefined;
@@ -44,15 +46,17 @@ export interface View<Visit> extends Omit<PageView, 'rows'> {
 export interface PagesOnScreen {
   readonly view: PageView;
   readonly selectedIndex: number;
+  readonly scroll?: number | undefined;
   readonly editor: PageEditorView | undefined;
   readonly notice: string | undefined;
 }
 
 /** What is drawn; everything that can change on the screen is in it. */
-export function pagesOnScreen<Page, Visit>({ selectedIndex, editor, statusNotice }: Pages<Page, Visit>, view: View<Visit>): PagesOnScreen {
+export function pagesOnScreen<Page, Visit>({ selectedIndex, scroll, editor, statusNotice }: Pages<Page, Visit>, view: View<Visit>): PagesOnScreen {
   return {
     view,
     selectedIndex,
+    scroll,
     editor: editor && {
       label: editor.label,
       help: editor.help,
@@ -130,6 +134,7 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   private clear(): void {
     this.screen.editor = undefined;
     this.screen.search = '';
+    this.screen.scroll = 0;
     this.screen.statusNotice = undefined;
   }
 
@@ -186,7 +191,7 @@ export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string
   return true;
 }
 
-const onOneLine = (text: string): string => text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' ');
+const onOneLine =(text: string): string => text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' ');
 
 function wrote<Visit>(editor: PageEditor<Visit>, buffer: ComposerBuffer): void {
   editor.text = buffer.getDisplayText();
@@ -209,8 +214,29 @@ function pressInText(buffer: ComposerBuffer, { name, ctrl, alt, shift }: ModalKe
   return true;
 }
 
+const SCROLL_PAGE = 10;
+
+/** Up and down go through the rows first and then through the longer text. `false` when that is not where the key leads. */
+function scrollOnPage<Page, Visit>(screen: Pages<Page, Visit>, view: View<Visit>, tui: TuiSessionState, { name }: ModalKeyEvent, nav: ModalNav): boolean {
+  const longest = longestPageScroll({ ...pagesOnScreen(screen, view), ...tui.getSize() });
+  const from = Math.min(screen.scroll ?? 0, longest);
+  const isUp = nav === 'move-up' || name === 'up';
+  const isDown = nav === 'move-down' || name === 'down';
+  const step = name === 'home' || name === 'end'
+    ? (name === 'end' ? longest : -longest)
+    : name === 'pageup' || name === 'pagedown'
+      ? (name === 'pagedown' ? SCROLL_PAGE : -SCROLL_PAGE)
+      : isUp && from > 0 ? -1 : isDown && screen.selectedIndex >= view.rows.length - 1 ? 1 : 0;
+  if (step === 0) return false;
+  screen.scroll = Math.max(0, Math.min(longest, from + step));
+  return true;
+}
+
 /** `false` when nothing changes on the screen. */
-export function pressOnPage<Page, Visit>(screen: Pages<Page, Visit>, { rows, search }: View<Visit>, visit: Visit, ev: ModalKeyEvent, nav: ModalNav): boolean {
+export function pressOnPage<Page, Visit extends AnyVisit>(
+  screen: Pages<Page, Visit>, view: View<Visit>, visit: Visit, ev: ModalKeyEvent, nav: ModalNav,
+): boolean {
+  const { rows, search } = view;
   const { editor } = screen;
   if (editor) {
     if (editor.buffer && pressInText(editor.buffer, ev)) {
@@ -229,6 +255,7 @@ export function pressOnPage<Page, Visit>(screen: Pages<Page, Visit>, { rows, sea
     return true;
   }
 
+  if (view.written && scrollOnPage(screen, view, visit.tui, ev, nav)) return true;
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
@@ -263,8 +290,12 @@ export interface PagesModal {
   escape(): void;
 }
 
+interface AnyVisit {
+  readonly tui: TuiSessionState;
+}
+
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
-export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<Page, unknown>> implements PagesModal {
+export abstract class PagesScreen<Page> extends PagesVisit<Page, AnyVisit, Pages<Page, AnyVisit>> implements PagesModal {
   readonly kind = 'pages';
   abstract readonly name: string;
 
@@ -272,7 +303,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     super(tui, renderNow, { path: [{ page: first, selectedIndex: 0 }], selectedIndex: 0, search: '' });
   }
 
-  protected abstract view(page: Page): View<unknown>;
+  protected abstract view(page: Page): View<AnyVisit>;
 
   /** Runs after a key has selected another row. */
   protected selected(_page: Page, _index: number): void {}
@@ -303,29 +334,11 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     return pagesOnScreen(this.screen, this.view(this.page));
   }
 
-  /** The keys that go through the text of a page; `false` for the others. */
-  private scroll(view: View<unknown>, { name }: ModalKeyEvent, nav: ModalNav): boolean {
-    const { screen } = this;
-    const most = mostPageScroll({ view, editor: undefined, notice: screen.statusNotice, ...this.tui.getSize() });
-    const from = Math.min(most, screen.selectedIndex);
-    if (name === 'home') screen.selectedIndex = 0;
-    else if (name === 'end') screen.selectedIndex = most;
-    else if (nav === 'move-up' || name === 'up' || name === 'pageup') screen.selectedIndex = Math.max(0, from - (name === 'pageup' ? 10 : 1));
-    else if (nav === 'move-down' || name === 'down' || name === 'pagedown') screen.selectedIndex = Math.min(most, from + (name === 'pagedown' ? 10 : 1));
-    else return false;
-    return true;
-  }
-
   press(ev: ModalKeyEvent, nav: ModalNav): void {
     const { page } = this;
-    const view = this.view(page);
     this.isDropping = false;
-    if (view.text !== undefined && !this.screen.editor) {
-      if (this.scroll(view, ev, nav)) this.renderNow();
-      return;
-    }
     const before = this.screen.selectedIndex;
-    if (!pressOnPage(this.screen, view, this, ev, nav)) return;
+    if (!pressOnPage(this.screen, this.view(page), this, ev, nav)) return;
     if (this.page === page && this.screen.selectedIndex !== before) this.selected(page, this.screen.selectedIndex);
     this.renderNow();
   }

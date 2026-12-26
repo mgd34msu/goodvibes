@@ -56,6 +56,7 @@ import {
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
+import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
@@ -1002,7 +1003,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING) {
+      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
         throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
       }
       if (p.key === 'modules.enabled') {
@@ -1352,7 +1353,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING) {
+      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
         throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
       }
       if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {

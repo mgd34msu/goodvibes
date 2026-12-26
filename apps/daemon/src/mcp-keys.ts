@@ -41,11 +41,11 @@ export function shownKey(headers: Values | undefined, saved?: string): McpServer
   return isAuthorization(header) && HAS_SCHEME_RE.test(headers?.[header] ?? '') ? {} : { header };
 }
 
-/** The headers with another key, or without one; the others stay. */
+/** The headers with another key, or without one; the others stay. A server can have a key in more than one header. */
 export function withKey(headers: Values | undefined, saved: string | undefined, key: McpKeyChange | null): { readonly headers: Record<string, string>; readonly header?: string } {
   const old = keyHeaderOf(headers, saved);
-  const others = Object.entries(headers ?? {}).filter(([name]) => name !== old);
-  if (!key) return { headers: Object.fromEntries(others) };
+  const all = Object.entries(headers ?? {});
+  if (!key) return { headers: Object.fromEntries(all.filter(([name]) => name !== old)) };
   const value = key.value.trim();
   if (!value) throw new Error('The key is empty.');
   if (/[\r\n\0]/.test(value)) throw new Error('The key has more than one line.');
@@ -53,8 +53,11 @@ export function withKey(headers: Values | undefined, saved: string | undefined, 
   if (!HEADER_NAME_RE.test(header)) throw new Error(`"${header}" is not the name of a header.`);
   if (OWN_HEADER_RE.test(header)) throw new Error(`The header "${header}" is not free for a key.`);
   const sent = key.header?.trim() || HAS_SCHEME_RE.test(value) ? value : `Bearer ${value}`;
+  const isIt = (name: string): boolean => name.toLowerCase() === header.toLowerCase();
+  // It takes the place of what is in its header; in a header that is new it takes the place of the key there was.
+  const isNew = !all.some(([name]) => isIt(name));
   return {
-    headers: { ...Object.fromEntries(others.filter(([name]) => name.toLowerCase() !== header.toLowerCase())), [header]: sent },
+    headers: { ...Object.fromEntries(all.filter(([name]) => !isIt(name) && !(isNew && name === old))), [header]: sent },
     header,
   };
 }

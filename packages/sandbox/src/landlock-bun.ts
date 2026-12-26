@@ -47,7 +47,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, shared, names, takenAt, tmux] =[(1 << 13) - 1, 0n, false];
+let [every, scope, hasRight, databases, shared, names, takenAt, tmux] = [(1 << 13) - 1, 0n, false, null];
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -65,6 +65,7 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
   else if (kind === "taken") takenAt = value;
+  else if (kind === "databases") databases = new RegExp("^" + value + "$");
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") {
@@ -1018,7 +1019,8 @@ const socketAt = (address) => {
   if (whole.startsWith("\0")) return /^\0\/tmp\/\.X11-unix\/X\d+$/.test(whole) || hasName(whole) ? address : 1;
   const path = openFolder(asSeen(0xffffff9cn, whole.replace(/\0.*/s, "")));
   if (!path) return error;
-  if (!(hasRight ? placeOfOpen(opened.at(-1), true) : mayUse(readlink(path) ?? ""))) return 13;
+  const real = readlink(path) ?? "";
+  if (!databases?.test(real) && !(hasRight ? placeOfOpen(opened.at(-1), true) : mayUse(real))) return 13;
   return Buffer.from("\x01\0" + path + "\0", "latin1");
 };
 // Whether a socket of the session still has this name, and not one of another program by now.

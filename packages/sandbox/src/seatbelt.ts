@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -68,7 +69,8 @@ export const seatbeltStart = (gitVars: Readonly<Record<string, string>>, gitFold
 
 /**
  * The sockets below some folders, for programs on this computer. Through one of a program outside the sandbox another could
- * be started there, so a command reaches only those in folders that it can write to.
+ * be started there, so a command reaches only those in folders that it can write to, and databases. `(allow network*)`
+ * alone opens all of them.
  */
 const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readonly string[] =>
   folders.map((path) => `(${what} network-outbound (remote unix-socket (subpath "${path}")))\n(${what} network-bind (local unix-socket (subpath "${path}")))`);
@@ -586,7 +588,7 @@ export function buildSeatbeltProfile(
     '(allow system-socket (socket-domain AF_UNIX))',
     '(deny network-outbound (remote unix-socket))',
     // Host names are looked up through the first one.
-    ...(isolateNetwork ? [] : ['(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog"))']),
+    ...(isolateNetwork ? [] : [`(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog") (regex #"^${DATABASE_SOCKETS}$"))`]),
     ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
     ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets].map(escapeSbplString)),
     ...socketRules('allow', ownWritable),

@@ -86,6 +86,8 @@ export interface ContainedRunOptions {
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
+  /** What the command reads. Nothing without it. */
+  readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
@@ -306,6 +308,7 @@ export async function runContained(
     const proc = Bun.spawn(cmd, {
       cwd,
       env,
+      stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,

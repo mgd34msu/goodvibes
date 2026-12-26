@@ -68,6 +68,8 @@ export interface MultiRepoRestoreResult {
   readonly safetyCheckpoints: readonly CheckpointRecord[];
   /** What the restore left alone because it is, or belongs to, another repository inside the folders (full paths). */
   readonly leftAlone?: readonly string[] | undefined;
+  /** What stays in the folders since it can have been there at the checkpoint, which does not hold it (full paths). */
+  readonly notRemoved?: readonly string[] | undefined;
 }
 
 export class MultiRepoRestoreRollbackError extends Error {
@@ -313,13 +315,16 @@ export async function restoreMultiRepoCheckpointGroup(
   // A driver that cannot rewind its own conversation keeps the restored files.
   const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
-  const leftAlone = restored.flatMap((r) => (r.result.leftAlone ?? []).map((path) => join(r.cwd, path)));
+  const inAll = (which: 'leftAlone' | 'notRemoved'): readonly string[] =>
+    restored.flatMap((r) => (r.result[which] ?? []).map((path) => join(r.cwd, path)));
+  const [leftAlone, notRemoved] = [inAll('leftAlone'), inAll('notRemoved')];
   return {
     groupId: input.groupId,
     driverRolledBack,
     restored,
     safetyCheckpoints: allSafetyCheckpoints,
     ...(leftAlone.length > 0 ? { leftAlone } : {}),
+    ...(notRemoved.length > 0 ? { notRemoved } : {}),
   };
 }
 

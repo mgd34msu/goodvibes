@@ -20,8 +20,9 @@ import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pag
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type SchedulePage =
-  | { readonly at: 'schedule' | 'prompt' | 'history' | 'delete' }
-  | { readonly at: 'run'; readonly run: ListedScheduleRun }
+  | { readonly at: 'schedule' | 'history' | 'delete' }
+  | { readonly at: 'prompt'; readonly text: string }
+  | { readonly at: 'run'; readonly run: ListedScheduleRun; readonly text: string }
   | { readonly at: 'new' | 'project' | 'when' | 'unit' | 'zone' };
 
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
@@ -174,12 +175,12 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     }
     const { schedule } = this;
     if (!schedule) return { title: 'Schedule', lines: [{ text: 'This schedule was deleted.', isWarning: true }], rows: [] };
-    const { name, prompt } = schedule;
+    const { name } = schedule;
     switch (page.at) {
       case 'schedule': return this.scheduleView(schedule);
-      case 'prompt': return { title: `${name}: what it does`, lines: [], rows: [], text: prompt };
+      case 'prompt': return { title: `${name}: what it does`, lines: [], rows: [], written: page };
       case 'history': return this.historyView(name);
-      case 'run': return { title: `${name}: ${scheduleRunText(page.run.status)}, ${runTime(page.run)}`, lines: [], rows: [], text: page.run.note ?? '' };
+      case 'run': return { title: `${name}: ${scheduleRunText(page.run.status)}, ${runTime(page.run)}`, lines: [], rows: [], written: page };
       case 'delete': return {
         title: `Delete ${name}?`,
         lines: [{ text: 'The history of its runs is deleted with it.' }],
@@ -201,7 +202,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
       lines: [...(desc ? [{ text: desc }] : []), ...(areOff ? [{ text: areOff, isWarning: true }] : [])],
       rows: [
         ...(hasRunOnce ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', run: () => this.toggle(schedule) }]),
-        { id: 'prompt', label: 'What it does', detail: prompt.slice(0, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
+        { id: 'prompt', label: 'What it does', detail: prompt.slice(0, ROW_CHARS), run: () => this.open({ at: 'prompt', text: prompt }) },
         {
           id: 'history',
           label: 'History',
@@ -229,7 +230,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         label: runTime(run),
         right: scheduleRunText(run.status),
         isDanger: isFailedScheduleRun(run),
-        ...(run.note ? { detail: run.note.slice(0, ROW_CHARS), run: () => this.open({ at: 'run', run }) } : {}),
+        ...(run.note ? { detail: run.note.slice(0, ROW_CHARS), run: () => this.open({ at: 'run', run, text: run.note ?? '' }) } : {}),
       })),
     };
   }

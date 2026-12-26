@@ -848,6 +848,8 @@ pub fn run() {
             Err(_) => None,
         }
     };
+    #[cfg(target_os = "linux")]
+    outside::remember_plugins(&resolve_v4_home());
 
     #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()

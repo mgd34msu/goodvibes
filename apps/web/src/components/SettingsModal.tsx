@@ -1,12 +1,23 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { Suspense, useEffect, useRef, useState } from 'react';
+import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
+import {
+  nameOfProgram,
+  programState,
+  ruleLine,
+  SPEECH_WORDS,
+  speechServiceName,
+  type ClientRuntimeState,
+  type GoodVibesClient,
+  type SpeechService,
+} from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   DRIVER_IDS,
   KEEPS_CONVERSATIONS,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  typedSecret,
   type DriverId,
   type PermissionMode,
   type ReasoningEffort,
@@ -20,13 +31,11 @@ import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
-import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
+import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
-import { speechServiceDoes, speechServiceName, speechServiceStands, type SpeechService } from '../lib/speech-services.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -39,13 +48,16 @@ import {
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { Connections } from './Connections.tsx';
 import { DecisionModel, useDecisionModel } from './DecisionModel.tsx';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
@@ -56,6 +68,7 @@ import {
   type ProviderEntry,
   type SettingsSection,
 } from './settings-sections.ts';
+import { SpeechServices } from './SpeechServices.tsx';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
@@ -85,6 +98,8 @@ interface Exposure {
 }
 
 const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
+const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
+const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
 export function SettingsModal(props: {
   readonly open: boolean;
@@ -178,11 +193,6 @@ export function SettingsModal(props: {
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
-  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
-  const [pairCode, setPairCode] = useState('');
-  const [pairQrSvg, setPairQrSvg] = useState('');
-  const [pairUrl, setPairUrl] = useState('');
-  const pairingAsked = useRef(0);
   const usageReqGenRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -192,8 +202,6 @@ export function SettingsModal(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const [hostEpoch, setHostEpoch] = useState(0);
-
-  const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
   const stopActiveAudio = (): void => {
     if (activeAudioRef.current) {
@@ -291,10 +299,6 @@ export function SettingsModal(props: {
       setStoredVoiceName('');
       setTypedVoiceName(undefined);
       setSavingVoice(false);
-      setPairingBaseOrigin(getDefaultPairingOrigin(client));
-      setPairCode('');
-      setPairQrSvg('');
-      setPairUrl('');
     }
   }, [client]);
 
@@ -478,17 +482,21 @@ export function SettingsModal(props: {
             </div>
 
             {([
-              ['harnesses', 'Harnesses & Routing', Cpu],
-              ['providers', isRead(readings['providers']) ? `Providers (${providers.length})` : 'Providers', KeyRound],
-              ['permissions', 'Permissions & Jev', Shield],
-              ['voice', 'Voice', Volume2],
-              ['remote', 'Remote & QR Pairing', QrCode],
-              ['modules', isRead(readings['modules']) ? `Modules (${modules.length})` : 'Modules', Puzzle],
-              ['plugins', 'Plugins & Bundles', Puzzle],
-              ['appearance', 'Appearance & Theme', Palette],
-              ['diagnostics', 'Diagnostics & Health', Activity],
-              ['migration', 'v3 Import & System', Upload],
-            ] as const).map(([id, label, Icon]) => {
+              ['harnesses', Cpu],
+              ['providers', KeyRound],
+              ['permissions', Shield],
+              ['voice', Volume2],
+              ['remote', QrCode],
+              ['modules', Puzzle],
+              ['plugins', Puzzle],
+              ['appearance', Palette],
+              ['diagnostics', Activity],
+              ['migration', Upload],
+            ] as const).map(([id, Icon]) => {
+              const count = id === 'providers' ? providers.length : modules.length;
+              const label = (id === 'providers' || id === 'modules') && isRead(readings[id])
+                ? `${SETTINGS_SECTION_META[id].title} (${count})`
+                : SETTINGS_SECTION_META[id].title;
               const hasSearchHit = Boolean(q) && (
                 label.toLowerCase().includes(q)
                 || SETTINGS_SEARCH_INDEX.some((entry) => entry.section === id && (entry.title.toLowerCase().includes(q) || entry.keywords.includes(q)))
@@ -504,7 +512,7 @@ export function SettingsModal(props: {
                   onClick={() => setSection(id)}
                 >
                   <span className="gv-row"><Icon size={14} /> {label}</span>
-                  {hasSearchHit && <span className="gv-pill gv-pill-ok">hit</span>}
+                  {hasSearchHit && <span className="gv-pill gv-pill-ok">found</span>}
                 </button>
               );
             })}
@@ -537,13 +545,13 @@ export function SettingsModal(props: {
             <div className="gv-settings-pane">
             {q && (
               <div className="gv-card" style={{ marginBottom: 12 }}>
-                <strong>Matching Settings Sections</strong>
+                <strong>Go to</strong>
                 <div className="gv-row-wrap">
                   {SETTINGS_SEARCH_INDEX.filter(
                     (e) => e.title.toLowerCase().includes(q) || e.keywords.includes(q),
                   ).map((e) => (
                     <button
-                      key={e.section}
+                      key={e.title}
                       type="button"
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
                       onClick={() => setSection(e.section)}
@@ -580,7 +588,7 @@ export function SettingsModal(props: {
                       <Sparkles size={15} style={{ color: theme === 'neon' ? 'var(--accent)' : 'var(--text-3)' }} />
                       <div>
                         <strong>GoodVibes Neon</strong>
-                        <div className="gv-muted" style={{ fontSize: 12 }}>Deep midnight obsidian with cyan &amp; magenta synthwave glow.</div>
+                        <div className="gv-muted" style={{ fontSize: 12 }}>Almost black, with cyan and magenta.</div>
                       </div>
                     </div>
                     <button
@@ -596,9 +604,9 @@ export function SettingsModal(props: {
                   </div>
                 </div>
                 <div className="gv-card">
-                  <strong>Density &amp; Motion</strong>
+                  <strong>Spacing, motion and chats</strong>
                   <div className="gv-row-wrap">
-                    <div className="gv-segmented" role="group" aria-label="Density">
+                    <div className="gv-segmented" role="group" aria-label="Spacing">
                       <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
                       <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
                     </div>
@@ -617,7 +625,7 @@ export function SettingsModal(props: {
                           window.dispatchEvent(new CustomEvent('gv-memory-provenance-changed', { detail: next }));
                         }}
                       />
-                      Show Memory Provenance chips in chat (opt-in)
+                      Show under a reply which memories and knowledge it was given
                     </label>
                   </div>
                 </div>
@@ -627,8 +635,10 @@ export function SettingsModal(props: {
             {section === 'harnesses' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Default Harness (Unmapped Providers)</strong>
+                  <strong>Program for new chats</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>The one you choose in a chat becomes this one.</div>
                   <select
+                    aria-label="Program for new chats"
                     className="gv-select"
                     value={state.defaultDriver}
                     disabled={!client || state.connection !== 'connected'}
@@ -641,19 +651,20 @@ export function SettingsModal(props: {
                       });
                     }}
                   >
-                    {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                    {PROGRAM_CHOICES}
                   </select>
                 </div>
 
                 <div className="gv-card">
-                  <strong>Concurrent Per-Provider CLI Harnesses</strong>
+                  <strong>Programs by provider</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Run OpenAI, Anthropic (Claude), Meta, and Google subscriptions concurrently without cross-vendor routing.
+                    When you choose a model of one of these providers in a GoodVibes chat, this program runs it, with the account you use there.
                   </div>
-                  {(['openai', 'anthropic', 'meta', 'google'] as const).map((prov) => (
+                  {PROVIDERS_WITH_A_PROGRAM.map(([prov, name]) => (
                     <div key={prov} className="gv-row-between">
-                      <span style={{ textTransform: 'capitalize' }}>{prov}</span>
+                      <span>{name}</span>
                       <select
+                        aria-label={`Program for ${name}`}
                         className="gv-select"
                         value={state.providerDrivers[prov] ?? 'native'}
                         disabled={!client || state.connection !== 'connected'}
@@ -666,7 +677,7 @@ export function SettingsModal(props: {
                           });
                         }}
                       >
-                        {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                        {PROGRAM_CHOICES}
                       </select>
                     </div>
                   ))}
@@ -678,17 +689,16 @@ export function SettingsModal(props: {
                 <ProgramSwitches title="Usage History" switches={USAGE_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
-                  <strong>Max Tool Rounds</strong>
+                  <strong>Tool rounds in a reply</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Maximum sequential tool-call rounds per turn for GoodVibes Native (default <code>200</code>, <code>0</code> = unlimited, <code>1–1000</code>).
+                    How often GoodVibes' own agent may use tools one after another in one reply, or 0 for as often as it needs. It is 200 at first.
                   </div>
                   <div className="gv-row">
                     <input
-                      aria-label="Max Tool Rounds"
+                      aria-label="Tool rounds in a reply"
                       className="gv-input"
                       type="number"
                       min={0}
-                      max={1000}
                       step={1}
                       style={{ width: 120 }}
                       value={maxToolRoundsInput}
@@ -704,8 +714,8 @@ export function SettingsModal(props: {
                         if (!reqClient || state.connection !== 'connected' || savingMaxToolRounds) return;
                         const trimmed = maxToolRoundsInput.trim();
                         const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-                        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 1000) {
-                          onNotify('Max Tool Rounds must be an integer between 0 and 1000 (0 = unlimited).', 'error');
+                        if (!Number.isSafeInteger(parsed)) {
+                          onNotify('Enter a whole number, or 0.', 'error');
                           return;
                         }
                         const reqHostGen = hostGenRef.current;
@@ -716,9 +726,7 @@ export function SettingsModal(props: {
                             setStoredToolRounds(String(parsed));
                             setTypedToolRounds((now) => (now === typedToolRounds ? undefined : now));
                             onNotify(
-                              parsed === 0
-                                ? 'Saved Max Tool Rounds: unlimited (0)'
-                                : `Saved Max Tool Rounds: ${parsed}`,
+                              parsed === 0 ? 'Saved: as many tool rounds as a reply needs.' : `Saved: up to ${parsed} tool rounds in a reply.`,
                               'success',
                             );
                           }
@@ -737,24 +745,21 @@ export function SettingsModal(props: {
 
                 <div className="gv-card">
                   <div className="gv-row-between">
-                    <strong>Installed Drivers &amp; Quota Windows ({state.drivers.length})</strong>
+                    <strong>Programs and what is used of their limits</strong>
                     <button type="button" className="gv-btn" onClick={() => void refreshUsage(true)}>
-                      <RefreshCw size={12} /> Probe Usage
+                      <RefreshCw size={12} /> Check again
                     </button>
                   </div>
                   {readings['programs'] && <ReadingLine reading={readings['programs']} what="How the programs are now" />}
-                  {readings['usage'] && <ReadingLine reading={readings['usage']} what="How much of their quota is used" />}
+                  {readings['usage'] && <ReadingLine reading={readings['usage']} what="What is used of their limits" />}
                   {state.drivers.map((d) => {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
                     const setup = programSetups.of(d.id);
                     return (
                       <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span><strong>{d.displayName || d.id}</strong> ({d.id})</span>
-                          <div className="gv-row">
-                            <span className={`gv-pill ${d.installed ? 'gv-pill-ok' : ''}`}>{d.installed ? 'installed' : 'not found'}</span>
-                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : d.signInUnknown ? 'sign-in not known' : 'unauth'}</span>
-                          </div>
+                          <strong>{d.displayName || d.id}</strong>
+                          <span className={`gv-pill ${programState(d) === 'ready' ? 'gv-pill-ok' : ''}`}>{programState(d)}</span>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
                         {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (
@@ -776,6 +781,9 @@ export function SettingsModal(props: {
                     );
                   })}
                 </div>
+                <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
+                  <DriversAndContextPanel client={client} connected={state.connection === 'connected'} onNotify={onNotify} />
+                </Suspense>
               </div>
             )}
 
@@ -818,7 +826,8 @@ export function SettingsModal(props: {
                   <Connections client={client} state={state} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
-                  <strong>Built-In Native Providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
+                  <strong>All providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>With your key, their models are in the model picker.</div>
                   {filteredProviders.map((p) => (
                     <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div className="gv-row-between" style={{ fontSize: 12 }}>
@@ -829,7 +838,7 @@ export function SettingsModal(props: {
                         <div className="gv-row">
                           {p.hold
                             ? <span className="gv-pill gv-pill-warn">{keyHoldLine(p.hold)}</span>
-                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>}
+                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'ready' : 'not set up'}</span>}
                           {p.apiKeyEnv && (
                             <button
                               type="button"
@@ -839,20 +848,22 @@ export function SettingsModal(props: {
                                 setEditingKeyValue('');
                               }}
                             >
-                              <KeyRound size={11} /> Set Key
+                              <KeyRound size={11} /> Set key
                             </button>
                           )}
                         </div>
                       </div>
                       {p.apiKeyEnv && editingKeyEnv === p.apiKeyEnv && (
                         <div className="gv-row">
-                          <input
+                          <SecretInput
+                            {...AS_TYPED}
                             className="gv-input"
-                            style={{ flex: 1 }}
-                            type="password"
-                            placeholder={`Enter ${p.apiKeyEnv} (encrypted with AES-256-GCM)...`}
+                            style={{ flex: 1, minWidth: 0 }}
+                            autoComplete="new-password"
+                            aria-label={`Key for ${resolveProviderDisplayName(p)}`}
+                            placeholder="Stored encrypted"
                             value={editingKeyValue}
-                            onChange={(e) => setEditingKeyValue(e.target.value)}
+                            onText={setEditingKeyValue}
                           />
                           <button
                             type="button"
@@ -863,7 +874,7 @@ export function SettingsModal(props: {
                               if (!reqClient) return;
                               const reqHostGen = hostGenRef.current;
                               try {
-                                await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
+                                await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: typedSecret(editingKeyValue) });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 // Another key may be typed by now.
                                 if (typedKey.current.name === p.apiKeyEnv && typedKey.current.value === editingKeyValue) {
@@ -872,7 +883,7 @@ export function SettingsModal(props: {
                                 }
                                 await refreshProviders();
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                onNotify(`Stored encrypted key ${p.apiKeyEnv}`, 'success');
+                                onNotify(`Saved the key for ${resolveProviderDisplayName(p)}.`, 'success');
                               } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                             }}
                           >
@@ -883,9 +894,6 @@ export function SettingsModal(props: {
                     </div>
                   ))}
                 </div>
-                <Suspense fallback={<div className="gv-lazy-fallback">Loading Driver Auth &amp; Context Windows…</div>}>
-                  <DriversAndContextPanel client={client} connected={state.connection === 'connected'} onNotify={onNotify} />
-                </Suspense>
               </div>
             )}
 
@@ -904,7 +912,7 @@ export function SettingsModal(props: {
                       try {
                         await callWithStepUp('autonomy.set', { level });
                         if (isCurrentHost(reqClient, reqHostGen)) {
-                          onNotify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+                          onNotify(`Autonomy: ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
                         }
                       } catch (err) {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -912,9 +920,9 @@ export function SettingsModal(props: {
                     }}
                   />
                   <div className="gv-row-between" style={{ marginTop: 4 }}>
-                    <span className="gv-muted" style={{ fontSize: 12 }}>Underlying Permission Mode</span>
+                    <span className="gv-muted" style={{ fontSize: 12 }}>Permission mode behind this level</span>
                     <select
-                      aria-label="Underlying Permission Mode"
+                      aria-label="Permission mode behind this level"
                       className="gv-select"
                       value={state.permissionMode}
                       disabled={state.connection !== 'connected'}
@@ -930,7 +938,7 @@ export function SettingsModal(props: {
                             void callWithStepUp('permissions.setMode', { mode })
                               .then(() => {
                                 if (isCurrentHost(reqClient, reqHostGen)) {
-                                  onNotify(`Permission mode set to ${mode}`, 'success');
+                                  onNotify(`Permission mode: ${mode}`, 'success');
                                 }
                               })
                               .catch((err) => {
@@ -943,26 +951,36 @@ export function SettingsModal(props: {
                       {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
                     </select>
                   </div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>{PERMISSION_MODE_MEANINGS[state.permissionMode]}</div>
                 </div>
                 <DecisionModel {...decisionModel} />
 
                 <div className="gv-card">
-                  <strong>Durable Allow / Deny Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>
-                  <div className="gv-row-wrap">
-                    <input className="gv-input" style={{ width: 100 }} placeholder="Tool (exec)" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
-                    <select className="gv-select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as 'allow' | 'deny')}>
-                      <option value="allow">allow</option>
-                      <option value="deny">deny</option>
+                  <strong>Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    What is always allowed or always refused, without asking you. An answer you keep on a card becomes a rule too.
+                  </div>
+                  <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
+                    <select aria-label="Allow or refuse" className="gv-select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as 'allow' | 'deny')}>
+                      <option value="allow">Allow</option>
+                      <option value="deny">Refuse</option>
                     </select>
-                    <select className="gv-select" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
-                      <option value="workspace">workspace</option>
-                      <option value="always">always</option>
-                      <option value="session">session</option>
+                    <Field label="Tool">
+                      <input {...AS_TYPED} className="gv-input" style={{ width: 130 }} placeholder="exec" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
+                    </Field>
+                    <select aria-label="Where the rule counts" className="gv-select" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
+                      <option value="workspace">in this project</option>
+                      <option value="always">everywhere</option>
+                      <option value="session">in this chat</option>
                     </select>
                   </div>
-                  <div className="gv-row">
-                    <input className="gv-input" style={{ flex: 1 }} placeholder="Optional commandPrefix (e.g. git status)" value={ruleCmdPrefix} onChange={(e) => setRuleCmdPrefix(e.target.value)} />
-                    <input className="gv-input" style={{ flex: 1 }} placeholder="Optional pathPrefix (e.g. src/)" value={rulePathPrefix} onChange={(e) => setRulePathPrefix(e.target.value)} />
+                  <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
+                    <Field label="Only commands that start with">
+                      <input {...AS_TYPED} className="gv-input" placeholder="git status" value={ruleCmdPrefix} onChange={(e) => setRuleCmdPrefix(e.target.value)} />
+                    </Field>
+                    <Field label="Only files under">
+                      <input {...AS_TYPED} className="gv-input" placeholder="src/" value={rulePathPrefix} onChange={(e) => setRulePathPrefix(e.target.value)} />
+                    </Field>
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
@@ -972,7 +990,7 @@ export function SettingsModal(props: {
                         if (!reqClient) return;
                         const reqHostGen = hostGenRef.current;
                         if (ruleScope === 'session' && !activeSessionId) {
-                          onNotify('Open a chat session first to add a session-scoped rule', 'error');
+                          onNotify('Open the chat first in which the rule should count.', 'error');
                           return;
                         }
                         const emptied = emptiedSince();
@@ -991,7 +1009,7 @@ export function SettingsModal(props: {
                           noteReading('rules');
                           setRuleCmdPrefix(emptied(ruleCmdPrefix));
                           setRulePathPrefix(emptied(rulePathPrefix));
-                          onNotify('Added durable permission rule', 'success');
+                          onNotify('Saved the rule.', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
@@ -1000,23 +1018,20 @@ export function SettingsModal(props: {
                   </div>
                   <ReadingLine reading={readings['rules']} what="The rules" onLoad={() => readRules(true)} />
                   {rules.length === 0 ? (
-                    isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No remembered permission rules yet.</div>
+                    isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
                         <span>
-                          <code>{r.toolName}</code> · {r.action} ({r.scope})
-                          {r.commandPrefix ? <> · cmd: <code>{r.commandPrefix}</code></> : null}
-                          {r.pathPrefix ? <> · path: <code>{r.pathPrefix}</code></> : null}
-                          {r.covers && !r.commandPrefix && !r.pathPrefix ? <> · <code>{r.covers}</code></> : null}
+                          {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
                         </span>
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmSecurityAction({
-                            title: 'Revoke Permission Rule?',
-                            message: `Revoke durable ${r.action} rule for "${r.toolName}" (${r.scope})${r.commandPrefix ? ` [cmd: ${r.commandPrefix}]` : ''}${r.pathPrefix ? ` [path: ${r.pathPrefix}]` : ''}${r.covers && !r.commandPrefix && !r.pathPrefix ? ` [${r.covers}]` : ''}?`,
-                            confirmLabel: 'Revoke Rule',
+                            title: 'Remove this rule?',
+                            message: `${r.action === 'deny' ? 'Refuse' : 'Allow'} ${r.toolName}: ${ruleLine(r)}. Without the rule, the autonomy level decides.`,
+                            confirmLabel: 'Remove the rule',
                             run: async () => {
                               const reqClient = client;
                               if (!reqClient) return;
@@ -1031,7 +1046,7 @@ export function SettingsModal(props: {
                             },
                           })}
                         >
-                          Revoke
+                          Remove
                         </button>
                       </div>
                     ))
@@ -1039,16 +1054,20 @@ export function SettingsModal(props: {
                 </div>
 
                 <div className="gv-card">
-                  <strong>Owner Never-Run Hard-Deny Rail{isRead(readings['neverRun']) ? ` (${neverRunPatterns.length})` : ''}</strong>
+                  <strong>Commands that never run{isRead(readings['neverRun']) ? ` (${neverRunPatterns.length})` : ''}</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Hard-denied shell patterns enforced even in <code>yolo</code> mode.
+                    GoodVibes' own agent is refused a command that fits one of these, at every level, YOLO! too.
                   </div>
-                  <div className="gv-row">
-                    <input className="gv-input gv-mono" style={{ flex: 1 }} placeholder="Pattern (e.g. terraform destroy)" value={neverRunInput} onChange={(e) => setNeverRunInput(e.target.value)} />
-                    <input className="gv-input" style={{ width: 140 }} placeholder="Label (optional)" value={neverRunLabel} onChange={(e) => setNeverRunLabel(e.target.value)} />
+                  <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
+                    <Field label="Command">
+                      <input {...AS_TYPED} className="gv-input gv-mono" placeholder="terraform destroy" value={neverRunInput} onChange={(e) => setNeverRunInput(e.target.value)} />
+                    </Field>
+                    <Field label="Note for yourself (optional)">
+                      <input className="gv-input" value={neverRunLabel} onChange={(e) => setNeverRunLabel(e.target.value)} />
+                    </Field>
                     <button
                       type="button"
-                      className="gv-btn gv-btn-danger"
+                      className="gv-btn gv-btn-accent"
                       disabled={!neverRunInput.trim()}
                       onClick={async () => {
                         const reqClient = client;
@@ -1065,14 +1084,14 @@ export function SettingsModal(props: {
                           noteReading('neverRun');
                           setNeverRunInput(emptied(neverRunInput));
                           setNeverRunLabel(emptied(neverRunLabel));
-                          onNotify('Added never-run safety pattern', 'success');
+                          onNotify('Added. Commands like this no longer run.', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
-                      Block
+                      <Plus size={12} /> Add
                     </button>
                   </div>
-                  <ReadingLine reading={readings['neverRun']} what="The patterns" onLoad={() => readNeverRun(true)} />
+                  <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
                       <span><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
@@ -1082,11 +1101,11 @@ export function SettingsModal(props: {
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          aria-label={`Remove never-run pattern ${p.pattern}`}
+                          aria-label={`Remove ${p.pattern} from the commands that never run`}
                           onClick={() => setConfirmSecurityAction({
-                            title: 'Remove Never-Run Safety Rail?',
-                            message: `Remove hard-deny shell pattern "${p.pattern}"${p.label ? ` (${p.label})` : ''}? Never-Run patterns remain enforced even in YOLO! mode.`,
-                            confirmLabel: 'Remove Pattern',
+                            title: 'Remove from the commands that never run?',
+                            message: `Commands like "${p.pattern}" can run again then. The autonomy level and your rules decide.`,
+                            confirmLabel: 'Remove',
                             run: async () => {
                               const reqClient = client;
                               if (!reqClient) return;
@@ -1109,20 +1128,20 @@ export function SettingsModal(props: {
 
                 <div className="gv-card">
                   <div className="gv-row-between">
-                    <strong>Untrusted-Content Exposure{sessionExposures.length > 0 ? ` (${sessionExposures.length})` : ''}</strong>
+                    <strong>What this chat has read from outside{sessionExposures.length > 0 ? ` (${sessionExposures.length})` : ''}</strong>
                     {activeSessionId && sessionExposures.length > 0 && (
                       <button
                         type="button"
-                        className="gv-btn gv-btn-danger"
+                        className="gv-btn"
                         onClick={() => {
                           const targetSessionId = activeSessionId;
                           if (!targetSessionId) return;
                           const reqClient = client;
                           const reqHostGen = hostGenRef.current;
                           setConfirmSecurityAction({
-                            title: 'Clear Untrusted-Content Exposure?',
-                            message: `Clear the list of ${sessionExposures.length} place(s) session "${targetSessionId}" has read from? The conversation itself does not change.`,
-                            confirmLabel: 'Clear Exposure',
+                            title: 'Empty this list?',
+                            message: 'The chat itself does not change.',
+                            confirmLabel: 'Empty the list',
                             sessionId: targetSessionId,
                             run: async () => {
                               if (!reqClient || !isCurrentHost(reqClient, reqHostGen)) return;
@@ -1135,7 +1154,7 @@ export function SettingsModal(props: {
                                   [targetSessionId]: [],
                                 }));
                                 noteReading(exposuresOf(targetSessionId));
-                                onNotify(`Cleared untrusted-content exposure for session ${targetSessionId}`, 'success');
+                                onNotify('Emptied the list.', 'success');
                               } catch (err) {
                                 if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                               }
@@ -1143,19 +1162,19 @@ export function SettingsModal(props: {
                           });
                         }}
                       >
-                        Clear Untrusted Exposure
+                        Empty the list
                       </button>
                     )}
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    The web pages, email, CI logs, channels and MCP servers this session has read from. A session can read from as many as it needs, and that never locks it or makes it ask more.
+                    Web pages, mails, CI logs, channels and MCP servers. A chat can read from as many as it needs, and that never locks it or makes it ask more.
                   </div>
                   {activeSessionId && <ReadingLine reading={readings[exposuresOf(activeSessionId)]} what="The list" />}
                   {!activeSessionId ? (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>No active session selected.</div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>No chat is open.</div>
                   ) : sessionExposures.length === 0 ? (
                     isRead(readings[exposuresOf(activeSessionId)])
-                      && <div className="gv-muted" style={{ fontSize: 12 }}>This session has read nothing from outside.</div>
+                      && <div className="gv-muted" style={{ fontSize: 12 }}>This chat has read nothing from outside.</div>
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                       {sessionExposures.map((ex, idx) => (
@@ -1207,24 +1226,17 @@ export function SettingsModal(props: {
                   {readings['voiceLanguage'] && <ReadingLine reading={readings['voiceLanguage']} what="The language that is chosen" />}
                 </div>
                 <div className="gv-card">
-                  <strong>Speech Services</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    They write down what you say into the microphone and read answers aloud. Without the name of a voice, a service takes one for the language of the text.
-                  </div>
+                  <strong>{SPEECH_WORDS.title}</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>{SPEECH_WORDS.about}</div>
                   {!isVoiceOff && <ReadingLine reading={readings['voiceProviders']} what="The speech services" />}
                   {voiceChoiceProblem && <ReadingLine reading={voiceChoiceProblem} what="The service and the voice that are chosen" />}
                   {isVoiceOff && (
                     <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-voice" onOn={readVoiceProviders} onError={notifyRpcErr}>
-                      Voice is switched off.
+                      {SPEECH_WORDS.isOff}
                     </SwitchedOff>
                   )}
-                  {voiceProviders.map((service) => (
-                    <div key={service.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span><strong>{speechServiceName(service.id)}</strong> {speechServiceDoes(service)}</span>
-                      <span className={`gv-pill ${service.available ? 'gv-pill-ok' : ''}`}>{speechServiceStands(service)}</span>
-                    </div>
-                  ))}
-                  <div className="gv-row">
+                  <SpeechServices client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
+                  <Field label={SPEECH_WORDS.reader}>
                     <select
                       className="gv-select"
                       value={voicePrefProvider}
@@ -1246,16 +1258,14 @@ export function SettingsModal(props: {
                         }
                       }}
                     >
-                      <option value="">First one that is ready</option>
+                      <option value="">{SPEECH_WORDS.anyReader}</option>
                       {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{speechServiceName(v.id)}</option>)}
                     </select>
-                    <input
-                      className="gv-input"
-                      style={{ flex: 1 }}
-                      placeholder="Voice name (optional)"
-                      value={voicePrefName}
-                      onChange={(e) => setTypedVoiceName(e.target.value)}
-                    />
+                  </Field>
+                  <Field label={SPEECH_WORDS.voice}>
+                    <input {...AS_TYPED} className="gv-input" value={voicePrefName} onChange={(e) => setTypedVoiceName(e.target.value)} />
+                  </Field>
+                  <div className="gv-row">
                     <button
                       type="button"
                       className="gv-btn"
@@ -1365,99 +1375,19 @@ export function SettingsModal(props: {
             )}
 
             {section === 'remote' && !isPairingOff && (
-              <div className="gv-dest-stack">
-                <div className="gv-card">
-                  <strong>Remote Device Pairing &amp; QR Code</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Generate a single-use 5-minute pairing code &amp; scannable ISO 18004 QR handoff link for mobile or remote browsers.
-                  </div>
-                  <label className="gv-muted" style={{ fontSize: 11 }}>
-                    Reachable Daemon Origin (Tailscale HTTPS, Cloudflare Tunnel, or LAN URL)
-                    <input
-                      className="gv-input"
-                      style={{ marginTop: 4 }}
-                      aria-label="Settings pairing base origin URL"
-                      placeholder="https://my-box.tailnet.ts.net"
-                      value={pairingBaseOrigin}
-                      onChange={(e) => {
-                        // A code is for the address it was made with.
-                        pairingAsked.current += 1;
-                        setPairingBaseOrigin(e.target.value);
-                        setPairCode('');
-                        setPairQrSvg('');
-                        setPairUrl('');
-                      }}
-                    />
-                  </label>
-                  {pairingAssessment.warning && (
-                    <div className="gv-banner-warn" style={{ fontSize: 11 }}>
-                      <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                      {pairingAssessment.warning}
-                    </div>
-                  )}
-                  <div className="gv-row-wrap">
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={pairingAssessment.posture === 'invalid'}
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        const assessment = assessPairingOrigin(pairingBaseOrigin);
-                        if (assessment.posture === 'invalid') {
-                          onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin', 'error');
-                          return;
-                        }
-                        const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
-                        const turn = ++pairingAsked.current;
-                        try {
-                          const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
-                            baseUrl: effectiveOrigin,
-                            ttlMs: 300_000,
-                          });
-                          if (!isCurrentHost(reqClient, reqHostGen) || pairingAsked.current !== turn) return;
-                          setPairCode(qr.code);
-                          setPairUrl(qr.url);
-                          setPairQrSvg(qr.svg);
-                          onNotify('Generated pairing QR code', 'success');
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen) && pairingAsked.current === turn) notifyRpcErr(err);
-                        }
-                      }}
-                    >
-                      <QrCode size={13} /> Generate Pairing QR
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => {
-                        if (onOpenPhoneNode) {
-                          onOpenPhoneNode();
-                        } else {
-                          window.location.hash = '#/phone';
-                        }
-                        onClose();
-                      }}
-                    >
-                      Open Mobile / Phone Node (#/phone)
-                    </button>
-                  </div>
-                  {pairCode && (
-                    <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
-                      <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center', width: '100%' }}>{pairCode}</pre>
-                      {pairQrSvg && (
-                        <img
-                          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(pairQrSvg)}`}
-                          alt="Remote Pairing QR Code"
-                          style={{ width: 196, height: 196, borderRadius: 8, background: '#fff', padding: 6 }}
-                        />
-                      )}
-                      {pairUrl && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>{pairUrl}</div>}
-                    </div>
-                  )}
-                </div>
-              </div>
+              <PairDevice client={client} call={callWithStepUp} onNotify={onNotify}>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  onClick={() => {
+                    if (onOpenPhoneNode) onOpenPhoneNode();
+                    else window.location.hash = '#/phone';
+                    onClose();
+                  }}
+                >
+                  Set up this device
+                </button>
+              </PairDevice>
             )}
 
             {section === 'modules' && (
@@ -1467,12 +1397,12 @@ export function SettingsModal(props: {
                   <div key={m.id} className="gv-card">
                     <div className="gv-row-between">
                       <div>
-                        <strong>{m.name}</strong> <span className="gv-muted" style={{ fontSize: 11 }}>({m.id})</span>
+                        <strong>{m.name}</strong>
                         <div className="gv-muted" style={{ fontSize: 12 }}>{m.description}</div>
                       </div>
                       <input
                         type="checkbox"
-                        aria-label={`Toggle module ${m.name}`}
+                        aria-label={m.name}
                         checked={isSwitchedOn(m)}
                         disabled={m.builtIn}
                         onChange={async (e) => {
@@ -1487,7 +1417,7 @@ export function SettingsModal(props: {
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             setModules(refreshed.modules);
                             noteReading('modules');
-                            onNotify(`${checked ? 'Enabled' : 'Disabled'} ${m.name}`, 'info');
+                            onNotify(`${m.name} is ${checked ? 'on' : 'off'}.`, 'info');
                           } catch (err) {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           }
@@ -1506,7 +1436,7 @@ export function SettingsModal(props: {
             )}
 
             {section === 'plugins' && (
-              <Suspense fallback={<div className="gv-lazy-fallback">Loading Plugins Manager…</div>}>
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
                 <PluginsManagerTab
                   client={client}
                   connected={state.connection === 'connected'}
@@ -1517,7 +1447,7 @@ export function SettingsModal(props: {
             )}
 
             {section === 'diagnostics' && (
-              <Suspense fallback={<div className="gv-lazy-fallback">Loading Diagnostics…</div>}>
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
                 <DiagnosticsPanel
                   client={client}
                   connected={state.connection === 'connected'}
@@ -1530,9 +1460,9 @@ export function SettingsModal(props: {
             {section === 'migration' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Import from GoodVibes v3 (`~/.goodvibes/v3` or `~/.goodvibes`)</strong>
+                  <strong>Import from GoodVibes 3</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    One-way read-only import of v3 settings, projects, companion chat JSONL transcripts, memory, and calendar into isolated `~/.goodvibes/v4`.
+                    Copies your settings, projects, chats, memories and calendar from <code>~/.goodvibes</code>. Version 3 keeps its own data.
                   </div>
                   <label className="gv-row" style={{ gap: 8, fontSize: 12, cursor: 'pointer' }}>
                     <input
@@ -1540,7 +1470,7 @@ export function SettingsModal(props: {
                       checked={archiveV3AfterImport}
                       onChange={(e) => setArchiveV3AfterImport(e.target.checked)}
                     />
-                    <span>Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import</span>
+                    <span>Then move the files of version 3 into <code>~/.goodvibes/v3</code></span>
                   </label>
                   <button
                     type="button"
@@ -1557,23 +1487,22 @@ export function SettingsModal(props: {
                           archived?: { archivedEntries: string[] };
                         }>('v3.import', archiveV3AfterImport ? { archiveV3: true } : {});
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        const archivedNote = rep.archived && rep.archived.archivedEntries.length > 0
-                          ? ` · archived ${rep.archived.archivedEntries.length} legacy v3 items to ~/.goodvibes/v3`
-                          : '';
-                        setImportStatus(`Imported ${rep.projectsImported} projects, ${rep.sessionsImported} sessions, ${rep.memoriesImported} memories${archivedNote}`);
-                        onNotify('Completed GoodVibes v3 import', 'success');
+                        const copied = `Copied: projects ${rep.projectsImported}, chats ${rep.sessionsImported}, memories ${rep.memoriesImported}.`;
+                        const moved = rep.archived?.archivedEntries.length ? ` Files and folders moved: ${rep.archived.archivedEntries.length}.` : '';
+                        setImportStatus(copied + moved);
+                        onNotify('The import from GoodVibes 3 is done.', 'success');
                       } catch (err) {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       }
                     }}
                   >
-                    Run v3 Import
+                    Import
                   </button>
                   {importStatus && <div className="gv-pill">{importStatus}</div>}
                 </div>
 
                 {isDesktopShell() ? (
-                  <Suspense fallback={<div className="gv-card gv-muted">Loading Desktop Shell controls…</div>}>
+                  <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
                     <DesktopShellSettings
                       desktopInfo={desktopInfo}
                       activeSessionId={activeSessionId}
@@ -1582,9 +1511,9 @@ export function SettingsModal(props: {
                   </Suspense>
                 ) : desktopInfo ? (
                   <div className="gv-card">
-                    <strong>Tauri Desktop Shell Diagnostics</strong>
+                    <strong>Desktop app</strong>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
-                      Version {desktopInfo.version} · Platform: {desktopInfo.platform} · State: <code>{desktopInfo.stateDir}</code>
+                      Version {desktopInfo.version} for {desktopInfo.platform}, data in <code>{desktopInfo.stateDir}</code>
                     </div>
                   </div>
                 ) : null}
@@ -1616,7 +1545,7 @@ export function SettingsModal(props: {
     <ConfirmDialog
       open={confirmYoloMode}
       title="Enable YOLO! Permission Mode?"
-      message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. You're asked about purchases, and without an answer in time the agent buys within your limits. Continue?"
+      message={YOLO_MESSAGE}
       confirmLabel="Enable YOLO!"
       danger
       onCancel={() => setConfirmYoloMode(false)}
@@ -1628,7 +1557,7 @@ export function SettingsModal(props: {
         void callWithStepUp('permissions.setMode', { mode: 'yolo' })
           .then(() => {
             if (isCurrentHost(reqClient, reqHostGen)) {
-              onNotify('Permission mode set to yolo', 'success');
+              onNotify('Permission mode: yolo', 'success');
             }
           })
           .catch((err) => {

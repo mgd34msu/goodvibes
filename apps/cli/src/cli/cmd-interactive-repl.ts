@@ -67,6 +67,7 @@ import {
   type QuestionStep,
 } from '../plugin-ui-events.ts';
 import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
+import { MAX_HISTORY_ENTRIES, promptsToPick, textOfPrompt, TypedHistory, type EarlierPrompt } from '../prompt-history.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
 import {
   effortItems,
@@ -109,7 +110,7 @@ import {
   isLightTuiTheme,
   type TuiThemePalette,
 } from '../tui/themes.ts';
-import { expandAtFileMentions, MAX_HISTORY_ENTRIES, TypedHistory } from '../tui-helpers.ts';
+import { expandAtFileMentions } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -177,7 +178,7 @@ export interface InlineReplSessionInput {
   readonly undoStack: string[];
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
-  readonly persistedHistory: readonly string[];
+  readonly persistedHistory: readonly EarlierPrompt[];
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
   /** Said once under the status line. */
@@ -668,7 +669,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const rl = createInterface({
       input: options.stdin ?? process.stdin,
       ...(inlineAccessible ? { terminal: false } : { output: process.stdout, prompt: 'gv> ', completer }),
-      history: [...persistedHistory],
       historySize: MAX_HISTORY_ENTRIES,
     });
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
@@ -710,7 +710,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
       if (isTyped && !inlineAccessible) {
-        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); });
+        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); }, persistedHistory);
         onPrinted = () => {
           if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
           isShellPromptShown = false;
@@ -913,7 +913,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (next) showSecretRequest(next);
     };
 
-    const liveHistory: string[] = [...persistedHistory];
+    const liveHistory = [...persistedHistory];
     const typedHistory = new TypedHistory(liveHistory, dataDir, slashMap);
 
     const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
@@ -1604,16 +1604,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const openHistorySearchModal = async (): Promise<void> => {
       const pickedAction = await runWithModalPaused<{ kind: 'prefill' | 'execLine'; line: string } | null>(async () => {
         writeInline('\n');
+        const prompts = [...liveHistory];
         const picked = await invokePicker({
           title: 'Reverse History Search (Ctrl+R)',
-          items: liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+          ...promptsToPick(prompts),
           placeholder: 'Search previous prompts & commands...',
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
         });
         if (!picked) return null;
-        const cleanLine = stripAllAnsi(liveHistory[Number(picked.id)] ?? '');
+        const cleanLine = stripAllAnsi(textOfPrompt(prompts[Number(picked.id)] ?? ''));
         if (inlineAccessible) {
           writeInline(`Selected history: ${withoutMiddle(cleanLine, 2_000, 'not shown')}\nRun this line? (y/N): `);
           const confirm = await readAccessibleLine();

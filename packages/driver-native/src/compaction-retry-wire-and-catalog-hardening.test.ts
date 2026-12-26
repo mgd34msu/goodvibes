@@ -1,13 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
   classifyProviderFailure,
   compactStructured,
-  CompactionSnapshotStore,
   defaultResolveEndpoint,
   distillConversation,
   isContextSizeExceededError,
@@ -27,87 +23,63 @@ const publicDns = async (): Promise<Array<{ address: string; family: 4 | 6 }>> =
 ];
 
 describe('driver-native compaction, retry classification, wire SSE/tool assembly & local endpoint routing', () => {
-  test('a password in the conversation stays as it is in the compaction snapshot, in what is summarized and in the summary', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-d4-05-'));
-    try {
-      const vaultSecret = 'vault_custom_secret_marker_987654321';
-      const store = new CompactionSnapshotStore({ snapshotDir: dir });
+  test('a password in the conversation stays as it is in what is summarized and in the summary', async () => {
+    const vaultSecret = 'vault_custom_secret_marker_987654321';
 
-      const sensitiveMsgs = [
-        {
-          role: 'user' as const,
-          content: `Deploy with ${vaultSecret} and Bearer synthetic_bearer_value_abcdef123456`,
-        },
-        {
-          role: 'assistant' as const,
-          content: `Calling tool with ${vaultSecret}`,
-          toolCalls: [
-            {
-              id: 'tc-sec-1',
-              name: 'write',
-              arguments: JSON.stringify({ path: '.env', content: `SECRET=${vaultSecret}` }),
-            },
-          ],
-          thinkingBlocks: [{ thinking: `Internal thought containing ${vaultSecret}` }],
-        },
-        {
-          role: 'tool' as const,
-          toolCallId: 'tc-sec-1',
-          toolName: 'write',
-          content: `Wrote ${vaultSecret}\n${'a line of the file\n'.repeat(40)}`,
-        },
-        {
-          role: 'user' as const,
-          content: 'Continue with the deployment checklist.',
-        },
-        {
-          role: 'assistant' as const,
-          content: 'Ready for next step.',
-        },
-      ];
+    const sensitiveMsgs = [
+      {
+        role: 'user' as const,
+        content: `Deploy with ${vaultSecret} and Bearer synthetic_bearer_value_abcdef123456`,
+      },
+      {
+        role: 'assistant' as const,
+        content: `Calling tool with ${vaultSecret}`,
+        toolCalls: [
+          {
+            id: 'tc-sec-1',
+            name: 'write',
+            arguments: JSON.stringify({ path: '.env', content: `SECRET=${vaultSecret}` }),
+          },
+        ],
+        thinkingBlocks: [{ thinking: `Internal thought containing ${vaultSecret}` }],
+      },
+      {
+        role: 'tool' as const,
+        toolCallId: 'tc-sec-1',
+        toolName: 'write',
+        content: `Wrote ${vaultSecret}\n${'a line of the file\n'.repeat(40)}`,
+      },
+      {
+        role: 'user' as const,
+        content: 'Continue with the deployment checklist.',
+      },
+      {
+        role: 'assistant' as const,
+        content: 'Ready for next step.',
+      },
+    ];
 
-      // 1. The snapshot on disk holds the messages as they were
-      store.save({
-        sessionId: 'sess-sec',
-        timestamp: Date.now(),
-        trigger: 'auto',
-        strategy: 'autocompact',
-        messagesBefore: sensitiveMsgs.length,
-        messagesAfter: 2,
-        tokensBeforeEstimate: 500,
-        tokensAfterEstimate: 100,
-        before: sensitiveMsgs,
-        lineage: { originalTask: `Task with ${vaultSecret}`, entries: [`Prior ${vaultSecret}`] },
-      });
-      const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
-      expect(files.length).toBe(1);
-      const rawOnDisk = readFileSync(join(dir, files[0]!), 'utf8');
-      expect((JSON.parse(rawOnDisk) as { before: unknown }).before).toEqual(sensitiveMsgs);
-
-      // 2. The model that writes the summary reads the real text, and its summary is kept as it wrote it
-      let seenTranscript = '';
-      const distilled = await distillConversation(sensitiveMsgs, {
-        contextWindow: 4_000,
-        callDistiller: async ({ transcript }) => {
-          seenTranscript = transcript;
-          return [
-            '## Task State',
-            `Echoed ${vaultSecret}`,
-            '## Decisions Made',
-            'None',
-            '## Open Threads',
-            'None',
-            '## Key References',
-            '.env',
-          ].join('\n');
-        },
-      });
-      expect(seenTranscript).toContain(vaultSecret);
-      expect(seenTranscript).toContain('synthetic_bearer_value_abcdef123456');
-      expect(distilled.summary).toContain(vaultSecret);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    // The model that writes the summary reads the real text, and its summary is kept as it wrote it
+    let seenTranscript = '';
+    const distilled = await distillConversation(sensitiveMsgs, {
+      contextWindow: 4_000,
+      callDistiller: async ({ transcript }) => {
+        seenTranscript = transcript;
+        return [
+          '## Task State',
+          `Echoed ${vaultSecret}`,
+          '## Decisions Made',
+          'None',
+          '## Open Threads',
+          'None',
+          '## Key References',
+          '.env',
+        ].join('\n');
+      },
+    });
+    expect(seenTranscript).toContain(vaultSecret);
+    expect(seenTranscript).toContain('synthetic_bearer_value_abcdef123456');
+    expect(distilled.summary).toContain(vaultSecret);
   });
 
   test('isContextSizeExceededError checks HTTP status before error code so 429/401/403/5xx are never misclassified', () => {

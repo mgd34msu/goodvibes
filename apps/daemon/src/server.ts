@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { existsSync, statSync, watch } from 'node:fs';
+import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
   verifyHomeCustody,
@@ -250,13 +251,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
+  const discoveryPath = join(dataDir, 'daemon.json');
   sweepStaleWebSocketOutboxes();
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
-    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
+    if (!options.checkStartOnly) {
+      clearBackupLeftovers(dataDir);
+      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+      removeUnfinishedFiles(dataDir);
+      rmSync(discoveryPath, { force: true });
+    }
   }
   bootTimer.endPhase('lockMs');
 
@@ -1874,8 +1881,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
-    const discoveryPath = join(dataDir, 'daemon.json');
-
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,

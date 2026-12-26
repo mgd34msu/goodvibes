@@ -38,7 +38,7 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
-export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { openFolder, openInPlace, openOrMakeFolder, removeUnfinishedFiles, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';

@@ -1,29 +1,31 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved,
   BranchNotThereError,
   cantBe,
   cantBeRead,
   defineModule,
+  type EnteredKeys,
   type GoodVibesModule,
   hasLineBreak,
+  hasToLookLike,
   isBranchName,
   KEEPS_NO_KEYS,
   type ListPage,
   type ModuleToolRegistration,
   nameRepository,
   notEncrypted,
-  notEntered,
+  readEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
-  savedBeforeAddress,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
   ServiceRefusedError,
+  signInFor,
   SignInNeededError,
+  usableKey,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -40,7 +42,6 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import {
-  BITBUCKET_ORG,
   type BitbucketCheck,
   type BitbucketPullRequest,
   type BitbucketPullRequestState,
@@ -83,7 +84,6 @@ const BITBUCKET_ISSUE_STATES: ReadonlySet<string> = new Set([
 const OPEN_ISSUE_STATES = ['new', 'open', 'on hold'] as const;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_BB_RESPONSE_BYTES = 2 * 1024 * 1024;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 const rowOf = (answer: unknown): Row => (isRow(answer) ? answer : {});
@@ -108,18 +108,6 @@ function assertSlug(raw: string, label: 'workspace' | 'repository'): string {
   return encodeURIComponent(s);
 }
 
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
-}
-
 function validateBitbucketBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
     throw new SignInNeededError(hasLineBreak('BITBUCKET_API_BASE'));
@@ -127,7 +115,7 @@ function validateBitbucketBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('BITBUCKET_API_BASE'));
   }
-  if (!URL.canParse(raw.trim())) throw new SignInNeededError('The address for Bitbucket has to look like https://bitbucket.example.com.');
+  if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('BITBUCKET_API_BASE'));
   const safe = assertSafeServiceBaseUrl(raw, 'Bitbucket address');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
@@ -166,16 +154,14 @@ export interface BitbucketForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: BitbucketSecretStorePort | undefined;
-  readonly apiBase?: string | undefined;
 }
 
 /** Which Bitbucket is asked, and with which token. */
 interface Access extends BitbucketServer {
   readonly token: string;
 }
-
-type BitbucketKey = 'BITBUCKET_TOKEN' | 'BITBUCKET_WEBHOOK_SECRET' | 'BITBUCKET_API_BASE';
 
 export class BitbucketForgeService {
   constructor(
@@ -191,12 +177,9 @@ export class BitbucketForgeService {
   }): { readonly configuredToken: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
     if (!secrets) throw new Error(KEEPS_NO_KEYS);
-    const token = input.token === undefined ? undefined : assertResolvedToken(input.token, 'BITBUCKET_TOKEN');
-    const webhookSecret = input.webhookSecret === undefined ? undefined : assertResolvedToken(input.webhookSecret, 'BITBUCKET_WEBHOOK_SECRET');
+    const token = input.token === undefined ? undefined : usableKey(input.token, 'BITBUCKET_TOKEN');
+    const webhookSecret = input.webhookSecret === undefined ? undefined : usableKey(input.webhookSecret, 'BITBUCKET_WEBHOOK_SECRET');
     const apiBase = input.apiBase === undefined ? undefined : validateBitbucketBaseUrl(input.apiBase);
-    if (apiBase !== undefined && token === undefined && this.has('BITBUCKET_TOKEN') && !this.isSavedAddress(apiBase)) {
-      throw new SignInNeededError(savedBeforeAddress('BITBUCKET_TOKEN'));
-    }
     secrets.setAll({ BITBUCKET_TOKEN: token, BITBUCKET_WEBHOOK_SECRET: webhookSecret, BITBUCKET_API_BASE: apiBase });
     return {
       configuredToken: token !== undefined,
@@ -205,40 +188,14 @@ export class BitbucketForgeService {
     };
   }
 
-  private read(key: BitbucketKey): string | undefined {
-    const { vaultSecretResolver, secretStore } = this.options ?? {};
-    return vaultSecretResolver ? vaultSecretResolver(key) : secretStore?.get?.(key);
-  }
-
-  private has(key: BitbucketKey): boolean {
-    return this.options?.hasVaultKey?.(key) ?? this.read(key) !== undefined;
-  }
-
-  /** Whether `address` leads to the server that the saved token is for. */
-  private isSavedAddress(address: string): boolean {
-    const saved = this.has('BITBUCKET_API_BASE') ? this.read('BITBUCKET_API_BASE')?.trim() ?? '' : BITBUCKET_ORG;
-    return URL.canParse(saved) && readBitbucketAddress(saved).base === readBitbucketAddress(address).base;
-  }
-
-  /** What was saved, without what stands in the environment. */
-  private saved(key: BitbucketKey): string | undefined {
-    const value = this.read(key);
-    if (value !== undefined && /[\r\n\0]/.test(value)) throw new SignInNeededError(hasLineBreak(key));
-    const clean = value?.trim() || undefined;
-    // The one in the environment is another one.
-    if (clean === undefined && this.options?.hasVaultKey?.(key)) throw new SignInNeededError(cantBeRead(key));
-    return clean;
+  private get entered(): EnteredKeys {
+    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
   }
 
   private access(): Access {
-    const saved = this.saved('BITBUCKET_TOKEN');
-    const token = assertResolvedToken(saved ?? this.env['BITBUCKET_TOKEN'], 'BITBUCKET_TOKEN');
-    const address = this.options?.apiBase ?? this.saved('BITBUCKET_API_BASE');
-    if (address !== undefined) return { token, ...readBitbucketAddress(validateBitbucketBaseUrl(address)) };
-    const inEnvironment = this.env['BITBUCKET_API_BASE'];
-    if (!inEnvironment?.trim()) return { token, ...readBitbucketAddress(BITBUCKET_ORG) };
-    if (saved !== undefined) throw new SignInNeededError(addressNotSaved('BITBUCKET_TOKEN', 'BITBUCKET_API_BASE'));
-    return { token, ...readBitbucketAddress(validateBitbucketBaseUrl(inEnvironment)) };
+    const { token, address } = signInFor('BITBUCKET_TOKEN', this.entered);
+    return { token, ...readBitbucketAddress(validateBitbucketBaseUrl(address)) };
   }
 
   private async resolveDestination(base: string): Promise<ResolvedDestination> {
@@ -304,8 +261,8 @@ export class BitbucketForgeService {
   }
 
   verifyWebhook(rawBody: string, signatureHeader: string): boolean {
-    const secret = assertResolvedToken(this.saved('BITBUCKET_WEBHOOK_SECRET') ?? this.env['BITBUCKET_WEBHOOK_SECRET'], 'BITBUCKET_WEBHOOK_SECRET');
-    return verifyBitbucketWebhookSignature(secret, rawBody, signatureHeader);
+    const { value } = readEntered('BITBUCKET_WEBHOOK_SECRET', this.entered);
+    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET'), rawBody, signatureHeader);
   }
 
   async listPullRequests(

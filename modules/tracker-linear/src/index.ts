@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
@@ -9,12 +8,12 @@ import {
   hasLineBreak,
   type ListPage,
   notEncrypted,
-  notEntered,
   readListPage,
   RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  signInFor,
   SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -43,20 +42,7 @@ export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINEAR_ERROR_CHARS = 512;
 const TEAM_KEY_RE = /^[A-Z0-9_-]{1,20}$/;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -85,6 +71,7 @@ export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
 }
 
 export class LinearTrackerService {
@@ -106,39 +93,14 @@ export class LinearTrackerService {
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const vaultHasKey = Boolean(this.options?.hasVaultKey?.('LINEAR_API_KEY'));
-    const rawVaultKey = this.options?.vaultSecretResolver?.('LINEAR_API_KEY');
-    const rawEnvKey = this.env['LINEAR_API_KEY'];
-    if (rawVaultKey !== undefined && /[\r\n\0]/.test(rawVaultKey)) {
-      throw new SignInNeededError(hasLineBreak('LINEAR_API_KEY'));
-    }
-    const vaultKey = rawVaultKey?.trim();
-    if (vaultHasKey && !vaultKey) {
-      throw new SignInNeededError(cantBeRead('LINEAR_API_KEY'));
-    }
-    const keyFromVault = Boolean(vaultKey);
-    const apiKey = assertResolvedToken(keyFromVault ? rawVaultKey : rawEnvKey, 'LINEAR_API_KEY');
-    const vaultHasUrl = Boolean(this.options?.hasVaultKey?.('LINEAR_API_URL'));
-    const rawVaultUrl = this.options?.vaultSecretResolver?.('LINEAR_API_URL');
-    const rawEnvUrl = this.env['LINEAR_API_URL'];
-    if (rawVaultUrl !== undefined && /[\r\n\0]/.test(rawVaultUrl)) {
-      throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
-    }
-    const vaultUrl = rawVaultUrl?.trim();
-    if (vaultHasUrl && !vaultUrl) {
-      throw new SignInNeededError(cantBeRead('LINEAR_API_URL'));
-    }
-    const envUrl = rawEnvUrl?.trim();
-    if (keyFromVault && !vaultUrl && envUrl) {
-      throw new SignInNeededError(addressNotSaved('LINEAR_API_KEY', 'LINEAR_API_URL'));
-    }
-    if (!keyFromVault && !vaultUrl && rawEnvUrl !== undefined && /[\r\n\0]/.test(rawEnvUrl)) {
-      throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
-    }
-    const selectedRawUrl = keyFromVault ? rawVaultUrl : (vaultUrl ? rawVaultUrl : rawEnvUrl);
-    const rawUrl = selectedRawUrl?.trim() ? selectedRawUrl : 'https://api.linear.app/graphql';
+    const { token: apiKey, address } = signInFor('LINEAR_API_KEY', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
     try {
-      const dest = await this.resolveDestination(rawUrl);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))

@@ -19,7 +19,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
@@ -295,6 +295,8 @@ export function buildModulesModal(input: {
   readonly query: string;
   readonly selectedIndex: number;
   readonly statusNotice?: string | undefined;
+  /** The list could not be loaded, and the notice says why. */
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -308,7 +310,7 @@ export function buildModulesModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Opt-In Modules',
-    sub: `${enabledCount}/${input.modules.length} enabled`,
+    ...(input.isNotLoaded ? {} : { sub: `${enabledCount}/${input.modules.length} enabled` }),
     hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'toggle live'], ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
@@ -321,7 +323,7 @@ export function buildModulesModal(input: {
   const searching = input.query.trim().length > 0;
   const rows: KitRow[] = [];
   if (filtered.length === 0) {
-    rows.push({ label: 'No matching modules.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No matching modules.', muted: true });
   } else {
     let lastCat: string | undefined;
     filtered.forEach((m, idx) => {

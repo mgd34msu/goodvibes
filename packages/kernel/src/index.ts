@@ -14,6 +14,7 @@ export {
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,
+  type OutboxPage,
   type OutboxReplayClass,
   type CutOffTurn,
   type OutboxRow,

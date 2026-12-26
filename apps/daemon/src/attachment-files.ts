@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
-import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { freemem } from 'node:os';
 import { join } from 'node:path';
 import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
@@ -259,7 +259,7 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   if (text !== undefined) return { text, isWhole: true, lines: text.split('\n').length };
   const path = await keptFile(dataDir, sessionId, file);
   const place = path && (await officeTextFile(path) ?? (file.storedAs === undefined ? undefined : path));
-  const part = place && await readTextPart(place, { maxChars });
+  const part = place && await readTextPart(await realpath(place), { maxChars });
   return part ? { text: part.lines.join('\n'), isWhole: part.last === part.total && !part.isLineCut, lines: part.total } : undefined;
 }
 
@@ -344,7 +344,7 @@ export async function readAttachment(sink: EventSink, dataDir: string, sessionId
     if (text !== undefined) return { bytes: Buffer.from(file.dataBase64, 'base64'), text };
   }
   const path = await neededFile(dataDir, sessionId, file);
-  return { file: await officeTextFile(path) ?? path, forCommands: await workingCopy(dataDir, sessionId, path) };
+  return { file: await realpath(await officeTextFile(path) ?? path), forCommands: await workingCopy(dataDir, sessionId, path) };
 }
 
 export interface ShownPicture {

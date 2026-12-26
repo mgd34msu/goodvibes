@@ -3,9 +3,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { listInstalledBundles, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
-import { capturePluginDirectorySnapshot, MAX_MANIFEST_BYTES, PluginTrustStore } from './trust.ts';
-import { ALLOWED_PLUGIN_EXTENSIONS, MAX_LIMITED_PLUGIN_FILE_BYTES } from './validators.ts';
-import { posix } from 'node:path';
+import { computePluginDirectorySnapshot, PluginTrustStore } from './trust.ts';
 
 export const DEFAULT_DEV_HOT_RELOAD_DEBOUNCE_MS = 250;
 
@@ -213,21 +211,7 @@ export class DevPluginHotReloadWatcher {
       // NEVER escalate 'untrusted' plugins and NEVER silently re-bind high-risk 'trusted' plugins!
       if (!existing || existing.tier !== 'limited') continue;
       try {
-        const snapshot = capturePluginDirectorySnapshot(installDir, 'index.js', {
-          maxFileBytes: MAX_LIMITED_PLUGIN_FILE_BYTES,
-          maxTotalBytes: 8 * 1024 * 1024,
-          shouldCapture: (relPosix, size) => {
-            if (relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json') {
-              return size <= MAX_MANIFEST_BYTES;
-            }
-            const segs = relPosix.split('/');
-            if (segs.some((seg) => seg === 'node_modules' || seg.toLowerCase() === '.git')) {
-              return false;
-            }
-            const ext = posix.extname(relPosix).toLowerCase();
-            return ALLOWED_PLUGIN_EXTENSIONS.has(ext) && size <= MAX_LIMITED_PLUGIN_FILE_BYTES;
-          },
-        });
+        const snapshot = computePluginDirectorySnapshot(installDir);
         // Verify install directory hasn't moved before re-binding the limited snapshot digest
         if (existing.boundDir && existing.boundDir !== snapshot.rootRealpath) {
           continue;

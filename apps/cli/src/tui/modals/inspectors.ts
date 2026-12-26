@@ -198,6 +198,7 @@ export interface CompactionHistoryEntry {
 
 export function buildCompactionModal(input: {
   readonly entries: readonly CompactionHistoryEntry[];
+  readonly problem?: string | undefined;
   readonly selectedIndex: number;
   readonly cols: number;
   readonly rows: number;
@@ -217,7 +218,7 @@ export function buildCompactionModal(input: {
     isLight: input.isLight,
   });
   const rows: KitRow[] = input.entries.length === 0
-    ? [{ label: 'No compaction snapshots recorded in this session yet.', muted: true }]
+    ? [{ label: input.problem ? sanitizeModalInput(input.problem) : 'No compaction snapshots recorded in this session yet.', muted: true }]
     : input.entries.map((e, idx) => {
         const savingsPct = e.beforeTokens > 0 ? Math.round(((e.beforeTokens - e.afterTokens) / e.beforeTokens) * 100) : 0;
         const gradeStr = e.qualityGrade ? `grade ${e.qualityGrade}` : '';
@@ -260,6 +261,7 @@ export function buildCompactionModal(input: {
       }
     } else {
       insetLines(frame.canvas, p, p.l, p.top, [
+        ...(input.problem ? [noticeLine(input.problem, tokens), { text: '' }] : []),
         { text: 'Compaction Snapshots', style: { fg: tokens.text, bold: true } },
         { text: '' },
         { text: 'Run /compact when context fills up. Every compaction saves a snapshot you can inspect or restore here.', style: { fg: tokens.textMuted } },

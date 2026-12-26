@@ -19,7 +19,6 @@ function isUnreachable(err: unknown): boolean {
 /** `message` stands for that of the error where it can hold something that must not be shown. */
 export function asSyncError(err: unknown, message = err instanceof Error ? err.message : String(err)): CalendarSyncError {
   if (err instanceof CalendarSyncError) return new CalendarSyncError(err.kind, message);
-  if (err instanceof Error && err.name === 'TimeoutError') return new CalendarSyncError('unreachable', 'The other side did not answer in time.');
   return new CalendarSyncError(isUnreachable(err) ? 'unreachable' : 'other', message);
 }
 

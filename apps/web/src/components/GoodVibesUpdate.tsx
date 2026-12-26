@@ -10,8 +10,8 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { followBegunUpdate, quietly, type Notify } from '../lib/update-watch.ts';
+import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
+import { followBegunUpdate, type Notify } from '../lib/update-watch.ts';
 
 /** The version of GoodVibes on this host, and updating it. */
 export function GoodVibesUpdate(props: {

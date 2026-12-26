@@ -39,6 +39,24 @@ export function look(path: string | Buffer): Stats | undefined {
 /** The folder that a file is in, empty for the top. */
 export const folderOf = (name: string): string => name.slice(0, Math.max(0, name.lastIndexOf('/')));
 
+// HFS+ ignorable codepoints stripped during path comparison (CVE-2014-9390 / Git `is_hfs_dotgit`)
+const HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+export function isDotGitSegmentAlias(segment: string): boolean {
+  const withoutHfsIgnorables = segment.replace(HFS_IGNORABLE_RE, '');
+  // Strip NTFS alternate data stream suffix (`:stream`) and trailing dots/spaces (`is_ntfs_dotgit`)
+  const ntfsStreamBase = withoutHfsIgnorables.split(':', 1)[0] ?? withoutHfsIgnorables;
+  const normalized = ntfsStreamBase.replace(/[. ]+$/, '').toLowerCase();
+  return normalized === '.git' || /^git~\d+$/.test(normalized);
+}
+
+/** Whether Git may have a file of this name in a project, the name being one as `listGit` gives them. Only one that looks like a Git folder, or leads elsewhere, may not. */
+export function isSafeName(name: string): boolean {
+  // Almost no name has a part that begins with a dot or `git~`, or a letter of another alphabet.
+  if (!/^\/|\/(?:\/|$)|(?:^|\/)(?:\.|git~)|[^\x00-\x7f]/i.test(name)) return name !== '';
+  return nameText(name).split('/').every((part) => part !== '' && part !== '.' && part !== '..' && !isDotGitSegmentAlias(part));
+}
+
 /** One name for a Git command with `--stdin-paths`, which reads a line for each. */
 export const nameLine = (name: string): string =>
   (/^"|\n|\r$/.test(name) ? `"${name.replace(/["\\\n\r]/g, (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`)}"\n` : `${name}\n`);
@@ -155,7 +173,7 @@ export async function onNames<T>(
 ): Promise<T> {
   const texts = names.map((name) => name.toString('utf8'));
   if (texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
-  const dir = await createTempCheckpointIndexDir(cwd, c);
+  const dir = createTempCheckpointIndexDir(cwd);
   try {
     const list = join(dir, 'names');
     writeFileSync(list, joinNames(names));

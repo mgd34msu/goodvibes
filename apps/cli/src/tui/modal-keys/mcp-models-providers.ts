@@ -38,6 +38,7 @@ import {
   listStep,
   projectFolder,
   readMcpServers,
+  showMcpServers,
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
   DESTRUCTIVE_CONFIRM_MS,
@@ -78,15 +79,13 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
   void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean; isStarting?: boolean }>('mcp.servers.reconnect', { id, waitForStart: false })
     .then(async (res) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      const servers = await readMcpServers(tui).catch(() => []);
+      const read = await readMcpServers(tui);
       if (tui.closed || tui.hostGen !== hostGen) return;
       const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
       // When it waits for running calls, or is being started, its row says so.
       const msg = res?.afterCalls || res?.isStarting ? undefined : `Reconnected MCP server "${id}" (${count} tool${count === 1 ? '' : 's'})`;
       if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-        wm.servers = servers;
-        const nextFiltered = filterMcpServers(wm.servers, wm.query);
-        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        showMcpServers(wm, read);
         wm.statusNotice = msg && doneNotice(msg);
       }
       if (msg) actions.setTransientStatus(msg);
@@ -94,9 +93,9 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
     })
     .catch(async (err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      const servers = await readMcpServers(tui).catch(() => null);
+      const read = await readMcpServers(tui);
       if (tui.closed || tui.hostGen !== hostGen) return;
-      if (tui.activeWorkspaceModal === wm && servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
+      if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) showMcpServers(wm, read);
       tellOutcome(tui, actions, wm, failedNotice, `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
     })
     .finally(() => {
@@ -248,7 +247,7 @@ export function handleMcpModalKey(
           .then(async (saved) => {
             const notKept = saved?.notKept ?? [];
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const listed = await readMcpServers(tui).catch(() => null);
+            const read = await readMcpServers(tui);
             if (tui.closed || tui.hostGen !== hostGen) return;
             const need = saved && mcpServerSignInLine(saved);
             const isStarting = saved?.isStarting;
@@ -257,9 +256,8 @@ export function handleMcpModalKey(
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
             }${need ? `. ${need}` : ''}`;
             if (tui.activeWorkspaceModal === wm) {
-              if (listed) {
-                wm.servers = listed;
-              } else {
+              showMcpServers(wm, read);
+              if (!read.servers) {
                 wm.servers = [
                   ...wm.servers.filter((s) => s.id !== id && s.id !== editingId),
                   {
@@ -355,9 +353,9 @@ export function handleMcpModalKey(
     actions.renderNow();
     void tui.client.call<{ afterCalls?: boolean }>('mcp.repin', { id: cur.id })
       .then(async (res) => {
-        const servers = await readMcpServers(tui);
+        const read = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
-        wm.servers = servers;
+        showMcpServers(wm, read);
         wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`All tools of "${cur.id}" are used now`);
       })
       .catch((err: unknown) => {
@@ -419,7 +417,7 @@ export function handleMcpModalKey(
     void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: projectFolder(tui), waitForStart: false })
       .then(async (imp) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => []);
+        const read = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = imp?.imported?.length ?? 0;
         const warnings = imp?.warnings ?? [];
@@ -428,9 +426,7 @@ export function handleMcpModalKey(
           ...warnings,
         ].join('. ') || 'No servers imported from .mcp.json';
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = servers;
-          const nextFiltered = filterMcpServers(wm.servers, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+          showMcpServers(wm, read);
           wm.statusNotice = count > 0 ? doneNotice(msg) : warnings.length > 0 ? failedNotice(msg) : msg;
         }
         actions.setTransientStatus(msg);
@@ -448,20 +444,16 @@ export function handleMcpModalKey(
     const hostGen = tui.hostGen;
     const ticket = ++tui.mcpLoadSeq;
     void readMcpServers(tui)
-      .then((servers) => {
+      .then((read) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const msg = `Reloaded MCP runtime (${servers.length} servers)`;
+        const count = read.servers?.length ?? 0;
+        const msg = read.problem ?? `Read the MCP servers again: ${count} server${count === 1 ? '' : 's'}`;
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = servers;
-          const nextFiltered = filterMcpServers(wm.servers, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = doneNotice(msg);
+          showMcpServers(wm, read);
+          wm.statusNotice = read.servers && doneNotice(msg);
         }
         actions.setTransientStatus(msg);
-      })
-      .catch((err) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        tellOutcome(tui, actions, wm, failedNotice, `MCP reload failed: ${err instanceof Error ? err.message : String(err)}`);
+        actions.renderNow();
       });
     actions.renderNow();
   } else if (ev.name === 'backspace') {
@@ -1015,11 +1007,6 @@ export function handleDriversModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     const picked = wm.drivers[wm.selectedIndex];
     if (!picked) return;
-    if (picked.e2eTestingPaused) {
-      wm.statusNotice = failedNotice(`${picked.displayName} driver is currently paused.`);
-      actions.renderNow();
-      return;
-    }
     if (tui.deps.sshActive && picked.id !== 'native') {
       wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
       actions.renderNow();
@@ -1071,12 +1058,11 @@ export function handlePermissionsModalKey(
       wm.neverRunDraft = '';
       if (pattern) {
         const hostGen = tui.hostGen;
-        void tui.client.call('permissions.neverRun.add', { pattern })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const nr = await tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: wm.neverRun }));
+        void tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', { pattern })
+          .then(({ patterns }) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-              wm.neverRun = nr.patterns ?? [];
+              wm.neverRun = patterns;
+              wm.problems['never-run'] = undefined;
               wm.statusNotice = doneNotice(`Added hard-deny pattern "${pattern}"`);
               actions.renderNow();
             }
@@ -1148,6 +1134,7 @@ export function handlePermissionsModalKey(
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
           if (tui.activeSessionId === targetSessionId) {
             wm.exposures = [];
+            wm.problems.exposure = undefined;
             if (wm.tab === reqTab) wm.selectedIndex = 0;
           }
           wm.statusNotice = res.cleared ? doneNotice('Cleared untrusted external-content exposure.') : 'No active exposure to clear.';

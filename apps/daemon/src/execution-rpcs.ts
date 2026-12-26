@@ -7,6 +7,7 @@ import {
   type PermissionMode,
   type PublicAgent,
   type RiskClass,
+  type RpcCall,
   type SessionRecord,
   type SessionWorkspaceRoot,
 } from '@goodvibes/contracts';
@@ -137,6 +138,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       throw new Error(`Forbidden: "${method}" blocks peer links and restricted devices`);
     }
   };
+
+  /** Aborted when the service stops, and when the user has had enough of a call. */
+  const untilStopped = (call: RpcCall | undefined): AbortSignal =>
+    call ? AbortSignal.any([daemon.daemonShutdownAbort.signal, call.signal]) : daemon.daemonShutdownAbort.signal;
 
   // =========================================================================
   // E1: Multi-Repo Workspaces (`session.workspace.attach` / `detach`)
@@ -623,7 +628,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       uri: z.string().min(1),
       sessionId: z.string().min(1).optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const signal = untilStopped(call);
       assertMcpAppsAuthorized('mcp.apps.readResource');
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
@@ -640,8 +646,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const trimmedUri = p.uri.trim();
       const scheme = schemeOf(trimmedUri);
       validateMcpResourceUri(trimmedUri, [scheme]);
-      const pendingLock = daemon.mcpServerLocks.get(p.serverName);
-      if (pendingLock) await pendingLock.catch(() => {});
+      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      signal.throwIfAborted();
       if (!daemon.mcpClients.has(p.serverName)) {
         throw new Error(`MCP server "${p.serverName}" is not connected`);
       }
@@ -666,7 +672,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
-          signal: daemon.daemonShutdownAbort.signal,
+          signal,
         });
         if (!gate.allowed) {
           throw new Error(`Policy denied mcp.apps.readResource: ${gate.reason}`);
@@ -703,7 +709,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
         : undefined;
       const readOut = await readBoundedMcpResource({
-        client: resourcesOf(daemon, p.serverName),
+        client: resourcesOf(daemon, p.serverName, signal),
         uri: effectiveUri,
         allowedSchemes: [scheme],
         ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
@@ -737,7 +743,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       sessionId: z.string().min(1).optional(),
       approved: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
+      const signal = untilStopped(call);
       assertMcpAppsAuthorized('mcp.apps.callTool');
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
@@ -751,8 +758,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
-      const pendingLock = daemon.mcpServerLocks.get(p.serverName);
-      if (pendingLock) await pendingLock.catch(() => {});
+      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      signal.throwIfAborted();
       const entry = daemon.mcpClients.get(p.serverName);
       if (!entry) {
         throw new Error(`MCP server "${p.serverName}" is not connected`);
@@ -828,7 +835,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             sandboxed: daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
-            signal: daemon.daemonShutdownAbort.signal,
+            signal,
           });
         } finally {
           unsubApproval?.();
@@ -882,7 +889,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ...(wsCtx && wsCtx.readOnlyWorkspaceRoots.length > 0
           ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots }
           : {}),
-        signal: daemon.daemonShutdownAbort.signal,
+        signal,
         exposure: daemon.exposure,
         taintLedger: policy.taintLedger,
         requireOsContainment: policy.requiresOsContainment(),

@@ -129,7 +129,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     db.close();
   });
 
-  test('verifyWorkspaceArtifacts hashes regular files and rejects symlink escapes fail-closed', () => {
+  test('verifyWorkspaceArtifacts hashes regular files and rejects symlink escapes fail-closed', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-ws-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-contract-out-'));
     try {
@@ -139,29 +139,29 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       writeFileSync(secretFile, 'TOP_SECRET');
       symlinkSync(secretFile, join(ws, 'escape.txt'));
 
-      const okProof = verifyWorkspaceArtifacts(ws, ['report.txt']);
+      const okProof = await verifyWorkspaceArtifacts(ws, ['report.txt']);
       expect(okProof.verified).toBe(true);
       expect(okProof.artifacts.length).toBe(1);
       expect(okProof.artifacts[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
 
-      const escapeProof = verifyWorkspaceArtifacts(ws, ['escape.txt']);
+      const escapeProof = await verifyWorkspaceArtifacts(ws, ['escape.txt']);
       expect(escapeProof.verified).toBe(false);
       expect(escapeProof.failureCode).toBeDefined();
 
       // In-workspace file symlink and file inside in-workspace directory symlink MUST fail with non-regular-file
       symlinkSync(goodFile, join(ws, 'deliverable-link.txt'));
-      const inWsSymProof = verifyWorkspaceArtifacts(ws, ['deliverable-link.txt']);
+      const inWsSymProof = await verifyWorkspaceArtifacts(ws, ['deliverable-link.txt']);
       expect(inWsSymProof.verified).toBe(false);
       expect(inWsSymProof.failureCode).toBe('non-regular-file');
 
       mkdirSync(join(ws, 'realdir'), { recursive: true });
       writeFileSync(join(ws, 'realdir', 'inner.txt'), 'ok');
       symlinkSync(join(ws, 'realdir'), join(ws, 'linkdir'));
-      const dirSymProof = verifyWorkspaceArtifacts(ws, ['linkdir/inner.txt']);
+      const dirSymProof = await verifyWorkspaceArtifacts(ws, ['linkdir/inner.txt']);
       expect(dirSymProof.verified).toBe(false);
       expect(dirSymProof.failureCode).toBe('non-regular-file');
 
-      const missingProof = verifyWorkspaceArtifacts(ws, ['missing.txt']);
+      const missingProof = await verifyWorkspaceArtifacts(ws, ['missing.txt']);
       expect(missingProof.verified).toBe(false);
 
       const excerpt = excerptCitedLines('line1\nline2\nline3\nline4\n', { startLine: 2, endLine: 3, contextLines: 0 });
@@ -173,7 +173,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('verifyExecutionProof records deterministic pass/fail proof rows and updateAttemptBySession tracks turns', () => {
+  test('verifyExecutionProof records deterministic pass/fail proof rows and updateAttemptBySession tracks turns', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-proof-'));
     try {
@@ -198,7 +198,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         verificationStatus: 'passed',
       })).toBe(true);
 
-      const proof = engine.verifyExecutionProof({
+      const proof = await engine.verifyExecutionProof({
         contractId: c.id,
         attemptId: attempt.id,
         workspaceRoot: ws,
@@ -368,15 +368,15 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(afterAmend.contract.structuredCriteria.find((sc) => sc.text === 'Real criterion 3')?.status).toBe('unread');
 
       // 6. Empty touchedPaths rejected; fix-round exhaustion blocks further proofs, and marks the contract 'failed' once no attempt is open; proofs exposed
-      expect(verifyWorkspaceArtifacts(ws, []).verified).toBe(false);
-      const pFail1 = eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
+      expect((await verifyWorkspaceArtifacts(ws, [])).verified).toBe(false);
+      const pFail1 = await eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
       expect(pFail1.exhausted).toBe(false);
-      const pFail2 = eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
+      const pFail2 = await eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
       expect(pFail2.exhausted).toBe(true);
       expect(eng.getContractDetail(c.id)!.contract.status).toBe('running');
-      expect(() =>
+      await expect(
         eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['out.txt'] }),
-      ).toThrow(/exhausted/i);
+      ).rejects.toThrow(/exhausted/i);
       expect(eng.stopAttempt(afterAmend.attempts[0]!.id, 'Stopped')).toBe(true);
       expect(eng.getContractDetail(c.id)!.contract.status).toBe('failed');
       expect(eng.getContractDetail(c.id)!.proofs.length).toBe(2);
@@ -881,7 +881,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('a failed contract without fix rounds can be verified again once it has been changed', () => {
+  test('a failed contract without fix rounds can be verified again once it has been changed', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-r5-'));
     try {
@@ -895,7 +895,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       });
 
       // First proof fails -> exhausts maxFixRounds=0 and marks status='failed'
-      const first = eng.verifyExecutionProof({
+      const first = await eng.verifyExecutionProof({
         contractId: c.id,
         workspaceRoot: ws,
         touchedPaths: ['deliverable.txt'],
@@ -905,13 +905,13 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(eng.getContractDetail(c.id)!.contract.status).toBe('failed');
 
       // Re-verifying before amendment must be refused
-      expect(() =>
+      await expect(
         eng.verifyExecutionProof({
           contractId: c.id,
           workspaceRoot: ws,
           touchedPaths: ['deliverable.txt'],
         }),
-      ).toThrow(/exhausted its fix-round budget/);
+      ).rejects.toThrow(/exhausted its fix-round budget/);
 
       // The change gives it new rounds. Nothing works on it yet.
       eng.amendContract({
@@ -925,7 +925,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       // Re-verification now succeeds once the artifact is present
       writeFileSync(join(ws, 'deliverable.txt'), 'Verified summary line\n');
-      const second = eng.verifyExecutionProof({
+      const second = await eng.verifyExecutionProof({
         contractId: c.id,
         workspaceRoot: ws,
         touchedPaths: ['deliverable.txt'],
@@ -953,7 +953,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('Round-6 audit regressions: verifyWorkspaceArtifacts rejects empty-string expectedDigests and guards prototype keys in expectedDigests and amendContract.reword', () => {
+  test('Round-6 audit regressions: verifyWorkspaceArtifacts rejects empty-string expectedDigests and guards prototype keys in expectedDigests and amendContract.reword', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-r6-'));
     try {
@@ -961,12 +961,12 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       writeFileSync(join(ws, 'toString'), 'prototype-named artifact\n');
 
       // 1. Empty-string expected digest must fail closed with 'digest-mismatch'
-      const emptyDigestProof = verifyWorkspaceArtifacts(ws, ['report.txt'], { 'report.txt': '' });
+      const emptyDigestProof = await verifyWorkspaceArtifacts(ws, ['report.txt'], { 'report.txt': '' });
       expect(emptyDigestProof.verified).toBe(false);
       expect(emptyDigestProof.failureCode).toBe('digest-mismatch');
 
       // 2. File named 'toString' with empty expectedDigests {} must NOT hit Object.prototype.toString
-      const protoFileProof = verifyWorkspaceArtifacts(ws, ['toString'], {});
+      const protoFileProof = await verifyWorkspaceArtifacts(ws, ['toString'], {});
       expect(protoFileProof.verified).toBe(true);
       expect(protoFileProof.artifacts).toHaveLength(1);
       expect(protoFileProof.artifacts[0]!.path).toBe('toString');
@@ -1261,7 +1261,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('regressions: FIFO O_NONBLOCK + bigint/symlink artifact checks, cancelled contract updateStatus immutability, and maxFixRounds=0 exhaustion guard', () => {
+  test('regressions: FIFO O_NONBLOCK + bigint/symlink artifact checks, cancelled contract updateStatus immutability, and maxFixRounds=0 exhaustion guard', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-a5r4-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-contract-a5r4-out-'));
@@ -1270,7 +1270,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       mkdirSync(join(ws, 'sub'), { recursive: true });
       const artifactPath = join(ws, 'sub', 'proof.txt');
       writeFileSync(artifactPath, 'attested payload\n');
-      const okProof = verifyWorkspaceArtifacts(ws, ['sub/proof.txt']);
+      const okProof = await verifyWorkspaceArtifacts(ws, ['sub/proof.txt']);
       expect(okProof.verified).toBe(true);
       expect(okProof.artifacts).toHaveLength(1);
       expect(okProof.artifacts[0]!.sizeBytes).toBe(Buffer.byteLength('attested payload\n'));
@@ -1281,7 +1281,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         const fifoPath = join(ws, 'trap.fifo');
         const res = Bun.spawnSync([mkfifoPath, fifoPath]);
         expect(res.exitCode).toBe(0);
-        const fifoProof = verifyWorkspaceArtifacts(ws, ['trap.fifo']);
+        const fifoProof = await verifyWorkspaceArtifacts(ws, ['trap.fifo']);
         expect(fifoProof.verified).toBe(false);
         expect(fifoProof.failureCode).toBe('non-regular-file');
       }
@@ -1289,12 +1289,12 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // Intermediate directory symlink pointing outside or inside workspace is rejected
       writeFileSync(join(outside, 'secret.txt'), 'outside\n');
       symlinkSync(outside, join(ws, 'esc-dir'));
-      const escProof = verifyWorkspaceArtifacts(ws, ['esc-dir/secret.txt']);
+      const escProof = await verifyWorkspaceArtifacts(ws, ['esc-dir/secret.txt']);
       expect(escProof.verified).toBe(false);
       expect(escProof.failureCode).toBe('path-escape');
 
       symlinkSync(join(ws, 'sub'), join(ws, 'alias-dir'));
-      const aliasProof = verifyWorkspaceArtifacts(ws, ['alias-dir/proof.txt']);
+      const aliasProof = await verifyWorkspaceArtifacts(ws, ['alias-dir/proof.txt']);
       expect(aliasProof.verified).toBe(false);
       expect(aliasProof.failureCode).toBe('non-regular-file');
 
@@ -1320,7 +1320,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         criteria: ['Artifact exists'],
         maxFixRounds: 0,
       });
-      const failedRun = eng.verifyExecutionProof({
+      const failedRun = await eng.verifyExecutionProof({
         contractId: zeroBudget.id,
         workspaceRoot: ws,
         touchedPaths: ['missing.txt'],
@@ -1335,20 +1335,20 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(eng.updateStatus(zeroBudget.id, 'verifying')).toBe(false);
       expect(eng.updateStatus(zeroBudget.id, 'completed')).toBe(false);
       expect(eng.getContractDetail(zeroBudget.id)!.contract.status).toBe('failed');
-      expect(() =>
+      await expect(
         eng.verifyExecutionProof({
           contractId: zeroBudget.id,
           workspaceRoot: ws,
           touchedPaths: ['sub/proof.txt'],
         }),
-      ).toThrow(/exhausted its fix-round budget/);
+      ).rejects.toThrow(/exhausted its fix-round budget/);
 
       // Amending resets fix_rounds to 0 and allows re-verification
       eng.amendContract({
         contractId: zeroBudget.id,
         instruction: 'Owner approved fresh attempt',
       });
-      const afterAmend = eng.verifyExecutionProof({
+      const afterAmend = await eng.verifyExecutionProof({
         contractId: zeroBudget.id,
         workspaceRoot: ws,
         touchedPaths: ['sub/proof.txt'],
@@ -1574,7 +1574,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('regression: same-millisecond listChecks, needsRecheckForPolicy, listAmendments, and listProofs tie-break by rowid DESC', () => {
+  test('regression: same-millisecond listChecks, needsRecheckForPolicy, listAmendments, and listProofs tie-break by rowid DESC', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-r10-'));
     try {
@@ -1637,13 +1637,13 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       // 3. Same-millisecond proofs
       writeFileSync(join(ws, 'a.txt'), 'proof-a\n');
-      const p1 = eng.verifyExecutionProof({
+      const p1 = await eng.verifyExecutionProof({
         contractId: c.id,
         workspaceRoot: ws,
         touchedPaths: ['a.txt'],
       });
       writeFileSync(join(ws, 'b.txt'), 'proof-b\n');
-      const p2 = eng.verifyExecutionProof({
+      const p2 = await eng.verifyExecutionProof({
         contractId: c.id,
         workspaceRoot: ws,
         touchedPaths: ['b.txt'],
@@ -2815,7 +2815,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(activeEng!.bindAttemptSession(wtAttempt.id, 'sess_post_complete')).toBeUndefined();
       expect(activeEng!.updateAttempt(wtAttempt.id, { summary: 'Mutated' })).toBe(false);
       await expect(rpcs.get('contracts.verifyAttempt')!({ attemptId: wtAttempt.id, touchedPaths: ['proof.txt'] })).rejects.toThrow(/completed/i);
-      expect(() => activeEng!.verifyExecutionProof({ contractId: cWt.id, touchedPaths: ['proof.txt'] })).toThrow(/completed/i);
+      await expect(activeEng!.verifyExecutionProof({ contractId: cWt.id, touchedPaths: ['proof.txt'] })).rejects.toThrow(/completed/i);
       await expect(rpcs.get('contracts.attempts.judgeBestOfN')!({ contractId: cWt.id })).rejects.toThrow(/completed/i);
       await expect(rpcs.get('contracts.judgeGroup')!({
         contractId: cWt.id,
@@ -3883,10 +3883,10 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       ).rejects.toThrow(/200/);
 
       // Canonical-path dedup collapses equivalent spellings into 1 artifact while still rejecting symlink aliases
-      const dedupProof = verifyWorkspaceArtifacts(repoDir, ['dup.txt', './dup.txt', '././dup.txt']);
+      const dedupProof = await verifyWorkspaceArtifacts(repoDir, ['dup.txt', './dup.txt', '././dup.txt']);
       expect(dedupProof.verified).toBe(true);
       expect(dedupProof.artifacts).toHaveLength(1);
-      const symlinkAliasProof = verifyWorkspaceArtifacts(repoDir, ['dup.txt', 'dup-link.txt']);
+      const symlinkAliasProof = await verifyWorkspaceArtifacts(repoDir, ['dup.txt', 'dup-link.txt']);
       expect(symlinkAliasProof.verified).toBe(false);
       expect(symlinkAliasProof.failureCode).toBe('non-regular-file');
 
@@ -4035,7 +4035,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     }
   });
 
-  test('requireOsContainment threads OS containment into runHardenedGit and hashHardenedGitBlob on real linked git worktrees', async () => {
+  test('requireOsContainment threads OS containment into every run of Git on real linked git worktrees', async () => {
     const db = new Database(':memory:');
     const base = mkdtempSync(join(tmpdir(), 'gv-contracts-os-contain-'));
     const repoDir = join(base, 'main-repo');

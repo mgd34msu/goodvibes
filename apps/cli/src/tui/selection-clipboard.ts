@@ -417,8 +417,9 @@ export async function readClipboard(options: ReadClipboardOptions): Promise<Clip
     unrefTimer(timer);
     try {
       const pieces: Uint8Array[] = [];
-      for await (const piece of child.stdout) {
-        pieces.push(piece);
+      const reader = child.stdout?.getReader();
+      for (let read = await reader?.read(); read && !read.done; read = await reader?.read()) {
+        pieces.push(read.value);
         timer.refresh();
       }
       const code = await child.exited;

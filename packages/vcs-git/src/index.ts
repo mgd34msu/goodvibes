@@ -34,6 +34,7 @@ import { canBeSparse, inCalls, keepLeftOutFiles, updateIndex } from './sparse-ch
 import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
+export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
@@ -593,7 +594,7 @@ export async function withPreparedGit<T>(
   run: (prepared: PreparedGit) => Promise<T>,
 ): Promise<T> {
   let repository: RepositoryFilters = { layout: { configFiles: [], submoduleConfigFiles: [] }, repoFilters: [], repoLfsPrograms: false };
-  const safetyFlags = buildHardenedGitArgs(cwd, [], (found) => { repository = found; });
+  const safetyFlags = buildHardenedGitArgs(cwd, [], { onRepository: (found) => { repository = found; } });
   const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
   try {
     return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
@@ -913,32 +914,23 @@ export async function resolveGitRepoRoot(
   dir: string,
   containment?: VcsContainmentOptions,
 ): Promise<string | null> {
-  if (!dir.trim() || !existsSync(dir)) return null;
-  let safeDir: string;
-  try {
-    safeDir = assertSafeWorkspaceDir(dir, 'git working directory');
-  } catch {
-    return null;
-  }
-  let layout: ReturnType<typeof discoverRepoLayout>;
-  try {
-    layout = discoverRepoLayout(safeDir);
-  } catch {
-    return null;
-  }
-  if (!layout.worktreeRoot) return null;
-  try {
-    const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
-      ...pickContainment(containment),
-      maxOutputBytes: 64 * 1024,
-    });
-    if (!res.ok || res.truncated) return null;
-    const rawTop = res.stdout.trim();
-    if (!rawTop) return null;
-    return assertSafeWorkspaceDir(rawTop, 'git repository root');
-  } catch {
-    return null;
-  }
+  return findGitRepoRoot(dir, containment).catch(() => null);
+}
+
+/** The same, but a folder that lies in a repository that can't be used is an error that says why. */
+export async function findGitRepoRoot(
+  dir: string,
+  containment?: VcsContainmentOptions,
+): Promise<string | null> {
+  if (!dir.trim() || !existsSync(dir) || !discoverRepoLayout(dir).worktreeRoot) return null;
+  const safeDir = assertSafeWorkspaceDir(dir, 'git working directory');
+  const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
+    ...pickContainment(containment),
+    maxOutputBytes: 64 * 1024,
+  });
+  if (!res.ok) throw new Error(res.stderr.trim() || 'Git could not open the repository');
+  const rawTop = res.stdout.trim();
+  return rawTop ? assertSafeWorkspaceDir(rawTop, 'git repository root') : null;
 }
 
 /**
@@ -1738,8 +1730,10 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
  */
 async function prepareMergeCleanup(repoRoot: string, headBefore: string, c: VcsContainmentOptions): Promise<() => Promise<void>> {
   const withFilters: string[] = [];
-  buildHardenedGitArgs(repoRoot, [], ({ layout, repoFilters }) => {
-    if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
+  buildHardenedGitArgs(repoRoot, [], {
+    onRepository: ({ layout, repoFilters }) => {
+      if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
+    },
   });
   const top = withFilters[0];
   let before: CheckpointRecord | undefined;

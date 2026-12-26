@@ -1,5 +1,6 @@
-import { Suspense, lazy, memo, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
+  AppWindow,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -39,24 +40,6 @@ const ProgramServerActions = lazy(() =>
   import('./ProgramServerActions.tsx').then((m) => ({ default: m.ProgramServerActions })),
 );
 
-function detectMcpUiResourceUri(text: string | undefined): string | undefined {
-  if (!text) return undefined;
-  const m = /\b(ui:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)\b/.exec(text);
-  const uri = m?.[1]?.trim();
-  return uri && !uri.includes('..') ? uri : undefined;
-}
-
-function inferMcpServerId(toolName: string): string {
-  const trimmed = toolName.trim();
-  const colonMatch = /^mcp:([^:]+):/.exec(trimmed);
-  if (colonMatch?.[1]) return colonMatch[1];
-  const doubleUnderscoreMatch = /^mcp__([^_]+)__/.exec(trimmed);
-  if (doubleUnderscoreMatch?.[1]) return doubleUnderscoreMatch[1];
-  const singleUnderscoreMatch = /^mcp_([^_]+)_/.exec(trimmed);
-  if (singleUnderscoreMatch?.[1]) return singleUnderscoreMatch[1];
-  return trimmed;
-}
-
 function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): string | undefined {
   const raw = (client?.getActiveRoute?.()?.httpBaseUrl ?? client?.getActiveRoute?.()?.url ?? '').trim();
   if (!raw) return undefined;
@@ -89,14 +72,17 @@ export interface ToolCallCardProps {
   readonly onToggle: (callId: string) => void;
   readonly client?: GoodVibesClient | null | undefined;
   readonly sessionId?: string | undefined;
+  readonly turnId?: string | undefined;
   readonly onNotify?: ((message: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
 }
 
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
-  const { tool, expanded, onToggle, client, sessionId, onNotify } = props;
-  const [showMcpApp, setShowMcpApp] = useState(false);
+  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify } = props;
+  const [page, setPage] = useState<'closed' | 'open' | 'closing'>('closed');
+  const hidePage = useCallback(() => setPage('closed'), []);
   const durationMs = tool.finishedAt ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
-  const mcpUiUri = expanded ? detectMcpUiResourceUri(tool.detail) : undefined;
+  // A row of an earlier version names its page in the text alone.
+  const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));
   const store = useActiveClientStore();
   if (tool.server) {
     return (
@@ -136,28 +122,25 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
           {tool.error && <div className="gv-text-danger" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tool.error}</div>}
-          {mcpUiUri && (
-            <div style={{ marginTop: 6 }}>
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={() => setShowMcpApp((v) => !v)}
-              >
-                {showMcpApp ? 'Hide MCP App UI' : `Open MCP App (${mcpUiUri})`}
-              </button>
-              {showMcpApp && (
-                <Suspense fallback={<div className="gv-card gv-muted">Loading MCP App…</div>}>
-                  <McpAppFrame
-                    client={client ?? null}
-                    serverId={inferMcpServerId(tool.toolName)}
-                    resourceUri={mcpUiUri}
-                    sessionId={sessionId}
-                    httpBaseUrl={resolveClientHttpBaseUrl(client)}
-                    onNotify={onNotify}
-                  />
-                </Suspense>
-              )}
-            </div>
+        </div>
+      )}
+      {hasPage && turnId && (
+        <div className="gv-tool-detail">
+          <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} disabled={page === 'closing'} onClick={() => setPage(page === 'open' ? 'closing' : 'open')}>
+            <AppWindow size={12} /> {page === 'closed' ? 'Show the page' : 'Hide the page'}
+          </button>
+          {page !== 'closed' && (
+            <Suspense fallback={<div className="gv-muted">Loading the page…</div>}>
+              <McpAppFrame
+                client={client ?? null}
+                page={tool.page}
+                sessionId={sessionId}
+                call={{ turnId, callId: tool.callId, status: tool.status }}
+                httpBaseUrl={resolveClientHttpBaseUrl(client)}
+                isClosing={page === 'closing'}
+                onClosed={hidePage}
+              />
+            </Suspense>
           )}
         </div>
       )}
@@ -400,6 +383,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           onToggle={onToggleTool}
           client={client}
           sessionId={m.sessionId}
+          turnId={m.turnId}
           onNotify={onNotify}
         />
       ))}

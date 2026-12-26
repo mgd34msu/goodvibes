@@ -53,7 +53,7 @@ import {
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { clearBackupLeftovers, EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -156,6 +156,7 @@ import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
+import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -248,6 +249,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
+    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
   }
   bootTimer.endPhase('lockMs');
 
@@ -452,7 +454,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       decisionLog,
       live,
       secretValuesProvider,
-      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
@@ -1455,6 +1457,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       fleet,
       pluginHost,
       exposure,
+      pageContexts: new PageContexts(),
       bootRollback,
       autoUpdater,
       updates,
@@ -1797,6 +1800,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
       // for the plugins and MCP servers.
       started.resolve();
+      channelReplies.start();
       void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
       for (const s of sink.listSessions()) {
@@ -1872,6 +1876,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       engine,
       activeDriverSessions,
       idleDriverSessions,
+      channelReplies,
       nativeDriver,
       claudeDriver,
       drivers,

@@ -25,6 +25,7 @@
     "allow-close-preview-window",
     "allow-capture-desktop-screenshot",
     "allow-transcribe-desktop-speech",
+    "allow-end-desktop-speech",
     "allow-reveal-in-file-manager",
     "allow-open-workspace-file"
   ]

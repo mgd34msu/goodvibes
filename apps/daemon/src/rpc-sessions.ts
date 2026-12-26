@@ -614,7 +614,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
-      await linkSeenFiles(dataDir, p.sessionId, forked.id);
+      // At once, before anything can happen in the copy.
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (isTriggerOrigin(p.sessionId)) {
@@ -622,6 +622,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const caller = requestPrincipalStorage.getStore();
       daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
+      await linkSeenFiles(dataDir, p.sessionId, forked.id);
       tellWarnings(forked.id);
       return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),

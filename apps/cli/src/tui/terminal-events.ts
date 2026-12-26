@@ -596,6 +596,8 @@ export function handleTerminalEvent(
             clickChannel(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'purchases') {
             clickPurchase(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'pages') {
+            tui.activeWorkspaceModal.click(hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {
             clickContractChange(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
@@ -906,6 +908,8 @@ export function handleTerminalEvent(
         pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'channel') {
         typeInChannel(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'pages') {
+        wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {
         typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {

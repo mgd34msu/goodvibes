@@ -38,7 +38,7 @@ test('a decision model gets the key that was given for its address and never the
     live,
     secretValuesProvider: () => [],
     getCalibrationRecords: () => [],
-    isNeeded: () => false,
+    runningSince: () => undefined,
     onAnswering: () => {},
   });
   const ask = async (): Promise<void> => {
@@ -53,15 +53,15 @@ test('a decision model gets the key that was given for its address and never the
     expect(first.keys).toEqual(['Bearer synthetic-first']);
 
     const settings = new DecisionModel(sink, secrets);
-    await settings.save({ main: { address: second.address, model: '' } });
+    await settings.save({ main: { address: second.address, model: '', format: 'decision' } });
     await ask();
     expect(second.keys).toEqual([null]);
 
-    await settings.save({ main: { address: second.address, model: '', key: 'synthetic-second' } });
+    await settings.save({ main: { address: second.address, model: '', format: 'decision', key: 'synthetic-second' } });
     await ask();
     expect(second.keys).toEqual([null, 'Bearer synthetic-second']);
 
-    await settings.save({ main: { address: first.address, model: '' } });
+    await settings.save({ main: { address: first.address, model: '', format: 'decision' } });
     await ask();
     expect(first.keys).toEqual(['Bearer synthetic-first', 'Bearer synthetic-first']);
   } finally {

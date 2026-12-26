@@ -992,6 +992,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               });
             } else {
               const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
+              safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, arguments: stateRec?.['input'] }); });
               safeInvokeCallback(() => {
                 callbacks.onToolCall({
                   callId,

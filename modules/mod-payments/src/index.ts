@@ -378,11 +378,17 @@ export class PaymentVaultStore {
     ).all().map((row) => [row.window_id, row.id]));
   }
 
-  budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
+  budgetStatus(profileId: string, now = new Date(), limit = 25, offset = 0): {
+    readonly dailySpentUsd: number;
+    readonly monthlySpentUsd: number;
+    readonly recent: PurchaseLedgerEntry[];
+    /** How many purchases there are, of which `recent` may be only some. */
+    readonly total: number;
+  } {
     const recent = this.db.query<
       { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number; window_id: string | null; unconfirmed: number },
-      [string]
-    >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC LIMIT 25').all(profileId).map((r) => ({
+      [string, number, number]
+    >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?').all(profileId, limit, offset).map((r) => ({
       id: r.id,
       profileId: r.profile_id,
       merchant: r.merchant,
@@ -399,6 +405,7 @@ export class PaymentVaultStore {
       dailySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'day', now)),
       monthlySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'month', now)),
       recent,
+      total: this.db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM mod_payment_ledger WHERE profile_id = ?').get(profileId)?.count ?? 0,
     };
   }
 
@@ -903,9 +910,13 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.budgetStatus',
         riskClass: 'admin',
-        description: 'What was spent with a card today and this month, with its recent purchases',
-        inputSchema: z.object({ profileId: z.string().min(1) }),
-        handler: async (p) => getStore().budgetStatus(p.profileId),
+        description: 'What was spent with a card today and this month, with its purchases page by page, the newest first',
+        inputSchema: z.object({
+          profileId: z.string().min(1),
+          limit: z.number().int().min(1).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
+        }),
+        handler: async (p) => getStore().budgetStatus(p.profileId, undefined, p.limit, p.offset),
       });
       ctx.registerRpc({
         method: 'payments.removePurchase',

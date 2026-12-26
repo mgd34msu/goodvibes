@@ -1366,6 +1366,11 @@ export class AcpAgentDriver implements AgentDriver {
         const { label: title } = call;
         const toolName = call.kind ?? 'tool';
         const finalStatus = acpFinalStatus(call.status);
+        activeCallbacks.onMcpCall?.(callId, {
+          toolName: call.title ?? toolName,
+          arguments: call.rawInput,
+          ...(finalStatus && call.rawOutput !== undefined ? { result: call.rawOutput } : {}),
+        });
         if (!finalStatus || (finalStatus === 'done' && openTurn?.holdsRow(callId))) {
           openRows.add(callId);
           activeCallbacks.onToolCall({

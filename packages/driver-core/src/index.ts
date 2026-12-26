@@ -231,6 +231,8 @@ export interface DriverTurnCallbacks {
         error?: string,
         output?: ToolOutput,
       ) => string | undefined | Promise<string | undefined | void>);
+  /** What an MCP tool is called with and what came back, for the page the tool may have. Said before the row shows the same. */
+  readonly onMcpCall?: ((callId: string, call: DriverMcpCall) => void) | undefined;
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
@@ -278,6 +280,14 @@ export interface DriverTurnCallbacks {
   readonly onPromptSuggestion?: ((text: string) => void) | undefined;
   /** An MCP server of the program's own settings needs a sign-in, so the program works without it. */
   readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
+}
+
+export interface DriverMcpCall {
+  /** `mcp:<server>:<tool>`, or the name the program gives that tool. */
+  readonly toolName: string;
+  readonly arguments?: unknown;
+  /** As much of the answer as the program passes on, as it came from the server where that is possible. */
+  readonly result?: unknown;
 }
 
 export interface DriverRetry {

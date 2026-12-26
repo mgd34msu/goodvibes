@@ -1,13 +1,16 @@
 /** Finds mails in Gmail and Outlook, what they have attached, and the files themselves. */
-import { unrefTimer } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
 import { readMailContent, type MailPart, type WrittenText } from './mail-content.ts';
+import { MAX_LIST_BYTES } from './mail-text.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type AttachmentPlace, type ReceivedAttachment } from './received-attachments.ts';
 
-/** Asks a mail service for one URL, with the authorization of the account it is for. */
-export type AccountRequest = (url: string, signal: AbortSignal) => Promise<Response>;
+/**
+ * Asks a mail service for one URL, with the authorization of the account it is for. The answer may take as long as it
+ * needs; when nothing at all comes for a minute, it fails.
+ */
+export type AccountRequest = (url: string, signal?: AbortSignal) => Promise<Response>;
 
 export interface MailApi {
   /** A short answer; undefined when there is nothing at this address. */
@@ -16,14 +19,9 @@ export interface MailApi {
   readonly bytes: (url: string) => Promise<Buffer | undefined>;
 }
 
-const SHORT_ANSWER_MS = 15_000;
-const SHORT_ANSWER_BYTES = 2 * 1024 * 1024;
-/** A file may take as long as it needs; when nothing at all comes for this long, the connection counts as broken. */
-const SILENCE_MS = 60_000;
-
-export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, signal: AbortSignal): MailApi {
-  const ask = async (url: string, within: AbortSignal): Promise<Response | undefined> => {
-    const resp = await request(url, AbortSignal.any([within, signal]));
+export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, signal?: AbortSignal): MailApi {
+  const ask = async (url: string): Promise<Response | undefined> => {
+    const resp = await request(url, signal);
     if (resp.ok) return resp;
     await resp.body?.cancel().catch(() => {});
     if (resp.status === 404 || resp.status === 410) return undefined;
@@ -31,31 +29,12 @@ export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, s
   };
   return {
     json: async (url) => {
-      const resp = await ask(url, AbortSignal.timeout(SHORT_ANSWER_MS));
-      return resp && readBoundedJsonStrict(resp, SHORT_ANSWER_BYTES, `${service} attachments`);
+      const resp = await ask(url);
+      return resp && readBoundedJsonStrict(resp, MAX_LIST_BYTES, `${service} attachments`);
     },
     bytes: async (url) => {
-      const silence = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const heard = (): void => {
-        clearTimeout(timer);
-        timer = setTimeout(() => silence.abort(new Error(`${service} stopped sending the file`)), SILENCE_MS);
-        unrefTimer(timer);
-      };
-      heard();
-      try {
-        const resp = await ask(url, silence.signal);
-        if (!resp) return undefined;
-        const pieces: Uint8Array[] = [];
-        const reader = resp.body?.getReader();
-        for (let piece = await reader?.read(); piece && !piece.done; piece = await reader!.read()) {
-          heard();
-          pieces.push(piece.value);
-        }
-        return Buffer.concat(pieces);
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await ask(url);
+      return resp && Buffer.from(await resp.arrayBuffer());
     },
   };
 }

@@ -58,8 +58,12 @@ export interface JudgmentConfig {
    * so the timeout fires when the proof says, not after real time.
    */
   readonly attemptTimer?: (timeoutMs: number, expire: () => void) => () => void;
-  /** Whether something that runs now may ask soon. A model that stopped answering is tested only while it says so, or while something asked since the last test. */
-  readonly isNeeded?: () => boolean;
+  /**
+   * When the longest running reply began, by `performance.now()`; undefined while none runs. A model that stopped
+   * answering is tested only while one runs, or when something asked since the last test. All a reply waits for from a
+   * model that does not answer has one time limit together.
+   */
+  readonly runningSince?: () => number | undefined;
   /** Told whether the models answer: when the port is built, when the last of them stops answering, and when one has answered a question again. */
   readonly onAnswering?: (answers: boolean) => void;
   /** What an earlier port has learnt about the same models. A port keeps its own in here. */

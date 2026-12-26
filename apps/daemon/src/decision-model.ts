@@ -1,13 +1,22 @@
 /** The decision model as it is set: where it is, its fallbacks, and the key each of them gets. */
 import {
   isAtServerOf,
+  type DecisionFormat,
   type DecisionModelInput,
   type DecisionModelKey,
   type DecisionModelSettings,
   type DecisionTarget,
   type DecisionTargetInput,
 } from '@goodvibes/contracts';
-import { DEFAULT_MODEL, HOSTED_BASE_URL } from '@goodvibes/judgment';
+import {
+  DECISION_MODEL_PROFILES,
+  DEFAULT_MODEL,
+  endpointKind,
+  HOSTED_BASE_URL,
+  isJudgmentAdapterKind,
+  type JudgmentAdapterKind,
+  type JudgmentEndpoint,
+} from '@goodvibes/judgment';
 import type { EventSink } from '@goodvibes/kernel';
 import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
@@ -49,13 +58,43 @@ const isWebAddress = (typed: string): boolean => /^https?:\/\/[^/]/i.test(typed)
 const variableOf = (name: string): string | undefined => process.env[name]?.trim() || undefined;
 const keyNameFor = (address: string): string => `decision.key:${serverKeyPart(address)}`;
 
+/** What is stored for a format. Without it the address says which of the servers for decisions it is. */
+const ADAPTERS: Readonly<Record<DecisionFormat, JudgmentAdapterKind | undefined>> = { decision: undefined, laya: 'laya', openai: 'openai-logprobs' };
+
+export const adapterOf = (stored: unknown): JudgmentAdapterKind | undefined => (isJudgmentAdapterKind(stored) ? stored : undefined);
+const formatOf = (stored: unknown): DecisionFormat => (stored === 'laya' ? 'laya' : stored === 'openai-logprobs' ? 'openai' : 'decision');
+
+/** One written by hand stays as long as the address and the format do. */
+function adapterFor({ address, format }: Pick<DecisionTargetInput, 'address' | 'format'>, before?: { readonly address: string; readonly adapter: unknown }): JudgmentAdapterKind | undefined {
+  return before?.address === address.trim() && formatOf(before.adapter) === format ? adapterOf(before.adapter) : ADAPTERS[format];
+}
+
+/** A server the way it is asked. */
+export function decisionEndpoint(
+  baseURL: string,
+  apiKey: string,
+  adapter: JudgmentAdapterKind | undefined,
+  authentication: 'bearer' | 'none' = apiKey ? 'bearer' : 'none',
+): JudgmentEndpoint {
+  // Laya answers with a name of its own, whichever of its models was asked.
+  const responseModels = adapter === 'laya' ? DECISION_MODEL_PROFILES.find((profile) => profile.adapter === adapter)?.responseModels : undefined;
+  return {
+    kind: endpointKind(baseURL),
+    baseURL,
+    apiKey,
+    authentication,
+    ...(adapter !== undefined ? { adapter } : {}),
+    ...(responseModels !== undefined ? { responseModels } : {}),
+  };
+}
+
 /** The fallbacks as they are stored, with the fields a setting written by hand may have. */
 export function storedFallbacks(sink: EventSink): readonly Stored[] {
   const stored = sink.getSetting<unknown>('decision.fallbacks', []);
   return Array.isArray(stored) ? stored.filter((one): one is Stored => isRecord(one) && textOf(one['baseUrl']) !== '') : [];
 }
 
-function usualTarget(): DecisionTarget {
+function usualTarget(): DecisionModelSettings['usual'] {
   return { address: variableOf('TYPESAFE_BASE_URL') ?? HOSTED_BASE_URL, model: variableOf('TYPESAFE_DEFAULT_MODEL') ?? DEFAULT_MODEL };
 }
 
@@ -73,12 +112,17 @@ export class DecisionModel {
       ...FORMER_KEY_NAMES.flatMap((variable) => (variableOf(variable) ? variables[variable]?.servers ?? [] : []).map((address) => ({ address, variable }))),
     ];
     return {
-      main: { address: this.text('decision.baseUrl'), model: this.text('decision.model') },
+      main: { address: this.text('decision.baseUrl'), model: this.text('decision.model'), format: formatOf(this.text('decision.adapter')) },
       usual: usualTarget(),
       hosted: HOSTED_BASE_URL,
       fallbacks: storedFallbacks(this.sink).map((stored) => {
         const keyName = textOf(stored['secretKey']);
-        return { address: textOf(stored['baseUrl']), model: textOf(stored['model']), ...(keyName ? { keyName } : {}) };
+        return {
+          address: textOf(stored['baseUrl']),
+          model: textOf(stored['model']),
+          format: formatOf(stored['adapter']),
+          ...(keyName ? { keyName } : {}),
+        };
       }),
       ...(lowStakes.address ? { lowStakes } : {}),
       keys,
@@ -152,8 +196,8 @@ export class DecisionModel {
     if (fallbacks?.some(({ address }) => !address.trim())) throw new Error('A fallback has no address.');
 
     const changed = new Map<string, unknown>([
-      ...(main ? [['decision.baseUrl', main.address.trim()], ['decision.model', main.model.trim()]] as const : []),
-      ...(lowStakes ? [['decision.lowStakesBaseUrl', lowStakes.address.trim()], ['decision.lowStakesModel', lowStakes.model.trim()]] as const : []),
+      ...(main ? this.targetToStore(main, 'decision.baseUrl', 'decision.model', 'decision.adapter') : []),
+      ...(lowStakes ? this.targetToStore(lowStakes, 'decision.lowStakesBaseUrl', 'decision.lowStakesModel', 'decision.lowStakesAdapter') : []),
       ...(fallbacks ? [['decision.fallbacks', this.fallbacksToStore(fallbacks)]] as const : []),
     ]);
     const given = new Map<string, { readonly address: string; readonly key: string | undefined }>();
@@ -192,17 +236,36 @@ export class DecisionModel {
     return changed;
   }
 
+  /** What would be asked for a target as it is typed, without storing it. */
+  toAsk({ address, model, format }: DecisionTargetInput): { readonly address: string; readonly model: string; readonly adapter: JudgmentAdapterKind | undefined } {
+    const usual = usualTarget();
+    const before = [
+      { address: this.text('decision.baseUrl'), adapter: this.text('decision.adapter') },
+      { address: this.text('decision.lowStakesBaseUrl'), adapter: this.text('decision.lowStakesAdapter') },
+      ...storedFallbacks(this.sink).map((stored) => ({ address: textOf(stored['baseUrl']), adapter: stored['adapter'] })),
+    ].find((one) => one.address === address.trim());
+    return { address: address.trim() || usual.address, model: model.trim() || usual.model, adapter: adapterFor({ address, format }, before) };
+  }
+
+  private targetToStore(target: DecisionTargetInput, address: string, model: string, adapter: string): ReadonlyArray<readonly [setting: string, value: unknown]> {
+    const kept = adapterFor(target, { address: this.text(address), adapter: this.text(adapter) });
+    return [[address, target.address.trim()], [model, target.model.trim()], [adapter, kept ?? null]];
+  }
+
   /** What the form doesn't show of a fallback stays, as long as it is the same one. */
   private fallbacksToStore(wanted: readonly DecisionTargetInput[]): readonly Stored[] {
     const before = [...storedFallbacks(this.sink)];
-    return wanted.map(({ address, model, key }) => {
+    return wanted.map((target) => {
+      const { address, model, key } = target;
       const at = before.findIndex((one) => textOf(one['baseUrl']) === address.trim());
       const [same] = at < 0 ? [] : before.splice(at, 1);
-      const { secretKey, authentication, model: _, ...others }: Stored = same ?? {};
+      const { secretKey, authentication, adapter: known, model: _, ...others }: Stored = same ?? {};
+      const adapter = adapterFor(target, same && { address: address.trim(), adapter: known });
       return {
         ...others,
         ...(key === undefined && secretKey !== undefined ? { secretKey } : {}),
         ...(key === undefined && authentication !== undefined ? { authentication } : {}),
+        ...(adapter !== undefined ? { adapter } : {}),
         baseUrl: address.trim(),
         ...(model.trim() ? { model: model.trim() } : {}),
       };
@@ -224,7 +287,7 @@ export class DecisionModel {
   }
 
   private lowStakes(): DecisionTarget {
-    return { address: this.text('decision.lowStakesBaseUrl'), model: this.text('decision.lowStakesModel') };
+    return { address: this.text('decision.lowStakesBaseUrl'), model: this.text('decision.lowStakesModel'), format: formatOf(this.text('decision.lowStakesAdapter')) };
   }
 
   private text(setting: string): string {
@@ -232,7 +295,7 @@ export class DecisionModel {
   }
 }
 
-async function checkAddress(address: string): Promise<void> {
-  if (!isWebAddress(address)) throw new Error(`"${address}" is not a web address. Example: http://localhost:8080`);
+export async function checkAddress(address: string): Promise<void> {
+  if (!isWebAddress(address) || new URL(address).search || new URL(address).hash) throw new Error(`"${address}" is not a web address. Example: http://localhost:8080`);
   await assertSafeServiceBaseUrlResolved(address, 'the address of a decision model');
 }

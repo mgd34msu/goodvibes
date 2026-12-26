@@ -794,7 +794,7 @@ export class PurchaseWindowManager {
       if (port) {
         const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error('Security code reply classification timed out')), 15_000);
+        const timer = setTimeout(() => controller.abort(new DOMException('Security code reply classification timed out', 'TimeoutError')), 15_000);
         unrefTimer(timer);
         let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
         try {
@@ -865,7 +865,7 @@ export class PurchaseWindowManager {
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
       const scrubbedSummary = this.withoutCards(rawSummary, active.sessionId);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Payment reply classification timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
       try {

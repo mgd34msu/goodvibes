@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { CheckpointRecord } from '@goodvibes/contracts';
 import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
 import type { EventSink } from '@goodvibes/kernel';
+import type { DaemonContext } from './daemon-context.ts';
 
 /** Puts what is saved before a restore into the checkpoints of the session, from where it can be restored. */
 export function keepInSession(
@@ -12,6 +14,27 @@ export function keepInSession(
     if (!sink.getSession(sessionId)) throw new Error(`Session "${sessionId}" was deleted`);
     sink.commit(checkpoints.map((checkpoint) => ({ event: { type: 'checkpoint.created' as const, checkpoint }, sessionId })));
   };
+}
+
+/** Tells the user that what a reply changes in a folder can't be undone, once for a session and reason. */
+export function sayWithoutCheckpoint(
+  { engine, live }: Pick<DaemonContext, 'engine' | 'live'>,
+  { sessionId, dir, error, signal }: { readonly sessionId: string; readonly dir: string; readonly error: unknown; readonly signal: AbortSignal },
+): void {
+  if (signal.aborted || live.daemonStopped) return;
+  const reason = (error instanceof Error ? error.message : String(error)).trim();
+  // The same reason names another temporary folder or other sizes each time.
+  const id = createHash('sha256').update(JSON.stringify([dir, reason.replace(/gv-[\w-]+|\d+/g, '')])).digest('hex').slice(0, 24);
+  try {
+    engine.addNote({
+      sessionId: engine.userSessionOf(sessionId),
+      id: `no_checkpoint_${id}`,
+      tone: 'error',
+      text: `No checkpoint of ${dir} could be made before this reply, so what it changes there can't be undone from here. ${reason}`,
+    });
+  } catch {
+    // The session has been deleted meanwhile.
+  }
 }
 
 /** The checkpoints made together with this one, one for each folder. */

@@ -19,14 +19,10 @@ import {
 } from './tree-and-checkpoints.ts';
 import { isStreamingOnlyStateDelta } from './tui/frame-scheduler.ts';
 import {
-  extractMcpAppUiUri,
-  formatMcpAppTextFallback,
   getActiveTuiSecretPrompt,
   getSecretPromptRow,
   handleTuiSecretPromptInput,
   handleTuiSessionControlEvent,
-  inspectMcpAppResourceFallback,
-  parseMcpServerNameFromToolName,
 } from './tui/secret-prompt-handler.ts';
 import { handleTerminalEvent } from './tui/terminal-events.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -95,7 +91,7 @@ function makeCommandContext(client: GoodVibesClient, sessionId: string, output: 
   };
 }
 
-describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fallback', () => {
+describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
   test('/tree command is declaratively registered and calls session.tree, session.branch.switch, and session.branch.summarize', async () => {
     const builtins = createBuiltinSlashCommands();
     const treeCmd = builtins.find((c) => c.name === 'tree');
@@ -454,45 +450,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
     }
   });
 
-  test('MCP Apps CLI/TUI text fallback extracts ui:// URI, strips scripts/HTML, and calls mcp.apps.readResource', async () => {
-    expect(extractMcpAppUiUri('See ui://dashboard/overview for charts')).toBe('ui://dashboard/overview');
-    expect(extractMcpAppUiUri('ui://bad/../path')).toBeUndefined();
-
-    const fallback = formatMcpAppTextFallback({
-      serverId: 'analytics',
-      resourceUri: 'ui://dashboard/overview',
-      previewText: '<h1>Overview</h1><script>alert(1)</script><p>Latency 12ms</p>',
-    });
-    expect(fallback).toContain('[MCP App UI Fallback] server=analytics uri=ui://dashboard/overview');
-    expect(fallback).toContain('Overview Latency 12ms');
-    expect(fallback).not.toContain('<script>');
-    expect(fallback).not.toContain('alert(1)');
-
-    const calls: RecordedRpc[] = [];
-    const rendered = await inspectMcpAppResourceFallback(
-      {
-        call: async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
-          calls.push({ method, params });
-          return {
-            uri: 'ui://dashboard/overview',
-            contents: [{ mimeType: 'text/html', text: '<div>Healthy <b>99.9%</b></div>' }],
-          } as T;
-        },
-      },
-      { serverId: 'analytics', resourceUri: 'ui://dashboard/overview', sessionId: 'sess_1' },
-    );
-    expect(calls[0]).toEqual({
-      method: 'mcp.apps.readResource',
-      params: { serverName: 'analytics', uri: 'ui://dashboard/overview', sessionId: 'sess_1' },
-    });
-    expect(rendered).toContain('Healthy 99.9%');
-  });
-
-  test('parseMcpServerNameFromToolName handles colon, single-underscore, and double-underscore formats; frame scheduler catches secret/suspension deltas', () => {
-    expect(parseMcpServerNameFromToolName('mcp:github:get_issue')).toBe('github');
-    expect(parseMcpServerNameFromToolName('mcp_github_get_issue')).toBe('github');
-    expect(parseMcpServerNameFromToolName('mcp__github__get_issue')).toBe('github');
-
+  test('frame scheduler catches secret/suspension deltas', () => {
     const base = createInitialClientState();
     const withPrompt: ClientRuntimeState = {
       ...base,

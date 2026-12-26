@@ -478,7 +478,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
 }
 
 #[cfg(unix)]
-fn send_posix_signal(pid: u32, sig: i32) -> bool {
+pub(crate) fn send_posix_signal(pid: u32, sig: i32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -488,7 +488,7 @@ fn send_posix_signal(pid: u32, sig: i32) -> bool {
     if raw_pid <= 0 {
         return false;
     }
-    // SAFETY: Caller has verified `pid` is a live user-owned daemon PID distinct from self.
+    // SAFETY: Caller has verified `pid` is a live process of this user distinct from self.
     unsafe { kill(raw_pid, sig) == 0 }
 }
 

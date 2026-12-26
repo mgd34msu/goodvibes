@@ -8,6 +8,7 @@ import { constants, mkdirSync } from 'node:fs';
 import { copyFile, chmod, readdir, rename, rm, stat, utimes } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { unfinishedPath } from '@goodvibes/documents/whole-files';
 
 /** On the disk, unlike `/tmp`, and mostly on the one of GoodVibes' data, where a copy of any size takes no time and no room. */
 function copiesOf(dataDir: string): string {
@@ -39,7 +40,7 @@ async function make(from: string, dir: string): Promise<string> {
     const there = await stat(path).catch(() => undefined);
     if (there?.isFile() && there.size === size && Math.abs(there.mtimeMs - mtimeMs) < 1) return path;
     if (there) continue;
-    const unfinished = `${path}.part`;
+    const unfinished = unfinishedPath(path);
     try {
       await copyFile(from, unfinished, constants.COPYFILE_FICLONE);
       await chmod(unfinished, 0o600);

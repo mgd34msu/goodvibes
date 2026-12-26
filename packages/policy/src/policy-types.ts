@@ -109,6 +109,8 @@ export type PolicyDecision =
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
 export interface JevEvaluator {
+  /** Why it can't answer as it is set. */
+  readonly cannotAnswer?: string | undefined;
   evaluate(request: PolicyRequest): Promise<{
     readonly verdict: 'allow' | 'deny' | 'ask';
     readonly reason: string;

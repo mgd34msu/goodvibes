@@ -11,7 +11,7 @@ import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 export type ServiceCall = (
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   url: string,
-  init?: { readonly headers?: Readonly<Record<string, string>>; readonly body?: string },
+  init?: { readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly signal?: AbortSignal },
 ) => Promise<Response>;
 
 const SEEN = { slack: 'eyes', discord: '👀' } as const;

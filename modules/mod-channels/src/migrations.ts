@@ -24,6 +24,15 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
+/** What has arrived and no session has yet. */
+const MOD_CHANNEL_WAITING_MESSAGES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT,
+    message_json TEXT NOT NULL
+  );
+`;
+
 export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -99,6 +108,46 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: MOD_CHANNEL_FETCHED_UPDATES_DDL,
     up(db: Database): void {
       db.exec(MOD_CHANNEL_FETCHED_UPDATES_DDL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_channels_profiles_v6_waiting_messages',
+    checksumSource: MOD_CHANNEL_WAITING_MESSAGES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CHANNEL_WAITING_MESSAGES_DDL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_channels_profiles_v7_refused_by_telegram',
+    checksumSource: '-- data-v7:listener_enabled of refused telegram channels',
+    up(db: Database): void {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_channel_health'").get()) return;
+      // Up to 4.4.0 a token that Telegram refused was stored as if the user had stopped the channel.
+      db.exec(`
+        UPDATE mod_channel_profiles SET listener_enabled = NULL
+        WHERE kind = 'telegram' AND listener_enabled = 0 AND id IN (
+          SELECT channel_id FROM mod_channel_health
+          WHERE healthy = 0 AND (last_error LIKE '%HTTP 401%' OR last_error LIKE 'Telegram getUpdates failed: HTTP 403%')
+        )
+      `);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_channels_profiles_v8_missed_messages',
+    checksumSource: '-- data-v8:heard_json of slack and discord,from_last_message',
+    up(db: Database): void {
+      // What was written since the last message that is kept here, also during the update, arrives at the first start already.
+      const last = 'SELECT MAX(received_at) AS at, MAX(instr(content, \'<@\') = 0) AS isOpen FROM mod_channel_messages WHERE channel_id = p.id HAVING COUNT(*) > 0';
+      db.exec(`
+        UPDATE mod_channel_profiles AS p SET heard_json = (SELECT json_object(
+          'position', CASE p.kind WHEN 'slack' THEN printf('%d.%03d000', at / 1000, at % 1000) ELSE CAST((at - 1420070400000) << 22 AS TEXT) END,
+          'hearsAll', json(iif(p.kind = 'slack' AND isOpen, 'true', 'false'))
+        ) FROM (${last})) WHERE kind IN ('slack', 'discord') AND enabled = 1 AND listener_enabled IS NOT 0
+      `);
+      db.exec('DROP INDEX IF EXISTS idx_channel_dedup_seen_at');
     },
   },
 ];

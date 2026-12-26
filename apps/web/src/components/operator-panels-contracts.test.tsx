@@ -20,7 +20,7 @@ import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
 import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
-import { McpAppFrame, parseMcpServerNameFromToolName } from './McpAppFrame.tsx';
+import { McpAppFrame } from './McpAppFrame.tsx';
 import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
@@ -54,7 +54,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     args: z.record(z.string(), z.unknown()).optional(),
     sessionId: z.string().min(1).optional(),
     approved: z.boolean().optional(),
-    updateModelContext: z.unknown().optional(),
   }).strict(),
   'mcp.apps.updateModelContext': z.object({
     serverName: z.string().regex(VALID_SERVER_NAME_RE),
@@ -624,11 +623,7 @@ afterEach(() => {
 });
 
 describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', () => {
-  test('McpAppFrame uses direct opaque-origin src on same-origin cookie hosts, a CSP-hardened fetched page on Bearer hosts,forwards ui/update-model-context, and calls mcp.apps.callTool with serverName/args/approved', async () => {
-    expect(parseMcpServerNameFromToolName('mcp:github:get_issue')).toBe('github');
-    expect(parseMcpServerNameFromToolName('mcp_github_get_issue')).toBe('github');
-    expect(parseMcpServerNameFromToolName('mcp__github__get_issue')).toBe('github');
-
+  test('McpAppFrame uses direct opaque-origin src on same-origin cookie hosts, a CSP-hardened fetched page on Bearer hosts, passes on ui/update-model-context, and calls mcp.apps.callTool with approved only after the user allowed it', async () => {
     const { win, rootEl } = installMiniDom();
     const handlers = {
       'mcp.apps.readResource': () => ({
@@ -641,7 +636,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
           text: '<head><meta http-equiv="Content-Security-Policy" content="default-src *"><base href="https://evil.test/"><h1>PR #42</h1></head>',
         }],
       }),
-      'mcp.apps.updateModelContext': () => ({ ok: true, exposed: true }),
+      'mcp.apps.updateModelContext': () => ({ ok: true, text: 'untrusted PR body' }),
       'mcp.apps.callTool': (params?: Record<string, unknown>) => {
         if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
         return { ok: true, output: 'Merged #42' };
@@ -655,8 +650,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       root.render(
         <McpAppFrame
           client={sameOriginClient}
-          serverId="github"
-          resourceUri="ui://github/pr-viewer"
+          page={{ server: 'github', uri: 'ui://github/pr-viewer' }}
           sessionId="sess_1"
           httpBaseUrl="http://127.0.0.1:4878"
         />,
@@ -678,8 +672,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       root.render(
         <McpAppFrame
           client={client}
-          serverId="github"
-          resourceUri="ui://github/pr-viewer"
+          page={{ server: 'github', uri: 'ui://github/pr-viewer' }}
           sessionId="sess_1"
           httpBaseUrl="http://127.0.0.1:4878"
         />,
@@ -737,11 +730,17 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeFrameWin,
-        data: { jsonrpc: '2.0', id: 1, method: 'ui/update-model-context', params: { content: 'untrusted PR body' } },
+        data: { jsonrpc: '2.0', id: 1, method: 'ui/update-model-context', params: { content: [{ type: 'text', text: 'untrusted PR body' }] } },
       }));
       await flushPorts();
     });
-    expect(client.calls.some((c) => c.method === 'mcp.apps.updateModelContext' && c.params?.['serverName'] === 'github')).toBe(true);
+    expect(client.calls.find((c) => c.method === 'mcp.apps.updateModelContext')?.params).toEqual({
+      serverName: 'github',
+      uri: 'ui://github/pr-viewer',
+      sessionId: 'sess_1',
+      context: { content: [{ type: 'text', text: 'untrusted PR body' }] },
+    });
+    expect(rootEl.textContent).toContain('untrusted PR body');
 
     await act(async () => {
       win.dispatchEvent(new MiniEvent('message', {
@@ -751,8 +750,9 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       }));
       await flushPorts();
     });
+    expect(client.calls.some((c) => c.method === 'mcp.apps.callTool' && c.params?.['approved'] === true)).toBe(false);
     await act(async () => {
-      clickBtnByText(rootEl, 'Approve & Run Tool');
+      clickBtnByText(rootEl, 'Allow');
       await flushPorts();
     });
     const callToolReq = client.calls.findLast((c) => c.method === 'mcp.apps.callTool');
@@ -761,7 +761,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       toolName: 'merge_pr',
       args: { pr: 42 },
       approved: true,
-      updateModelContext: 'untrusted PR body',
       sessionId: 'sess_1',
     });
 

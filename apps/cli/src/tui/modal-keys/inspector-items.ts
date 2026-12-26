@@ -2,9 +2,16 @@
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
-import { callAutoEnableRpc, memoryItem, type MemoryEntry, type ResourceInspectorList } from './loaders.ts';
+import { callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem, type MemoryEntry, type ResourceInspectorList } from './loaders.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
+
+const NEW_SCHEDULE: ResourceInspectorItem = {
+  id: 'new',
+  isNew: true,
+  label: 'New schedule…',
+  detailLines: ['Runs what you write once at a date and time, every so many minutes, hours or days, or by a cron line.'],
+};
 
 const SEARCHING = 'Searching…';
 /** The most hits a daemon up to 4.4.0 gives at a time. */
@@ -19,6 +26,7 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   const found = foundItems(wm);
   if (found) return found.items;
   const filtered = filterInspectorItems(wm.items, wm.query);
+  if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
   const query = wm.query.trim();
   if (wm.resourceKind !== 'memory' || !query) return filtered;
   return [...filtered, {
@@ -48,6 +56,16 @@ export function showItems(wm: InspectorModal, { items, subtitle, emptyMessage, p
   const at = shown.findIndex((item) => item.id === before?.id && item.project === before.project);
   if (at < 0) wm.readFrom = undefined;
   wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
+}
+
+/** Reads a list again. When it is being read once more by then, that counts and this answers `false`. */
+export async function reloadList(tui: TuiSessionState, list: InspectorModal, isShown: () => boolean): Promise<boolean> {
+  const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
+  inspectorRefreshTicketMap.set(list, ticket);
+  const fresh = await loadResourceInspector(tui, list.resourceKind);
+  if (!isShown() || inspectorRefreshTicketMap.get(list) !== ticket) return false;
+  showItems(list, fresh);
+  return true;
 }
 
 const searches = new WeakMap<InspectorModal, object>();

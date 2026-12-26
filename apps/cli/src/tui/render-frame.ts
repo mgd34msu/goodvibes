@@ -238,6 +238,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(channelOnScreen(wm, s))}`;
     case 'purchases':
       return `${base}|${JSON.stringify(purchasesOnScreen(wm))}`;
+    case 'pages':
+      return `${base}|${wm.name}|${JSON.stringify(wm.onScreen())}`;
     case 'contract-change':
       return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
@@ -480,6 +482,11 @@ function buildWorkspaceModalLayerUncached(
     const name = 'Purchases';
     const layer = buildPagesModal({ name, cols, rows, ...purchasesOnScreen(wm), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'pages') {
+    const { name } = wm;
+    const layer = buildPagesModal({ name, cols, rows, ...wm.onScreen(), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
   }
   if (wm.kind === 'contract-change') {
     const name = 'Work Contract';

@@ -286,6 +286,7 @@ export function createBunWebsocketHandler(
         onDropped: (count) => {
           for (let i = 0; i < count; i += 1) auth.incrementWsEventsDropped();
         },
+        onRoom: () => ws.data.handlers?.onRoom(),
       });
       ws.data.outbox = outbox;
       auth.activeWsOutboxes.add(outbox);
@@ -453,6 +454,7 @@ export function createBunWebsocketHandler(
               },
             }
           : {}),
+        hasRoom: () => outbox.hasRoom(),
         close: () => {
           detachAndClose(4003, 'Device revoked');
         },

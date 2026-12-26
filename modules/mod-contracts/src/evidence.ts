@@ -38,11 +38,13 @@ export function changedFinalAcceptancePolicy(
 export function headAndTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean } {
   if (maxChars <= 0) return { text: '', truncated: text.length > 0 };
   if (text.length <= maxChars) return { text, truncated: false };
-  const headLen = Math.floor(maxChars * 0.6);
-  const tailLen = Math.max(0, maxChars - headLen);
-  const omitted = text.length - headLen - tailLen;
+  // A character of two units stays whole: a half one makes a request that some servers refuse.
+  let headEnd = Math.floor(maxChars * 0.6);
+  if (/[\uD800-\uDBFF]/.test(text.charAt(headEnd - 1))) headEnd -= 1;
+  let tailStart = text.length - (maxChars - Math.floor(maxChars * 0.6));
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(tailStart))) tailStart += 1;
   return {
-    text: `${text.slice(0, headLen)}\n... [${omitted} chars omitted] ...\n${text.slice(text.length - tailLen)}`,
+    text: `${text.slice(0, headEnd)}\n... [${tailStart - headEnd} chars omitted] ...\n${text.slice(tailStart)}`,
     truncated: true,
   };
 }
@@ -118,7 +120,12 @@ export interface PackableAttempt {
 export function packSelectionCandidates(
   attempts: readonly PackableAttempt[],
   totalBudgetChars = 24_000,
-): { readonly candidates: readonly Candidate[]; readonly omittedByAttempt: Readonly<Record<string, readonly string[]>> } {
+): {
+  readonly candidates: readonly Candidate[];
+  readonly omittedByAttempt: Readonly<Record<string, readonly string[]>>;
+  /** What all of them together may have at most. */
+  readonly chars: number;
+} {
   const count = Math.max(1, attempts.length);
   const perAttemptBudget = Math.max(1_200, Math.floor(totalBudgetChars / count));
   const answerCap = Math.floor(perAttemptBudget * 0.45);
@@ -166,7 +173,7 @@ export function packSelectionCandidates(
     candidates.push({ id: att.id, content: payload });
   }
 
-  return { candidates, omittedByAttempt };
+  return { candidates, omittedByAttempt, chars: perAttemptBudget * count };
 }
 
 export interface AttestedArtifact {

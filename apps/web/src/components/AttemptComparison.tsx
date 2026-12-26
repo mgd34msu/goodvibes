@@ -55,6 +55,8 @@ interface JudgeVerdict {
   readonly evaluatedBy: string;
   readonly satisfied: boolean;
   readonly reason?: string | undefined;
+  /** How many characters of a very long answer the decision model did not get. */
+  readonly leftOut?: number | undefined;
 }
 
 export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[], currentId: string): string {
@@ -65,12 +67,11 @@ export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[],
 export function AttemptComparison(props: {
   readonly client: GoodVibesClient | null;
   readonly contractId: string;
-  readonly contractGoal: string;
   readonly attempts: readonly ContractAttemptView[];
   readonly onWinnerPicked: () => Promise<void>;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, contractId, contractGoal, attempts, onWinnerPicked, onNotify } = props;
+  const { client, contractId, attempts, onWinnerPicked, onNotify } = props;
   const [selectedWinnerId, setSelectedWinnerId] = useState<string>(() => resolveInitialWinnerId(attempts, ''));
   const [leftId, setLeftId] = useState<string>('');
   const [rightId, setRightId] = useState<string>('');
@@ -149,16 +150,13 @@ export function AttemptComparison(props: {
     try {
       const res = await reqClient.call<JudgeVerdict>('contracts.judgeDeliverable', {
         contractId: reqContractId,
-        acceptanceCriteria: [contractGoal || 'Deliverable satisfies contract goal'],
-        summary: att.summary,
-        evidence: `${att.label} (${att.driverId}${att.model ? ` / ${att.model}` : ''}): ${att.summary}`,
-        finalAnswer: att.summary,
+        attemptId: att.id,
       });
       if (!isCurrentContext(reqClient, reqContractId)) return;
       setVerdicts((prev) => ({ ...prev, [att.id]: res }));
       onNotify(
         res.evaluatedBy === 'system-one'
-          ? `Judge verdict for ${att.label}: ${res.satisfied ? 'Accepted' : 'Needs review'}`
+          ? `Judge verdict for ${att.label}: ${res.satisfied ? 'Accepted' : 'Needs review'}${res.leftOut === undefined ? '' : `. The answer is too long for the decision model: it read the beginning and the end, without ${res.leftOut.toLocaleString()} characters between them.`}`
           : (res.reason ?? 'Owner review required (no System One judge configured)'),
         res.satisfied ? 'success' : 'info',
       );

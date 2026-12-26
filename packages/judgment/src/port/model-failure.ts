@@ -41,6 +41,7 @@ function whatAndNext(error: JudgmentError): { readonly what: string; readonly ne
   }
   if (error.kind === 'unrecorded') return { what: 'the decision log could not record its answer, so the answer was not used', nextStep: 'Check free disk space and that no other program holds the decision log.' };
   switch (error.reason) {
+    case 'input-too-long': return { what: 'it was asked about more than it reads at once', nextStep: 'Choose one with a larger limit in Settings (Decision model, Decision model server).' };
     case 'abstained': return { what: 'it abstained from answering', nextStep: `Check the decision model server, ${CHOOSE}` };
     case 'no-credential': return { what: 'it has no API key', nextStep: `Give it a key in Settings (Jev key source, Decision model key name), ${CHOOSE}` };
     case 'unreachable': return { what: 'its endpoint could not be reached', nextStep: `Check that the decision model server is running and its address (Decision model server in Settings) is right, ${CHOOSE}` };

@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
-import type { JudgmentPort, JsonValue } from '@goodvibes/judgment';
+import { isTooLongToRead, type JudgmentPort, type JsonValue, type Selection } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
@@ -19,6 +19,7 @@ import {
 import { pickUpAttempts } from './after-restart.ts';
 import { earlierFailures, readAttempt } from './earlier-failures.ts';
 import { ContractEngine } from './engine.ts';
+import { deliverableOf, judgedState, type JudgedDeliverable } from './judged-texts.ts';
 import {
   createAcceptancePolicySnapshot,
   excerptCitedLines,
@@ -148,8 +149,10 @@ export function createContractsModule(
         }
         return activeEngine;
       };
+      // A port that says how long a call takes ends every request itself, in the time that is set for the decision model.
       const createLinkedController = (
-        timeoutMs: number,
+        port: JudgmentPort | undefined,
+        otherwiseMs: number,
         timeoutMessage: string,
         callerSignal?: AbortSignal,
       ): {
@@ -175,8 +178,10 @@ export function createContractsModule(
             callerSignal.addEventListener('abort', onCallerAbort, { once: true });
           }
         }
-        const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs);
-        unrefTimer(timer);
+        const timer = port?.callLimitMs === undefined
+          ? setTimeout(() => controller.abort(new Error(timeoutMessage)), otherwiseMs)
+          : undefined;
+        if (timer !== undefined) unrefTimer(timer);
         return {
           controller,
           cleanup: () => {
@@ -757,7 +762,7 @@ export function createContractsModule(
             ] as const),
           );
           const policy = createAcceptancePolicySnapshot(stakesSnapshot);
-          const { candidates, omittedByAttempt } = packSelectionCandidates(pool);
+          let packed = packSelectionCandidates(pool);
           const port = options?.judgmentPort?.();
           if (!port) {
             const receipt = eng.recordCheck({
@@ -774,27 +779,40 @@ export function createContractsModule(
               outcome: 'escalate',
               chosenAttemptId: undefined,
               autoPicked: false,
-              omittedByAttempt,
+              omittedByAttempt: packed.omittedByAttempt,
               checkId: receipt.id,
             };
           }
 
-          const { controller, cleanup } = createLinkedController(20_000, 'Best-of-N selector timed out');
+          const { controller, cleanup } = createLinkedController(port, 20_000, 'Best-of-N selector timed out');
           try {
             const selector = stakesSnapshot === 'critical' ? criticalBestOfNSelector : bestOfNSelector;
-            const selection = await selector.select(
+            const select = (): Promise<Selection> => selector.select(
               port,
               {
                 title: detail.contract.title,
                 goal: detail.contract.goal,
                 acceptanceCriteria: [...detail.contract.criteria],
               },
-              candidates,
+              packed.candidates,
               {
                 site: stakesSnapshot === 'critical' ? 'mod-contracts.best-of-n.critical' : 'mod-contracts.best-of-n',
                 signal: controller.signal,
               },
             );
+            let made: Selection | undefined;
+            while (made === undefined) {
+              try {
+                made = await select();
+              } catch (error) {
+                // The decision model can't read that much of even one attempt at once, so it gets less of each.
+                const shorter = isTooLongToRead(error) ? packSelectionCandidates(pool, packed.chars * 0.8) : packed;
+                if (shorter.chars >= packed.chars) throw error;
+                packed = shorter;
+              }
+            }
+            const selection = made;
+            const { omittedByAttempt } = packed;
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');
             const freshDetail = eng.getContractDetail(p.contractId);
             if (!freshDetail || freshDetail.contract.status === 'cancelled') {
@@ -942,7 +960,7 @@ export function createContractsModule(
               ...(checkId ? { checkId } : {}),
             };
           }
-          const { controller, cleanup } = createLinkedController(15_000, 'Group judge timed out');
+          const { controller, cleanup } = createLinkedController(port, 15_000, 'Group judge timed out');
           try {
             const run = await groupJudgeBattery.run(
               port,
@@ -1047,7 +1065,7 @@ export function createContractsModule(
             readonly evaluatedBy: 'system-one' | 'classic';
           }> = [];
           let hasDecisiveCitationFailure = false;
-          const { controller, cleanup } = createLinkedController(20_000, 'Citation verification timed out');
+          const { controller, cleanup } = createLinkedController(port, 20_000, 'Citation verification timed out');
           try {
             for (const item of p.citations) {
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
@@ -1193,13 +1211,22 @@ export function createContractsModule(
           contractId: z.string().min(1).optional(),
           stakes: z.enum(['high', 'critical']).optional(),
           acceptanceCriteria: z.array(z.string().min(1)).min(1).optional(),
-          summary: z.string().min(1),
-          evidence: z.string().min(1),
+          attemptId: z.string().min(1).optional().describe('An attempt of the contract: all it said at the end is judged, and the texts below are not needed'),
+          summary: z.string().min(1).optional(),
+          evidence: z.string().min(1).optional(),
           observedToolResults: z.array(z.string()).optional(),
           finalAnswer: z.string().optional(),
+        }).refine((p) => (p.attemptId === undefined ? p.summary !== undefined && p.evidence !== undefined : p.contractId !== undefined), {
+          message: 'Give either contractId and attemptId, or summary and evidence.',
         }),
         handler: async (p) => {
           const eng = assertActive();
+          const attempt = p.attemptId === undefined ? undefined : eng.getAttempt(p.attemptId);
+          if (p.attemptId !== undefined && attempt?.contractId !== p.contractId) throw new Error(`Contract attempt not found: ${p.attemptId}`);
+          const { summary = '', evidence = '' } = p;
+          const deliverable: JudgedDeliverable = attempt
+            ? deliverableOf(attempt)
+            : { summary, evidence, observedToolResults: p.observedToolResults ?? [evidence], finalAnswer: p.finalAnswer ?? summary };
           let detail = null;
           if (p.contractId) {
             detail = eng.getContractDetail(p.contractId);
@@ -1222,32 +1249,36 @@ export function createContractsModule(
           }
           const stakes: ContractStakes = detail ? detail.contract.stakes : (p.stakes ?? 'high');
           const policy = createAcceptancePolicySnapshot(stakes);
-          const evidenceDigest = createHash('sha256').update(p.evidence).digest('hex').slice(0, 16);
+          const evidenceDigest = createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16);
           const port = options?.judgmentPort?.();
           if (!port) {
             return { evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: 'No System One port configured; owner review required.' };
           }
-          const { controller, cleanup } = createLinkedController(15_000, 'Deliverable judge timed out');
+          const { controller, cleanup } = createLinkedController(port, 15_000, 'Deliverable judge timed out');
           try {
-            const observedToolResults = p.observedToolResults ?? [p.evidence];
-            const finalAnswer = p.finalAnswer ?? p.summary;
+            const { observedToolResults, finalAnswer } = deliverable;
+            /** Which attempt was judged, and how many characters of it the decision model did not get. */
+            const whatWasJudged = (leftOut: number): { readonly attemptId?: string; readonly leftOut?: number } => ({
+              ...(p.attemptId === undefined ? {} : { attemptId: p.attemptId }),
+              ...(leftOut > 0 ? { leftOut } : {}),
+            });
 
             if (stakes === 'critical') {
+              const work = judgedState(rawCriteria, { summary: deliverable.summary, evidence: deliverable.evidence });
+              const answer = judgedState(undefined, { observedToolResults, finalAnswer });
               const [critRun, finalRun] = await Promise.all([
                 criticalDeliverableJudgeBattery.run(
                   port,
-                  { acceptanceCriteria: [...rawCriteria], summary: p.summary, evidence: p.evidence },
-                  { site: 'mod-contracts.judge-deliverable.critical', signal: controller.signal },
+                  work.state,
+                  { site: 'mod-contracts.judge-deliverable.critical', signal: controller.signal, shorter: work.shorter },
                 ),
                 finalAnswerReviewBattery.run(
                   port,
-                  {
-                    observedToolResults,
-                    finalAnswer,
-                  },
-                  { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal },
+                  answer.state,
+                  { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal, shorter: answer.shorter },
                 ),
               ]);
+              const judged = whatWasJudged(Math.max(work.leftOut(), answer.leftOut()));
               if (disposed || gen !== generation) throw new Error('Contracts module disposed');
               const decisionIds = [critRun.result.decisionId, finalRun.result.decisionId].filter((d): d is string => Boolean(d));
               const satisfied =
@@ -1304,7 +1335,7 @@ export function createContractsModule(
                   policy,
                   decisionIds,
                   evidenceDigest,
-                  receipt: { stakes, satisfied, checkResult },
+                  receipt: { stakes, satisfied, checkResult, ...judged },
                 });
               } else {
                 critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
@@ -1318,21 +1349,18 @@ export function createContractsModule(
                 checkResult,
                 decisionIds,
                 readings: { critical: critRun.readings, finalAnswer: finalRun.readings },
+                ...judged,
               };
             }
 
+            const { state, shorter, leftOut } = judgedState(rawCriteria, { ...deliverable });
             const run = await composedDeliverableReviewBattery.run(
               port,
-              {
-                acceptanceCriteria: [...rawCriteria],
-                summary: p.summary,
-                evidence: p.evidence,
-                observedToolResults,
-                finalAnswer,
-              },
-              { site: 'mod-contracts.judge-deliverable', signal: controller.signal },
+              state,
+              { site: 'mod-contracts.judge-deliverable', signal: controller.signal, shorter },
             );
             if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            const judged = whatWasJudged(leftOut());
             const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
             const satisfied =
               run.readings.deliverable.satisfied.outcome === 'act'
@@ -1384,12 +1412,12 @@ export function createContractsModule(
                 policy,
                 decisionIds,
                 evidenceDigest,
-                receipt: { stakes, satisfied, checkResult },
+                receipt: { stakes, satisfied, checkResult, ...judged },
               });
             } else {
               run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
             }
-            return { evaluatedBy: 'system-one', stakes, policy, satisfied, checkResult, decisionIds, readings: run.readings };
+            return { evaluatedBy: 'system-one', stakes, policy, satisfied, checkResult, decisionIds, readings: run.readings, ...judged };
           } finally {
             cleanup();
           }
@@ -1522,7 +1550,7 @@ export function createContractsModule(
             ? (toolCtx as { readonly signal?: unknown }).signal
             : undefined;
           const callerSignal = rawSignal instanceof AbortSignal ? rawSignal : undefined;
-          const { controller, cleanup } = createLinkedController(15_000, 'Citation verification timed out', callerSignal);
+          const { controller, cleanup } = createLinkedController(port, 15_000, 'Citation verification timed out', callerSignal);
           try {
             const run = await evidenceCitationBattery.run(
               port,

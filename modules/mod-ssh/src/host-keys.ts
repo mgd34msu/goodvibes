@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { ipAddressOf } from '@goodvibes/contracts/ssh-names';
 import type { SshHostKey, SshKey } from '@goodvibes/contracts/ssh-runs';
 import { ensurePrivateSafeTmpCwd, runContained, writeAllSync } from '@goodvibes/sandbox';
 import { inOption, NO_WAY_THERE, reasonIn, runSsh, takeText, type SshRunner, type SshTarget } from './commands.ts';
@@ -26,7 +27,10 @@ function assertNotRevoked(host: string, key: string, known: readonly KnownKey[])
 }
 
 /** The name under which ssh keeps the key of a host. */
-export const nameInSsh = (host: string, port: number): string => (port === 22 ? host.toLowerCase() : `[${host.toLowerCase()}]:${port}`);
+export function nameInSsh(host: string, port: number): string {
+  const name = (ipAddressOf(host) ?? host).toLowerCase();
+  return port === 22 ? name : `[${name}]:${port}`;
+}
 
 /** The key as ssh shows it, or nothing when it is none. */
 function shownAs(key: string): SshKey | undefined {
@@ -159,7 +163,7 @@ export class HostKeys {
       const { stderr = '' } = await this.run([
         // Of each option ssh takes the first one it is given.
         '-o', 'StrictHostKeyChecking=accept-new',
-        '-o', `UserKnownHostsFile="${inOption(file)}"`,
+        '-o', `UserKnownHostsFile=${inOption(file)}`,
         '-o', 'GlobalKnownHostsFile=/dev/null',
         '-o', 'PreferredAuthentications=none',
         ...sameKinds(known),

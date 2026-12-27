@@ -7,7 +7,6 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactValue } from '@goodvibes/redaction';
 import { registerBoardTools } from './board-tools.ts';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
-import type { ForgeTriageScreener } from './triage.ts';
 import {
   bestOfNSelector,
   composedDeliverableReviewBattery,
@@ -34,6 +33,7 @@ import {
   canonicalizeExistingDir,
   isSafeGitBranchName,
 } from './git-helpers.ts';
+import { doItYourself, noAnswerFrom, withoutModel, type NoAnswer } from './no-answer.ts';
 import {
   buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
@@ -54,6 +54,7 @@ import {
 } from './types.ts';
 import {
   assertNotOver,
+  ATTEMPT_CHANGED_WHILE_JUDGED,
   CANCELLED,
   CHANGED_WHILE_JUDGED,
   CHAT_OF_OTHER_PROJECT,
@@ -86,10 +87,11 @@ export function createContractsModule(
     readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
     readonly shouldStripHostPaths?: (() => boolean) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    /** Without a port: why the decision model that is set can't be asked, one of `JUDGMENT_FAILURE_REASONS`. Undefined when none is set. */
+    readonly whyModelFails?: (() => string | undefined) | undefined;
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
-    readonly screenUntrustedContent?: ForgeTriageScreener | undefined;
     readonly exposure?: ExposureTracker | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly declaredSecrets?: (() => readonly string[]) | undefined;
@@ -168,6 +170,12 @@ export function createContractsModule(
         }
         return activeEngine;
       };
+      const noModel = (): NoAnswer => withoutModel(options?.whyModelFails?.());
+      /** What the decision model failed with. A contract is not judged any more once the contracts are switched off. */
+      const noAnswer = (error: unknown): NoAnswer => {
+        assertActive();
+        return noAnswerFrom(error);
+      };
       // A port that says how long a call takes ends every request itself, in the time that is set for the decision model.
       const createLinkedController = (
         port: JudgmentPort | undefined,
@@ -180,7 +188,7 @@ export function createContractsModule(
       } => {
         const controller = new AbortController();
         const onDisposeAbort = (): void => {
-          controller.abort(activeDisposeController.signal.reason ?? new Error('Contracts module disposed'));
+          controller.abort(activeDisposeController.signal.reason);
         };
         const onCallerAbort = (): void => {
           controller.abort(callerSignal?.reason ?? new Error('Contract operation aborted'));
@@ -198,7 +206,7 @@ export function createContractsModule(
           }
         }
         const timer = port?.callLimitMs === undefined
-          ? setTimeout(() => controller.abort(new Error(timeoutMessage)), otherwiseMs)
+          ? setTimeout(() => controller.abort(new DOMException(timeoutMessage, 'TimeoutError')), otherwiseMs)
           : undefined;
         if (timer !== undefined) unrefTimer(timer);
         return {
@@ -229,7 +237,8 @@ export function createContractsModule(
         isAdmin: options?.isAdminCaller,
         shouldStripHostPaths: shouldStripPaths,
         judgmentPort: options?.judgmentPort,
-        screenUntrustedContent: options?.screenUntrustedContent,
+        withoutModel: noModel,
+        signal: activeDisposeController.signal,
         exposure: options?.exposure,
         taintLedger: options?.taintLedger,
         declaredSecrets: options?.declaredSecrets,
@@ -731,8 +740,8 @@ export function createContractsModule(
           );
           const policy = createAcceptancePolicySnapshot(stakesSnapshot);
           let packed = packSelectionCandidates(pool);
-          const port = options?.judgmentPort?.();
-          if (!port) {
+          const leftToPerson = (instead: NoAnswer) => {
+            const told = { evaluatedBy: 'classic', reason: doItYourself(instead, 'pick one yourself'), ...(instead.modelFailed ? { modelFailed: true } : {}) };
             const receipt = eng.recordCheck({
               contractId: p.contractId,
               scope: 'best-of-n',
@@ -740,17 +749,19 @@ export function createContractsModule(
               result: 'escalate',
               policy,
               decisionIds: [],
-              receipt: { evaluatedBy: 'classic', reason: 'No decision model is set up, so pick one yourself.', candidates: pool.map((a) => a.id) },
+              receipt: { ...told, candidates: pool.map((a) => a.id) },
             });
             return {
-              evaluatedBy: 'classic',
+              ...told,
               outcome: 'escalate',
               chosenAttemptId: undefined,
               autoPicked: false,
               omittedByAttempt: packed.omittedByAttempt,
               checkId: receipt.id,
             };
-          }
+          };
+          const port = options?.judgmentPort?.();
+          if (!port) return leftToPerson(noModel());
 
           const { controller, cleanup } = createLinkedController(port, 20_000, 'Best-of-N selector timed out');
           try {
@@ -775,7 +786,7 @@ export function createContractsModule(
               } catch (error) {
                 // The decision model can't read that much of even one attempt at once, so it gets less of each.
                 const shorter = isTooLongToRead(error) ? packSelectionCandidates(pool, packed.chars * 0.8) : packed;
-                if (shorter.chars >= packed.chars) throw error;
+                if (shorter.chars >= packed.chars) return leftToPerson(noAnswer(error));
                 packed = shorter;
               }
             }
@@ -899,28 +910,24 @@ export function createContractsModule(
           }
           const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
           const stakesSnapshot = contract ? contract.stakes : undefined;
-          const port = options?.judgmentPort?.();
-          if (!port) {
-            let checkId: string | undefined;
-            if (p.contractId && contract) {
-              const check = eng.recordCheck({
-                contractId: p.contractId,
-                scope: 'group',
-                targetId: p.contractId,
-                result: 'escalate',
-                policy: createAcceptancePolicySnapshot(contract.stakes),
-                decisionIds: [],
-                receipt: { evaluatedBy: 'classic', winner: 'tie', reason: 'No decision model is set up, so compare the two yourself.' },
-              });
-              checkId = check.id;
-            }
-            return {
-              evaluatedBy: 'classic',
-              winner: 'tie',
-              reason: 'No decision model is set up, so compare the two yourself.',
-              ...(checkId ? { checkId } : {}),
+          const leftToPerson = (instead: NoAnswer) => {
+            const told = {
+              evaluatedBy: 'classic', winner: 'tie', reason: doItYourself(instead, 'compare the two yourself'), ...(instead.modelFailed ? { modelFailed: true } : {}),
             };
-          }
+            if (!p.contractId || !contract) return told;
+            const check = eng.recordCheck({
+              contractId: p.contractId,
+              scope: 'group',
+              targetId: p.contractId,
+              result: 'escalate',
+              policy: createAcceptancePolicySnapshot(contract.stakes),
+              decisionIds: [],
+              receipt: told,
+            });
+            return { ...told, checkId: check.id };
+          };
+          const port = options?.judgmentPort?.();
+          if (!port) return leftToPerson(noModel());
           const { controller, cleanup } = createLinkedController(port, 15_000, 'Group judge timed out');
           try {
             const run = await groupJudgeBattery.run(
@@ -931,7 +938,8 @@ export function createContractsModule(
                 attemptB: p.attemptB as JsonValue,
               },
               { site: 'mod-contracts.judge-group', signal: controller.signal },
-            );
+            ).catch(noAnswer);
+            if ('why' in run) return leftToPerson(run);
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
             const winner = run.readings.winner.choice;
             const outcome = run.readings.winner.outcome;
@@ -1017,6 +1025,8 @@ export function createContractsModule(
             readonly evaluatedBy: 'system-one' | 'classic';
           }> = [];
           let hasDecisiveCitationFailure = false;
+          let instead = port ? undefined : noModel();
+          let isModelGone = false;
           const { controller, cleanup } = createLinkedController(port, 20_000, 'Citation verification timed out');
           try {
             for (const item of p.citations) {
@@ -1026,21 +1036,26 @@ export function createContractsModule(
                 endLine: item.endLine,
                 contextLines: 1,
               });
-              if (!port) {
-                // Fail closed when System One is unavailable (never auto-pass via keyword overlap)
-                results.push({
-                  claim: item.claim,
-                  excerpt,
-                  supported: false,
-                  evaluatedBy: 'classic',
-                });
+              // No claim counts as supported without an answer. Those answered before keep theirs.
+              const notChecked = { claim: item.claim, excerpt, supported: false, evaluatedBy: 'classic' } as const;
+              if (!port || isModelGone) {
+                results.push(notChecked);
                 continue;
               }
               const run = await evidenceCitationBattery.run(
                 port,
                 { claim: item.claim, evidenceExcerpt: excerpt },
                 { site: 'mod-contracts.verify-citations', signal: controller.signal },
-              );
+              ).catch((error: unknown) => {
+                // One that is too long for the decision model says nothing about the others.
+                isModelGone = !isTooLongToRead(error);
+                return noAnswer(error);
+              });
+              if ('why' in run) {
+                instead = run;
+                results.push(notChecked);
+                continue;
+              }
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
               if (run.result.decisionId) decisionIds.push(run.result.decisionId);
               const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
@@ -1066,6 +1081,10 @@ export function createContractsModule(
             : hasDecisiveCitationFailure
               ? 'fail'
               : 'escalate';
+          const told = instead && {
+            reason: doItYourself(instead, results.some((r) => r.evaluatedBy === 'system-one') ? 'check the other claims yourself' : 'check the claims yourself'),
+            ...(instead.modelFailed ? { modelFailed: true } : {}),
+          };
           if (p.contractId) {
             const contract = eng.getContract(p.contractId);
             if (!contract) throw new Error(CANCELLED);
@@ -1078,15 +1097,15 @@ export function createContractsModule(
               policy: createAcceptancePolicySnapshot(contract.stakes),
               decisionIds,
               receipt: {
-                evaluatedBy: port ? 'system-one' : 'classic',
-                ...(!port ? { reason: 'No decision model is set up, so check the claims yourself.' } : {}),
+                evaluatedBy: results.some((r) => r.evaluatedBy === 'system-one') ? 'system-one' : 'classic',
+                ...told,
                 total: results.length,
                 supportedCount: results.filter((r) => r.supported).length,
                 checkResult: citationCheckResult,
               },
             });
           }
-          return { allSupported, results, decisionIds };
+          return { allSupported, results, decisionIds, ...told };
         },
       });
       ctx.registerRpc({
@@ -1191,10 +1210,18 @@ export function createContractsModule(
           const stakes: ContractStakes = contract ? contract.stakes : (p.stakes ?? 'high');
           const policy = createAcceptancePolicySnapshot(stakes);
           const evidenceDigest = createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16);
+          const leftToPerson = (instead: NoAnswer) => ({
+            evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: doItYourself(instead, 'look at this one yourself'),
+            ...(instead.modelFailed ? { modelFailed: true } : {}),
+          });
+          /** The attempt says or changed something else by now than what the decision model got. */
+          const isAttemptOutdated = (): boolean => {
+            if (p.attemptId === undefined) return false;
+            const now = eng.getAttempt(p.attemptId);
+            return !now || JSON.stringify(deliverableOf(now)) !== JSON.stringify(deliverable);
+          };
           const port = options?.judgmentPort?.();
-          if (!port) {
-            return { evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: 'No decision model is set up, so look at this one yourself.' };
-          }
+          if (!port) return leftToPerson(noModel());
           const { controller, cleanup } = createLinkedController(port, 15_000, 'Deliverable judge timed out');
           try {
             const { observedToolResults, finalAnswer } = deliverable;
@@ -1207,7 +1234,7 @@ export function createContractsModule(
             if (stakes === 'critical') {
               const work = judgedState(rawCriteria, { summary: deliverable.summary, evidence: deliverable.evidence });
               const answer = judgedState(undefined, { observedToolResults, finalAnswer });
-              const [critRun, finalRun] = await Promise.all([
+              const both = await Promise.all([
                 criticalDeliverableJudgeBattery.run(
                   port,
                   work.state,
@@ -1218,7 +1245,9 @@ export function createContractsModule(
                   answer.state,
                   { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal, shorter: answer.shorter },
                 ),
-              ]);
+              ]).catch(noAnswer);
+              if ('why' in both) return leftToPerson(both);
+              const [critRun, finalRun] = both;
               const judged = whatWasJudged(Math.max(work.leftOut(), answer.leftOut()));
               if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
               const decisionIds = [critRun.result.decisionId, finalRun.result.decisionId].filter((d): d is string => Boolean(d));
@@ -1261,6 +1290,11 @@ export function createContractsModule(
                   finalRun.recordAction('judge:stale-amended');
                   throw new Error(CHANGED_WHILE_JUDGED);
                 }
+                if (isAttemptOutdated()) {
+                  critRun.recordAction('judge:stale-attempt');
+                  finalRun.recordAction('judge:stale-attempt');
+                  throw new Error(ATTEMPT_CHANGED_WHILE_JUDGED);
+                }
                 critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
                 finalRun.recordAction(satisfied ? 'final-answer:accepted-critical' : 'final-answer:needs-review-critical');
                 if (checkResult === 'pass') {
@@ -1299,7 +1333,8 @@ export function createContractsModule(
               port,
               state,
               { site: 'mod-contracts.judge-deliverable', signal: controller.signal, shorter },
-            );
+            ).catch(noAnswer);
+            if ('why' in run) return leftToPerson(run);
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
             const judged = whatWasJudged(leftOut());
             const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
@@ -1338,6 +1373,10 @@ export function createContractsModule(
               ) {
                 run.recordAction('judge:stale-amended');
                 throw new Error(CHANGED_WHILE_JUDGED);
+              }
+              if (isAttemptOutdated()) {
+                run.recordAction('judge:stale-attempt');
+                throw new Error(ATTEMPT_CHANGED_WHILE_JUDGED);
               }
               run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
               if (checkResult === 'pass') {
@@ -1478,10 +1517,11 @@ export function createContractsModule(
             startLine: parsed.startLine,
             endLine: parsed.endLine,
           });
+          const notChecked = ({ why, modelFailed }: NoAnswer) => ({
+            output: `${why} The claim was not checked. The lines it cites:\n${excerpt}`, detail: 'classic', ...(modelFailed ? { isError: true } : {}),
+          });
           const port = options?.judgmentPort?.();
-          if (!port) {
-            return { output: `No decision model is set up, so the claim was not checked. The lines it cites:\n${excerpt}`, detail: 'classic' };
-          }
+          if (!port) return notChecked(noModel());
           const rawSignal = toolCtx && typeof toolCtx === 'object'
             ? (toolCtx as { readonly signal?: unknown }).signal
             : undefined;
@@ -1492,7 +1532,8 @@ export function createContractsModule(
               port,
               { claim: parsed.claim, evidenceExcerpt: excerpt },
               { site: 'mod-contracts.tool.verify-citations', signal: controller.signal },
-            );
+            ).catch(noAnswer);
+            if ('why' in run) return notChecked(run);
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
             const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
             const decisivelyUnsupported =
@@ -1500,7 +1541,10 @@ export function createContractsModule(
             const status = supported ? 'supported' : decisivelyUnsupported ? 'unsupported' : 'needs-review';
             const label = supported ? 'SUPPORTED' : decisivelyUnsupported ? 'UNSUPPORTED' : 'NEEDS REVIEW';
             run.recordAction(`citation:${status}`);
-            return { output: `Citation ${label} (${run.readings.supported.probability.toFixed(2)}).`, detail: status };
+            return {
+              output: `Citation ${label} (${run.readings.supported.probability.toFixed(2)}).${status === 'needs-review' ? ` The lines it cites:\n${excerpt}` : ''}`,
+              detail: status,
+            };
           } finally {
             cleanup();
           }
@@ -1510,7 +1554,7 @@ export function createContractsModule(
     dispose() {
       disposed = true;
       generation += 1;
-      disposeController?.abort(new Error('Contracts module disposed'));
+      disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
       engine?.dispose();
       engine = null;

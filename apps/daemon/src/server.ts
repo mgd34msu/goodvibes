@@ -545,7 +545,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
-    hideInLogs(() => secrets.withServersShown(secretValuesProvider()));
+    hideInLogs(() => secrets.withServersShown([...secretValuesProvider(), ...(live.activePaymentsHandle?.typedAtBank() ?? [])]));
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
@@ -1509,7 +1509,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const previewGates = new PreviewGates({
-      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow, webDir: options.webDistDir,
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
       cloudflare: () => live.cloudflareService?.manager,
     });

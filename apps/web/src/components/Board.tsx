@@ -6,7 +6,7 @@ import {
   whyNotLoaded, type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, incomingCardLine, REWORDED_MEANWHILE,
+  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -85,6 +85,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
 
   const { act: actOnce, isBusy } = useAct(client, onNotify);
   const act: Act = (run) => actOnce(run).finally(read);
+  // Checking an item takes as long as the decision model does. The cards don't wait for it.
+  const { act: actOnItem, isBusy: isCheckingItem } = useAct(client, onNotify);
 
   const shownProject = chosenProject ?? activeProjectId ?? '';
   const projectNames = useMemo(() => {
@@ -173,8 +175,11 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
           })}
         </div>
       </div>
-      <Incoming isBusy={isBusy} onPut={(item) => act(async () =>
-        incomingCardLine(await putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)))} />
+      <Incoming
+        isBusy={isCheckingItem}
+        isChecking={isCheckingItem && client !== null}
+        onPut={(item) => actOnItem(() => putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)).finally(read)}
+      />
       {leaving && (
         <ConfirmDialog
           open
@@ -316,8 +321,9 @@ function NewCard({ isBusy, onAdd }: {
   );
 }
 
-function Incoming({ isBusy, onPut }: {
+function Incoming({ isBusy, isChecking, onPut }: {
   readonly isBusy: boolean;
+  readonly isChecking: boolean;
   readonly onPut: (item: Omit<IncomingItem, 'projectId'>) => Promise<boolean>;
 }) {
   const [forge, setForge] = useState<BoardSource>('github');
@@ -339,7 +345,7 @@ function Incoming({ isBusy, onPut }: {
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
       <strong>Put a Pull Request or an Issue on the Board</strong>
-      <span className="gv-muted" style={{ fontSize: 12 }}>Its text is checked first. When it looks like instructions to an agent, the card is held back until you move it.</span>
+      <span className="gv-muted" style={{ fontSize: 12 }}>{INCOMING_IS_CHECKED}</span>
       <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
         <select className="gv-select" aria-label="Where it comes from" value={forge} onChange={(event) => setForge(event.target.value as BoardSource)}>
           {Object.entries(BOARD_SOURCES).map(([id, called]) => <option key={id} value={id}>{called}</option>)}
@@ -373,7 +379,7 @@ function Incoming({ isBusy, onPut }: {
             if (isPut) setTyped((now) => (now === typed ? NO_ITEM : now));
           }}
         >
-          Put It on the Board
+          {isChecking ? 'Checking…' : 'Put It on the Board'}
         </button>
       </span>
     </div>

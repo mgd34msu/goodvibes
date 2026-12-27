@@ -43,7 +43,7 @@ import {
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
-import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
+import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/remembered.ts';
 
 export class PolicyGate {
@@ -682,7 +682,12 @@ export class PolicyGate {
     return [...said.values()];
   }
 
-  /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
+  /** Says why a shell command is on GoodVibes' or the user's never-run list. Everything else goes on while a long script is read for that. */
+  checkNeverRunAside(command: string, workspaceRoot?: string, stop?: AbortSignal): Promise<string | undefined> {
+    return remembering(() => checkNeverRunAside(stop, this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot));
+  }
+
+  /** The same at once. For what is short: everything else stands still until it is done. */
   checkNeverRun(
     command: string,
     workspaceRoot?: string,

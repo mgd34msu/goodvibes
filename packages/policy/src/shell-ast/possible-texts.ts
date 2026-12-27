@@ -7,6 +7,8 @@
  * A place is written as two characters of the private range, which a command can't contain: they are taken out of it first.
  */
 
+import { SHELL_RESERVED_WORDS } from './quoting.ts';
+
 /** Of a meeting, the ways that can still have been taken. One that isn't named: all of them. */
 export type Ways = ReadonlyMap<number, ReadonlySet<number>>;
 export const ALL_WAYS: Ways = new Map();
@@ -38,6 +40,8 @@ export const isList = (text: string): boolean => LIST_RE.test(text);
 export const isLiteral = (text: string): boolean => LITERAL_RE.test(text);
 const varies = (text: string): boolean => text === '' || text.includes(BREAK) || text.includes(EMPTY) || LIST_RE.test(text);
 
+const isOnlyAMark = (text: string): boolean => text === '' || text === UNSET || text === UNKNOWN || text === UNKNOWN_WORDS;
+
 /** One word as it stands among several. */
 export const asItem = (word: string): string => (LIST_RE.test(word) || (word !== '' && !PLACE_RE.test(word)) ? word : `${EMPTY}${word}`);
 export const joined = (words: readonly string[]): string => words.map(asItem).join(BREAK);
@@ -49,7 +53,7 @@ const IDLE_DEVICES = ['null', 'zero', 'full', 'random', 'urandom', 'stdin', 'std
 /** What the never-run list is about, in the words of a command or in a text given to it. */
 export const MATTERS_RE = new RegExp(`(?<![\\w-])(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\\w.]*)(?![\\w-])|/dev/(?!fd/|(?:${IDLE_DEVICES.join('|')})(?![\\w./-]))`, 'i');
 /** A dash with letters, or root or home: with these such a command does most. */
-const DOES_MOST_RE = /(?:^|[\s;&|(])(?:-[a-z]*r[a-z]*|[/~*.]+|\/home\/[^/\s]*)(?:$|[\s;&|)])/i;
+const DOES_MOST_RE = /(?:^|[\s;&|(])(?:-[a-z]*r[a-z]*|--r[a-z]*|-(?:delete|exec|execdir|ok|okdir)|(?!\.{3})[/~*.]+|\/home\/[^/\s]*)(?:$|[\s;&|)])/i;
 /** What such a word can begin or end with when it is put together. */
 const BEGINS_ONE_RE = /(?:^|[^\w-])(?:r|rmt\w*|rms\w*|c|ch|chm|chmo|t|te|d|f|fi|fin|m|mk|mkf|\/d|\/de|\/dev|-[a-z]*)$|(?:^|[\s;&|(])\/$/i;
 const ENDS_ONE_RE = /^(?:(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kfs|fs|s|dev\/|ev\/|v\/)(?![\w-])|\/(?:$|[\s;&|)]))/i;
@@ -58,12 +62,100 @@ const NAMED_INSIDE_RE = /rm|chmod|tee|dd|find|mkfs|\/dev\//i;
 /** A value that can be part of such a command. What takes no time is asked first. */
 const canBePart = (text: string): boolean =>
   DOES_MOST_RE.test(text) || ENDS_ONE_RE.test(text) || BEGINS_ONE_RE.test(text.slice(-BEGINNING)) || (NAMED_INSIDE_RE.test(text) && MATTERS_RE.test(text));
+const QUOTES_RE = /['"\\]/g;
 /** What the name of such a program, or of a device, can begin or end with. */
 const PART_OF_A_NAME_RE = /(?:^|[^\w-])(?:r|rmt\w*|rms\w*|c|ch|chm|chmo|t|te|d|f|fi|fin|m|mk|mkf|\/d|\/de|\/dev)$|^(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kfs|fs|s|dev\/|ev\/|v\/)(?![\w-])/i;
 export const isPartOfAName = (text: string): boolean => PART_OF_A_NAME_RE.test(text) || MATTERS_RE.test(text);
-/** It can be part of what is never run, or it decides how the text around it is read. */
-const isTelling = (text: string): boolean =>
-  text === '' || /^\W+$|[$`'"\\]/.test(text) || canBePart(text);
+/** Nothing more is known of a word that has only such signs beside what isn't known, and several of them are one. So are several blanks. */
+const ONLY_SIGNS_RE = /^[=:,%+@./_*~?\uE000\uE001-]+$/;
+function simplest(text: string): string {
+  const known = /["'`\\]/.test(text) ? text : text.replace(/[ \t]{2,}/g, ' ').replace(/\n{2,}/g, '\n');
+  return !/[\uE000\uE001]/.test(known) ? known : known
+    .replace(/[^\s\uE002\uE003]+/g, (word) => (word !== UNKNOWN_WORDS && /[\uE000\uE001]/.test(word) && ONLY_SIGNS_RE.test(word) ? UNKNOWN : word))
+    .replace(/\uE000(?:[ \t\n]+\uE000)+/g, UNKNOWN);
+}
+/**
+ * What of a text is kept when it is only one of very many: everything, what can be part of what is never run or decides how the text
+ * around it is read, or of the latter only what puts in a value or parts commands. A name of something is always kept.
+ */
+export type Kept = 'everything' | 'telling' | 'worst';
+/** Behind it stands another command, or something else that isn't a word of this one. */
+const PARTS_RE = /^[;&(){}!]{1,3}$|(?:`|\$\()$|^\d*<{1,3}[&>]?$/;
+/** With a dash: what `find` does with what it finds. */
+const FIND_DOES_RE = /^-(?:delete|exec|execdir|ok|okdir)$/;
+const SETS_ONE_RE = /^(\w+)\+?=([^]*)$/;
+/** Its whole name, or what it can begin or end with. */
+const IS_A_PROGRAM_RE = /(?:^|[/;&|(`])(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\w.]*|r|rmt\w*|rms\w*|c|ch|chm|chmo|t|te|d|f|fi|fin|m|mk|mkf)$|^(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kfs|fs|s)$/i;
+/** Of such a name only a piece: between other words nothing can become of it. */
+const isOnlyAPart = (word: string): boolean => (IS_A_PROGRAM_RE.test(word) && !/^(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\w.]*)$/i.test(word)) || (word !== '/dev/' && HOLDS_A_DEVICE_RE.test(word));
+const ONLY_PATH_SIGNS_RE = /^[/~*.]+$/;
+/** Behind so many folders up there is always the root folder. */
+const MOST_ABOVE = 4;
+/** Root, home, the folder itself, those above it, and everything in one of them, each said in one way. Nothing else is told of such a path. */
+function samePlaceAs(path: string): string {
+  // A folder of that name, and what an editor or a compiler leaves behind.
+  if (/\.{3}|[^/]~|\*\.$/.test(path)) return UNKNOWN;
+  const above = path.split('/').filter((part) => part === '..').length;
+  const end = path.includes('*') ? '/*' : path.endsWith('/') ? '/' : '';
+  if (path.startsWith('/') || above > MOST_ABOVE || (path.startsWith('~') && above > 1)) return end === '/*' ? '/*' : '/';
+  if (path.startsWith('~')) return `~${above > 0 ? '/..' : ''}${end}`;
+  if (above > 0) return `${Array.from({ length: above }, () => '..').join('/')}${end}`;
+  return end === '/*' ? (/(?:^|\/)\.\*$/.test(path) ? '.*' : '*') : `.${end}`;
+}
+/** Only the first word behind it counts. */
+const GOES_THERE_RE = /^(?:cd|pushd|\.|source)$/;
+/** With a blank on either side of what ends a command, and of what puts something somewhere. */
+const commandsApart = (text: string): string => text.replace(/\d*>&(?:\d+|-)/g, ' ').replace(/[;&`()]+/g, ' ; ').replace(/\||\d*[<>]+/g, ' $& ');
+/** What the name of a device can begin with. */
+const HOLDS_A_DEVICE_RE = /(?:^|[^\w-])\/d(?:ev?)?$|\/dev\/$|^(?:dev|ev|v)\//i;
+/** Several commands or lines of which nothing is known. */
+const IDLE_COMMANDS = ` ${UNKNOWN} ; `;
+const IDLE_COMMANDS_RE = /^[\uE000\uE001\s-]*(?:;[\uE000\uE001\s;-]*|\n\s*[\uE000\uE001;-][\uE000\uE001\s;-]*)$/;
+/** For each word of a command that matters: it is set for what comes later, stands in front of a program, is the name of something, … */
+const KINDS_OF_WORDS = ['set', 'front', 'called', 'program', 'does', 'what'] as const;
+/** A blank, a word of which nothing is known, one that is said once, one with which something else begins, or any other. */
+type InOrder = 'between' | 'idle' | 'once' | 'beginning' | 'other';
+/** How much something does, and with what. */
+interface Behind {
+  readonly does: Set<string>;
+  readonly what: Set<string>;
+}
+/** The words that matter in one of several texts, and what else can be said of these. */
+type Gathered = Readonly<Record<(typeof KINDS_OF_WORDS)[number], Set<string>>> & {
+  /** Those with which it can begin. */
+  readonly begins: Set<string>;
+  /** What stands behind each name, and under none what stands together without one. */
+  readonly behind: Map<string, Behind>;
+  readonly is: {
+    isOfWords: boolean; canBeUnset: boolean; canBeEmpty: boolean; goesOn: boolean; isSeveral: boolean; isSeveralInOne: boolean; isAnyNumber: boolean;
+  };
+};
+/** Everything that is in one of them. */
+function gather(all: readonly Gathered[]): Gathered {
+  const [set, front, called, program, does, what] = KINDS_OF_WORDS.map((sort) => new Set(all.flatMap((own) => [...own[sort]]))) as [Set<string>, Set<string>, Set<string>, Set<string>, Set<string>, Set<string>];
+  const some = (what: keyof Gathered['is']): boolean => all.some(({ is }) => is[what]);
+  const behind = new Map<string, Behind>();
+  for (const own of all) for (const [name, each] of own.behind) putBehind(behind, name, each);
+  return {
+    set, front, called, program, does, what, behind,
+    begins: new Set(all.flatMap(({ begins }) => [...begins])),
+    is: {
+      isOfWords: some('isOfWords'), canBeUnset: some('canBeUnset'), canBeEmpty: some('canBeEmpty'),
+      goesOn: some('goesOn'), isSeveral: some('isSeveral'), isSeveralInOne: some('isSeveralInOne'), isAnyNumber: some('isAnyNumber'),
+    },
+  };
+}
+function putBehind(behind: Map<string, Behind>, name: string, more: Behind): void {
+  const own = behind.get(name) ?? { does: new Set(), what: new Set() };
+  behind.set(name, own);
+  for (const word of more.does) own.does.add(word);
+  for (const word of more.what) own.what.add(word);
+}
+/** The same word again and again with nothing known between. */
+const AGAIN_RE = /((?:^|[ \n])[^ \n]+[ \n][\uE000-])\1+/g;
+const PUT_IN_RE = /\$\{?(\d|\w+|[@*])\}?/g;
+const NOT_PUT_IN_RE = /\$\{?(?:\d|\w+|[@*])\}?|(?:(?!\$\{?[\w@*])[^])+/g;
+const DECIDES_OR_PUTS_IN_RE = /^\W+$|[$`'"\\]/;
 
 /** Up to so many ways to fill the places of a text are all gone through; of more, one of those that are alike, up to the second number. */
 export const ALL_TRIED = 32;
@@ -74,12 +166,16 @@ const RESULTS_KEPT = 64;
 const SHALLOW = 6;
 const MAX_DEPTH = 24;
 const FEW = 32;
+const FEW_AT_WORST = 8;
+/** So many words that can stand at the same place are told apart where only their words are gathered. */
+const FEW_READ = 12;
 const FEW_CHARS = 2_048;
 /** What can stand between the parts of a text that was put together piece by piece. What ends a command comes before what ends a word. */
 const SEPARATORS = ['\n', ';', ' ', '\t', ',', ':'];
 const MAX_FLAT = 256;
 const MAX_FLAT_CHARS = 8_192;
 const FACTORED_FROM = 64;
+const MAX_ANSWERED_CHARS = 4_000_000;
 /** So many different words are looked at together. */
 const MOST_WORDS = 8_192;
 /** So much of a beginning or an end is looked at. */
@@ -135,9 +231,16 @@ interface Place {
   readonly answers: Map<string, boolean>;
   readonly leadsTo: Map<number, readonly number[]>;
   shape?: number;
+  /** In how many ways it can be filled. */
+  ways?: number;
   few?: ReadonlySet<string> | null;
   flat?: ReadonlySet<string>;
   parts?: Parts | null;
+  partsRead?: Parts | null;
+  worstPaths?: ReadonlySet<string>;
+  meetings?: ReadonlySet<number>;
+  /** All that it can be, whatever goes together, one of each kind. Null: that is too much. */
+  readonly kinds: Map<Kept, ReadonlySet<string> | null>;
 }
 
 export interface Group {
@@ -202,16 +305,60 @@ function stepsFrom(state: number, given: string): readonly number[] {
   return after;
 }
 
+export interface AroundTexts {
+  spend(steps: number, chars: number): void;
+  /** How many names are known. None is ever forgotten, so with the same number every answer about one is the same. */
+  readonly namesSoFar: number;
+  /** Whether it is the name of something that can be used later. */
+  isName(text: string): boolean;
+  /** The same without what is known by itself, and only the latter: behind such a word another command or a value is read in its own way. */
+  isCalled(text: string): boolean;
+  hasOwnWay(word: string): boolean;
+  /** Whether something of the command's own is carried out under that name. */
+  isStarted(name: string): boolean;
+  /** Whether a variable of that name can hold something that is known. */
+  isValue(name: string): boolean;
+  /** The command is gone through as a whole and not step by step: then of what is nested only the kinds are kept. */
+  readonly isAsAWhole: boolean;
+  /** Finds the home folder and those above it, and what one of these begins with. */
+  readonly bigFolders: RegExp;
+}
+
 export class PossibleTexts {
   /** Something that can matter was left out because there was too much of it. */
   isCut = false;
+  /** Whether a few texts stand for themselves when only the worst of them is kept. Otherwise it is their words as soon as one is new. */
+  keepsFew = true;
+  /** Whether of more than a few the words in them are kept, which can then stand together in any way. Otherwise nothing is known of them. */
+  keepsWords = true;
   private readonly places: Place[] = [];
   private readonly literals: string[] = [];
   private readonly known = new Map<string, string>();
   private readonly shapes = new Map<string, number>();
+  private readonly widened = new Map<string, { readonly text: string; readonly isCut: boolean }>();
+  private readonly placesFor = new Map<string, string>();
+  /** For a text that stands for the words of several, which these are, and for one that stands for a few texts, which those are. */
+  private readonly gatheredIn = new Map<string, Gathered>();
+  private readonly fewIn = new Map<string, ReadonlySet<string>>();
+  /** Those that stand for more than a few, of which only the worst paths are still known. */
+  private readonly lost = new Set<string>();
+  private readonly left = new WeakMap<Ways, Map<string, string>>();
+  /** What is kept of a text and what a word is read as, for as long as no name comes to those that are known. */
+  private readonly worst = new Map<string, readonly string[]>();
+  private readonly asRead = new Map<string, string>();
+  private readonly worstWord = new Map<string, string>();
+  /** Which words are told, whatever else there is. */
+  private readonly told = new Map<string, boolean>();
+  private readonly inOrder = new Map<string, InOrder>();
+  private answered = 0;
+  private namesThen = 0;
   private meetings = 0;
 
-  constructor(private readonly spend: (chars: number) => void) {}
+  constructor(private readonly around: AroundTexts) {}
+
+  private spend(chars: number): void {
+    this.around.spend(0, chars);
+  }
 
   /** A new meeting of ways. */
   meeting(): number {
@@ -291,8 +438,8 @@ export class PossibleTexts {
     if (known !== undefined) return `${front}${known}${back}`;
     let depth = 1;
     for (const option of options) if (hasPlaces(option)) for (const mark of option.match(PLACES_RE) ?? []) depth = Math.max(depth, isLiteral(mark) ? 1 : this.placeOf(mark).depth + 1);
-    const all = depth <= SHALLOW ? undefined : this.fewOf(options) ?? (depth > MAX_DEPTH ? this.flatOf(options) : undefined);
-    const mark = !all ? this.add({ meeting, options, isList: isOfWords, depth })
+    const all = depth <= SHALLOW ? undefined : this.fewOf(options) ?? (depth > MAX_DEPTH && !this.around.isAsAWhole ? this.flatOf(options) : undefined);
+    const mark = !all ? depth > SHALLOW && this.around.isAsAWhole ? this.wide(options, isOfWords, 'worst') : this.add({ meeting, options, isList: isOfWords, depth })
       : all.size < 2 ? [...all][0] ?? '' : this.add({ meeting: this.meeting(), options: [...all], isList: isOfWords, depth: 2 });
     if (key !== undefined) this.known.set(key, mark);
     return `${front}${mark}${back}`;
@@ -300,7 +447,7 @@ export class PossibleTexts {
 
   private add({ meeting, options, isList: isOfWords, depth }: Pick<Place, 'meeting' | 'options' | 'isList' | 'depth'>): string {
     const mark = this.markOf(isOfWords ? 'list' : 'text', this.places.length);
-    this.places.push({ mark, meeting, options, isList: isOfWords, depth, changed: new Map(), answers: new Map(), leadsTo: new Map() });
+    this.places.push({ mark, meeting, options, isList: isOfWords, depth, changed: new Map(), answers: new Map(), leadsTo: new Map(), kinds: new Map() });
     return mark;
   }
 
@@ -419,9 +566,13 @@ export class PossibleTexts {
       const words = separators.length === 0 ? this.fewWords(this.wordsIn(text)) : undefined;
       if (words) return this.either(this.meeting(), this.canBeEmpty(text) ? [...words, ''] : words);
     }
-    // Neither of them can be told any more: the name of a program that matters, and what it would do most with.
-    this.isCut ||= this.canMatter(text) || this.any(text, 'most', (piece) => /^(?:[/~]|-[a-z]*r[a-z]*)$/i.test(piece));
+    this.isCut ||= this.canTellMost(text);
     return UNKNOWN;
+  }
+
+  /** Whether something is lost when it can't be told any more: the name of a program that matters, or what it would do most with. */
+  canTellMost(text: string): boolean {
+    return this.canMatter(text) || this.any(text, 'most', (piece) => /^(?:[/~]|-[a-z]*r[a-z]*)$/i.test(piece));
   }
 
   /** What it begins and ends with, which can be joined to what stands around it, and in between each word that can be there or not. */
@@ -461,22 +612,30 @@ export class PossibleTexts {
     return words;
   }
 
-  private partsOf(text: string): Parts | undefined {
+  /** With `isRead` these are the words that a shell would take it for, and of many or of whole ones only what matters in them. */
+  private partsOf(text: string, isRead = false): Parts | undefined {
     let alone: ReadonlySet<string> = NOTHING;
     let first: ReadonlySet<string> = NONE;
     let last = new Set<string>();
-    const inner = new Set<string>();
+    let inner = new Set<string>();
+    // Where it is gone through as a whole one of each kind is enough when there are many.
+    const thinned = (words: Set<string>): Set<string> => {
+      if (words.size <= (isRead ? FEW_READ : FEW) || !(isRead || this.around.isAsAWhole)) return words;
+      this.spend(words.size * 10);
+      return isRead ? new Set([...words].map((word) => this.readWord(word))) : this.kindsAmong(words, 'worst');
+    };
     for (const piece of piecesIn(text)) {
-      const own = !hasPlaces(piece) ? partsAsTheyAre(piece) : isLiteral(piece) ? this.partsOf(this.literalOf(piece, 0)) : this.partsOfPlace(piece);
+      const own = !hasPlaces(piece) ? (isRead ? this.partsAsRead(piece) : partsAsTheyAre(piece))
+        : isLiteral(piece) ? this.partsOf(this.literalOf(piece, 0), isRead) : this.partsOfPlace(piece, isRead);
       if (!own) return undefined;
       const pairs = alone.size * (own.alone.size + own.first.size) + last.size * (own.first.size + (isNothing(own.alone) ? 0 : own.alone.size));
       this.spend(pairs * 4);
       if (pairs > MOST_WORDS || inner.size > MOST_WORDS) return undefined;
       const each = (fronts: ReadonlySet<string>, backs: ReadonlySet<string>, into: Set<string>): Set<string> => {
         for (const front of fronts) for (const back of backs) into.add(front + back);
-        return into;
+        return thinned(into);
       };
-      each(last, own.first, inner);
+      inner = each(last, own.first, inner);
       for (const word of own.inner) inner.add(word);
       if (own.first.size > 0) first = each(alone, own.first, new Set(first));
       if (!isNothing(own.alone)) {
@@ -488,19 +647,53 @@ export class PossibleTexts {
     return { alone, first, inner, last };
   }
 
-  private partsOfPlace(mark: string): Parts | undefined {
+  private partsOfPlace(mark: string, isRead: boolean): Parts | undefined {
     const place = this.placeOf(mark);
-    if (place.parts === undefined) {
+    const what = isRead ? 'partsRead' : 'parts';
+    if (place[what] === undefined) {
       const all = { alone: new Set<string>(), first: new Set<string>(), inner: new Set<string>(), last: new Set<string>() };
       let isAll = true;
       for (const option of new Set(place.options)) {
-        const own = this.partsOf(option);
+        const own = this.partsOf(option, isRead);
         if (!own) { isAll = false; break; }
         for (const kind of ['alone', 'first', 'inner', 'last'] as const) for (const word of own[kind]) all[kind].add(word);
       }
-      place.parts = isAll ? all : null;
+      place[what] = isAll ? all : null;
     }
-    return place.parts ?? undefined;
+    return place[what] ?? undefined;
+  }
+
+  private partsAsRead(text: string): Parts {
+    this.spend(text.length);
+    const own = partsAsTheyAre(commandsApart(text.replaceAll(UNSET, '').replaceAll('\n', ' ; ')).replace(/[ \t\uE002]+/g, BREAK));
+    return own.inner.size === 0 ? own : { ...own, inner: new Set([...own.inner].map((word) => this.readWord(word))) };
+  }
+
+  private readWord(word: string): string {
+    return this.foundOut(this.asRead, word, () => {
+      const own = word.replaceAll(EMPTY, '');
+      return own === '' ? own : this.worstOfWord(own.replace(QUOTES_RE, '') || UNKNOWN);
+    });
+  }
+
+  /** Many are asked for again and again. */
+  private foundOut<T>(answers: Map<string, T>, text: string, find: () => T): T {
+    const { namesSoFar } = this.around;
+    if (namesSoFar !== this.namesThen || this.answered > MAX_ANSWERED_CHARS) {
+      this.worst.clear();
+      this.asRead.clear();
+      this.worstWord.clear();
+      this.told.clear();
+      this.inOrder.clear();
+      this.answered = 0;
+      this.namesThen = namesSoFar;
+    }
+    const known = answers.get(text);
+    if (known !== undefined) return known;
+    const answer = find();
+    answers.set(text, answer);
+    this.answered += text.length;
+    return answer;
   }
 
   /**
@@ -567,10 +760,14 @@ export class PossibleTexts {
     });
   }
 
+  private readonly isPart = (text: string): boolean => canBePart(text) || this.around.bigFolders.test(text);
+  /** It can be part of what is never run, or it decides how the text around it is read. */
+  private readonly isTelling = (text: string): boolean => text === '' || DECIDES_OR_PUTS_IN_RE.test(text) || this.isPart(text);
+
   /** Whether it can be part of what is never run. */
-  readonly canTell = (option: string): boolean => this.any(option, 'telling', isTelling);
+  readonly canTell = (option: string): boolean => this.any(option, 'telling', this.isTelling);
   /** The same without what only decides how the text around it is read. */
-  readonly canBePart = (option: string): boolean => this.any(option, 'part', canBePart);
+  readonly canBePart = (option: string): boolean => this.any(option, 'part', this.isPart);
   /** What can't is like any other that can't. */
   readonly byTelling: Alike = (option) => (this.canTell(option) ? undefined : 'other');
 
@@ -598,13 +795,42 @@ export class PossibleTexts {
     return texts;
   }
 
+  /** How to make many texts few: first what is told apart less, and where it is gone through as a whole at once what is told apart least. */
+  get lessAndLess(): readonly Kept[] {
+    return this.around.isAsAWhole ? ['worst'] : ['telling', 'worst'];
+  }
+
+  /** The same, but of too many what can matter in each of them, whatever goes together. */
+  textsThatMatter(text: string, ways: Ways): ReadonlySet<string> {
+    const { isCut } = this;
+    this.isCut = false;
+    let texts = this.textsOf(text, ways);
+    for (const kept of this.lessAndLess) {
+      if (!this.isCut) break;
+      this.isCut = false;
+      texts = this.textsOf(this.reduced(this.under(text, ways), kept), ALL_WAYS);
+    }
+    this.isCut ||= isCut;
+    return texts;
+  }
+
   /** What `change` makes of each text that it can be. */
   mapped(text: string, given: Ways, change: (text: string, ways: Ways) => string, asWholeWords = false): string {
     if (!hasPlaces(text)) return change(text, given);
-    const isMany = this.isMany(text, RESULTS_KEPT);
-    if (isMany) {
+    if (this.isMany(text, RESULTS_KEPT)) {
       // What goes together is left out when the different texts are few.
-      const all = [...this.flatOf([text])];
+      const all = this.around.isAsAWhole ? [] : [...this.flatOf([text])];
+      if (all.length === 0 || all.some(hasPlaces)) {
+        for (const kept of this.lessAndLess) {
+          const few = this.wide([text], isList(text) || text.includes(BREAK), kept);
+          if (!this.isMany(few, RESULTS_KEPT)) return this.mapped(few, ALL_WAYS, change, asWholeWords);
+          if (kept === 'worst' && !this.isMany(few, MOST_TRIED)) {
+            const results = new Set([...this.alternatives(few, ALL_WAYS)].map(([each]) => change(each, ALL_WAYS)));
+            return this.wide([...results], asWholeWords, kept);
+          }
+        }
+        if (all.length === 0) all.push(...this.flatOf([text]));
+      }
       return this.either(this.meeting(), all.map((each) => {
         if (!hasPlaces(each)) return change(each, given);
         this.isCut ||= this.canMatter(each);
@@ -786,7 +1012,7 @@ export class PossibleTexts {
   /** The same for two texts that can come to the same in the same way, whatever meeting it is because of. */
   shapeOf(text: string): string {
     return !hasPlaces(text) ? text : text.replace(PLACES_RE, (mark) => {
-      if (isLiteral(mark)) return this.shapeOf(this.literalOf(mark, 0));
+      if (isLiteral(mark)) return `\u0003${this.shapeOf(this.literalOf(mark, 0))}`;
       const place = this.placeOf(mark);
       if (place.shape === undefined) {
         place.few ??= this.fewOf(place.options) ?? null;
@@ -794,7 +1020,702 @@ export class PossibleTexts {
         place.shape = this.shapes.get(key) ?? this.shapes.size;
         this.shapes.set(key, place.shape);
       }
-      return `\u0001${place.shape}\u0002`;
+      return `\u0001${place.isList ? 'w' : ''}${place.shape}\u0002`;
     });
+  }
+
+  /**
+   * One text that stands for all that these can come to, whatever goes together. What isn't kept is one that isn't known. The same
+   * always give the same text, so that is how to see whether something new has come in: `wide([before, now]) === before`. However often
+   * something is put in, that ends.
+   */
+  wide(given: readonly string[], asWholeWords: boolean, kept: Kept): string {
+    const of = `${asWholeWords ? 'w' : 't'}${kept}${this.keepsFew ? '' : ' in words'}`;
+    const options = [...new Set(given)];
+    const key = `${of}${options.join('\0')}`;
+    const known = this.widened.get(key);
+    if (known) {
+      this.isCut ||= known.isCut;
+      return known.text;
+    }
+    const { isCut } = this;
+    this.isCut = false;
+    const all = (): string => (options.length < 2 ? options[0] ?? '' : this.add({ meeting: this.meeting(), options, isList: asWholeWords && options.some(varies), depth: 1 }));
+    const text = kept === 'worst' ? this.gathered(options, asWholeWords) : this.fewKinds(options, asWholeWords, kept) ?? this.inPiecesOf(all(), kept);
+    this.widened.set(key, { text, isCut: this.isCut });
+    this.widened.set(`${of}${text}`, { text, isCut: false });
+    this.isCut ||= isCut;
+    return text;
+  }
+
+  /** One text that stands for every text that one of these can come to, and is always the same for the same ones. */
+  eachOf(given: readonly string[]): string {
+    const all = new Set<string>();
+    for (const text of new Set(given)) {
+      for (const [each] of this.alternatives(text, ALL_WAYS)) {
+        all.add(each);
+        if (all.size <= MOST_TRIED) continue;
+        this.isCut = true;
+        break;
+      }
+    }
+    return this.oneOf([...all].sort(), false);
+  }
+
+  /** What is in one of these lists, each only once: it is there, or it can be there. */
+  eachOnce(lists: ReadonlyArray<readonly string[]>): readonly string[] {
+    const sure = [...new Set(lists[0])].filter((text) => text !== '' && lists.every((own) => own.includes(text)));
+    const orNot = (text: string): string => this.wide(['', text], false, 'everything');
+    const known = new Set(sure.map(orNot));
+    return [...sure, ...new Set([...new Set(lists.flat())].map(orNot).filter((text) => text !== '' && !known.has(text)))];
+  }
+
+  /** The same text with what each of its places can be, whatever goes together. */
+  reduced(text: string, kept: Kept): string {
+    return !hasPlaces(text) ? text : text.replace(PLACES_RE, (mark) => {
+      if (isLiteral(mark)) return mark;
+      const { changed, options, isList: isOfWords } = this.placeOf(mark);
+      const known = changed.get(`reduced ${kept}`);
+      if (known !== undefined) return known;
+      const after = this.wide([...new Set(options)].map((option) => this.reduced(option, kept)), isOfWords, kept);
+      changed.set(`reduced ${kept}`, after);
+      return after;
+    });
+  }
+
+  /** The same with what goes together, up to that many. */
+  waysUnder(text: string, ways: Ways, most: number): number {
+    const all = this.waysOf(text);
+    if (all <= 1) return all;
+    let count = 0;
+    for (const _ of this.alternatives(text, ways)) if ((count += 1) >= most) break;
+    return count;
+  }
+
+  /** How many ways there are to fill its places, each of them counted for itself. */
+  waysOf(text: string): number {
+    let count = 1;
+    for (const mark of hasPlaces(text) ? text.match(PLACES_RE) ?? [] : []) {
+      if (isLiteral(mark)) {
+        count *= this.waysOf(this.literalOf(mark, 0));
+        continue;
+      }
+      const place = this.placeOf(mark);
+      count *= place.ways ??= [...new Set(place.options)].reduce((sum, option) => sum + this.waysOf(option), 0);
+    }
+    return Math.min(count, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** One of each kind of these. */
+  kindsAmong(words: Iterable<string>, kept: Kept): Set<string> {
+    const kinds = new Set<string>();
+    for (const word of words) for (const kind of kept === 'worst' ? this.foundOut(this.worst, word, () => this.kindsOfOne(word, kept)) : this.kindsOfOne(word, kept)) kinds.add(kind);
+    return kinds;
+  }
+
+  /** Itself when it is kept, otherwise what stands for one that isn't known. Of a text in which much is kept there can be several. */
+  private kindsOfOne(given: string, kept: Kept): readonly string[] {
+    if (kept === 'everything') return [given];
+    const text = simplest(given);
+    if (text.includes(BREAK) || text.includes(EMPTY)) {
+      const words = text.split(BREAK).map((word) => (word === '' ? word : asItem(this.kindOf(word.replaceAll(EMPTY, ''), kept))));
+      return [(kept === 'worst' ? this.worstOfList(words) : words).join(BREAK).replace(/\uE001(?:\uE002\uE001)+/g, UNKNOWN_WORDS)];
+    }
+    if (kept !== 'worst' || isOnlyAMark(text)) return [this.kindOf(text, kept)];
+    const words = this.worstWords(text);
+    const hasPart = words.some((word) => this.isTold(word));
+    const names = new Set(words.filter((word) => !this.isTold(word) && (this.around.isCalled(word) || (!hasPart && word.includes('$')))));
+    // A name is as good as another one, and so is a value where nothing stands beside it that matters: with each of them once.
+    if (names.size < 2) {
+      const worst = this.worstOf(words) || UNKNOWN;
+      return [IDLE_COMMANDS_RE.test(worst) ? IDLE_COMMANDS : worst];
+    }
+    const [sorts, isName] = [words.map((word) => this.sortInOrder(word)), words.map((word) => names.has(word))];
+    return [...new Set([...names].map((name) => this.worstOf(words, sorts, (word, i) => isName[i] === true && word !== name)))];
+  }
+
+  private kindOf(text: string, kept: Kept): string {
+    if (isOnlyAMark(text)) return text;
+    if (kept === 'worst') return this.worstOf(this.worstWords(text)) || UNKNOWN;
+    if (this.isTelling(text) || this.around.isName(text)) return text;
+    // What stands beside it is still a word for itself.
+    return `${/^\s/.exec(text)?.[0] ?? ''}${UNKNOWN}${/\s$/.exec(text)?.[0] ?? ''}`;
+  }
+
+  /** Of each of its words what can matter in it, and between them one blank or the end of a line. Quotes aren't told apart any more. */
+  private worstWords(text: string): readonly string[] {
+    const pieces = commandsApart(text.replace(QUOTES_RE, '')).split(/(\s+)/).filter(Boolean);
+    return pieces.map((piece, i) => {
+      if (/^\s/.test(piece)) return piece.includes('\n') ? '\n' : ' ';
+      const word = this.worstOfWord(piece);
+      return i > 0 && i < pieces.length - 1 && isOnlyAPart(word) ? UNKNOWN : word;
+    });
+  }
+
+  /** Each of these words once in the same command, and the same command once. Several of which nothing is known are any number of them. */
+  private worstOfList(words: readonly string[]): readonly string[] {
+    const commands = new Map<string, readonly string[]>();
+    let own: string[] = [];
+    const isIdle = (word: string | undefined): boolean => word === UNKNOWN || word === UNKNOWN_WORDS || word === '-' || word === EMPTY;
+    const end = (): void => {
+      commands.set(own.join(BREAK), own);
+      own = [];
+    };
+    for (const word of words) {
+      if (word === ';') end();
+      else if (isIdle(word) && isIdle(own.at(-1))) own[own.length - 1] = UNKNOWN_WORDS;
+      else if (isIdle(word) || !own.includes(word)) own.push(word);
+    }
+    end();
+    return [...commands.values()].flatMap((command, i) => (i === 0 ? command : [';', ...command]));
+  }
+
+  /** What such a word means for those behind it. How much a program does and with what is said once. */
+  private sortInOrder(word: string): InOrder {
+    return this.foundOut(this.inOrder, word, () => {
+      if (word === ' ' || word === '\n') return 'between';
+      if (word === UNKNOWN || word === UNKNOWN_WORDS || word === '-') return 'idle';
+      if (word.startsWith('-') || (this.isTold(word) && !IS_A_PROGRAM_RE.test(word))) return 'once';
+      return word === ';' || this.isTold(word) || this.around.hasOwnWay(word) ? 'beginning' : 'other';
+    });
+  }
+
+  /**
+   * Words of which nothing is known count as one, and a name or what stands for a value counts once between two that matter. Those that
+   * are left out aren't known either.
+   */
+  private worstOf(words: readonly string[], sorts?: readonly InOrder[], isLeftOut?: (word: string, i: number) => boolean): string {
+    const seen = new Set<string>();
+    const told = new Set<string>();
+    let out = '';
+    let gap = '';
+    let idle = '';
+    for (let i = 0; i < words.length; i += 1) {
+      const isUnknown = isLeftOut?.(words[i]!, i) === true;
+      const word = isUnknown ? UNKNOWN : words[i]!;
+      const sort = isUnknown ? 'idle' : sorts?.[i] ?? this.sortInOrder(word);
+      if (sort === 'between') {
+        gap = word === '\n' || gap === '\n' ? '\n' : ' ';
+        if (word === '\n') told.clear();
+        continue;
+      }
+      if (sort === 'idle') {
+        if (idle === '') out += gap;
+        if (idle === '' || gap === ' ') gap = '';
+        idle = idle === '' || idle === word ? word : UNKNOWN;
+        continue;
+      }
+      if (seen.has(word) || told.has(word)) continue;
+      if (sort === 'other') seen.add(word);
+      else seen.clear();
+      if (sort === 'once') told.add(word);
+      else if (sort === 'beginning') told.clear();
+      out += `${idle}${gap}${word}`;
+      gap = '';
+      idle = '';
+    }
+    return `${out}${idle}${gap}`.replace(AGAIN_RE, '$1');
+  }
+
+  private worstOfWord(given: string): string {
+    return this.foundOut(this.worstWord, given, () => this.whatMattersIn(given));
+  }
+
+  private whatMattersIn(given: string): string {
+    const word = given.replace(/\*{2,}/g, '*').replace(/([^\w\s.-]|_)\1{2,}/g, '$1');
+    if (/^--?[a-z][a-z-]*$|^-$/i.test(word)) {
+      if (FIND_DOES_RE.test(word)) return word;
+      if (word.startsWith('--')) return /^--r/.test(word) ? '-r' : '-';
+      return `-${word.includes('R') ? 'R' : word.includes('r') ? 'r' : ''}${word.includes('c') ? 'c' : ''}`;
+    }
+    if (word === UNKNOWN || word === UNKNOWN_WORDS) return word;
+    if (/^\d*>{1,2}\|?$/.test(word)) return '>';
+    if (/^\|&?$/.test(word)) return '|';
+    if (PARTS_RE.test(word) || SHELL_RESERVED_WORDS.has(word)) return ';';
+    if (ONLY_PATH_SIGNS_RE.test(word)) return samePlaceAs(word);
+    if (this.around.isCalled(word)) return word;
+    if (this.around.hasOwnWay(word)) return word.slice(word.lastIndexOf('/') + 1);
+    const [, name = '', value = ''] = SETS_ONE_RE.exec(word) ?? [];
+    if (name !== '' && this.around.isName(name)) return value === '' ? word : `${name}=${SETS_ONE_RE.test(value) ? UNKNOWN : this.worstOfWord(value)}`;
+    if (HOLDS_A_DEVICE_RE.test(word)) return /^(?:dev|ev|v)\/[a-z0-9-]*/i.exec(word)?.[0] ?? word.slice(word.toLowerCase().lastIndexOf('/d'));
+    if (IS_A_PROGRAM_RE.test(word)) return word.slice(word.lastIndexOf('/') + 1);
+    if (DOES_MOST_RE.test(word)) return word;
+    if (this.around.bigFolders.test(word)) return word.includes(UNKNOWN) ? `${UNKNOWN}${word.slice(word.lastIndexOf('/', word.length - 2))}` : word;
+    const inside = /\/dev\/[a-z0-9-]*/i.exec(word)?.[0];
+    if (inside !== undefined && MATTERS_RE.test(inside)) return `${word.startsWith(inside) ? '' : /^of=/i.exec(word)?.[0] ?? UNKNOWN}${inside}${word.endsWith(inside) ? '' : UNKNOWN}`;
+    const values = new Set([...word.matchAll(PUT_IN_RE)].flatMap(([value, name = '']) => (this.around.isValue(name) ? [value] : [])));
+    if (values.size === 0) return UNKNOWN;
+    if (word.startsWith('-')) return `-${[...values].sort().join('')}`;
+    if (values.size > 1) return [...values].sort().join('');
+    return word.replace(NOT_PUT_IN_RE, (piece) => (values.delete(piece) || /^[-/]$/.test(piece) ? piece : UNKNOWN)).replace(/\uE000{2,}/g, UNKNOWN);
+  }
+
+  private fewKinds(options: readonly string[], asWholeWords: boolean, kept: Kept): string | undefined {
+    const kinds = new Set<string>();
+    let chars = 0;
+    for (const option of options) {
+      const own = this.kindsOf(option, kept);
+      if (!own) return undefined;
+      for (const kind of own) {
+        if (!kinds.has(kind)) chars += kind.length;
+        kinds.add(kind);
+      }
+      if (kinds.size > FEW || (kinds.size > 2 && chars > FEW_CHARS)) return undefined;
+    }
+    return this.oneOf([...kinds].sort(), asWholeWords);
+  }
+
+  /** The same options are always the same place. With `isForWords` it is one of its own. */
+  private oneOf(options: readonly string[], asWholeWords: boolean, isForWords = false): string {
+    if (options.length < 2) return options[0] ?? '';
+    const isOfWords = asWholeWords && options.some(varies);
+    const key = `${isForWords ? 'words ' : ''}${isOfWords ? 'w' : 't'}${options.join('\0')}`;
+    const known = this.placesFor.get(key);
+    if (known !== undefined) return known;
+    const mark = this.add({ meeting: this.meeting(), options, isList: isOfWords, depth: 1 });
+    this.placesFor.set(key, mark);
+    this.placeOf(mark).changed.set('reduced everything', mark);
+    return mark;
+  }
+
+  /** One of these, each with everything that is in it. */
+  anyOf(given: readonly string[]): string {
+    return this.oneOf([...new Set(given)].sort(), false);
+  }
+
+  /** It is there or it isn't. With another number it is one that has nothing to do with the first. */
+  orNot(text: string, number: number): string {
+    const key = `or not ${number} ${text}`;
+    const known = this.placesFor.get(key);
+    if (known !== undefined || text === '') return known ?? text;
+    const mark = this.add({ meeting: this.meeting(), options: ['', text], isList: false, depth: 1 });
+    this.placesFor.set(key, mark);
+    this.placeOf(mark).changed.set('reduced everything', mark);
+    return mark;
+  }
+
+  /**
+   * Up to a few of them each for itself, by what matters in it. Of more, or once these were more, the words in them. So what is gathered
+   * that way only ever gets more, and there is an end to that.
+   */
+  private gathered(options: readonly string[], asWholeWords: boolean): string {
+    const few = new Set<string>();
+    const all: Gathered[] = [];
+    let chars = 0;
+    for (const option of options) {
+      if (this.lost.has(option.startsWith(EMPTY) ? option.slice(EMPTY.length) : option)) return this.lostIn(options, asWholeWords);
+      const known = this.gatheredIn.get(option.startsWith(EMPTY) ? option.slice(EMPTY.length) : option);
+      const kinds = known || this.waysOf(option) > (this.around.isAsAWhole ? RESULTS_KEPT : MOST_TRIED) ? undefined : this.fewIn.get(option) ?? this.kindsOf(option, 'worst');
+      if (!kinds && !this.keepsWords) return this.lostIn(options, asWholeWords);
+      if (!kinds) all.push(known ?? this.wordsThatMatter(option));
+      for (const kind of kinds ?? []) {
+        if (!few.has(kind)) chars += kind.length;
+        few.add(kind);
+      }
+    }
+    const asFew = (kinds: ReadonlySet<string>): string => {
+      const text = this.oneOf([...kinds].sort(), asWholeWords);
+      this.fewIn.set(text, kinds);
+      return text;
+    };
+    const isNothingNew = (): boolean => options.some((option) => this.fewIn.get(option)?.size === few.size);
+    if (all.length === 0 && few.size <= FEW_AT_WORST && (few.size <= 2 || chars <= FEW_CHARS) && (this.keepsFew || few.size <= 2 || isNothingNew())) return asFew(few);
+    if (!this.keepsWords) return this.lostIn(options, asWholeWords);
+    const words = gather([...all, ...[...few].sort().map((kind) => this.wordsThatMatter(kind))]);
+    // Nothing in them matters: then there are only a few kinds of them.
+    if (KINDS_OF_WORDS.every((sort) => words[sort].size === 0)) {
+      return asFew(new Set([...few, ...all.flatMap(({ is }) => [
+        ...is.canBeUnset ? [UNSET] : [], ...is.canBeEmpty ? [''] : [], is.isAnyNumber ? UNKNOWN_WORDS : UNKNOWN, ...is.goesOn ? [IDLE_COMMANDS] : [],
+      ])]));
+    }
+    const text = this.withWords(words);
+    this.gatheredIn.set(text, words);
+    return text;
+  }
+
+  /** One of very many texts of which nothing is known. */
+  get anything(): string {
+    return this.lostIn([UNKNOWN], false);
+  }
+
+  /** What stands for these when only the worst paths in them are still known, whatever comes to them later. */
+  private lostIn(options: readonly string[], asWholeWords: boolean): string {
+    const canBe = (what: string, is: (option: string) => boolean): string[] => (options.some(is) ? [what] : []);
+    const canBeUnset = canBe(UNSET, (option) => this.any(option, 'unset', (piece) => piece === UNSET));
+    const worst = [...new Set(options.flatMap((option) => [...this.worstPathsIn(option)]))].sort();
+    const text = this.oneOf([...canBeUnset, ...canBe('', (option) => option === '' || this.canBeEmpty(option)), UNKNOWN, UNKNOWN_WORDS, ...worst], asWholeWords, true);
+    this.lost.add(text);
+    return text;
+  }
+
+  /** The whole disk, the home folder and the like, where it can be one of them, or one in its list can be. */
+  private worstPathsIn(text: string): Iterable<string> {
+    if (isLiteral(text)) return NONE;
+    return text.split(BREAK).flatMap((each) => {
+      const pieces = piecesIn(each.replaceAll(EMPTY, ''));
+      const canBeAlone = (i: number): boolean => pieces.every((piece, at) => at === i || (hasPlaces(piece) && this.canBeEmpty(piece)));
+      return pieces.flatMap((piece, i) => (canBeAlone(i) ? [...hasPlaces(piece) ? this.worstPathsOf(this.placeOf(piece)) : this.asWorstPath(piece)] : []));
+    });
+  }
+
+  private worstPathsOf(place: Place): ReadonlySet<string> {
+    return place.worstPaths ??= new Set([...new Set(place.options)].flatMap((option) => [...this.worstPathsIn(option)]));
+  }
+
+  private asWorstPath(text: string): readonly string[] {
+    if (/\s/.test(text) || !this.isTold(text)) return [];
+    const word = this.readWord(text);
+    return word.startsWith('-') || IS_A_PROGRAM_RE.test(word) || !this.isTold(word) ? [] : [word];
+  }
+
+  /** Whether only words of something in it are still known, and not in which order they stand. */
+  isInWords(text: string): boolean {
+    return hasPlaces(text) && (text.match(PLACES_RE) ?? []).some((mark) => this.gatheredIn.has(mark));
+  }
+
+  /** The words of it that matter, each with those of its sort. */
+  private wordsThatMatter(given: string): Gathered {
+    const canBeUnset = this.any(given, 'unset', (piece) => piece === UNSET);
+    const words = gather([]);
+    const parts = this.partsOf(given, true);
+    words.is.canBeUnset = canBeUnset;
+    words.is.isOfWords = isList(given) || given.includes(BREAK);
+    if (!parts) {
+      this.isCut ||= this.canTellMost(given);
+      return words;
+    }
+    words.is.canBeEmpty = canBeUnset || given === '' || this.canBeEmpty(given);
+    words.is.isSeveral = parts.first.size > 0;
+    words.is.isSeveralInOne = words.is.isOfWords && this.any(given, 'several in one', (piece) => /\s/.test(piece));
+    for (const [isFirst, own] of [[true, parts.alone], [true, parts.first], [false, parts.inner], [false, parts.last]] as const) {
+      for (const each of own) {
+        const word = this.readWord(each);
+        words.is.isAnyNumber ||= word === UNKNOWN_WORDS;
+        words.is.goesOn ||= word === ';' || word === '|';
+        const sort = this.sortOf(word);
+        if (!sort || (own === parts.inner && isOnlyAPart(word))) continue;
+        // It reads a file, or it is this folder.
+        if (word === '.') words.what.add(word);
+        for (const part of this.saidBy(word, sort)) {
+          words[sort].add(part);
+          if (isFirst) words.begins.add(part);
+        }
+      }
+    }
+    if (!words.is.isSeveral) return words;
+    if (hasPlaces(given)) {
+      // What stands behind which of them can't be told.
+      for (const name of [...words.program, ...words.front, ...words.called, ...words.does.size > 0 && words.what.size > 0 ? [''] : []]) putBehind(words.behind, name, words);
+      return words;
+    }
+    let names: string[] = [];
+    let own: Behind = { does: new Set(), what: new Set() };
+    const end = (): void => {
+      if (own.does.size > 0 && own.what.size > 0) putBehind(words.behind, '', own);
+      names = [];
+      own = { does: new Set(), what: new Set() };
+    };
+    for (const each of commandsApart(given.replaceAll('\n', ' ; ')).split(/[ \t\uE002]+/)) {
+      const word = this.readWord(each);
+      if (word === ';' || word === '|') end();
+      const sort = this.sortOf(word);
+      if (!sort || sort === 'set') continue;
+      if (sort === 'does' || sort === 'what' || (word === '.' && names.length > 0)) {
+        const more = { does: new Set<string>(), what: new Set<string>() };
+        for (const part of this.saidBy(word, sort)) more[sort === 'does' ? 'does' : 'what'].add(part);
+        if (names.length === 0) putBehind(new Map([['', own]]), '', more);
+        for (const name of names) putBehind(words.behind, name, more);
+      } else {
+        names.push(word);
+        putBehind(words.behind, word, { does: new Set(), what: new Set() });
+      }
+    }
+    end();
+    return words;
+  }
+
+  /** The word itself, or each value that is put into it. */
+  private saidBy(word: string, sort: (typeof KINDS_OF_WORDS)[number]): readonly string[] {
+    return sort === 'what' && !this.isTold(word) ? [...word.matchAll(PUT_IN_RE)].map(([value]) => value) : [word];
+  }
+
+  /**
+   * One text that stands for all with these words. What of a command can go on in what stands beside it is there by itself; whole
+   * commands are there once, with everything that they could do it with.
+   */
+  private withWords(words: Gathered): string {
+    const { isOfWords, canBeUnset, canBeEmpty, goesOn, isSeveral, isSeveralInOne, isAnyNumber } = words.is;
+    const [set, front, called, program, does, what] = KINDS_OF_WORDS.map((sort) => [...words[sort]].sort()) as [string[], string[], string[], string[], string[], string[]];
+    const idle = isAnyNumber ? UNKNOWN_WORDS : UNKNOWN;
+    const all = [...canBeUnset ? [UNSET] : [], ...canBeEmpty ? [''] : [], idle];
+    // The options with values in them are one with all of these.
+    const flagsOf = (own: Iterable<string>): string[] => {
+      const flags = [...own].filter((word) => word !== '>');
+      const values = new Set(flags.flatMap((word) => word.match(PUT_IN_RE) ?? []));
+      return [...flags.filter((word) => !word.includes('$')).sort(), ...values.size > 0 ? [`-${[...values].sort().join('')}`] : []];
+    };
+    const wholeOf = (name: string): string[] => {
+      const { does: own, what: with_ } = words.behind.get(name) ?? { does: NONE, what: NONE };
+      const [flags, whats] = [flagsOf(own), [...with_].sort()];
+      return [...name === '' ? [] : [name], ...name === 'find' ? [...whats, ...flags] : [...flags, ...name === 'chmod' ? [UNKNOWN] : [], ...whats]];
+    };
+    const whole = [...program, ...front.filter((name) => name === 'find')].map(wholeOf);
+    const inOne = whole.map((own) => own.join(' '));
+    const others = wholeOf('');
+    // What is done with a program behind one of these is found where that stands in front.
+    const calls = [...front, ...called.filter((name) => this.around.isStarted(name))].filter((name) => !GOES_THERE_RE.test(name) && name !== 'find').map(wholeOf);
+    const goes = front.filter((name) => GOES_THERE_RE.test(name)).flatMap((name) => [...words.behind.get(name)?.what ?? []].sort().map((where) => [name, where]));
+    const parts = [...what, ...program, ...front, ...called, ...flagsOf(does)];
+    if (!isSeveral) return this.oneOf([...new Set([...all, ...parts, ...set, ...does.includes('>') ? ['>'] : []])], isOfWords, true);
+    // What doesn't begin with one of them has something else in front, and stands behind that. The options with values are one word.
+    const isFirst = (word: string): boolean => words.begins.has(word) || (word.startsWith('-') && word.includes('$'));
+    const led = (own: readonly string[], isAny = false): readonly string[] => (isAny ? own.some(isFirst) : isFirst(own[0] ?? '')) ? own : [idle, ...own];
+    if (isOfWords) {
+      const items = isSeveralInOne && inOne.length > 0 ? [inOne.join(' ; ')] : [];
+      for (const own of [...parts.map((part) => [part]), ...whole, ...calls.map((own) => [...own, ...items]), ...goes]) all.push(joined(led(own)));
+      for (const own of [set, items, others]) if (own.length > 0) all.push(joined(led(own, true)));
+      return this.oneOf([...new Set(all)], true, true);
+    }
+    const start = `${goesOn ? `${idle} ; ` : words.begins.size > 0 ? '' : `${idle} `}${set.map((each) => `${each} ; `).join('')}`;
+    all.push(
+      ...[...parts.map((part) => [part]), ...whole, ...calls].map((own) => led(own).join(' ')),
+      ...[set, others].filter((own) => own.length > 0).map((own) => led(own, true).join(' ')),
+      ...goes.map((own) => `${start}${[own.join(' '), ...inOne].join(' ; ')}`),
+      ...does.includes('>') ? [led(['>']).join(' '), ...what.filter((where) => where.includes('/dev/')).map((where) => `${start}${idle} > ${where}`)] : [],
+      ...goesOn || set.length > 0 ? [`${start}${[...calls.map((own) => own.join(' ')), ...inOne].join(' ; ')}`] : [],
+    );
+    return this.oneOf([...new Set(all)], false, true);
+  }
+
+  /** What such a word is for in a command. Nothing: that isn't known, and it doesn't matter. */
+  private sortOf(word: string): (typeof KINDS_OF_WORDS)[number] | undefined {
+    if (word === ';' || word === '|' || isOnlyAMark(word)) return undefined;
+    if (word === '>' || word.startsWith('-')) return 'does';
+    if (this.around.hasOwnWay(word)) return 'front';
+    if (IS_A_PROGRAM_RE.test(word)) return 'program';
+    if (SETS_ONE_RE.test(word) && !word.startsWith('of=')) return word.endsWith(`=${UNKNOWN}`) ? undefined : 'set';
+    if (this.isTold(word)) return 'what';
+    if (word.includes('$')) return 'what';
+    return this.around.isCalled(word.trim()) ? 'called' : undefined;
+  }
+
+  /** Whether such a word is always kept: a program that is never run with something big, or that. */
+  private isTold(word: string): boolean {
+    return this.foundOut(this.told, word, () => IS_A_PROGRAM_RE.test(word) || DOES_MOST_RE.test(word) || this.around.bigFolders.test(word) || HOLDS_A_DEVICE_RE.test(word) || (NAMED_INSIDE_RE.test(word) && MATTERS_RE.test(word)));
+  }
+
+  /** Each of its lines or words is there or not. */
+  private inPiecesOf(given: string, kept: Kept): string {
+    const canBeUnset = this.any(given, 'unset', (piece) => piece === UNSET);
+    const known = canBeUnset ? this.over(given, 'known', (piece) => piece.replaceAll(UNSET, '')) : given;
+    // What stands within it is made few first: it stands at many places.
+    const text = kept === 'everything' ? known : known.replace(PLACES_RE, (mark) => (isLiteral(mark) ? mark : this.changed(mark, (option) => this.reduced(option, kept), isList(mark))));
+    const isOfWords = isList(text) || text.includes(BREAK);
+    const orUnset = (after: string): string => (canBeUnset ? this.oneOf([UNSET, after], false) : after);
+    // Of very many only those that can be part of what is never run.
+    const kindsIn = (words: ReadonlySet<string>): readonly string[] => {
+      const kinds = [...this.kindsAmong(words, kept)].sort();
+      return kinds.length <= MAX_FLAT ? kinds : [...kinds.filter(this.canBePart), UNKNOWN];
+    };
+    for (const separator of isOfWords ? [BREAK] : SEPARATORS) {
+      if (!isOfWords && !this.any(text, `has ${separator}`, (piece) => piece.includes(separator))) continue;
+      const parts = this.partsOf(isOfWords ? text : this.over(text, `between ${separator}`, (piece) => piece.replaceAll(separator, BREAK), true));
+      if (!parts) continue;
+      const [alone, first, inner, last] = [kindsIn(parts.alone), kindsIn(parts.first), kindsIn(parts.inner), kindsIn(parts.last)] as const;
+      if ([alone, first, inner, last].some(({ length }) => length > MAX_FLAT)) continue;
+      const several = first.length === 0 ? [] : [[
+        this.oneOf(first.map((word) => `${word}${separator}`), isOfWords),
+        ...inner.map((word) => this.oneOf(['', `${word}${separator}`], isOfWords)),
+        this.oneOf(last, isOfWords),
+      ].join('')];
+      return orUnset(this.oneOf([...alone, ...several], isOfWords));
+    }
+    const words = this.wordsIn(text);
+    const kinds = words && kindsIn(words);
+    if (kinds && kinds.length <= MAX_FLAT) return orUnset(this.oneOf(this.canBeEmpty(text) ? ['', ...kinds.filter(Boolean)] : kinds, isOfWords));
+    this.isCut ||= this.canTellMost(text);
+    return UNKNOWN;
+  }
+
+  /** The kinds of all that it can come to. Nothing when they are many. */
+  private kindsOf(text: string, kept: Kept): ReadonlySet<string> | undefined {
+    let all: ReadonlySet<string> = NOTHING;
+    for (const piece of piecesIn(text)) {
+      const own = !hasPlaces(piece) ? [piece] : isLiteral(piece) ? this.kindsOf(this.literalOf(piece, 0), kept) : this.kindsOfPlace(this.placeOf(piece), kept);
+      if (!own) return undefined;
+      const next = new Set<string>();
+      for (const front of all) for (const back of own) next.add(front + back);
+      this.spend(next.size * 10);
+      if (next.size > MAX_FLAT) return undefined;
+      all = next;
+    }
+    this.spend(text.length);
+    return this.kindsAmong(all, kept);
+  }
+
+  private kindsOfPlace({ options, kinds }: Place, kept: Kept): ReadonlySet<string> | undefined {
+    const known = kinds.get(kept);
+    if (known !== undefined) return known ?? undefined;
+    const all = new Set<string>();
+    for (const option of new Set(options)) {
+      const own = this.kindsOf(option, kept);
+      if (own) for (const each of own) all.add(each);
+      if (!own || all.size > MAX_FLAT) {
+        kinds.set(kept, null);
+        return undefined;
+      }
+    }
+    kinds.set(kept, all);
+    return all;
+  }
+
+  /** What is left of it where some ways are ruled out already. */
+  under(text: string, ways: Ways): string {
+    if (ways.size === 0 || !hasPlaces(text)) return text;
+    const known = this.left.get(ways) ?? new Map<string, string>();
+    this.left.set(ways, known);
+    const go = (each: string): string => (!hasPlaces(each) ? each : each.replace(PLACES_RE, (mark) => {
+      const before = known.get(mark);
+      if (before !== undefined) return before;
+      let after = mark;
+      if (isLiteral(mark)) {
+        const own = this.literalOf(mark, 0);
+        const text = go(own);
+        if (text !== own) after = this.literal(text);
+      } else {
+        const own = this.meetingsIn(mark);
+        if ([...ways.keys()].some((meeting) => own.has(meeting))) {
+          const place = this.placeOf(mark);
+          const open = ways.get(place.meeting);
+          const instead = open ? place.options.find((_, way) => open.has(way)) ?? UNKNOWN : '';
+          after = this.either(place.meeting, place.options.map((option, way) => go(!open || open.has(way) ? option : instead)), place.isList);
+        }
+      }
+      known.set(mark, after);
+      return after;
+    }));
+    const after = known.get(text) ?? go(text);
+    known.set(text, after);
+    return after;
+  }
+
+  /** What several texts can come to together. Nothing when that is very much. */
+  allOf(texts: readonly string[]): string | undefined {
+    const text = texts.join(BETWEEN);
+    if (this.isMany(text)) return undefined;
+    return [...new Set([...this.alternatives(text, ALL_WAYS)].map(([each]) => each))].sort().join('\0');
+  }
+
+  private meetingsIn(text: string): ReadonlySet<number> {
+    const meetings = new Set<number>();
+    for (const mark of text.match(PLACES_RE) ?? []) {
+      if (isLiteral(mark)) for (const each of this.meetingsIn(this.literalOf(mark, 0))) meetings.add(each);
+      else {
+        const place = this.placeOf(mark);
+        if (!place.meetings) {
+          const all = new Set([place.meeting]);
+          for (const option of new Set(place.options)) if (hasPlaces(option)) for (const each of this.meetingsIn(option)) all.add(each);
+          this.spend(all.size);
+          place.meetings = all;
+        }
+        for (const each of place.meetings) meetings.add(each);
+      }
+    }
+    return meetings;
+  }
+
+  /** Whether no two places in these texts have anything to do with each other: then they stand for everything that texts of the same shapes can. */
+  areApart(texts: readonly string[]): boolean {
+    const seen = new Set<number>();
+    const go = (text: string): boolean => (text.match(PLACES_RE) ?? []).every((mark) => {
+      if (isLiteral(mark)) return go(this.literalOf(mark, 0));
+      const { meeting, options } = this.placeOf(mark);
+      if (seen.has(meeting)) return false;
+      seen.add(meeting);
+      return [...new Set(options)].every(go);
+    });
+    return texts.every(go);
+  }
+
+  /**
+   * Which meeting of the other texts stands for which one of these when they are made up alike. Those of a text that isn't made up
+   * alike are missing; `isAll` says whether there is none.
+   */
+  meetingsAlike(texts: readonly string[], others: readonly string[]): { readonly meetings: Map<number, number>; readonly isAll: boolean } {
+    let meetings = new Map<number, number>();
+    let taken = new Set<number>();
+    const alike = new Map<string, string>();
+    const go = (text: string, other: string): boolean => {
+      if (!hasPlaces(text) || !hasPlaces(other)) return text === other;
+      const own = piecesIn(text);
+      const theirs = piecesIn(other);
+      this.spend(text.length);
+      return own.length === theirs.length && own.every((piece, i) => {
+        const their = theirs[i]!;
+        if (!hasPlaces(piece) || !hasPlaces(their)) return piece === their;
+        if (alike.get(piece) === their) return true;
+        if (isLiteral(piece) || isLiteral(their)) return isLiteral(piece) && isLiteral(their) && go(this.literalOf(piece, 0), this.literalOf(their, 0));
+        const [one, two] = [this.placeOf(piece), this.placeOf(their)];
+        const known = meetings.get(one.meeting);
+        if (known === undefined ? taken.has(two.meeting) : known !== two.meeting) return false;
+        if (one.isList !== two.isList || one.options.length !== two.options.length) return false;
+        meetings.set(one.meeting, two.meeting);
+        taken.add(two.meeting);
+        if (!one.options.every((option, way) => go(option, two.options[way]!))) return false;
+        alike.set(piece, their);
+        return true;
+      });
+    };
+    let isAll = true;
+    texts.forEach((text, i) => {
+      const before = { meetings: new Map(meetings), taken: new Set(taken) };
+      if (go(text, others[i]!)) return;
+      ({ meetings, taken } = before);
+      alike.clear();
+      isAll = false;
+    });
+    return { meetings, isAll };
+  }
+
+  /**
+   * For a list of which too many words can be there or not: each of them in front of all others. Nothing worse can come of any of its
+   * forms. Nothing when it is no list.
+   */
+  eachInFront(text: string): string | undefined {
+    const words = isList(text) ? this.wordsIn(text) : undefined;
+    if (!words || words.size > ALL_TRIED * 2) return undefined;
+    const all = [...words];
+    return this.oneOf([...all.map((word) => joined([word, ...all.filter((other) => other !== word)])), ...this.canBeEmpty(text) ? [''] : []], true);
+  }
+
+  /** The same texts at another time: with the meetings that are named for theirs, and new ones for all others. */
+  renewing(meetings: Map<number, number>): (text: string) => string {
+    const done = new Map<string, string>();
+    const renew = (text: string): string => (!hasPlaces(text) ? text : text.replace(PLACES_RE, (mark) => {
+      const known = done.get(mark);
+      if (known !== undefined) return known;
+      let after: string;
+      if (isLiteral(mark)) {
+        const own = this.literalOf(mark, 0);
+        const text = renew(own);
+        after = text === own ? mark : this.literal(text);
+      } else {
+        const place = this.placeOf(mark);
+        const meeting = meetings.get(place.meeting) ?? this.meeting();
+        meetings.set(place.meeting, meeting);
+        const options = place.options.map(renew);
+        this.spend(options.length * 4);
+        if (meeting === place.meeting && options.every((option, way) => option === place.options[way])) after = mark;
+        else {
+          after = this.add({ meeting, options, isList: place.isList, depth: place.depth });
+          // What was found out about it holds for this one as well.
+          const { answers, leadsTo, few, parts, shape } = place;
+          Object.assign(this.placeOf(after), { answers, leadsTo, few, parts, shape });
+        }
+      }
+      done.set(mark, after);
+      return after;
+    }));
+    return renew;
   }
 }

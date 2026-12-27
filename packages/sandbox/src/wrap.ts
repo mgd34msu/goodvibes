@@ -13,7 +13,7 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
-import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
+import { browserHome, fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { missingLinks, type ForGit } from './git-box.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
@@ -1334,7 +1334,7 @@ export function wrapContainedCommand(
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
       let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
-      let sessionArgs: readonly string[] = [];
+      let sessionArgs: readonly string[] = ownHome ? [] : Object.entries(browserHome('/tmp')).flatMap(([name, value]) => ['--setenv', name, value]);
       if (sessionFolder || helper) {
         mounts = [
           ...(sessionFolder ? [] : [{ kind: 'tmpfs' as const, source: '', path: '/tmp' }]),
@@ -1359,6 +1359,7 @@ export function wrapContainedCommand(
         const hasCache = Boolean(ownHome)
           || (realHome !== '' && (isShown(realHome) || addedRwBinds.some((path) => isPathAtOrInside(path, join(realHome, '.cache')))));
         sessionArgs = [
+          ...sessionArgs,
           ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, tmp]),
           // Where the home folder isn't there, programs that can't do without a cache get one for the session.
           ...(hasCache ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),

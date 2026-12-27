@@ -37,14 +37,9 @@ import {
   unsureWords,
 } from './ssh-commands.ts';
 import { createRemoteSearch, PYTHON_SSH_SEARCH, readySearch } from './ssh-search.ts';
-import {
-  parseSshTarget,
-  SAFE_SSH_HOST_RE,
-  SAFE_SSH_USER_RE,
-  type ParsedSshTarget,
-} from './ssh-target.ts';
+import { parseSshTarget, type ParsedSshTarget } from './ssh-target.ts';
 
-export { parseSshTarget, SAFE_SSH_HOST_RE, SAFE_SSH_USER_RE, type ParsedSshTarget };
+export { parseSshTarget, type ParsedSshTarget };
 export { RemoteCommandError, type RemoteCommandResult, type RemoteOutputListener };
 
 export const MAX_SSH_STDERR_CAPTURE_BYTES = 8 * 1024;

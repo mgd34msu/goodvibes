@@ -1698,8 +1698,10 @@ export function buildScreenFrame(
   const barFg = fg(modeBarHex);
   const fillBg = bg(tokens.backgroundElement);
   const capFillFg = fg(tokens.backgroundElement);
-  const placeholderText = state.header.turnRunning
-    ? 'Type a follow-up (queued) or press Esc to cancel'
+  const { turnRunning, throbberKey } = state.header;
+  const placeholderText = turnRunning
+    // In the chat of an agent Esc goes back
+    ? `Type a follow-up (queued)${throbberKey ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
       : composerInnerWidth >= 53 ? 'Ask anything, or type / for commands and @ for files' : 'Ask anything, / for commands, @ for files';

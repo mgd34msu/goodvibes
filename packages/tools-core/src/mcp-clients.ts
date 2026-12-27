@@ -18,7 +18,7 @@ import {
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
-  removeTreeSync,
+  removeIfPossible,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
@@ -997,8 +997,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
     const removeTmpDir = (): void => {
-      if (!mcpTmpDir) return;
-      try { removeTreeSync(mcpTmpDir); } catch { /* ignore */ }
+      if (mcpTmpDir) removeIfPossible(mcpTmpDir);
       mcpTmpDir = undefined;
     };
     let release: (() => readonly string[]) | undefined;

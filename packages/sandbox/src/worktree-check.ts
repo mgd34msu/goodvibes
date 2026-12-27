@@ -6,7 +6,7 @@ import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { KeptWorktree } from './kept-worktree.ts';
 import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
-import { hasChanged, worktreesOf, type GitFolder, type Submodule } from './worktree-git.ts';
+import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -80,11 +80,12 @@ export interface Worktrees {
   readonly shared: ReadonlyMap<string, Text | null>;
   readonly rights: FolderRights;
   /** Submodules without worktrees. A repository can have thousands, so only those that something changes in are looked at. */
-  readonly submodules: readonly Submodule[];
+  readonly submodules: readonly SubmoduleThen[];
 }
 
 /** What the sandbox itself keeps as it is: all of a worktree, only its settings, or nothing. */
-export type ClosedPart = 'all' | 'settings' | 'nothing';
+const CLOSED_PARTS = ['all', 'settings', 'nothing'] as const;
+export type ClosedPart = (typeof CLOSED_PARTS)[number];
 
 const orNull = <T>(ask: () => T): T | null => {
   try {
@@ -268,8 +269,10 @@ const put = (path: string, text: string | null, mode?: number): void => changeIn
 
 /** What stays the same for GoodVibes and its next start: `worktrees.json`. */
 interface Noted {
+  /** With those of the submodules that nothing has changed in, which are the last ones. */
   readonly folders: readonly string[];
-  readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer'> & { readonly birth: string })[];
+  readonly unchanged: number;
+  readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer' | 'isOfAnother' | 'number'> & { readonly birth: string; readonly closed: ClosedPart })[];
   /** Those of the repositories that had settings for their own files. */
   readonly shared: readonly (readonly [repository: string, text: Text])[];
   readonly modes: readonly (readonly [path: string, mode: number])[];
@@ -308,7 +311,7 @@ export class WorktreeCheck {
   /** The repositories that are looked at, as in `Worktrees`, and the submodules in which nothing has changed yet. */
   private readonly folders: string[];
   private readonly shared: Map<string, Text | null>;
-  private readonly submodules: Set<Submodule>;
+  private readonly submodules: Set<SubmoduleThen>;
 
   /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. `mayDelete`: see `KeptWorktree`. */
   constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart, mayDelete = false) {
@@ -616,7 +619,11 @@ export class WorktreeCheck {
   toText(): string {
     const noted: Noted = {
       folders: [...this.folders, ...[...this.submodules].map(worktreesOf)],
-      worktrees: this.worktrees.all.filter(({ closedSince }) => closedSince === undefined).map(({ folder, texts, pointer }) => ({ folder, texts, pointer, birth: birthOf(folder) })),
+      unchanged: this.submodules.size,
+      worktrees: this.worktrees.all.filter(({ closedSince }) => closedSince === undefined).map((worktree) => {
+        const { folder, texts, pointer, isOfAnother, number } = worktree;
+        return { folder, texts, pointer, isOfAnother, number, birth: birthOf(folder), closed: this.closed(worktree) };
+      }),
       shared: [...this.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
       modes: this.worktrees.rights.noted(),
       since: this.worktrees.rights.since,
@@ -632,31 +639,51 @@ export class WorktreeCheck {
     for (const [path, mode] of modes) orNull(() => giveBackMode(path, mode));
   }
 
-  /** What a command of a GoodVibes that is no longer running has left, if it was noted: `finish` puts it right. */
-  static abandoned(file: string): WorktreeCheck | undefined {
+  /**
+   * What a command of a GoodVibes that is no longer running has left, if it was noted: `finish` puts it right. `goesOn`: that command
+   * still runs, in the same sandbox, so all that was known of the worktrees still counts.
+   */
+  static abandoned(file: string, goesOn = false): WorktreeCheck | undefined {
     const noted = orNull(() => readNoted(readFileSync(file, 'utf8')));
     if (noted === null) return undefined;
     const rights = FolderRights.from(noted.modes, noted.since);
+    const closed = new Map(noted.worktrees.map((worktree) => [worktree.folder, worktree.closed]));
+    const { folders, submodules } = goesOn ? withoutUnchanged(noted) : { folders: noted.folders, submodules: [] };
     const check = new WorktreeCheck({
-      folders: noted.folders,
-      all: noted.worktrees.map(({ folder, texts, pointer, birth }) => ({
+      folders,
+      all: noted.worktrees.map(({ folder, texts, pointer, birth, isOfAnother, number }) => ({
         folder,
         // Another worktree may have been made there since, without settings of its own.
         texts: birthOf(folder) === birth ? texts : { ...texts, 'config.worktree': null },
         pointer,
         isOwn: false,
-        isOfAnother: false,
-        number: '',
+        isOfAnother: goesOn && isOfAnother,
+        number: goesOn ? number : '',
       })),
       shared: new Map([...noted.folders.map((folder) => [dirname(folder), null] as const), ...noted.shared]),
-      submodules: [],
+      submodules,
       rights,
-    }, () => 'nothing');
+    }, ({ folder }) => (goesOn && closed.get(folder)) || 'nothing', goesOn);
     check.leftWrong = noted.leftWrong ? new Set(noted.leftWrong) : undefined;
     check.isLate = true;
     check.begin();
     return check;
   }
+}
+
+/** The folders to look at from the start, and the submodules that are still as Git leaves them when they have no worktrees. */
+function withoutUnchanged({ folders, unchanged }: Noted): Pick<Worktrees, 'folders' | 'submodules'> {
+  const [looked, submodules]: [string[], SubmoduleThen[]] = [[], []];
+  for (const [i, folder] of folders.entries()) {
+    const path = dirname(folder);
+    const now = i < folders.length - unchanged ? null : orNull(() => {
+      const found = submoduleNow(path);
+      return ['worktrees', 'commondir', 'config.worktree'].some((name) => lookAtPlace(join(path, name))) ? null : found;
+    });
+    if (now) submodules.push(now);
+    else looked.push(folder);
+  }
+  return { folders: looked, submodules };
 }
 
 function readNoted(text: string): Noted {
@@ -683,12 +710,16 @@ function readNoted(text: string): Noted {
   });
   return {
     folders: listIn('folders').filter(isText),
+    unchanged: Number(valueIn(parsed, 'unchanged') ?? 0),
     worktrees: listIn('worktrees').flatMap((entry) => {
       const [folder, texts] = [textIn(entry, 'folder'), valueIn(entry, 'texts')];
       return folder === null ? [] : [{
         folder,
         pointer: textIn(entry, 'pointer'),
+        isOfAnother: valueIn(entry, 'isOfAnother') === true,
+        number: textIn(entry, 'number') ?? '',
         birth: textIn(entry, 'birth') ?? '',
+        closed: CLOSED_PARTS.find((part) => part === valueIn(entry, 'closed')) ?? 'nothing',
         texts: { commondir: notedIn(texts, 'commondir'), gitdir: notedIn(texts, 'gitdir'), 'config.worktree': notedIn(texts, 'config.worktree') },
       }];
     }),

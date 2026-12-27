@@ -3,8 +3,6 @@ import { StoppedWaitingError } from '@goodvibes/client-runtime/other-service';
 import {
   DriverIdSchema,
   isSameName,
-  MAX_RPC_BODY_BYTES,
-  MAX_RPC_CALL_BYTES,
   permissionModeToAutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -56,7 +54,7 @@ import {
 } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
-import { startedFrom, stepReadTexts, stepStartedFrom, textsWithin } from './cluster-started-from.ts';
+import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-started-from.ts';
 import { callNameOf, postToWorker, stopThere } from './cluster-worker-http.ts';
 import { machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
@@ -160,8 +158,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
 const LEASE_RENEWAL_MS = 10_000;
-/** For the name of the method and whatever else a request says. */
-const ROOM_BESIDE_TEXTS = 4 * 1024;
 
 const LINK_IS_OFF = 'The link to the other machines is turned off';
 const NOT_IN_A_GROUP = 'This machine is not in a group with others';
@@ -1094,10 +1090,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       });
       const from = stepStartedFrom(daemon, context);
       if (token) {
-        const beside = ROOM_BESIDE_TEXTS + Buffer.byteLength(JSON.stringify([params, from]), 'utf8');
-        // What does not fit into one request goes in parts anyway.
-        const room = (beside > MAX_RPC_BODY_BYTES ? MAX_RPC_CALL_BYTES : MAX_RPC_BODY_BYTES) - beside;
-        const startedFrom = { ...from, texts: textsWithin(stepReadTexts(daemon, context), room) };
+        const { sources, incomplete } = stepReadTexts(daemon, context);
+        const startedFrom: StartedFrom = {
+          ...from,
+          texts: { sources: sources.map(({ surface, origin, text }) => ({ surface, origin, text })), incomplete },
+        };
         return runStepOverHttp({ svc, leases, elsewhere, lease, token, params: { ...params, startedFrom }, signal, context, unreached });
       }
 

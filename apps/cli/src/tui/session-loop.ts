@@ -1898,6 +1898,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         openConnection(tui, actions, nextProvModal, named.connection);
         return;
       }
+      if (opts?.opensConnection && named && openProviderForm(tui, actions, nextProvModal, named)) return;
       if (opts?.autoConfigure && initialQuery) {
         const matched = named ?? filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];

@@ -7,6 +7,7 @@ import {
   parseImapFetchItems,
   parseImapSelectMetadata,
   parseListedMailboxes,
+  parseSearchedUids,
   quoteImapString,
   withLiteral,
 } from './imap-protocol.ts';
@@ -124,7 +125,7 @@ async function readKnownMails<M extends KnownMail, T>(
     for (const mail of wanted()) {
       await askFor(mail, async () => {
         const chunks = await ask(`UID SEARCH HEADER Message-ID ${quoteImapString(mail.messageId!, 'Message-ID')}`);
-        return chunks.flatMap(({ line }) => /^\*\s+SEARCH\b([\d\s]*)/i.exec(line)?.[1]?.match(/\d+/g) ?? []).map(Number);
+        return parseSearchedUids(chunks.map(({ line }) => line));
       });
     }
   };

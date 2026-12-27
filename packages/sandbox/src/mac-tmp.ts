@@ -8,7 +8,7 @@
 import { appendFileSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { leftRunningOf } from './mac-families.ts';
+import { runningIn } from './mac-families.ts';
 import { listensOnMac } from './mac-processes.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { refusedIn } from './refused-names.ts';
@@ -47,8 +47,8 @@ interface Entry {
 }
 
 const running = new Set<Run>();
-/** Those that have ended and had left something running at the last look, with one process of it. It may still make what they name. */
-const left = new Map<Run, number>();
+/** Those that have ended and had left something running at the last look, with its processes. They may still make what is named. */
+const left = new Map<Run, readonly number[]>();
 /** All that is in `/tmp`, as it was at the last look. */
 let entries = new Map<string, Entry>();
 /** The sessions whose lists were read. */
@@ -95,13 +95,13 @@ function look(): void {
     const isSame = known !== undefined && (known.owners.size === 0 || known.id === idOf(name));
     entries.set(name, isSame ? known : noted(name, ownersOf(name, known?.owners ?? new Set())));
   }
-  for (const [run, pid] of left) noteLeft(run, pid);
+  for (const [run, pids] of left) noteLeft(run, pids);
 }
 
-function noteLeft(run: Run, last?: number): void {
-  const pid = leftRunningOf(run.id, last);
-  if (pid === undefined) left.delete(run);
-  else left.set(run, pid);
+function noteLeft(run: Run, before?: readonly number[]): void {
+  const pids = runningIn(run.id, before);
+  if (pids.length > 0) left.set(run, pids);
+  else left.delete(run);
 }
 
 /** What the session had there before GoodVibes was started. */

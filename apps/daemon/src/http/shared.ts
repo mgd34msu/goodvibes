@@ -1,6 +1,6 @@
-import { fileSizeText, type RiskClass } from '@goodvibes/contracts';
+import type { RiskClass } from '@goodvibes/contracts';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
-import { roomForGrowing } from '@goodvibes/sandbox';
+import { noRoomText, roomForGrowing } from '@goodvibes/sandbox';
 import {
   describeStepUpRefusal,
   isMutatingMethod,
@@ -27,8 +27,6 @@ import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, REL
 import { isPreviewOrigin } from '../preview-addresses.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
-export { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
-
 /** What a service may send in one webhook: GitHub up to 25 MB, WhatsApp up to 3 MB. */
 export const MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
 
@@ -41,14 +39,14 @@ export class BodyTooLargeError extends Error {
   }
 }
 
-/** `check` refuses with an error how many bytes were announced or have come. */
-async function readRequestBytes(req: Request, check: (bytes: number) => void): Promise<Buffer> {
+/** The body in the pieces it came in. `check` refuses with an error how many bytes were announced or have come. */
+async function readPieces(req: Request, check: (bytes: number) => void): Promise<readonly Uint8Array[]> {
   const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
   if (Number.isFinite(cl)) check(cl);
   if (!req.body) {
     const buf = Buffer.from(await req.arrayBuffer());
     check(buf.byteLength);
-    return buf;
+    return [buf];
   }
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -70,25 +68,24 @@ async function readRequestBytes(req: Request, check: (bytes: number) => void): P
   } finally {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
-  return Buffer.concat(chunks, total);
+  return chunks;
 }
 
-export const readBoundedRequestBytes = (req: Request, maxBytes: number): Promise<Buffer> =>
-  readRequestBytes(req, (bytes) => {
+export const readBoundedRequestBytes = async (req: Request, maxBytes: number): Promise<Buffer> =>
+  Buffer.concat(await readPieces(req, (bytes) => {
     if (bytes > maxBytes) throw new BodyTooLargeError(maxBytes);
-  });
+  }));
 
 export async function readBoundedRequestText(req: Request, maxBytes: number): Promise<string> {
   return (await readBoundedRequestBytes(req, maxBytes)).toString('utf8');
 }
 
-/** Reads a body of any size that there is memory for. */
-export async function readRequestText(req: Request): Promise<string> {
+/** Reads a body of any size that there is memory for. A program asks for this once it has shown who it is. */
+export function readRequestPieces(req: Request): Promise<readonly Uint8Array[]> {
   const hasRoom = roomForGrowing();
-  const body = await readRequestBytes(req, (bytes) => {
-    if (!hasRoom(bytes)) throw new BodyTooLargeError(bytes, `This request has ${fileSizeText(bytes)} or more, too much for the memory that is free.`);
+  return readPieces(req, (bytes) => {
+    if (!hasRoom(bytes)) throw new BodyTooLargeError(bytes, noRoomText(bytes));
   });
-  return body.toString('utf8');
 }
 
 /** What a slow reader of a stream has not taken yet. The reply is written on meanwhile, and none of it is lost. */

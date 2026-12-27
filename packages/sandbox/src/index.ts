@@ -246,6 +246,7 @@ export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces } from './pace.ts';
+export { isLongJson, JSON_AT_ONCE_CHARS, JsonInOrder, parseLongJson, readJsonBytes, readJsonLine, readRestOfJson } from './long-json.ts';
 export { unsentTo } from './connection-checks.ts';
 export { afterAwake, awakeTime, computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
@@ -253,13 +254,14 @@ export { memoryBelow } from './memory-use.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './passed-on.ts';
 export { pinnedHttp2Request } from './http2-request.ts';
-export { isRefused } from './rights.ts';
+export { isRefused, removeIfPossible } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';
 export {
   hasRoom,
   IncomingMessage,
   KeptInMemory,
+  noRoomText,
   readFittingJson,
   readFittingText,
   SseFrameParser,

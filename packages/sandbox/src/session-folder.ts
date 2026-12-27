@@ -253,7 +253,7 @@ export async function removeWithContents(path: string): Promise<void> {
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
   const folder = openFolder(realpathSync(dirname(path)));
   try {
-    await folder.removeAll(basename(path));
+    await folder.removeAll(basename(path), 'evenLocked');
   } finally {
     folder.close();
   }
@@ -312,7 +312,13 @@ async function deleteFolder(folder: string): Promise<void> {
 export function putAside(folder: string, dataDir?: string): string {
   const old = join(allSessions(dataDir), `${DISCARDED}${randomUUID()}`);
   mkdirSync(old, { recursive: true, mode: 0o700 });
-  // A folder can only be moved to another one by who may write to it.
+  // A folder can only be moved to another one by who may write to it, and not while a program has locked it.
+  const above = openFolder(realpathSync(dirname(folder)));
+  try {
+    above.unlock(basename(folder));
+  } finally {
+    above.close();
+  }
   chmodSync(folder, 0o700);
   // Not in the place of a session's folder: what a program has put in here would count as GoodVibes' list of files in `/tmp`.
   renameSync(folder, join(old, 'folder'));

@@ -4,7 +4,7 @@ import { dlopen, FFIType } from 'bun:ffi';
 
 /** `PROC_PIDPATHINFO_MAXSIZE`; it takes no larger one. */
 const MAX_PATH_BYTES = 4096;
-const PROC_PPID_ONLY = 6;
+const [PROC_UID_ONLY, PROC_PPID_ONLY] = [4, 6];
 /** `RUSAGE_INFO_V2` and what its struct holds: the time in programs and in the system, and the bytes written to the disk. */
 const RUSAGE = { version: 2, bytes: 160, userTime: 16, systemTime: 24, written: 152 };
 /** Apple's own processors count 24 million ticks a second, those of Intel more. */
@@ -34,12 +34,20 @@ export function programOnMac(pid: number): string | undefined {
   return length > 0 ? new TextDecoder().decode(path.subarray(0, length)) : undefined;
 }
 
-/** Those a process has started, as long as it runs. */
-export function childrenOnMac(parent: number): readonly number[] {
-  const pids = new Int32Array(1024);
-  const bytes = (calls ??= load()).proc_listpids(PROC_PPID_ONLY, parent, pids, pids.byteLength);
-  return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
+function listOnMac(kind: number, which: number): readonly number[] {
+  for (let room = 1024; ; room *= 4) {
+    const pids = new Int32Array(room);
+    const bytes = (calls ??= load()).proc_listpids(kind, which, pids, pids.byteLength);
+    // It says nothing of those that there was no room for.
+    if (bytes < pids.byteLength) return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
+  }
 }
+
+/** Those a process has started, as long as it runs. */
+export const childrenOnMac = (parent: number): readonly number[] => listOnMac(PROC_PPID_ONLY, parent);
+
+/** All of this user. */
+export const ownOnMac = (): readonly number[] => listOnMac(PROC_UID_ONLY, process.getuid?.() ?? 0);
 
 /** `struct sockaddr_un`: its length, `AF_UNIX`, and the path, which ends with a zero. */
 const ADDRESS = { bytes: 106, path: 2 };

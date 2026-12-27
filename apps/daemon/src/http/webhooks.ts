@@ -25,9 +25,9 @@ import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   BodyTooLargeError,
   createBoundedPerIpRateLimiter,
-  MAX_RPC_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
   readBoundedRequestText,
+  readRequestPieces,
   refusalOfModuleRoute,
   tryAgainIn,
   type HttpRequestHelpers,
@@ -490,12 +490,13 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       let parsedBody: unknown;
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         // What is open to everyone is there for the webhooks of a service.
-        const maxBodyBytes = matchedModuleRoute.auth === 'public' ? MAX_WEBHOOK_BODY_BYTES : MAX_RPC_BODY_BYTES;
         try {
-          rawBody = await readBoundedRequestText(req, maxBodyBytes);
+          rawBody = matchedModuleRoute.auth === 'public'
+            ? await readBoundedRequestText(req, MAX_WEBHOOK_BODY_BYTES)
+            : Buffer.concat(await readRequestPieces(req)).toString('utf8');
         } catch (err) {
           if (err instanceof BodyTooLargeError) {
-            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds limit' }, { status: 413 }));
+            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413 }));
           }
           if (req.signal.aborted) {
             return withCors(new Response('Client Closed Request', { status: 499 }));

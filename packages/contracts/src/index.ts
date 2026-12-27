@@ -95,6 +95,7 @@ export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './texts-once.ts';
 export * from './character-sets.ts';
+export * from './file-size.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';

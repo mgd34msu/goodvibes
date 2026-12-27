@@ -24,6 +24,19 @@ export function safeAtob(encoded: string): string | null {
   }
 }
 
+export function decodeBase64Bytes(raw: string): Uint8Array | null {
+  const trimmed = raw.trim();
+  const dataUriMatch = /^data:[^;,]*;base64,([\s\S]+)$/i.exec(trimmed);
+  const b64 = (dataUriMatch ? (dataUriMatch[1] ?? '') : trimmed).replace(/\s+/g, '');
+  const decoded = b64 ? safeAtob(b64) : null;
+  if (decoded === null) return null;
+  const bytes = new Uint8Array(decoded.length);
+  for (let i = 0; i < decoded.length; i += 1) {
+    bytes[i] = decoded.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export function safeBase64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> | null {
   try {
     const clean = base64Url.trim();

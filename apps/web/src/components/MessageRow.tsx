@@ -19,7 +19,7 @@ import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
-import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
+import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';

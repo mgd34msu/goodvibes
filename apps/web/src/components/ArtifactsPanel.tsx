@@ -6,13 +6,8 @@ import { codeBlocks } from '@goodvibes/contracts/code-fence';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
-import {
-  decodeBase64Bytes,
-  detectDocumentKind,
-  getDocumentMimeType,
-  type DocumentArtifactKind,
-} from '../lib/document-parsers.ts';
-import { safeAtob } from '../lib/file-bytes.ts';
+import { detectDocumentKind, getDocumentMimeType, type DocumentArtifactKind } from '../lib/document-kind.ts';
+import { decodeBase64Bytes, safeAtob } from '../lib/file-bytes.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-place.ts';

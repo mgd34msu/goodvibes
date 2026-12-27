@@ -240,6 +240,8 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         contractId="c_1"
         attempts={attempts}
+        chats={[]}
+        onOpenChat={noop}
         onWinnerPicked={async () => {}}
         onNotify={noop}
       />,
@@ -258,6 +260,8 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         contractId="c_1"
         attempts={[attempts[0]!]}
+        chats={[]}
+        onOpenChat={noop}
         onWinnerPicked={async () => {}}
         onNotify={noop}
       />,

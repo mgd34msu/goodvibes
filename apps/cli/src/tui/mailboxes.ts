@@ -1,6 +1,6 @@
 /**
- * The mailboxes the mails come from, as pages of the terminal app: how it stands with each, connecting one, and signing in to one
- * again. And the mails the person waits for.
+ * The mailboxes the mails come from, as pages of the terminal app: how it stands with each, connecting one, changing its servers or
+ * password, and signing in to one again. And the mails the person waits for.
  */
 import {
   awaitedMailProblem,
@@ -15,7 +15,9 @@ import {
   MAIL_PROVIDERS,
   mailAccountAgain,
   mailAccountProblem,
+  mailUserHelp,
   NEW_AWAITED_MAIL,
+  passwordHelp,
   REMOVING_MAILBOX,
   SMTP_SERVER_HELP,
   waitForMail,
@@ -34,7 +36,7 @@ type Page =
   | { readonly at: 'list' | 'settings' | 'kind' | 'wait-form' }
   | { readonly at: 'awaited'; readonly mail: AwaitedMail }
   | { readonly at: 'account' | 'remove'; readonly account: MailAccount }
-  /** With an account it is signed in to again. */
+  /** With an account it is changed, or signed in to again. */
   | { readonly at: 'form'; readonly again?: MailAccount | undefined };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
@@ -96,7 +98,7 @@ class MailboxesScreen extends PagesScreen<Page> {
 
   private connect(again: MailAccount | undefined): void {
     const { draft } = this;
-    const problem = mailAccountProblem(draft);
+    const problem = mailAccountProblem(draft, this.mailboxes?.accounts ?? []);
     if (problem !== undefined) {
       this.say(failedNotice(problem));
       return;
@@ -105,7 +107,7 @@ class MailboxesScreen extends PagesScreen<Page> {
       await connectMailbox(this.client, draft);
       await this.load();
       if (this.page.at === 'form') this.back(again ? 2 : 1);
-      return `${again ? 'Signed in again to' : 'Connected'} ${draft.label}. Its mails are being fetched.`;
+      return `${draft.id ? 'Saved' : again ? 'Signed in again to' : 'Connected'} ${draft.label}. Its mails are being fetched.`;
     });
   }
 
@@ -233,7 +235,7 @@ class MailboxesScreen extends PagesScreen<Page> {
         ...(problem ? [{ text: problem, isWarning: true }] : []),
       ],
       rows: [
-        { id: 'again', label: 'Sign in again', run: () => this.openForm(account) },
+        { id: 'again', label: provider === 'imap-smtp' ? 'Change its servers or password' : 'Sign in again', run: () => this.openForm(account) },
         { id: 'remove', label: 'Remove it…', isDanger: true, run: () => this.open({ at: 'remove', account }) },
       ],
     };
@@ -254,7 +256,7 @@ class MailboxesScreen extends PagesScreen<Page> {
     const { draft } = this;
     const isImap = draft.provider === 'imap-smtp';
     return {
-      title: again ? `Sign in again to ${again.label}` : 'Connect a mailbox',
+      title: draft.id ? `Change ${draft.label}` : again ? `Sign in again to ${again.label}` : 'Connect a mailbox',
       lines: again ? [{ text: `${isImap ? 'IMAP' : MAIL_PROVIDERS[draft.provider]}, ${draft.address}` }] : [],
       rows: [
         ...(again
@@ -272,12 +274,22 @@ class MailboxesScreen extends PagesScreen<Page> {
                 (smtpHost) => this.fill({ smtpHost }),
               ),
               this.field(
-                { id: 'password', label: 'Password', value: draft.password, help: 'Or an app password if your provider wants one.', isSecret: true },
+                {
+                  id: 'user', label: 'User name', value: draft.user, help: mailUserHelp(draft.id !== undefined),
+                  whenEmpty: draft.id ? 'stays' : 'the email address',
+                },
+                (user) => this.fill({ user }),
+              ),
+              this.field(
+                {
+                  id: 'password', label: 'Password or app password', value: draft.password, help: passwordHelp(draft.id !== undefined), isSecret: true,
+                  ...(draft.id ? { whenEmpty: 'stays' } : {}),
+                },
                 (password) => this.fill({ password }),
               ),
             ]
           : tokenRows(this, draft.provider, draft.tokens, (tokens) => this.fill({ tokens }))),
-        { id: 'connect', label: again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
+        { id: 'connect', label: draft.id ? 'Save' : again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
       ],
     };
   }

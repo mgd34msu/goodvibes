@@ -1,5 +1,5 @@
 /**
- * Client-side CSP and size hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
+ * Client-side CSP hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
  * put into an opaque-origin sandboxed frame (`PageFrame`).
  *
  * Delegates directly to the shared WHATWG HTML5 §13.2 `parse5` implementation in
@@ -7,9 +7,7 @@
  * direct-served routes share a single spec-compliant HTML5 sanitizer and byte-0 liveness bootstrap.
  */
 export {
-  MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
   buildNavigationRevokeBeaconTag,
   buildSandboxedSrcDocCsp,
   decodeHtmlEntities,

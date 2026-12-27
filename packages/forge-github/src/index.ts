@@ -22,6 +22,7 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import {
   asItCounts,
   assertSafeWorkspaceDir,
+  everyGitSetting,
   type FailedJobMeans,
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
@@ -783,7 +784,8 @@ export class GitHubForgeService {
     const remoteUrlRes = await execHardenedGit(
       safeCwd,
       ['remote', 'get-url', '--push', '--all', '--', safeRemote],
-      { ...this.containment, maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES },
+      // As for the push, so that settings of the repository that can't count are named before a name is looked up.
+      { ...this.containment, maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES, allowHttps: true },
     );
     if (remoteUrlRes.truncated) {
       throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
@@ -803,6 +805,8 @@ export class GitHubForgeService {
     }
     const { ownHost } = this.given ?? serverInForce(this.savedKeys, process.env).server;
     const pinnedByHostPort = new Map<string, string>();
+    // A proxy looks the names up itself, and behind one they may not be known here.
+    const allowUnresolvedDns = everyGitSetting(safeCwd).some(({ key, value }) => /^(?:http|remote)\.(?:[^]*\.)?proxy$/.test(key) && value);
     for (const configuredUrl of configuredUrls) {
       const parsedRemote = parseAllowedForgeRemoteUrl(configuredUrl, ownHost);
       if (!parsedRemote) {
@@ -816,10 +820,10 @@ export class GitHubForgeService {
       const dest =
         ownHost !== undefined && canonicalRemoteHost === ownHost
           ? await resolveSafeServiceDestination(parsedRemote.origin, `git remote "${safeRemote}"`, {
-              dnsLookupFn: this.dnsLookupFn,
+              dnsLookupFn: this.dnsLookupFn, allowUnresolvedDns,
             })
-          : await resolveSafePublicDestination(parsedRemote.origin, this.dnsLookupFn, { requireHttps: true });
-      const pin = formatPinnedCurloptResolve(parsedRemote.host, parsedRemote.port, dest.addresses);
+          : await resolveSafePublicDestination(parsedRemote.origin, this.dnsLookupFn, { requireHttps: true, allowUnresolvedDns });
+      const pin = dest.addresses.length > 0 ? formatPinnedCurloptResolve(parsedRemote.host, parsedRemote.port, dest.addresses) : null;
       if (pin !== null) {
         pinnedByHostPort.set(hostPortKey, pin);
       }
@@ -833,7 +837,7 @@ export class GitHubForgeService {
       targetBranch = safeGitBranchName(headRefRes.stdout.trim().replace(/^refs\/heads\//, ''));
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
-    const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
+    const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
     const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true });
     const secrets = this.secretValues();
     if (res.exitCode !== 0) {

@@ -7,8 +7,9 @@ import {
   detectBubblewrapPath,
   hasNetworkIsolationBackend,
 } from './backends.ts';
+import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { explainHookName } from './git-identity.ts';
-import { makeRelay, relayed, relayProgram, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
+import { makeRelay, quote, relayed, relayProgram, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -49,6 +50,8 @@ export interface GitFilterInput {
   readonly contained: boolean;
   /** Git runs in a sandbox and what it starts doesn't, see `makeRelay`: the folder with the user's filters, and the one with the hooks. */
   readonly relay?: Pick<RelayPlaces, 'own' | 'hooks'> | undefined;
+  /** Where Git gets what is missing in a partial clone. Without it, it gets it nowhere. Not when Git as a whole runs in the sandbox. */
+  readonly contents?: ContentsSource | undefined;
 }
 
 export interface GitFilterPlan {
@@ -65,6 +68,8 @@ export interface GitFilterPlan {
   readonly sessionFolder?: string | undefined;
   /** What starts the filters and the hooks, if there are any and the sandbox of Git isn't theirs. Its `env` is in `env`. */
   readonly relay?: GitRelay | undefined;
+  /** What gets the contents that are missing. Its `flags` are in `flags`. */
+  readonly contents?: ContentsFetch | undefined;
   /** To be told once Git runs. */
   readonly begun: (pid: number) => void;
   /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
@@ -164,8 +169,6 @@ function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): P
   return systemFilters.any;
 }
 
-/** A value as one word for the shell. */
-export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
 
 /** A program file, and not just any file that `.git/config` names to have it shown in the sandbox. */
@@ -284,10 +287,10 @@ function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): s
 
 /** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
 export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
-  const { relay } = input;
+  const { relay, contents: source } = input;
   const { plan, folder } = await planFilters(input);
   const own = filterUse(input.args) ? relay?.own : undefined;
-  if (!relay || (folder === undefined && own === undefined && relay.hooks === undefined)) return plan;
+  if (!source && (!relay || (folder === undefined && own === undefined && relay.hooks === undefined))) return plan;
   let place = folder;
   const finish = (): void => {
     if (place !== folder) place?.remove();
@@ -295,13 +298,17 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   };
   try {
     place ??= await PrivateFolder.make('git-filters');
-    const made = makeRelay(join(place.path, 'relay'), { own, filters: place.path, hooks: relay.hooks }, plan.flags);
+    const contents = source && prepareContents(place, source, input.env, relay !== undefined);
+    const made = relay && makeRelay(join(place.path, 'relay'), { own, filters: place.path, hooks: relay.hooks, contents: contents?.script }, plan.flags);
     const begun = (pid: number): void => {
       place?.begun(pid);
       plan.begun(pid);
     };
     const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
-    return { ...plan, env: { ...plan.env, ...made.env }, relay: made, begun, finish, explain };
+    return {
+      ...plan, flags: [...(contents?.flags ?? []), ...plan.flags], env: { ...plan.env, ...contents?.env, ...made?.env },
+      ...(made ? { relay: made } : {}), contents, begun, finish, explain,
+    };
   } catch (err) {
     finish();
     throw err;

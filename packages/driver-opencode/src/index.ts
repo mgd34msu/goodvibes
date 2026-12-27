@@ -329,11 +329,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw new ProgramNotInstalledError('OpenCode is not installed.');
     }
     const running = await this.openServer(signal);
-    return { ...openCodeConversations(running), readAdded: (question) => readAddedLater(running, question) };
+    const storeFolder = baseUrl || server ? undefined : openCodeDirs(this.env).data;
+    return { ...openCodeConversations(running), readAdded: (question) => readAddedLater(running, question, storeFolder) };
   }
 
   async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
-    if (this.options.server || this.options.baseUrl) return true;
+    if (this.options.server || this.options.baseUrl || left.openCalls?.length) return true;
     return hasGoneOn(resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db'), left.sessionId, known);
   }
 
@@ -1553,6 +1554,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return openCodeV2Session({
         server,
         isShared: inGiven !== undefined,
+        storeFolder: proc ? openCodeDirs(this.env).data : undefined,
         sessionOpts,
         remoteSessionId,
         reopened,

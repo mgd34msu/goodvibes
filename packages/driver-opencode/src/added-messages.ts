@@ -12,6 +12,7 @@ import {
   type StoredMessage,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
+import { resultsOfLeft } from './left-calls.ts';
 import { createdAt, getFromOpenCode, messagePages, openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort } from './missed.ts';
 import { isMarked, isOfCompaction, typedIn, typedMessage, writtenInV2 } from './own-messages.ts';
@@ -146,15 +147,21 @@ async function asStored<Message>(
   return said.finish({}).messages;
 }
 
-/** The same, asked of an OpenCode that does not have the conversation open. */
-export function readAddedLater(
+/**
+ * The same, asked of an OpenCode that does not have the conversation open. `storeFolder` is where it keeps what commands
+ * write, unless the user runs it.
+ */
+export async function readAddedLater(
   { server, generation }: RunningOpenCode,
   { sessionId, cwd, left, known }: AddedMessagesQuestion,
+  storeFolder: string | undefined,
 ): Promise<AddedMessages> {
   const ofTurns = idsOfTurns(left.turns);
-  return (generation === 'v2' ? readAddedV2 : readAddedV1)({
+  const added = await (generation === 'v2' ? readAddedV2 : readAddedV1)({
     server, conversationId: left.sessionId, sessionId, cwd, known, isKnown: (id) => ofTurns.has(id), knowsReplies: false, signal: NEVER,
   });
+  if (!left.openCalls?.length) return added;
+  return { ...added, results: await resultsOfLeft({ server, cwd, storeFolder, signal: NEVER }, left.openCalls) };
 }
 
 export function readAddedV1(asked: AddedQuestion): Promise<AddedMessages> {

@@ -45,6 +45,7 @@ import { buildMailModal } from './modals/mail.ts';
 import { buildPagesModal } from './modals/pages.ts';
 import { buildPluginLogPage, pluginLogKey } from './modals/plugin-log.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { mainKeys } from './modal-key-contexts.ts';
 import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
@@ -804,11 +805,9 @@ function drawFrame(s: TuiSessionState): void {
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const contextUse = shownContextUse(s);
-  const usedShare = cur.driverId !== 'native'
-    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
-    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
-  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
-    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+  // How much an outside program has in its window isn't known here.
+  const contextPercent = sessionMsgs.length > 0 && contextUse
+    ? Math.min(100, Math.max(1, Math.round((contextUse.usedTokens / contextUse.contextWindow) * 100)))
     : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
@@ -829,6 +828,7 @@ function drawFrame(s: TuiSessionState): void {
     ? [...s.pluginWidgets.entries()].map(([id, content]) => ({ id, content }))
     : undefined;
 
+  const keys = mainKeys(s.keybindings);
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
@@ -836,6 +836,7 @@ function drawFrame(s: TuiSessionState): void {
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
       isLimited: st.rights !== undefined,
+      keys,
       gitBranch: cur.branchName,
       gitDirty: s.gitDirty,
       activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
@@ -879,6 +880,7 @@ function drawFrame(s: TuiSessionState): void {
       lastSessionId: s.deps.lastSessionId,
       version: s.deps.cliVersion,
       noColor: s.deps.noColor,
+      hint: [[keys.menu, 'menu'], ['?', 'help'], [keys.fleet, 'agents']].flatMap(([key, name]) => (key ? [`${key} ${name}`] : [])).join('  /  '),
     },
     transcriptLines: displayLines,
     transcriptBlocks: () => blockStarts(s),
@@ -892,8 +894,8 @@ function drawFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     troubles: [
-      ...(trouble ? [`${trouble} Change it in the menu (ctrl+k) under Accounts of Other Programs.`] : []),
-      ...(st.failedModules?.length ? [`More in the menu (ctrl+k) under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),
+      ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,

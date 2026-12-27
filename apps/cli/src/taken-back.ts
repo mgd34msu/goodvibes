@@ -1,19 +1,10 @@
-/** Messages that were taken out of their chat with `/undo` or to be answered anew, with what was attached to them. */
+/** Messages that were taken out of their chat with `/undo`, with what was attached to them. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { NAMED_FILE, sentParts, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
-import type { MessageHooks } from './send-message.ts';
 
 export interface TakenBackMessage {
   readonly content: string;
   readonly attachments: readonly AttachmentRecord[];
-}
-
-/** A message that is kept until it is in its chat again. */
-export interface HeldMessage {
-  /** To be sent with. When it can't be, it is where messages are written. */
-  readonly hooks: MessageHooks;
-  /** It still is in the chat. */
-  readonly letGo: () => void;
 }
 
 /** For `/redo`: the last one of each chat comes first. */

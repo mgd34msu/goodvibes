@@ -110,7 +110,7 @@ import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld } from './texts-once.ts';
-import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel, whyNotIdle } from './turn-driver.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
@@ -687,7 +687,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const targetSession = sink.getSession(sessionId);
     if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
     if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
-      throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+      throw new Error(whyNotIdle(targetSession));
     }
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
@@ -707,10 +707,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }
     const liveSess = sink.getSession(sessionId);
     if (!liveSess) {
-      throw new Error(`Session "${sessionId}" was deleted during rewind`);
+      throw new Error('This chat was deleted meanwhile');
     }
     if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-      throw new Error(`Cannot commit rewind for session "${sessionId}": status changed to "${liveSess.status}"`);
+      throw new Error(whyNotIdle(liveSess));
     }
     return restored;
   };
@@ -1148,13 +1148,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'turn.resend',
     riskClass: 'write',
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
-      + 'or with inCopy they stay and the message goes out in a copy of the session that ends before it. Without attachments it takes the files of the earlier one along',
+      + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
+      + 'session that ends before it. Without attachments it takes the files of the earlier one along',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
+      restoreWorkspace: z.boolean().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1174,8 +1176,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
-      await readyToRewind({ sessionId: p.sessionId, upToMessageId });
-      return send(p.sessionId, upToMessageId);
+      const restored = await readyToRewind({ sessionId: p.sessionId, upToMessageId, restoreWorkspace: p.restoreWorkspace });
+      return { ...send(p.sessionId, upToMessageId), ...(restored ? { restored } : {}) };
     }),
   });
 
@@ -1647,7 +1649,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status !== 'idle' || sess.activeTurnId) {
-        throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
+        throw new Error(whyNotIdle(sess));
       }
       // An outside program keeps its own conversation and shortens that; the transcript stays as it is.
       const outside = await outsideProgram(sess);

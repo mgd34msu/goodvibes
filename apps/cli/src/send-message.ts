@@ -1,4 +1,4 @@
-import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
@@ -8,10 +8,20 @@ export interface FileToSend extends AttachmentRecord {
   readonly read?: ((from: number, to: number) => Promise<string>) | undefined;
 }
 
+/** An earlier message that another one takes the place of, with all that came after it. That happens in one step, so neither is lost. */
+export interface InPlaceOf {
+  readonly messageId: string;
+  /** Also puts the files of the project back as they were before it. */
+  readonly restoreWorkspace: boolean;
+  readonly onRestored: (restored: RestoreAnswer) => void;
+}
+
 export interface OutgoingMessage {
   readonly sessionId: string;
   readonly content: string;
+  /** Without any, one in the place of another takes the files of that along. */
   readonly attachments?: readonly FileToSend[] | undefined;
+  readonly inPlaceOf?: InPlaceOf | undefined;
 }
 
 /** A message that got no answer, so that nobody here knows whether it is in the conversation. */
@@ -168,7 +178,7 @@ async function send(
   { onFiles, onBegun }: Partial<MessageHooks> = {},
 ): Promise<string> {
   const { sessionId } = withFiles;
-  const { attachments, ...withoutFiles } = withFiles;
+  const { attachments, inPlaceOf, ...withoutFiles } = withFiles;
   const message = attachments?.length ? { ...withoutFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withoutFiles;
   const text = sentParts(message.content).text.trim();
   const there = sentMessages(client, sessionId);
@@ -183,10 +193,14 @@ async function send(
   };
   await onBegun?.(sent);
   try {
-    const { messageId } = await client.call<{ readonly messageId: string }>(method, message, {
+    const [call, params] = inPlaceOf
+      ? ['turn.resend', { ...message, messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
+      : [method, message] as const;
+    const { messageId, restored } = await client.call<{ readonly messageId: string; readonly restored?: RestoreAnswer }>(call, params, {
       idempotencyKey: sent.key,
       signal: outboxesOf(client).giveUp.signal,
     });
+    if (restored) inPlaceOf?.onRestored(restored);
     outbox.notShown = [...outbox.notShown, messageId];
     return messageId;
   } catch (err) {

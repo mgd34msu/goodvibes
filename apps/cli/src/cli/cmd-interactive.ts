@@ -542,7 +542,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           ? await activeClient.call<ProgramCommands>('session.commands', { sessionId: curSid }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Ctrl+K searches the screens and actions, and /help lists the commands.\n`);
+          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". /menu searches the screens and actions, and /help lists the commands.\n`);
           return;
         }
       } else {
@@ -683,6 +683,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               onModeChanged: (nextMode) => setLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
               onAutonomyChanged: setLevel,
               takenBack,
+              sayingItself: io.sayingItself,
               holdMessage: io.holdMessage,
               openPalette: io.openPalette,
               openWorkspaceModal: io.openWorkspaceModal,

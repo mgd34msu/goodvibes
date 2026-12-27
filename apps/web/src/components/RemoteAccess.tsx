@@ -10,13 +10,15 @@ import { PhonePushKeys } from './PhonePushKeys.tsx';
 import { RelayAccess } from './RelayAccess.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
-export function RemoteAccess({ client, call, isConnected, changes, savedKeyChanges, onNotify, onError }: {
+export function RemoteAccess({ client, call, isConnected, changes, accessKeyChanges, savedKeyChanges, onNotify, onError }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
   /** Counts up whenever a device was paired, renamed or removed. */
   readonly changes: number | undefined;
+  /** The same for the keys for other programs. */
+  readonly accessKeyChanges: number | undefined;
   /** The same for the names of the saved keys. */
   readonly savedKeyChanges: number | undefined;
   readonly onNotify: Notify;
@@ -45,7 +47,7 @@ export function RemoteAccess({ client, call, isConnected, changes, savedKeyChang
       <PairedDevices client={client} call={call} list={list} onNotify={onNotify} />
       <Passkeys {...shared} devices={devices.map(({ id }) => id).join()} />
       <RelayAccess {...shared} devices={devices} />
-      <AccessKeys {...shared} />
+      <AccessKeys {...shared} changes={accessKeyChanges} />
       <PhonePushKeys {...shared} changes={savedKeyChanges} devices={devices} />
     </div>
   );

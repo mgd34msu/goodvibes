@@ -382,6 +382,7 @@ const CHANGES = {
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
   linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  accessKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['accessKeys'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],

@@ -28,6 +28,8 @@ export const CHANGING_LISTS = [
   'linkedComputers',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
+  /** The keys other programs reach GoodVibes with: one is made, gets another in its place, or is ended. */
+  'accessKeys',
   /** Also the keys they have shown. The commands on them have an event of their own. */
   'sshHosts',
   /** The names of the stored keys and passwords. Another value under the same name is no change. */

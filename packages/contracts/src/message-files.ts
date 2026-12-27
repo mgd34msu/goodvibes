@@ -3,6 +3,7 @@
  * beginning. The files it names with an `@` are behind the words, and in the messages of services up to 4.4.0 before all
  * of it. The web app loads this with the first chat.
  */
+import type { AttachmentRecord } from './core-records.ts';
 import { mentionsIn } from './mentions.ts';
 import { ownTurnText, type OwnTurnReason } from './own-turn.ts';
 import { foldSearchText, holdsEveryTerm } from './search-text.ts';
@@ -174,6 +175,25 @@ export function withOtherText(content: string, text: string): string {
   const files = new Map([...old.files.filter(isNamedIn(now.text)), ...now.files]
     .flatMap(({ name, missing, block }): [string, string][] => (missing === undefined ? [[name, block]] : [])));
   return [...[...old.outputs, ...now.outputs].map(({ block }) => block), now.text, ...files.values()].join(BETWEEN);
+}
+
+/** The messages of one turn as one, with the files of each of them. */
+export function asOneMessage(
+  messages: ReadonlyArray<{ readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined }>,
+): { readonly content: string; readonly attachments: readonly AttachmentRecord[] } {
+  const parts = messages.map(({ content }) => sentParts(content));
+  // Two of them can name the same file.
+  const named = new Map(parts.flatMap(({ files }) => files.map(({ name, block }) => [name, block] as const)));
+  const attachments = new Map(messages.flatMap(({ attachments: files = [] }) => files.map((file) => {
+    if (file.id.startsWith(NAMED_FILE)) return [`${NAMED_FILE}${file.name}`, file] as const;
+    // Pictures of two messages can have the same id.
+    const id = crypto.randomUUID();
+    return [id, { ...file, id }] as const;
+  })));
+  return {
+    content: [...parts.flatMap(({ outputs }) => outputs.map(({ block }) => block)), ...parts.map(({ text }) => text), ...named.values()].join(BETWEEN),
+    attachments: [...attachments.values()],
+  };
 }
 
 /** Whether the model has it as a message of the conversation. A note of GoodVibes itself is none. */

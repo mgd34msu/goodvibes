@@ -98,6 +98,7 @@ import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
@@ -1270,6 +1271,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);

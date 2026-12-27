@@ -1,5 +1,6 @@
 /** What ties a reply to the mail it answers, so that both stay in one conversation everywhere. */
 import { createHash } from 'node:crypto';
+import { changedInSteps, doAtOnce } from '@goodvibes/sandbox';
 import { findGmailMail, findOutlookMail, gmailMailUrl, OUTLOOK_MAILBOX, type MailApi } from './api-attachments.ts';
 import { sameForAddress } from './mail-address.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
@@ -81,8 +82,12 @@ export async function askOutlookForThread(api: MailApi, messageId: string): Prom
 export const inOneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
 /** Who a mail goes to and what it says, by which it is known again where the mail service gave it a Message-ID of its own. */
-export const whatMailSays = (to: string, body: string): string =>
-  `${(to.match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).map(sameForAddress).sort().join(' ')}\n${inOneLine(body)}`;
+export function* mailSaysInSteps(to: string, body: string): Generator<void, string> {
+  const text = yield* changedInSteps(body, (piece) => piece.replace(/\s+/g, ' '));
+  return `${(to.match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).map(sameForAddress).sort().join(' ')}\n${text.trim()}`;
+}
+
+export const whatMailSays = (to: string, body: string): string => doAtOnce(mailSaysInSteps(to, body));
 
 /**
  * The Message-ID a mail sent from here has got from Outlook, which does not tell it when it takes the mail. With `body`

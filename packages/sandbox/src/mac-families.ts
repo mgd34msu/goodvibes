@@ -3,10 +3,19 @@
  * parent. The system tells for each process the number of the one that has started it, as long as it runs. And a command never
  * leaves its sandbox, whose rules hold a name that only this one has.
  */
-import { mayLookFor, numbersOnMac } from './mac-processes.ts';
+import { childrenOnMac, mayLookFor, numbersOnMac } from './mac-processes.ts';
 
 /** In the rules for a command with this id, as a service it may look for. There is none. */
 export const sandboxNameOf = (id: string): string => `goodvibes.sandbox.${id}`;
+
+const isInSandboxOf = (pid: number, id: string): boolean => !mayLookFor(pid) && mayLookFor(pid, sandboxNameOf(id));
+
+/**
+ * A process that a command with this id has left running, if there is one. The uppermost of them has lost its parent, and belongs
+ * to the first process of the computer then. `last` is the one that was found before.
+ */
+export const leftRunningOf = (id: string, last?: number): number | undefined =>
+  last !== undefined && isInSandboxOf(last, id) ? last : childrenOnMac(1).find((pid) => isInSandboxOf(pid, id));
 
 /** By the id of a program, the numbers of all that has been seen of it. They stay known when a process has ended. */
 const families = new Map<string, Set<bigint>>();

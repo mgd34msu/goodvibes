@@ -172,7 +172,7 @@ export function temporaryPath(folder: string): string {
   try {
     const link = join(TMP, `gv-${randomUUID().slice(0, 8)}`);
     symlinkSync(tmp, link);
-    appendFileSync(sharedTmp(folder).names, `${idOf(link)} ${basename(link)}\n`);
+    noteInTmp(folder, link);
     if (known !== null) unlinkSync(note);
     symlinkSync(link, note);
     return link;
@@ -180,6 +180,33 @@ export function temporaryPath(folder: string): string {
     return tmp;
   }
 }
+
+/** On macOS: a folder in `/tmp` for the sockets that a session's tmux makes, where the folder of the session has too long a path for them. It goes with the session too. */
+export function tmuxFolderInTmp(folder: string): string {
+  const path = join(TMP, `tmux-goodvibes-${Bun.hash(folder).toString(36)}`);
+  try {
+    mkdirSync(path, { mode: 0o700 });
+    noteInTmp(folder, path);
+  } catch {
+    // It is there already.
+  }
+  return path;
+}
+
+/** What GoodVibes has made in `/tmp` for a session is deleted with it. */
+function noteInTmp(folder: string, path: string): void {
+  appendFileSync(sharedTmp(folder).names, `${idOf(path)} ${basename(path)}\n`);
+}
+
+/** What to say of paths that a command wanted to use and something else has. */
+export function noteOnNames(paths: readonly string[], more: string): readonly string[] {
+  if (paths.length === 0) return [];
+  const [is, it] = paths.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
+  return [`${paths.join(', ')} ${is} to another session or program, so this command could not use ${it}. ${more}`];
+}
+
+/** What a command can use in place of a name in `/tmp`. */
+export const OTHERS_IN_TMP = `$TMPDIR is a folder of this session's own, and other names in ${TMP} work too.`;
 
 /**
  * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
@@ -197,15 +224,10 @@ export function noteOnTaken({ path, memory, taken }: SharedTmp): readonly string
   const others = lines.filter((line) => line.startsWith('/'));
   const names = lines.filter((line) => !line.startsWith('/'));
   const inMemory = names.filter((name) => name.startsWith(IN_MEMORY));
-  const note = (paths: readonly string[], more: string): readonly string[] => {
-    if (paths.length === 0) return [];
-    const [is, it] = paths.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
-    return [`${paths.join(', ')} ${is} to another session or program, so this command could not use ${it}. ${more}`];
-  };
   return [
     ...others,
-    ...note(names.filter((name) => !name.startsWith(IN_MEMORY)).map((name) => join(path, name)), `$TMPDIR is a folder of this session's own, and other names in ${path} work too.`),
-    ...(memory ? note(inMemory.map((name) => join(memory, name.slice(IN_MEMORY.length))), `Other names in ${memory} work.`) : []),
+    ...noteOnNames(names.filter((name) => !name.startsWith(IN_MEMORY)).map((name) => join(path, name)), OTHERS_IN_TMP),
+    ...(memory ? noteOnNames(inMemory.map((name) => join(memory, name.slice(IN_MEMORY.length))), `Other names in ${memory} work.`) : []),
   ];
 }
 

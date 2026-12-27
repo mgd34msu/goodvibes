@@ -1558,8 +1558,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.transcript.restarted(m.id);
         this.chatChanges.makeWayFor(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, is_from_elsewhere, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
@@ -1579,7 +1579,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
           m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
-          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.createdAt, m.updatedAt,
+          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -2319,6 +2319,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Boolean(row);
   }
 
+  /** The settings whose names begin so, by the rest of the name. */
+  settingsBelow(prefix: string): ReadonlyMap<string, unknown> {
+    const rows = this.db
+      .query<{ key: string; value_json: string }, [string, string]>('SELECT key, value_json FROM settings WHERE key > ? AND key < ?')
+      .all(prefix, `${prefix}\u{10FFFF}`);
+    return new Map(rows.map((row) => [row.key.slice(prefix.length), JSON.parse(row.value_json) as unknown]));
+  }
+
   setSetting(key: string, value: unknown): void {
     this.db.query('INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
       .run(key, JSON.stringify(value), Date.now());
@@ -2691,7 +2699,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         createdAt: Math.max(last.createdAt, Math.min(message.createdAt, next ? next.createdAt - 1 : Infinity)),
       };
       last = {
-        ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
+        ...message, isFromElsewhere: true, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}),
+        createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
       };
       return { event: { type: 'message.upserted', message: last }, sessionId };
     });

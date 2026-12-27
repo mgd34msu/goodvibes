@@ -2,9 +2,10 @@ import { isUtf8 } from 'node:buffer';
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
 import { readCharacters } from '@goodvibes/contracts';
-import type { DnsLookupFn } from '@goodvibes/sandbox';
+import { KeptInMemory, type DnsLookupFn } from '@goodvibes/sandbox';
 import { formatDecodedAddressHeader, replyAddresses, sanitizeInboundHeader } from './headers-and-attachments.ts';
-import { MAX_TEXT_BYTES, type MissingText } from './mail-text.ts';
+import { joinPieces } from './large-answers.ts';
+import type { MissingText } from './mail-text.ts';
 import { decodeRfc2047 } from './mime.ts';
 import { setNamedIn, type createLineSocketReader, type ImapResponseChunk } from './pinned-transport.ts';
 import type { ReceivedAttachment } from './received-attachments.ts';
@@ -135,18 +136,22 @@ export async function fetchWholeText(
   if (input.start.length !== input.asked) return { bytes: input.start };
   const pieces = [input.start];
   let have = input.start.length;
-  const result = (missing?: MissingText): { bytes: Buffer; missing?: MissingText | undefined } => ({
-    bytes: Buffer.concat(pieces),
+  const kept = new KeptInMemory('This text');
+  const result = async (missing?: MissingText): Promise<{ bytes: Buffer; missing?: MissingText | undefined }> => ({
+    bytes: await joinPieces(pieces),
     ...(missing ? { missing } : {}),
   });
   for (let n = 1; ; n += 1) {
-    if (have >= MAX_TEXT_BYTES) return result('too-long');
+    try {
+      kept.add(NEXT_TEXT_BYTES);
+    } catch {
+      return result('no-room');
+    }
     if (io.isClosed()) return result('refused');
     const tag = `${input.tag}N${n}`;
-    const asked = Math.min(NEXT_TEXT_BYTES, MAX_TEXT_BYTES - have);
     let chunks: ImapResponseChunk[];
     try {
-      io.sendLine(`${tag} ${input.fetch} (BODY.PEEK[${input.section}]<${have}.${asked}>)`);
+      io.sendLine(`${tag} ${input.fetch} (BODY.PEEK[${input.section}]<${have}.${NEXT_TEXT_BYTES}>)`);
       chunks = await io.readImapChunksUntilTag(tag);
     } catch (err) {
       if (input.signal?.aborted) throw err;
@@ -159,6 +164,6 @@ export async function fetchWholeText(
     if (piece.origin !== have) return result('refused');
     pieces.push(piece.bytes);
     have += piece.bytes.length;
-    if (piece.bytes.length < asked) return result();
+    if (piece.bytes.length < NEXT_TEXT_BYTES) return result();
   }
 }

@@ -57,6 +57,30 @@ export function* sortedInSteps<T>(items: readonly T[], order: (a: T, b: T) => nu
   return runs[0] ?? [];
 }
 
+/** So much text is gone through in one go, which takes a few milliseconds. */
+const CHARS_AT_ONCE = 256 * 1024;
+
+/** The pieces of a long text. Each ends behind a space or the end of a line, before something that is none. */
+export function* textPieces(text: string, atOnce = CHARS_AT_ONCE): Generator<string, void> {
+  const gap = /[ \n](?!\s)/g;
+  for (let at = 0; at < text.length;) {
+    gap.lastIndex = at + atOnce;
+    const end = at + atOnce < text.length && gap.test(text) ? gap.lastIndex : text.length;
+    yield text.slice(at, end);
+    at = end;
+  }
+}
+
+/** Changes a long text piece by piece, as work in small steps. The pieces are those of `textPieces`. */
+export function* changedInSteps(text: string, change: (piece: string) => string): Generator<void, string> {
+  const changed: string[] = [];
+  for (const piece of textPieces(text)) {
+    changed.push(change(piece));
+    yield;
+  }
+  return changed.join('');
+}
+
 /** Does work that is written in small steps, one after the other without a rest. */
 export function doAtOnce<T>(work: Generator<void, T>): T {
   for (;;) {

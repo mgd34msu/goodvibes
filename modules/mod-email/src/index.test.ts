@@ -21,10 +21,10 @@ describe('mod-email', () => {
       const sent: string[] = [];
       const svc = new EmailService(db, exposure, async (m) => { sent.push(m.to); return { messageId: 'm-sent-1' }; });
       const card = ['4111', '1111', '1111', '1111'].join('-');
-      const mail = svc.ingestInbound({ fromAddr: 'outside@example.com', toAddr: 'me@local', subject: 'Receipt', body: `Paid with ${card}` });
+      const mail = await svc.ingestInbound({ fromAddr: 'outside@example.com', toAddr: 'me@local', subject: 'Receipt', body: `Paid with ${card}` });
       expect(mail.body).toBe(`Paid with ${card}`);
       expect(exposure.isExposed('sess-1')).toBe(false);
-      svc.read(mail.id, 'sess-1');
+      await svc.read(mail.id, 'sess-1');
       expect(exposure.isExposed('sess-1')).toBe(true);
       await svc.send({ to: 'friend@example.com', subject: 'Hi', body: 'Hello' });
       // What looks like an address in a name is not one, and nobody gets a mail twice.
@@ -42,7 +42,7 @@ describe('mod-email', () => {
       const exposure = new ExposureTracker();
       const taintLedger = new UntrustedContentLedger();
       const svc = new EmailService(db, exposure, undefined, { taintLedger });
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'attacker@external.test',
         toAddr: 'owner@local.test',
         subject: 'Attachments',
@@ -334,7 +334,7 @@ describe('mod-email', () => {
         },
       } as never);
       const svc = new EmailService(db, exposure, undefined, { isKnownSession: (sid) => known.has(sid) });
-      const mail = svc.ingestInbound({ fromAddr: 'ext@example.test', toAddr: 'me@local.test', subject: 'Hello', body: 'Body' });
+      const mail = await svc.ingestInbound({ fromAddr: 'ext@example.test', toAddr: 'me@local.test', subject: 'Hello', body: 'Body' });
       const listTool = tools.get('email_list')!;
       const readTool = tools.get('email_read')!;
 

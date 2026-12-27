@@ -117,6 +117,7 @@ import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-ima
 import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
 import { CHANGES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
+import { pinnedFirst, readPinnedModels } from '../tui/pinned-models.ts';
 import {
   renderAgentCockpitPane,
   renderApprovalCard,
@@ -1221,12 +1222,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             return;
           }
           let notRead: unknown;
-          const catRes = await activeClient.call<{
-            models: Array<{ id: string; provider: string; displayName?: string; available: boolean }>;
-          }>('models.catalog', {}).catch((err: unknown) => {
-            notRead = err;
-            return null;
-          });
+          const [catRes, places] = await Promise.all([
+            activeClient.call<{
+              models: Array<{ id: string; provider: string; displayName?: string; available: boolean }>;
+            }>('models.catalog', {}).catch((err: unknown) => {
+              notRead = err;
+              return null;
+            }),
+            readPinnedModels(activeClient),
+          ]);
           let modelItems: PickerItem[] = [];
           if (catRes && Array.isArray(catRes.models) && catRes.models.length > 0) {
             modelItems = catRes.models.map((m) => ({
@@ -1257,7 +1261,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
           const picked = await invokePicker({
             title: 'Models',
-            items: modelItems,
+            items: places ? pinnedFirst(modelItems, places) : modelItems,
             whenEmpty: 'There are no models to choose from.',
             placeholder: 'Search by name…',
             theme: getEffectiveTheme(),

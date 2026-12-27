@@ -261,7 +261,7 @@ export class SharedChats implements ChatSharer {
     let at = db.query<{ at: number | null }, [string]>('SELECT MAX(created_at) AS at FROM messages WHERE session_id = ?').get(sessionId)?.at ?? 0;
     const bring = (id: string, who: Pick<MessageRecord, 'role' | 'isSummary'>, content: string, writtenAt: number): void => {
       at = Math.max(at, writtenAt);
-      sink.commit(sink.asNewestMessage({ id, sessionId, ...who, content, deliveryState: 'sent', createdAt: at, updatedAt: at }));
+      sink.commit(sink.asNewestMessage({ id, sessionId, ...who, content, deliveryState: 'sent', isFromElsewhere: true, createdAt: at, updatedAt: at }));
     };
     db.transaction(() => {
       engine.addNote({ sessionId, id: `chat_${said[0]!.id}`, tone: 'plain', text: this.whereSaid(said) });

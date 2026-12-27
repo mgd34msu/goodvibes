@@ -1200,6 +1200,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'permission_rules', 'in_advance', 'INTEGER');
     },
   },
+  {
+    version: 29,
+    name: 'core_v4_messages_from_elsewhere',
+    checksumSource: '-- additive:messages(is_from_elsewhere)',
+    up(db) {
+      ensureColumn(db, 'messages', 'is_from_elsewhere', 'INTEGER');
+    },
+  },
 ];
 
 /**

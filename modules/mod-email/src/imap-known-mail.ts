@@ -1,6 +1,7 @@
 /** Mails that were fetched from an IMAP server before, looked at again wherever their account has them now. */
 import { isWrittenInAscii } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { roomForGrowing } from '@goodvibes/sandbox';
 import { sanitizeInboundHeader } from './headers-and-attachments.ts';
 import {
   inlineImapListChunks,
@@ -11,10 +12,9 @@ import {
 } from './imap-protocol.ts';
 import { signIn, type ImapSession } from './imap-session.ts';
 import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
-import { decodeFile, joinPieces } from './large-answers.ts';
+import { joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
-import { MAX_TEXT_BYTES } from './mail-text.ts';
-import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
+import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
 import type { FoundMail, MailAnswer } from './old-mails.ts';
 import type { ImapResponseChunk } from './pinned-transport.ts';
 import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
@@ -154,9 +154,12 @@ const PIECE_BYTES = 200 * 1024;
 /** So many pieces are asked for before the first of them is here; a server far away is then not waited for each time. */
 const PIECES_AHEAD = 4;
 
-/** A part of a mail; of one that is longer than `enough` bytes at least so many. */
-async function readSection({ send, answerTo }: ImapSession, uid: number, section: string, enough = Infinity): Promise<Buffer | undefined> {
+/** A part of a mail. `isAll` is false when there was no room for more of it. */
+async function readSection(
+  { send, answerTo }: ImapSession, uid: number, section: string, hasRoom: (bytes: number) => boolean = () => true,
+): Promise<{ readonly bytes: Buffer; readonly isAll: boolean } | undefined> {
   const pieces: Buffer[] = [];
+  const all = async (isAll = true): Promise<{ readonly bytes: Buffer; readonly isAll: boolean }> => ({ bytes: await joinPieces(pieces), isAll });
   const asked: Array<{ readonly tag: string; readonly from: number }> = [];
   let next = 0;
   const askForNext = (): void => {
@@ -172,17 +175,17 @@ async function readSection({ send, answerTo }: ImapSession, uid: number, section
       throw new NotSentError(status);
     }
     const sent = readSectionPiece(chunks, section);
-    if (!sent) return pieces.length === 0 ? undefined : joinPieces(pieces);
+    if (!sent) return pieces.length === 0 ? undefined : all();
     // Some servers send all of it, whatever they were asked for
-    if (sent.origin === undefined) return sent.bytes;
+    if (sent.origin === undefined) return { bytes: sent.bytes, isAll: true };
     if (sent.origin !== piece.from) throw new Error('The mail server sent the wrong part of the file');
     pieces.push(sent.bytes);
-    if (sent.bytes.length < PIECE_BYTES) return joinPieces(pieces);
+    if (sent.bytes.length < PIECE_BYTES) return all();
     // Bun closes an encrypted connection that is written to while it still hands over what came in, so that ends first.
     await new Promise<void>((resolve) => { setImmediate(resolve); });
-    while (asked.length < PIECES_AHEAD && next <= enough) askForNext();
+    while (asked.length < PIECES_AHEAD && hasRoom(next + PIECE_BYTES)) askForNext();
   }
-  return joinPieces(pieces);
+  return all(false);
 }
 
 /** A file attached to a mail; undefined when it is not in the mail account any more. */
@@ -193,7 +196,7 @@ export async function fetchImapFile(
 ): Promise<Buffer | undefined> {
   const { found, refused, lost } = await readKnownMails(mailbox, [mail], async (connection, uid) => {
     const raw = await readSection(connection, uid, place.section);
-    return raw && decodeFile(raw, place.encoding);
+    return raw && decodeTransferEncoding(raw.bytes, place.encoding);
   });
   if (lost) throw lost.why;
   const reason = refused.get(mail);
@@ -240,10 +243,10 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
     if (!mail || (isOnlyText(mail) && !stored.isTextBroken && !wasReadWrong(mail))) return { ...shown, isIncomplete: false, attachments: [] };
     const content = await readMailContent(mail, async (part) => {
       try {
-        const raw = await readSection(connection, uid, part === mail ? 'TEXT' : part.section, MAX_TEXT_BYTES);
+        const raw = await readSection(connection, uid, part === mail ? 'TEXT' : part.section, roomForGrowing());
         return raw && {
-          text: await decodeMimeBody(raw.subarray(0, MAX_TEXT_BYTES), part.encoding, part.charset),
-          ...(raw.length > MAX_TEXT_BYTES ? { missing: 'too-long' as const } : {}),
+          text: await decodeMimeBody(raw.bytes, part.encoding, part.charset),
+          ...(raw.isAll ? {} : { missing: 'no-room' as const }),
         };
       } catch (err) {
         if (err instanceof NotSentError) return undefined;
@@ -253,7 +256,7 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
     return {
       ...shown,
       ...(content.isUnread ? {} : { text: content.text }),
-      isIncomplete: content.isUnread,
+      isIncomplete: content.isUnread || content.missing.length > 0,
       attachments: attachmentsInImapMail(content),
     };
   });

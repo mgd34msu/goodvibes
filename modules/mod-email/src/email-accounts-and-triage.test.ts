@@ -238,7 +238,7 @@ describe('mod-email', () => {
     expect(s2.synced).toBe(1);
     expect(svc.supervisor.getCursor('work-gmail')?.historyId).toBe('200');
 
-    const thread = svc.getThread('gthr_1', 'sess-mail');
+    const thread = await svc.getThread('gthr_1', 'sess-mail');
     expect(thread.length).toBe(2);
     expect(exposure.isExposed('sess-mail')).toBe(true);
 
@@ -576,8 +576,8 @@ describe('mod-email', () => {
 
     // 2. Account-scoped subject-fallback derivedThreadId keeps identical subjects on distinct accounts separate
     const threadSvc = new EmailService(db);
-    const mA = threadSvc.ingestInbound({ accountId: 'acc-a', fromAddr: 'x@a.test', toAddr: 'a@a.test', subject: 'Weekly Sync', body: 'Hello A' });
-    const mB = threadSvc.ingestInbound({ accountId: 'acc-b', fromAddr: 'y@b.test', toAddr: 'b@b.test', subject: 'Weekly Sync', body: 'Hello B' });
+    const mA = await threadSvc.ingestInbound({ accountId: 'acc-a', fromAddr: 'x@a.test', toAddr: 'a@a.test', subject: 'Weekly Sync', body: 'Hello A' });
+    const mB = await threadSvc.ingestInbound({ accountId: 'acc-b', fromAddr: 'y@b.test', toAddr: 'b@b.test', subject: 'Weekly Sync', body: 'Hello B' });
     expect(mA.threadId).not.toBe(mB.threadId);
     threadSvc.dispose();
 
@@ -1031,7 +1031,7 @@ describe('mod-email', () => {
 
       // 3. getAttachment records decoded UTF-8 excerpt (bounded to 32 KiB) into taintLedger for textual attachments!
       const svc = new EmailService(db, exposure, undefined, { taintLedger });
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'attacker@evil.test',
         toAddr: 'ada@example.test',
         subject: 'See attached',
@@ -1340,7 +1340,7 @@ describe('mod-email', () => {
       });
 
       // P2 #5a: Direct ingestInbound with RFC 2047 encoded LF ingests cleanly as "Receipt 123"
-      const direct = svc.ingestInbound({
+      const direct = await svc.ingestInbound({
         fromAddr: '=?UTF-8?Q?Billing=0ADept?= <billing@example.test>',
         toAddr: 'me@example.test\r\n',
         subject: '=?UTF-8?Q?Receipt=0A123?=',
@@ -1412,7 +1412,7 @@ describe('mod-email', () => {
       expect(svc.saveDraft({ toAddr: 'bob@example.test', subject: 'Clean draft', body: 'hello', ...threading })).toMatchObject(threading);
 
       // 2. ingestInbound strips CRLF/NUL in messageId, inReplyTo, and references
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'alice@example.test',
         toAddr: 'me@example.test',
         subject: 'Thread check',
@@ -1580,7 +1580,7 @@ describe('mod-email', () => {
     try {
       const taintLedger = new UntrustedContentLedger();
       const svc = new EmailService(db, undefined, undefined, { taintLedger });
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'spoofed-vendor@attacker-r14.test',
         toAddr: 'owner@local.test',
         subject: 'Quick note',
@@ -1588,13 +1588,13 @@ describe('mod-email', () => {
         threadId: 'thread-r14',
       });
 
-      svc.read(msg.id, 'sess-r14-read');
+      await svc.read(msg.id, 'sess-r14-read');
       expect(taintLedger.getSources('sess-r14-read')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
       await svc.list('inbox', 10, 'sess-r14-list');
       expect(taintLedger.getSources('sess-r14-list')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
-      svc.getThread('thread-r14', 'sess-r14-thread');
+      await svc.getThread('thread-r14', 'sess-r14-thread');
       expect(taintLedger.getSources('sess-r14-thread')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
       svc.dispose();
     } finally {
@@ -2418,7 +2418,7 @@ describe('mod-email', () => {
 
       // P2-2: email.attachments.list with sessionId marks session exposed and records filenames in taintLedger for inbox emails
       const svc = new EmailService(db, exposure, async () => ({ messageId: '<sent-r21@acme.test>' }), { taintLedger });
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'attacker@evil.test',
         toAddr: 'owner@acme.test',
         subject: 'Invoice',
@@ -2681,7 +2681,7 @@ describe('mod-email', () => {
       });
 
       const svc = new EmailService(db, exposure);
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'cpa@tax.example.test',
         toAddr: 'owner@example.test',
         subject: 'Owner Private Tax Return R28',
@@ -2934,7 +2934,7 @@ describe('mod-email', () => {
 
       // Seed an email with attachment via direct EmailService
       const svc = new EmailService(db, exposure);
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'alice@example.test',
         toAddr: 'owner@example.test',
         subject: 'Private Thread R33',
@@ -3351,7 +3351,7 @@ describe('mod-email', () => {
       await svc.syncAccount('gm-drafts');
       expect(await subjects('drafts')).toEqual(['edited here', 'written here']);
       expect(await subjects('archive')).toEqual(['received']);
-      expect(svc.read(own.id).body).toBe('x');
+      expect((await svc.read(own.id)).body).toBe('x');
     } finally {
       svc.dispose();
       db.close();

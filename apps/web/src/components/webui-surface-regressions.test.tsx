@@ -692,6 +692,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       if (method === 'models.catalog') {
         return { models: [], stale: false };
       }
+      if (method === 'models.pinned') return { pinned: [], recent: [] };
       return {};
     });
 

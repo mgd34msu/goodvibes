@@ -65,7 +65,7 @@
 /* A long text, of which only the blocks in view are laid out */
 .gv-text-blocks > div {
   content-visibility: auto;
-  contain-intrinsic-size: auto 3000px;
+  contain-intrinsic-height: auto 3000px;
 }
 
 /* Diff Multibuffer */

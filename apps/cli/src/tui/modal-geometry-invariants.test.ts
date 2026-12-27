@@ -118,8 +118,7 @@ function makeLargeModelCatalog(count: number): ModelCatalogEntry[] {
       qualityTier: i % 3 === 0 ? 'frontier' : 'strong',
       contextWindow: 200_000,
       available: i % 3 === 0,
-      pinned: i === 0,
-      recent: i === 1,
+      ...(i === 0 ? { pinRank: 0 } : i === 1 ? { recentRank: 0 } : {}),
     });
   }
   return out;
@@ -1040,9 +1039,9 @@ describe('Shared ranking & memoized resolveModelWorkspaceView', () => {
   test('resolveModelWorkspaceView memoizes by input tuple and ranks Configured > Subscription > Pinned > Recent', () => {
     const models: ModelCatalogEntry[] = [
       { id: 'openai/gpt-4o-mini', provider: 'openai', available: false, pricingTier: 'paid' },
-      { id: 'anthropic/claude-sonnet-4', provider: 'anthropic', available: true, pricingTier: 'paid', pinned: true },
+      { id: 'anthropic/claude-sonnet-4', provider: 'anthropic', available: true, pricingTier: 'paid', pinRank: 0 },
       { id: 'openai-codex/codex-mini', provider: 'openai-codex', available: true, pricingTier: 'subscription' },
-      { id: 'anthropic/claude-haiku-4', provider: 'anthropic', available: true, pricingTier: 'paid', recent: true },
+      { id: 'anthropic/claude-haiku-4', provider: 'anthropic', available: true, pricingTier: 'paid', recentRank: 0 },
     ];
     const providerNames = { openai: 'OpenAI', anthropic: 'Anthropic', 'openai-codex': 'OpenAI Codex' };
     const args = {

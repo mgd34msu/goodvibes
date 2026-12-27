@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { RefusedError, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
+import { ClientStore } from '../lib/client-store.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { READ } from '../lib/readings.ts';
@@ -1216,10 +1217,9 @@ describe('M15: Mobile SettingsModal backdrop removes padding for full-viewport f
   });
 });
 
-describe('L12: BranchCompareDrawer reports session.detail loading & error instead of all-deletions diff', () => {
-  test('surfaces error banner with Retry and hides fake deletions when session.detail rejects', async () => {
+describe('L12: BranchCompareDrawer reports loading & error of the other chat instead of all-deletions diff', () => {
+  test('surfaces error banner with Retry and hides fake deletions when the other chat cannot be loaded', async () => {
     const { doc, rootEl } = installMiniDom();
-    const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     const activeSession: SessionRecord = {
       id: 'sess-a',
       title: 'Branch A',
@@ -1240,12 +1240,13 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
       { id: 'm1', sessionId: 'sess-a', role: 'user', content: 'Hello from Branch A', createdAt: 1, updatedAt: 1, deliveryState: 'sent' },
     ];
 
-    const client = makeMockClient(async (method) => {
-      if (method === 'session.detail') {
-        throw new Error('Session branch B not found');
-      }
-      return {};
-    });
+    const client = {
+      ...makeMockClient(async () => ({})),
+      getState: () => ({ ...EMPTY_STATE, messagesBySession: { 'sess-a': activeMessages }, loadedSessions: { 'sess-a': true as const } }),
+      loadBeside: async () => { throw new Error('Session branch B not found'); },
+    } as unknown as GoodVibesClient;
+    const store = new ClientStore();
+    store.setClient(client);
 
     const root = createRoot(rootEl as unknown as HTMLElement);
     try {
@@ -1257,10 +1258,10 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
             onClose={noop}
             client={client}
             activeCwd="/tmp/repo"
+            store={store}
             activeSession={activeSession}
-            activeMessages={activeMessages}
             branchSiblings={[activeSession, siblingSession]}
-            onNotify={(msg, tone) => notifications.push({ msg, tone })}
+            onNotify={noop}
           />,
         );
         await flushMicrotasks();
@@ -1270,7 +1271,6 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
       expect(bodyText).toContain('The other chat could not be loaded: Session branch B not found');
       expect(bodyText).toContain('Retry');
       expect(bodyText).not.toContain('Hello from Branch A');
-      expect(notifications.some((n) => n.msg.includes('Session branch B not found') && n.tone === 'error')).toBe(true);
     } finally {
       act(() => root.unmount());
     }

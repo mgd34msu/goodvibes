@@ -316,7 +316,7 @@ describe('modal focus trapping, #root inert, and stacked modal isolation', () =>
     expect(artifactsHtml).toContain('tabindex="-1"');
 
     const branchHtml = renderToStaticMarkup(
-      <BranchCompareDrawer open onClose={noop} client={null} activeCwd="/tmp" activeMessages={[]} onNotify={noop} />,
+      <BranchCompareDrawer open onClose={noop} client={null} activeCwd="/tmp" onNotify={noop} />,
     );
     expect(branchHtml).toContain('tabindex="-1"');
 

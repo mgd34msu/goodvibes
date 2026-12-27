@@ -147,8 +147,9 @@ class ArrivingSession {
       id,
       sessionId: this.id,
       ...(sentParent !== undefined ? { parentId: this.messageId(sentParent) } : {}),
-      role: role === 'assistant' ? 'assistant' : 'user',
-      content: role === 'system' ? `[Transferred system note] ${content}` : content,
+      // The model gets a summary as a message of the user's here too, not as an instruction.
+      role: role === 'assistant' ? 'assistant' : rest.isSummary ? 'system' : 'user',
+      content: role === 'system' && !rest.isSummary ? `[Transferred system note] ${content}` : content,
       ...(thinking ? { thinking } : {}),
       deliveryState: deliveryState === 'failed' || deliveryState === 'cancelled' ? deliveryState : 'sent',
       ...(tools ? {

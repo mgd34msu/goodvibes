@@ -11,7 +11,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
-type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'createdAt'>;
+type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'isSummary' | 'createdAt'>;
 
 interface TreeNode {
   readonly message: TreeMessage;

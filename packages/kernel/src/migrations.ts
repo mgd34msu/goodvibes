@@ -1159,6 +1159,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: CORE_V25_ROWS_OF_REPLIES_SQL,
     up: (db) => runStatements(db, CORE_V25_ROWS_OF_REPLIES_SQL),
   },
+  {
+    version: 26,
+    name: 'core_v4_summaries_in_chats',
+    checksumSource: '-- additive:messages(is_summary)',
+    up(db) {
+      ensureColumn(db, 'messages', 'is_summary', 'INTEGER');
+    },
+  },
 ];
 
 /**

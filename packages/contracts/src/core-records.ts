@@ -409,6 +409,8 @@ export const MessageRecordSchema = z.object({
   ownTurn: OwnTurnReasonSchema.optional(),
   /** The reply was stopped for the instruction that follows it. */
   isSteered: z.boolean().optional(),
+  /** The chat was shortened for the model: this is what it reads instead of the messages from before. */
+  isSummary: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

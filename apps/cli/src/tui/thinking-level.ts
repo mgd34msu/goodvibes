@@ -5,7 +5,7 @@ import type { TuiSessionState } from './tui-state.ts';
 export const LEVEL_SETTING = 'model.reasoningEffort';
 export const LEVEL_ROW = 'cycle:effort';
 
-export const thinkingLevel = ({ client }: Pick<TuiSessionState, 'client'>): string => client.getState().reasoningEffort ?? 'medium';
+export const thinkingLevel = ({ client }: Pick<TuiSessionState, 'client'>): string => client.getState().reasoningEffort ?? 'auto';
 
 /** Brings the open screen up to date. What is just being chosen there stays. */
 export function showThinkingLevel(tui: TuiSessionState): void {

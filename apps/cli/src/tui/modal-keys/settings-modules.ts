@@ -1,4 +1,4 @@
-import { nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
+import { chooseReasoningEffort, nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -6,7 +6,7 @@ import {
   DRIVER_IDS,
   HISTORY_AS_TEXT,
   parseAutonomyLevel,
-  REASONING_EFFORTS,
+  REASONING_CHOICES,
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -47,6 +47,11 @@ import {
   tellFailure,
   tellOutcome,
 } from './loaders.ts';
+
+const keepSetting = ({ client }: Pick<TuiSessionState, 'client'>, key: string, value: unknown): Promise<unknown> =>
+  key === LEVEL_SETTING
+    ? chooseReasoningEffort((method, params) => client.call(method, params), String(value))
+    : client.call('settings.set', { key, value });
 
 export function activateSettingsEntry(
   tui: TuiSessionState,
@@ -232,7 +237,7 @@ export function activateSettingsEntry(
         setModalInFlight(wm, entry.id, false);
         showThinkingLevel(tui);
       };
-      void tui.client.call('settings.set', { key: entry.settingKey, value: parsedVal })
+      void keepSetting(tui, entry.settingKey, parsedVal)
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           settle();
@@ -698,8 +703,8 @@ export function handleOnboardingModalKey(
         const curIdx = SIGN_IN_PROVIDERS.findIndex((name) => name === f.value);
         fields[wm.selectedIndex] = { ...f, value: SIGN_IN_PROVIDERS[(curIdx + 1) % SIGN_IN_PROVIDERS.length]!, dirty: true, validationError: undefined };
       } else if (f.id === LEVEL_SETTING) {
-        const curIdx = REASONING_EFFORTS.indexOf(String(f.value) as (typeof REASONING_EFFORTS)[number]);
-        fields[wm.selectedIndex] = { ...f, value: REASONING_EFFORTS[(curIdx + 1) % REASONING_EFFORTS.length]!, dirty: true, validationError: undefined };
+        const curIdx = REASONING_CHOICES.findIndex((level) => level === f.value);
+        fields[wm.selectedIndex] = { ...f, value: REASONING_CHOICES[(curIdx + 1) % REASONING_CHOICES.length]!, dirty: true, validationError: undefined };
       } else if (f.id === 'model') {
         const names = ['auto', ...(wm.modelNames?.names ?? [])];
         const curIdx = names.indexOf(acpSelection(String(f.value)).model ?? 'auto');
@@ -740,8 +745,8 @@ export function handleOnboardingModalKey(
           }
         } else if (f.id === LEVEL_SETTING) {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
-          if (!REASONING_EFFORTS.includes(val as (typeof REASONING_EFFORTS)[number])) {
-            validationError = `There is no reasoning effort "${val}". There are: ${REASONING_EFFORTS.join(', ')}`;
+          if (!REASONING_CHOICES.some((level) => level === val)) {
+            validationError = `There is no reasoning effort "${val}". There are: ${REASONING_CHOICES.join(', ')}`;
           }
         } else if (f.id === 'context.autoCompactThreshold') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
@@ -927,7 +932,7 @@ export function handleOnboardingModalKey(
             fieldIdx: fIdx,
             label: f.label,
             submittedValue: f.value,
-            run: () => tui.client.call('settings.set', { key: f.id, value: settingVal }),
+            run: () => keepSetting(tui, f.id, settingVal),
           });
         }
       }

@@ -2,6 +2,7 @@
 import {
   chooseModelOption,
   chooseProgramModel,
+  chooseReasoningEffort,
   groupProgramModels,
   lastProgramModels,
   limitedLine,
@@ -16,7 +17,7 @@ import {
   findProgramModel,
   LEFT_TO_PROGRAM,
   PROGRAM_NAMES,
-  REASONING_EFFORTS,
+  REASONING_CHOICES,
   THINKING_OPTION,
   type AutonomyLevel,
   type LimitedRights,
@@ -252,7 +253,13 @@ export async function effortItems(client: Client, session: AnsweredSession): Pro
   if (!programOf(session)) {
     const { rights, reasoningEffort } = client.getState();
     if (rights) throw new Error(`${limitedLine(rights)} How much GoodVibes' own agent thinks is a setting for all of them.`);
-    return REASONING_EFFORTS.map((level) => ({ id: level, label: `${level}${level === reasoningEffort ? ' ✓' : ''}`, category: 'Effort' }));
+    const inUse = reasoningEffort ?? 'auto';
+    return REASONING_CHOICES.map((level) => ({
+      id: level,
+      label: `${level}${level === inUse ? ' ✓' : ''}`,
+      category: 'Effort',
+      ...(level === 'auto' ? { detail: 'Up to the model' } : {}),
+    }));
   }
   const group = (await loadSessionOptions(client, session))?.groups.find(({ id }) => id === THINKING_OPTION);
   if (group?.blocked) throw new Error(group.blocked);
@@ -265,5 +272,5 @@ export async function effortItems(client: Client, session: AnsweredSession): Pro
 
 export async function setSessionEffort(client: Client, session: AnsweredSession, level: string): Promise<void> {
   if (programOf(session)) await chooseModelOption((method, params) => client.call(method, params), session.id, THINKING_OPTION, level);
-  else await client.call('settings.set', { key: 'model.reasoningEffort', value: level });
+  else await chooseReasoningEffort((method, params) => client.call(method, params), level);
 }

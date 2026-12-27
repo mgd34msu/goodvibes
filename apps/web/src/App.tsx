@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { chooseReasoningEffort, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -478,8 +478,8 @@ export function App() {
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const keptEffort = useClientStore(clientStore, (state) => state.reasoningEffort);
   /** What was just picked shows at once, until the service has told it to every window or refused it. */
-  const [pickedEffort, setPickedEffort] = useState<{ readonly hostEpoch: number; readonly level: ReasoningEffort }>();
-  const reasoningEffort = (pickedEffort?.hostEpoch === hostEpoch ? pickedEffort.level : keptEffort) ?? 'medium';
+  const [pickedEffort, setPickedEffort] = useState<{ readonly hostEpoch: number; readonly level: ReasoningChoice }>();
+  const reasoningEffort = (pickedEffort?.hostEpoch === hostEpoch ? pickedEffort.level : keptEffort) ?? 'auto';
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
@@ -1111,11 +1111,11 @@ export function App() {
     });
   }, [handlePermissionModeChange, permissionMode]);
 
-  const handleReasoningEffortChange = useCallback((effort: ReasoningEffort): void => {
+  const handleReasoningEffortChange = useCallback((effort: ReasoningChoice): void => {
     const reqEpoch = hostEpochRef.current;
     const picked = { hostEpoch: reqEpoch, level: effort };
     setPickedEffort(picked);
-    void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: effort }).catch((err) => {
+    void chooseReasoningEffort(callWithStepUp, effort).catch((err) => {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }).finally(() => setPickedEffort((now) => (now === picked ? undefined : now)));
   }, [callWithStepUp, notify]);

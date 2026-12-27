@@ -46,7 +46,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   providerStandingLine,
-  REASONING_EFFORTS,
+  REASONING_CHOICES,
   shownMessage,
   splitCommandLine,
   toBranchName,
@@ -1190,8 +1190,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'effort',
       category: 'model',
       summary: 'Choose how much the model thinks before it answers',
-      usage: `/effort [<${REASONING_EFFORTS.join('|')}>] (or a level the session's program offers)`,
-      complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
+      usage: `/effort [<${REASONING_CHOICES.join('|')}>] (or a level the session's program offers)`,
+      complete: (a) => (a.length <= 1 ? REASONING_CHOICES : []),
       async run(args, ctx) {
         const eff = args[0];
         if (!eff && ctx.openWorkspaceModal) {

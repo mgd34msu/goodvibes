@@ -202,7 +202,7 @@ const GiftYearSchema = z.number().int().min(1000).max(9999);
 const toJudge = (title: string, notes: string) => ({ title: firstChars(title, 512), notes: firstChars(notes, 16_384) });
 
 const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
-const DELETED_GIFT ='This gift was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_GIFT = 'This gift was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
 
 const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
@@ -421,7 +421,6 @@ export class OccasionStore implements OutsideReminders {
     private readonly options?: {
       readonly getOwnerNames?: (() => readonly string[]) | undefined;
       readonly getTimeZone?: (() => string | undefined) | undefined;
-      readonly getOwnerTimezone?: (() => string | undefined) | undefined;
       readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -705,7 +704,7 @@ export class OccasionStore implements OutsideReminders {
   }
 
   private timeZone(): string {
-    return userTimeZone(this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.());
+    return userTimeZone(this.options?.getTimeZone?.());
   }
 
   upcoming(
@@ -1088,7 +1087,6 @@ export function createOccasionsModule(
   options?: {
     readonly getOwnerNames?: (() => readonly string[]) | undefined;
     readonly getTimeZone?: (() => string | undefined) | undefined;
-    readonly getOwnerTimezone?: (() => string | undefined) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;

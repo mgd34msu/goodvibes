@@ -112,6 +112,31 @@ describe('mod-tailscale', () => {
     expect(calls.at(-1)).toBe('serve --https=443 --set-path=/ off');
   });
 
+  test('a page counts as one of GoodVibes only where Tailscale leads to it now, under the name of this computer', async () => {
+    const page = (target: string) => ({ Handlers: { '/': { Proxy: target } } });
+    const here = 'http://127.0.0.1:4410';
+    const svc = new TailscaleService(async (args) => ({
+      exitCode: 0,
+      stdout: JSON.stringify(args[0] === 'status' ? { Self: { DNSName: 'new.tail.ts.net.' } } : {
+        TCP: { 80: { HTTP: true }, 443: { HTTPS: true }, 8443: { HTTPS: true }, 9443: { HTTPS: true }, 5000: { TCPForward: 'localhost:4410' }, 5432: { TCPForward: '127.0.0.1:5432' } },
+        Web: {
+          'new.tail.ts.net:80': page(here),
+          'new.tail.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' }, '/garden': { Proxy: here } } },
+          'old.tail.ts.net:443': page(here),
+          'new.tail.ts.net:8443': page('http://192.168.1.7:4410'),
+          'new.tail.ts.net:9443': page(here),
+        },
+        // Has port 9443 for as long as it runs in some terminal
+        Foreground: { s1: { TCP: { 9443: { HTTPS: true } }, Web: { 'new.tail.ts.net:9443': page('http://127.0.0.1:3000') } } },
+        Services: { 'svc:notes': { TCP: { 443: { HTTPS: true } }, Web: { 'notes.tail.ts.net:443': page(here) } } },
+      }),
+      stderr: '',
+    }));
+    expect((await svc.originsOf(new Set([here, 'http://localhost:4410']), 'command')).sort()).toEqual([
+      'http://new', 'http://new.tail.ts.net', 'http://new.tail.ts.net:5000', 'http://new:5000', 'https://new.tail.ts.net',
+    ]);
+  });
+
   test('refuses serveEnable when Funnel is active on target port or BackendState is not Running', async () => {
     let backendState = 'Running';
     let serveStatusOutput = JSON.stringify({

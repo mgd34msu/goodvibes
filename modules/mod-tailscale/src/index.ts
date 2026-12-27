@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, RefusedError } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -82,6 +83,10 @@ const fieldsOf = (value: unknown): Record<string, unknown> => (
 
 interface Served {
   readonly opening: TailscaleOpening;
+  /** How a browser asks there for a page. */
+  readonly scheme: 'http' | 'https';
+  /** Who gets what comes in there, as Tailscale writes it. Not for a file, a text or a redirect. */
+  readonly handedTo?: string | undefined;
   /** What Tailscale is told to end this one alone. It takes the name this computer has now for it. */
   readonly off: readonly string[];
   /** The parts of the configuration it is in: none for what stays open by itself. */
@@ -138,6 +143,8 @@ async function servedInPart(
           leadsTo: redactLocalText(leadsTo),
           isPublic: isPublic(hostPort),
         },
+        scheme,
+        handedTo: typeof proxy === 'string' ? proxy : undefined,
         off: ['serve', `--${scheme}=${port}`, `--set-path=${path}`, 'off'],
         within,
         hostPort,
@@ -153,10 +160,27 @@ async function servedInPart(
   const name = await host();
   return [...pages, ...forwards.map(({ port, target, flag }): Served => ({
     opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: isPublic(`${name}:${port}`) },
+    scheme: flag === 'tcp' ? 'http' : 'https',
+    handedTo: target,
     off: ['serve', `--${flag}=${port}`, 'off'],
     within,
     hostPort: `${name}:${port}`,
   }))];
+}
+
+/**
+ * The origins of the pages that come from one of `own`, addresses of a service on this computer, under `name`, which this
+ * computer has in the network. Without TLS its devices get there by the first part of that name too.
+ */
+async function originsIn(config: Record<string, unknown>, name: string, own: ReadonlySet<string>): Promise<string[]> {
+  if (name === '') return [];
+  const open = answering(await servedIn(config, async () => name));
+  return open.flatMap(({ scheme, handedTo = '', hostPort }) => {
+    const target = handedTo.includes('://') ? handedTo : `http://${handedTo}`;
+    if (hostOf(hostPort) !== name || !URL.canParse(target) || !own.has(new URL(target).origin)) return [];
+    const names = scheme === 'http' ? [name, name.replace(/\..*/, '')] : [name];
+    return names.map((one) => new URL(`${scheme}://${one}:${portOf(hostPort)}`).origin);
+  });
 }
 
 /** Takes this one out of the configuration. Everything else in it stays as it is. */
@@ -246,6 +270,18 @@ const ANSWER_MS = 15_000;
 
 /** Where Tailscale listens on Linux, on a Synology and on macOS without its app. The apps for macOS and Windows listen elsewhere. */
 const SOCKETS = ['/var/run/tailscale/tailscaled.sock', '/var/packages/Tailscale/var/tailscaled.sock', '/var/run/tailscaled.socket'];
+
+const askSocket = (unix: string, what: string, init: BunFetchRequestInit = {}): Promise<Response> =>
+  fetch(`http://local-tailscaled.sock/localapi/v0/${what}`, { ...init, unix, signal: AbortSignal.timeout(ANSWER_MS) });
+
+/** How Tailscale stands here, without the other devices. */
+const OWN_STATUS = ['status', '--json', '--peers=false'];
+
+/** The name this computer has in the network by that. */
+const nameIn = (status: Record<string, unknown>): string => {
+  const { DNSName: name } = fieldsOf(status['Self']);
+  return typeof name === 'string' ? name.replace(/\.$/, '') : '';
+};
 
 const runTailscale: TailscaleRunner = async (args, input) => {
   const program = findTailscale();
@@ -407,23 +443,42 @@ export class TailscaleService {
 
   /** The name this computer has in the network now. */
   private async ownName(): Promise<string> {
-    const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(['status', '--json', '--peers=false'])));
+    const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(OWN_STATUS)));
     return parsePeer('self', fieldsOf(self)).dnsName;
   }
 
-  private async served(host: () => Promise<string>): Promise<Served[]> {
+  private async configuration(): Promise<Record<string, unknown>> {
     const answer = await this.answerTo(['serve', 'status', '--json']);
-    let config: unknown;
     try {
-      config = JSON.parse(answer);
+      return fieldsOf(JSON.parse(answer));
     } catch {
       throw new Error(NOT_UNDERSTOOD);
     }
-    return servedIn(fieldsOf(config), host);
+  }
+
+  private async served(host: () => Promise<string>): Promise<Served[]> {
+    return servedIn(await this.configuration(), host);
   }
 
   async listServed(): Promise<TailscaleOpening[]> {
     return answering(await this.served(() => this.ownName())).map(({ opening }) => opening);
+  }
+
+  /**
+   * `originsIn` for what Tailscale has open now. Over its socket that takes no time worth naming. The command starts a program
+   * for it, and is for where there is no socket, or another Tailscale than the usual one.
+   */
+  async originsOf(own: ReadonlySet<string>, from: 'socket' | 'command'): Promise<string[]> {
+    if (from === 'command') {
+      const [config, status] = await Promise.all([this.configuration(), this.answerTo(OWN_STATUS)]);
+      return originsIn(config, nameIn(fieldsOf(JSON.parse(status))), own);
+    }
+    const found = this.sockets.filter((socket) => existsSync(socket)).map(async (socket) => {
+      const read = async (what: string): Promise<Record<string, unknown>> => fieldsOf(await (await askSocket(socket, what)).json());
+      const [config, status] = await Promise.all([read('serve-config'), read('status?peers=false')]);
+      return originsIn(config, nameIn(status), own);
+    });
+    return (await Promise.allSettled(found)).flatMap((one) => (one.status === 'fulfilled' ? one.value : []));
   }
 
   /**
@@ -470,8 +525,7 @@ export class TailscaleService {
    * known here: another Tailscale may run beside this one.
    */
   private async closeOverSocket(unix: string, isIt: (one: Served) => boolean, host: () => Promise<string>): Promise<boolean> {
-    const ask = (init: BunFetchRequestInit): Promise<Response> =>
-      fetch('http://local-tailscaled.sock/localapi/v0/serve-config', { ...init, unix, signal: AbortSignal.timeout(ANSWER_MS) });
+    const ask = (init: BunFetchRequestInit): Promise<Response> => askSocket(unix, 'serve-config', init);
     while (true) {
       let config: Record<string, unknown>;
       let state: string | null;

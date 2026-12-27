@@ -25,7 +25,6 @@ import {
 import type { DaemonContext } from '../daemon-context.ts';
 import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import { isPreviewOrigin } from '../preview-addresses.ts';
-import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
 export { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
@@ -314,7 +313,7 @@ export function createHttpRequestHelpers(
 ): HttpRequestHelpers {
   const { host, sink, registry, live, auth } = daemon;
   const url = new URL(req.url);
-  const remoteOriginList = readAllowedRemoteOrigins(sink);
+  const remoteOriginList = auth.readAllowedRemoteOrigins();
   const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
   const isRelayedContext = requestRelayedStorage.getStore() === true;
   const hasRemoteProxyHeader =

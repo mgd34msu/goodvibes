@@ -363,6 +363,7 @@ export function whyNot(principal: AuthPrincipal | undefined): string {
   if (isPeerPrincipal(principal)) return MAY_ONLY.ofOtherComputer;
   if (principal.kind === 'guest') return principal.role === 'view' ? 'This link only shows one chat.' : 'This link is for one chat only.';
   if (principal.sessionId) return MAY_ONLY.oneChat;
+  if (principal.kind === 'owner') return MAY_ONLY.onlyThere;
   if (principal.kind === 'user') {
     if (principal.role === 'viewer') return MAY_ONLY.read;
     return principal.role === 'participant' ? 'This connection may only read, and write in rooms.' : MAY_ONLY[limitedRightsOf(principal)];

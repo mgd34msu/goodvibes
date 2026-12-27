@@ -234,8 +234,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(shouldStripHostPathsForPrincipal(wsAdmin)).toBe(true);
     expect(hasPreviewTunnelScope(wsAdmin)).toBe(false);
     expect(refusalOfModuleRoute(wsAdmin, {
-      method: 'POST',
-      path: '/api/mod/test',
       auth: 'device',
       requiredScopes: ['admin'],
     })).not.toBeNull();
@@ -247,8 +245,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(shouldStripHostPathsForPrincipal(hostAdmin)).toBe(false);
     expect(hasPreviewTunnelScope(hostAdmin)).toBe(true);
     expect(refusalOfModuleRoute(hostAdmin, {
-      method: 'POST',
-      path: '/api/mod/test',
       auth: 'device',
       requiredScopes: ['admin'],
     })).toBeNull();

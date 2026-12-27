@@ -41,6 +41,7 @@ import {
   buildOtlpTracesPayload,
   generateSpanId,
   generateTraceId,
+  MOST_WAITING,
   normalizeSpanId,
   normalizeTraceId,
   OTLP_HEADER_KEY,
@@ -182,6 +183,7 @@ export class ObserveService {
     let exporter: OtlpExporter;
     try {
       exporter = new OtlpExporter({
+        db,
         config: savedOtlp,
         fetchImpl: opts.fetchImpl,
         getAuthHeaderAsync,
@@ -190,6 +192,7 @@ export class ObserveService {
     } catch {
       // Fail-safe: never crash ObserveService startup if a persisted OTLP endpoint is corrupted or newly disallowed
       exporter = new OtlpExporter({
+        db,
         config: {
           ...savedOtlp,
           enabled: false,
@@ -790,6 +793,7 @@ export function createObserveModule(
       storageNs?.registerOwnedTables([
         'mod_observe_spans',
         'mod_observe_otlp_config',
+        'mod_observe_waiting',
         'mod_observe_volume_budgets',
       ]);
       disposed = false;
@@ -846,7 +850,7 @@ export function createObserveModule(
           serviceName: z.string().min(1).max(128).optional(),
           exportIntervalMs: z.number().int().min(1_000).max(3_600_000).optional(),
           timeoutMs: z.number().int().min(500).max(60_000).optional(),
-          maxQueueSize: z.number().int().min(10).max(2_000).optional(),
+          maxQueueSize: z.number().int().min(10).max(MOST_WAITING).optional(),
           maxRetries: z.number().int().min(0).max(5).optional(),
         }),
         handler: async (p) => {

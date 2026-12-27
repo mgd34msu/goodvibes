@@ -674,6 +674,34 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
   });
 
+  test('what a receiver missed while it was away reaches it later, also after a restart', async () => {
+    const db = new Database(':memory:');
+    let isThere = false;
+    const arrived: string[] = [];
+    const fetchImpl = Object.assign(async (_: string | URL | Request, init?: RequestInit) => {
+      if (!isThere) throw new TypeError('fetch failed');
+      arrived.push(String(init?.body));
+      return new Response('{}');
+    }, { preconnect: fetch.preconnect });
+    try {
+      const before = new ObserveService(db, { fetchImpl });
+      before.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', maxRetries: 0 });
+      before.recordUsage({ sessionId: 's', driverId: 'native', model: 'm', inputTokens: 41, outputTokens: 1 });
+      before.recordSpan({ name: 'made-up-step', kind: 'tool', startTimeMs: 1, endTimeMs: 2 });
+      expect(await before.flushOtlp()).toMatchObject({ exported: 0, failed: 0, status: { queuedItems: 2 } });
+      before.dispose();
+
+      isThere = true;
+      const after = new ObserveService(db, { fetchImpl });
+      expect(await after.flushOtlp()).toMatchObject({ exported: 2, failed: 0, status: { queuedItems: 0 } });
+      after.dispose();
+      expect(arrived.join()).toContain('"asInt":"41"');
+      expect(arrived.join()).toContain('made-up-step');
+    } finally {
+      db.close();
+    }
+  });
+
   test('the key for the measurements goes only to the server it was entered for', async () => {
     const db = new Database(':memory:');
     const kept = new Map<string, { readonly value: string; readonly isFor?: string | undefined }>();

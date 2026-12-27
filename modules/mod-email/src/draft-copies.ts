@@ -1,6 +1,7 @@
 /**
  * The copies of drafts that were put from here into mailboxes on IMAP servers. A mailbox has one of each draft: once a new
- * one is there, the one before is deleted, and tried again with the next syncs while that fails.
+ * one is there, the one before is deleted, and tried again with the next syncs while that fails. The copy of a draft that
+ * was sent goes with the next sync, so that nobody sends it a second time from there.
  */
 import type { Database } from 'bun:sqlite';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
@@ -133,10 +134,19 @@ export class DraftCopies {
     }
   }
 
-  /** The draft is gone here. Its last copy stays in the mailbox, also when another draft gets the same id. */
-  leave(draftId: string): void {
+  /** The draft was sent, and none of its copies is to stay in a mailbox. */
+  allOver(draftId: string): void {
+    this.db.query('UPDATE mod_email_draft_copies SET is_over = 1 WHERE draft_id = ?').run(draftId);
+  }
+
+  /**
+   * The draft is gone here. One that was not sent leaves its last copy in the mailbox, also when another draft gets the
+   * same id. A copy can still be on its way.
+   */
+  leave(draftId: string, isSent: boolean): void {
     void this.inTurn(draftId, async () => {
-      this.db.query('DELETE FROM mod_email_draft_copies WHERE draft_id = ? AND is_over = 0').run(draftId);
+      if (isSent) this.allOver(draftId);
+      else this.db.query('DELETE FROM mod_email_draft_copies WHERE draft_id = ? AND is_over = 0').run(draftId);
     }).catch(() => { /* A copy that is still listed does no harm */ });
   }
 }

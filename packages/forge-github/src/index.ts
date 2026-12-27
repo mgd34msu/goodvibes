@@ -45,7 +45,7 @@ import {
   type ResolvedDestination,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
-import { commitStaged, execHardenedGit, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import { commitStaged, execHardenedGit, sendLfsFiles, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, isOverPoints, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
 import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
@@ -838,10 +838,13 @@ export class GitHubForgeService {
       }
       targetBranch = safeGitBranchName(headRefRes.stdout.trim().replace(/^refs\/heads\//, ''));
     }
-    const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
+    const secrets = this.secretValues();
+    const commit = await sendLfsFiles(safeCwd, { remote: safeRemote, branch: targetBranch, addresses: configuredUrls }, this.containment).catch((err: unknown) => {
+      throw new Error(`git push failed: ${redactKnownValues(err instanceof Error ? err.message : String(err), secrets)}`);
+    });
+    const refspec = `${commit ?? `refs/heads/${targetBranch}`}:refs/heads/${targetBranch}`;
     const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
     const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true, signInTo: configuredUrls });
-    const secrets = this.secretValues();
     if (res.exitCode !== 0) {
       throw new Error(`git push failed: ${redactKnownValues(res.stderr || res.stdout, secrets)}`);
     }

@@ -1,7 +1,7 @@
 import { PageTrail, readUtf8Or } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
-import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
+import type { EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
@@ -243,9 +243,10 @@ export async function fetchGmailMail(
         await metaResp.body?.cancel().catch(() => {});
         return metaResp.status === 404 ? 'gone' : 'failed';
       }
-      mail = (await readBoundedJsonStrict(metaResp, 128 * 1024, 'Gmail message metadata')) as GmailMessageJson;
-    } catch (err) {
-      return isBoundedJsonOversizeOrParseError(err) ? 'gone' : 'failed';
+      // The header of a mail to thousands of people is long.
+      mail = (await readBoundedJsonStrict(metaResp, MAX_LIST_BYTES, 'Gmail')) as GmailMessageJson;
+    } catch {
+      return 'failed';
     }
   }
   if (!mail || typeof mail !== 'object') return 'gone';

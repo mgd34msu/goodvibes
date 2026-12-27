@@ -125,9 +125,7 @@ export type ChannelOutboundFn = (profile: ChannelProfile, text: string) => Promi
 interface ChannelInboundPort {
   /** Settles with false when the message can't be answered here. The chat is told why, unless another machine may answer it. */
   readonly onInboundMessage?: ((msg: ChannelInboundMessage, mayGoElsewhere?: boolean) => Promise<boolean | void> | void) | undefined;
-  /** With `isOneOfSeveral`, purchases on other machines wait too, so the text answers none of them. */
-  readonly onPaymentReplyOffer?: ((replyText: string, isOneOfSeveral: boolean) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
-  readonly isPaymentReplyAwaited?: (() => boolean) | undefined;
+  readonly onPaymentReplyOffer?: ((replyText: string) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly sharing?: MessageSharing | undefined;
   /** Tells the user in the session of the channel about messages that were left out. False when it has none yet. */
@@ -1358,13 +1356,10 @@ export class ChannelManager implements MessageTaker {
     return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:earlier:${id}`));
   }
 
-  isReplyAwaited(): boolean {
-    return this.options?.isPaymentReplyAwaited?.() === true;
-  }
-
-  async offerReply(content: string, isOneOfSeveral: boolean): Promise<boolean> {
+  /** Takes a text as the answer to a question about a purchase; false when it is none. */
+  private async offerReply(content: string): Promise<boolean> {
     try {
-      return (await this.options?.onPaymentReplyOffer?.(content, isOneOfSeveral))?.handled === true;
+      return (await this.options?.onPaymentReplyOffer?.(content))?.handled === true;
     } catch {
       // An open purchase refused it: a card number or security code for it is not taken over a channel
       // and doesn't become a message either.
@@ -2344,7 +2339,8 @@ export class ChannelManager implements MessageTaker {
       && fromId === chatId;
     const externalMessageId = upd.isMissed ? telegramMessageId(msg.message_id!) : typeof upd.update_id === 'number' ? telegramId(upd.update_id) : undefined;
     const listenerSessionId = target === polled ? sessionId || undefined : undefined;
-    const isShared = externalMessageId !== undefined && !upd.isFromBackup && sharing?.isShared(place) === true;
+    const isShared = externalMessageId !== undefined && !upd.isFromBackup
+      && (sharing?.isShared(place) === true || (isPrivateOwnerDm && sharing?.isAwaited(place) === true));
     const { fetched } = upd;
     const read = upd.isMissed ? () => this.readMissed(target ?? polled, chatId, msg.message_id!) : undefined;
     const isAnswered = isShared && await sharing!.settle({
@@ -2373,7 +2369,7 @@ export class ChannelManager implements MessageTaker {
       this.keepFromBackup(target, { place, id: externalMessageId, sender, ...said });
       this.onChanged?.();
     } else if (!isShared) {
-      const takenByPayments = isPrivateOwnerDm && !files && await this.offerReply(content, false);
+      const takenByPayments = isPrivateOwnerDm && !files && await this.offerReply(content);
       if (!isCurrent()) return false;
       if (!takenByPayments) {
         try {

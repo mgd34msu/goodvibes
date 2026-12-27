@@ -38,7 +38,7 @@ const CALLED_CODE_RE = /(?<!\p{L})(?:code|codes|kode|código|codice|pin|m?tan|ot
 export const joinCode = (text: string): string =>
   text.replace(/(?<!\d|\d[\s-])(?:\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})(?![\s-]?\d)/g, (code) => code.replace(/\D/g, ''));
 
-const isCodeForBank = (text: string): boolean => ONLY_CODE_RE.test(text) || (CODE_RE.test(text) && CALLED_CODE_RE.test(text));
+export const isCodeForBank = (text: string): boolean => ONLY_CODE_RE.test(text) || (CODE_RE.test(text) && CALLED_CODE_RE.test(text));
 
 /** The number of a month by its name, whole and short, in the languages banks are read in. */
 const MONTHS: ReadonlyMap<string, string> = new Map(['en', 'de', 'fr', 'es', 'it', 'nl', 'pt'].flatMap((language) =>

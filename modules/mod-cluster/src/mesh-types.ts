@@ -78,6 +78,8 @@ export interface ClusterTransport {
   rechallengeUnauthenticatedPeers?(): void;
   isOutboundPeer?(peerId: string): boolean;
   isOutboundPeerAuthenticated?(peerId: string): boolean;
+  /** The machines that are linked now. */
+  connectedPeerIds?(): readonly string[];
   /** The bytes that still wait to go out to that machine, for all machines the most of them; undefined when none is connected. */
   waitingBytes?(peerId: string | '*'): number | undefined;
 }

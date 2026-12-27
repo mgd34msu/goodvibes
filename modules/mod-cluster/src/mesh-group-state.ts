@@ -35,13 +35,16 @@ import {
   assertReplicableConfigSecretKey,
   classifyConfigPath,
   ConfigSnapshotTransfers,
-  encodeConfigSnapshotChunks,
+  cutConfigSnapshot,
   sealReplicatedSecretForMembers,
+  SNAPSHOT_FIRST_CHUNKS,
   type ConfigReplicaEntry,
   type ConfigReplicaState,
+  type ConfigSnapshotChunk,
   type HeldConfigEdit,
   type SealedConfigSecretBundle,
 } from './config-replication.ts';
+import { ConfigSnapshotsOut } from './config-snapshots-out.ts';
 import {
   CLUSTER_ROLE_NAMES,
   clusterRoleGate,
@@ -139,6 +142,12 @@ export abstract class ClusterGroupStateBase {
   protected synced = false;
   protected snapshotTransfers: ConfigSnapshotTransfers;
   protected readonly pendingConfigSnapshotPeers = new Map<string, number>();
+  protected readonly snapshotsOut = new ConfigSnapshotsOut({
+    now: () => this.clock.now(),
+    keyGeneration: () => this.keyring.getCurrentGeneration(),
+    send: (chunk, nodeId) => this.sendConfigSnapshotChunk(chunk, nodeId),
+    sendCurrent: (nodeId) => { this.sendConfigSnapshot(nodeId); },
+  });
   protected readonly admissionFailures = new Map<string, number[]>();
   protected readonly admissionInFlight = new Map<string, number>();
   protected globalAdmissionFailures: number[] = [];
@@ -625,6 +634,7 @@ export abstract class ClusterGroupStateBase {
     this.globalAdmissionFailures = [];
     this.globalAdmissionInFlight = 0;
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     this.pendingLocalVersionBroadcast = false;
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
@@ -1171,6 +1181,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     try {
       transport?.setInboundAuthenticator?.(null);
@@ -1222,6 +1233,7 @@ export abstract class ClusterGroupStateBase {
         this.pendingPeerChallenges.delete(peerId);
         this.pendingOutboundClientChallenges.delete(peerId);
         this.pendingConfigSnapshotPeers.delete(peerId);
+        this.snapshotsOut.forget(peerId);
         this.fencingSyncEligiblePeers.delete(peerId);
         for (const fn of [...this.peerDisconnectListeners]) {
           try {
@@ -1706,7 +1718,14 @@ export abstract class ClusterGroupStateBase {
     return bundle;
   }
 
-  /** Send a full chunked SHA-256 config snapshot to peers. */
+  private sendConfigSnapshotChunk(chunk: ConfigSnapshotChunk, targetPeer: string | '*'): boolean {
+    return this.broadcastEnvelope('config.snapshot.chunk', chunk, targetPeer) !== null;
+  }
+
+  /**
+   * Send a full chunked SHA-256 config snapshot to peers. A long one goes to each of them at its own speed, and after
+   * the one that is on its way there already. Returns how many chunks it has, or 0 when it goes to none of them now.
+   */
   sendConfigSnapshot(targetPeer: string | '*' = '*', epoch?: number): number {
     if (this.disposed) {
       throw new Error('Cluster group runtime is disposed');
@@ -1720,16 +1739,26 @@ export abstract class ClusterGroupStateBase {
     if (!this.material || !this.transport) return 0;
     const currentKey = this.keyring.getCurrentKey();
     if (!currentKey || currentKey.revoked) return 0;
-    const chunks = encodeConfigSnapshotChunks({
+    const machines = targetPeer === '*' ? this.linkedMachines() : [targetPeer];
+    if (machines.length > 0 && machines.every((nodeId) => this.snapshotsOut.goBehind(nodeId))) return 0;
+    const snapshot = cutConfigSnapshot({
       transferId: `snap_${randomUUID().slice(0, 10)}`,
       senderId: this.nodeId,
       snapshot: this.configState,
       epoch: epoch ?? Math.max(1, this.keyring.getCurrentGeneration()),
     });
     let sent = 0;
-    for (const chunk of chunks) {
-      if (this.broadcastEnvelope('config.snapshot.chunk', chunk, targetPeer) !== null) {
-        sent += 1;
+    if (snapshot.totalChunks > SNAPSHOT_FIRST_CHUNKS) {
+      for (const nodeId of machines) {
+        if (this.snapshotsOut.goBehind(nodeId)) continue;
+        this.snapshotsOut.begin(nodeId, snapshot);
+        sent = snapshot.totalChunks;
+      }
+    } else {
+      // It has all that is in one still on its way.
+      this.snapshotsOut.forget(targetPeer === '*' ? undefined : targetPeer);
+      for (let index = 0; index < snapshot.totalChunks; index += 1) {
+        if (this.sendConfigSnapshotChunk(snapshot.chunk(index), targetPeer)) sent += 1;
       }
     }
     if (sent > 0 && targetPeer !== '*') {
@@ -1740,6 +1769,19 @@ export abstract class ClusterGroupStateBase {
       this.pendingConfigSnapshotPeers.set(targetPeer, currentKey.gen);
     }
     return sent;
+  }
+
+  private linkedMachines(): readonly string[] {
+    const linked = this.transport?.connectedPeerIds?.() ?? this.listActiveAgreementMembers().map((member) => member.nodeId);
+    return linked.filter((nodeId) => nodeId !== this.nodeId && this.findActiveMemberEntry(nodeId) !== null);
+  }
+
+  /** The group has another key. What is on its way under the one before may be refused, so it begins again. */
+  protected resendConfigSnapshots(alsoTo: Iterable<string> = []): void {
+    for (const nodeId of new Set([...this.snapshotsOut.machines, ...alsoTo])) {
+      this.snapshotsOut.forget(nodeId);
+      if (this.findActiveMemberEntry(nodeId)) this.sendConfigSnapshot(nodeId);
+    }
   }
 
   getConfigReplica(): ConfigReplicaState {
@@ -1994,6 +2036,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     this.admissionFailures.clear();
     this.admissionInFlight.clear();

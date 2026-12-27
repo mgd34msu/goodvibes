@@ -570,6 +570,10 @@ describe('mod-cluster regression suite', () => {
       const liveLarge = 'B'.repeat(35 * 1024);
       host.setReplicatedConfig('memory.bigDoc', liveLarge);
       expect(joiner.getConfigReplica().entries['memory.bigDoc']?.value).toBe(liveLarge);
+      // More than goes at once: the joiner has to ask for the rest
+      const long = 'C'.repeat(1024 * 1024);
+      host.setReplicatedConfig('memory.longDoc', long);
+      expect(joiner.getConfigReplica().entries['memory.longDoc']?.value).toBe(long);
 
       // replicateSecret with oversized secret value (> MAX_ENVELOPE_BYTES) MUST throw BEFORE persisting secretRevisions
       const hugeSecret = 'X'.repeat(MAX_ENVELOPE_BYTES + 4096);

@@ -11,6 +11,7 @@ import {
 import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
+  NOT_REACHED,
   createInitialClientState,
   isWithCookie,
   whenLoaded,
@@ -224,6 +225,12 @@ const addressOf = (pairing: Pairing): string => ('relay' in pairing ? '' : pairi
 function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: readonly ClientRoute[]): void {
   void cookieIsFree(routes.map(({ url }) => normalizeHttpBaseUrl(url)))
     .then(() => pool.connectEnvironment(envId))
+    .then(async () => {
+      // A first connection is tried once. One that is resumed is tried until it is there.
+      const client = pool.getClient(envId);
+      const { connection, lastError } = client?.getState() ?? {};
+      if (connection === 'disconnected' && lastError === NOT_REACHED && !client?.isClosed) await client?.resume();
+    })
     .catch(() => {});
 }
 

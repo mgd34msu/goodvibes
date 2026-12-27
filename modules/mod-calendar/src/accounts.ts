@@ -17,7 +17,8 @@ import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, 
 import type { ListedCalendar } from './account-calendars.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
-import { asSyncError, CalendarSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
+import { asSyncError, CalendarSyncError, movedAway, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
@@ -80,6 +81,7 @@ interface GraphEventPayload {
   readonly end?: { readonly dateTime?: string; readonly timeZone?: string };
   readonly isAllDay?: boolean;
   readonly isCancelled?: boolean;
+  readonly recurrence?: { readonly range?: { readonly type?: string; readonly endDate?: string } } | null;
   readonly location?: { readonly displayName?: string };
   readonly bodyPreview?: string;
   readonly organizer?: { readonly emailAddress?: { readonly address?: string } };
@@ -112,9 +114,11 @@ export interface MicrosoftGraphListing {
   /** The ids of the series themselves; their dates are events of their own. */
   readonly seriesIds: ReadonlySet<string>;
   /** The time in which every event and every date of a series was listed. Missing when that list broke off. */
-  readonly completeBetween?: { readonly fromMs: number; readonly toMs: number } | undefined;
+  readonly completeBetween?: Stretch | undefined;
   /** Whether every single event and every series was listed, of any time. */
   readonly completeOtherwise: boolean;
+  /** The times in which nothing is missing. In the others there can be more dates of a series. */
+  readonly completeAt: readonly Stretch[];
 }
 
 const SIGN_IN_AT = { 'google-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as const;
@@ -192,6 +196,13 @@ function graphCalendarPath(calendarId: string): string {
   if (calendarId === FIRST_CALENDAR['msgraph-oauth']) return '/v1.0/me/calendar';
   const path = `/v1.0/me/calendars/${encodeURIComponent(assertSafeCalendarPathSegment(calendarId, 'Microsoft Graph calendarId'))}`;
   return new URL(assertExactPathname(`https://graph.microsoft.com${path}`, path, 'Microsoft Graph calendarId')).pathname;
+}
+
+const GRAPH_EVENT_FIELDS = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
+
+/** Where a calendar gives each date of a series as an event of its own. */
+function graphViewUrl(calendarId: string, { fromMs, toMs }: Stretch): string {
+  return `https://graph.microsoft.com${graphCalendarPath(calendarId)}/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${GRAPH_EVENT_FIELDS}`;
 }
 
 /** What was typed as the address of a feed. Links that calendars offer often begin with webcal:// and lead to the same file. */
@@ -1183,7 +1194,7 @@ export class CalendarAccountRegistry {
     const isoAt = (ms: number): string => encodeURIComponent(new Date(ms).toISOString());
     let url = isAsked
       ? graphAddress(known.link)
-      : `https://graph.microsoft.com${base}/calendarView/delta?startDateTime=${isoAt(now - 30 * 86_400_000)}&endDateTime=${isoAt(until + 400 * 86_400_000)}`;
+      : `https://graph.microsoft.com${base}/calendarView/delta?startDateTime=${isoAt(now - KEPT_BACK_MS)}&endDateTime=${isoAt(until + KEPT_AHEAD_MS)}`;
     let isNew = !isAsked;
     for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
       const page = await this.readGraphPage(request, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
@@ -1199,7 +1210,7 @@ export class CalendarAccountRegistry {
   }
 
   /**
-   * The events of a Microsoft Graph calendar. From 30 days back to 400 days ahead every date of a series is an event of its own
+   * The events of a Microsoft Graph calendar. In the time that is kept up to date every date of a series is an event of its own
    * (`calendarView`); single events before and after that come from its `events`. With `limit`, only that many of `events`.
    */
   fetchMicrosoftGraphEvents(accountId: string, limit?: number, calendarId: string = FIRST_CALENDAR['msgraph-oauth']): Promise<MicrosoftGraphListing> {
@@ -1208,19 +1219,36 @@ export class CalendarAccountRegistry {
 
   private async readGraphEvents(accountId: string, limit: number | undefined, calendarId: string): Promise<MicrosoftGraphListing> {
     this.assertNotDisposed();
-    const calendar = `https://graph.microsoft.com${graphCalendarPath(calendarId)}`;
     const request = await this.signedIn(accountId, 'msgraph-oauth');
-    const fromMs = Date.now() - 30 * 86_400_000;
-    const toMs = Date.now() + 400 * 86_400_000;
-    const fields = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
-    const eventsUrl = `${calendar}/events?$top=${limit === undefined ? GRAPH_PAGE_SIZE : Math.min(100, Math.max(1, limit))}&${fields}`;
-    const viewUrl = `${calendar}/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
+    const between = { fromMs: Date.now() - KEPT_BACK_MS, toMs: Date.now() + KEPT_AHEAD_MS };
+    const eventsUrl = `https://graph.microsoft.com${graphCalendarPath(calendarId)}/events?$top=${limit === undefined ? GRAPH_PAGE_SIZE : Math.min(100, Math.max(1, limit))}&${GRAPH_EVENT_FIELDS},recurrence`;
     const [view, rest] = limit === undefined
       ? await Promise.all([
-          this.listGraphPages(request, viewUrl),
+          this.listGraphPages(request, graphViewUrl(calendarId, between)),
           this.listGraphPages(request, eventsUrl),
         ])
       : [{ items: [], complete: false }, await this.listGraphPages(request, eventsUrl, 1)];
+    const { series, ...listed } = this.graphEvents([...view.items, ...rest.items]);
+    return {
+      ...listed,
+      ...(view.complete ? { completeBetween: between } : {}),
+      completeOtherwise: rest.complete,
+      completeAt: view.complete && rest.complete ? completeWithSeries(withoutDayAtEnds(between), series) : [],
+    };
+  }
+
+  /** Every event and every date of a series that a Microsoft Graph calendar has in a stretch of time. */
+  fetchMicrosoftGraphStretch(accountId: string, calendarId: string, between: Stretch): Promise<Pick<MicrosoftGraphListing, 'events' | 'listedIds'>> {
+    return this.inTurn(accountId, async () => {
+      this.assertNotDisposed();
+      const { items, complete } = await this.listGraphPages(await this.signedIn(accountId, 'msgraph-oauth'), graphViewUrl(calendarId, between));
+      if (!complete) throw partlySynced('Microsoft');
+      return this.graphEvents(items);
+    });
+  }
+
+  /** `series` is the time from the first date to the last one that any of the series among them has. */
+  private graphEvents(items: readonly GraphEventPayload[]): Pick<MicrosoftGraphListing, 'events' | 'listedIds' | 'seriesIds'> & { readonly series: Stretch | undefined } {
     const mapMsStatus = (s?: string): RsvpStatus => {
       const low = (s ?? '').toLowerCase();
       if (low === 'accepted' || low === 'organizer') return 'ACCEPTED';
@@ -1266,12 +1294,20 @@ export class CalendarAccountRegistry {
     const events: MicrosoftGraphEvent[] = [];
     const listedIds = new Set<string>();
     const seriesIds = new Set<string>();
-    for (const ev of [...view.items, ...rest.items]) {
+    let series: Stretch | undefined;
+    for (const ev of items) {
       if (typeof ev.id !== 'string' || listedIds.has(ev.id)) continue;
       if (ev.seriesMasterId) seriesIds.add(ev.seriesMasterId);
       // `events` gives a series once, with its first date. Its dates come one by one from `calendarView`.
       if (ev.type === 'seriesMaster') {
         seriesIds.add(ev.id);
+        const { type, endDate = '' } = ev.recurrence?.range ?? {};
+        const firstMs = Date.parse(normalizeGraphDt(ev.start?.dateTime, ev.start?.timeZone));
+        const lastMs = type === 'endDate' ? Date.parse(endDate) : Number.NaN;
+        series = {
+          fromMs: Math.min(series?.fromMs ?? EVER.toMs, Number.isNaN(firstMs) ? EVER.fromMs : firstMs),
+          toMs: Math.max(series?.toMs ?? EVER.fromMs, Number.isNaN(lastMs) ? EVER.toMs : lastMs),
+        };
         continue;
       }
       listedIds.add(ev.id);
@@ -1307,13 +1343,7 @@ export class CalendarAccountRegistry {
         ...(ev.seriesMasterId && isSafeCalendarPathSegment(ev.seriesMasterId) ? { seriesUid: ev.seriesMasterId } : {}),
       });
     }
-    return {
-      events,
-      listedIds,
-      seriesIds,
-      ...(view.complete ? { completeBetween: { fromMs, toMs } } : {}),
-      completeOtherwise: rest.complete,
-    };
+    return { events, listedIds, seriesIds, series };
   }
 
   private static graphEventUrl(eventId: string, calendarId: string): string {

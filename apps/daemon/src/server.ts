@@ -206,6 +206,7 @@ import { PreviewGates } from './preview-gates.ts';
 import { overTailscale } from './preview-over-tailscale.ts';
 import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
@@ -758,7 +759,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
       onListChanged: (list) => {
-        if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list });
+        if (live.daemonStopped) return;
+        const event = { type: 'list.updated', list };
+        const named = list === 'machines' ? { ...event, computerName: sink.computerName() } : event;
+        cleanupRefs.auth?.broadcastCustomEvent((principal) => (mayKnowComputer(principal) ? named : event));
       },
     });
     cleanupRefs.registry = registry;

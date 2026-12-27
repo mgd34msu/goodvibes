@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { isSameName, ownNameBeside } from '@goodvibes/contracts';
+import { isCalledAfter, isSameName, ownNameBeside } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
@@ -69,7 +69,7 @@ import {
   secretsMatch,
   signWithIdentity,
 } from './group-crypto.ts';
-import { hostNameIn, isCalledAfter, machineNamePath, withOwnNames, type GivenName } from './machine-names.ts';
+import { hostNameIn, machineNamePath, withOwnNames, type GivenName } from './machine-names.ts';
 import {
   canonicalJson,
   ClusterKeyring,

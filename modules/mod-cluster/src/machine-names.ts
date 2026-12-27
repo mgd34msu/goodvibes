@@ -2,7 +2,7 @@
  * What the machines of a group are called: as the person has named them, else after the computer. Never are two of them
  * called the same: of several computers with one host name all but the first get a number, which stays with them.
  */
-import { ownNames, withoutNumber } from '@goodvibes/contracts';
+import { ownNames } from '@goodvibes/contracts';
 import type { ClusterMemberView } from './mesh-types.ts';
 
 export const MAX_MACHINE_NAME_CHARS = 64;
@@ -32,6 +32,3 @@ export function withOwnNames(members: readonly ClusterMemberView[], givenTo: (no
   const names = new Map(current.map(({ nodeId }, index) => [nodeId, own[index]]));
   return named.map(({ givenAt: _, ...member }) => ({ ...member, label: names.get(member.nodeId) ?? member.label }));
 }
-
-/** Whether a machine was called after a host name, with a number or without. */
-export const isCalledAfter = (hostName: string, name: string): boolean => name === hostName || withoutNumber(name) === hostName;

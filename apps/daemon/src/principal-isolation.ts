@@ -642,6 +642,9 @@ export async function snapshotForConnection(snap: ShellSnapshot, principalNow: (
   return undefined;
 }
 
+/** Whether what the computer is called may be told. A share link doesn't show it. */
+export const mayKnowComputer = (principal: AuthPrincipal | undefined): boolean => isAdminPrincipal(principal) || principal?.kind === 'device';
+
 export async function sanitizeSnapshotForPrincipal(
   snap: ShellSnapshot,
   principal: AuthPrincipal | undefined,
@@ -651,7 +654,7 @@ export async function sanitizeSnapshotForPrincipal(
   let out: typeof snap = isOwnerPrincipal(principal) ? snap : {
     ...rest,
     ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}),
-    ...(isAdminPrincipal(principal) || principal?.kind === 'device' ? { computerName } : {}),
+    ...(mayKnowComputer(principal) ? { computerName } : {}),
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);

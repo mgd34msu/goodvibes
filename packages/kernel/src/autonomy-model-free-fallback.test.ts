@@ -18,12 +18,15 @@ describe('Kernel without a decision model', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-k-kept-answers-'));
     const run = (command: string) => ({ toolName: 'bash', riskClass: 'exec' as const, command });
     const open = (url: string) => ({ toolName: 'fetch', riskClass: 'network' as const, rawInput: { url } });
+    const on = (hostId: string, command: string) => ({ toolName: 'ssh_exec', riskClass: 'exec' as const, rawInput: { hostId, command } });
     const cases = [
       { first: run('git push origin main'), covers: 'exactly this command', other: run('git push --force origin main') },
       { first: run('bun install'), covers: 'exactly this command', other: run('bun install left-pad') },
       { first: run('cat .env'), covers: 'exactly this command', other: run('cat .env.production') },
       { first: open('https://docs.example.com/a'), same: open('https://docs.example.com/b?page=2'), covers: 'docs.example.com', other: open('https://example.org/') },
       { first: { toolName: 'restart_service', riskClass: 'admin' as const }, covers: 'every use of restart_service', other: { toolName: 'stop_service', riskClass: 'admin' as const } },
+      { first: on('test', 'git push origin main'), covers: 'exactly this command on test', other: on('live', 'git push origin main') },
+      { first: on('test', 'touch a.txt'), same: on('test', 'touch a.txt b.txt'), covers: 'commands that start with "touch a.txt" on test', other: on('live', 'touch a.txt') },
     ];
     try {
       for (const mode of ['ask', 'jev-decides'] as const) {
@@ -33,6 +36,7 @@ describe('Kernel without a decision model', () => {
         const newEngine = () => new SessionEngine(sink, new PolicyGate({
           jev,
           ruleStore: { load: () => sink.listPermissionRules(), save: (rule) => sink.savePermissionRule(rule), revoke: (id) => sink.revokePermissionRule(id) },
+          hostOf: (_tool, { hostId }) => (typeof hostId === 'string' ? { address: `me@${hostId}`, name: hostId } : undefined),
         }));
         let engine = newEngine();
         engine.setPermissionMode(mode);

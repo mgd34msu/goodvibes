@@ -28,7 +28,7 @@ export const callNameOf = ({ jobId, fencingEpoch }: JobLeaseRecord): string =>
   createHash('sha256').update(`${jobId} ${fencingEpoch}`).digest('hex');
 
 async function openLine(node: ClusterNodeRecord, signal: AbortSignal | undefined): Promise<SendRequest> {
-  const { url, addresses } = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`, { signal });
+  const { url, addresses } = await resolveSafeServiceDestination(node.endpoint, `the address of "${node.label}"`, { signal });
   if (addresses.length === 0) throw new Error(`No address is known for "${node.label}"`);
   if (url.protocol === 'http:' && !addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))) {
     throw new Error(`The key of "${node.label}" is not sent to ${url.host} without encryption. Use an address with https://.`);

@@ -20,6 +20,9 @@ export const DEFAULT_ACCESS_JWT_CLOCK_SKEW_SECONDS = 60;
 /** Bounded maximum response body size for Cloudflare API v4 JSON responses (2 MiB). */
 export const MAX_CLOUDFLARE_RESPONSE_BYTES = 2 * 1024 * 1024;
 
+/** What the messages about an address call the one behind the tunnel. */
+export const TUNNEL_TARGET = 'the address the tunnel leads to';
+
 /** Bounded maximum response body size for Cloudflare Access JWKS documents (256 KiB). */
 export const MAX_ACCESS_JWKS_BYTES = 256 * 1024;
 

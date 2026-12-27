@@ -408,7 +408,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     await expect(deleteCaldavEvent(
       { baseUrl: 'http://169.254.169.254/latest/meta-data/', username: 'u', password: 'p', fetchImpl: fakeFetch },
       'http://169.254.169.254/latest/meta-data/ev.ics',
-    )).rejects.toThrow(/cloud metadata/i);
+    )).rejects.toThrow(/never connects/);
 
     // P2-3: Date-only UNTIL=YYYYMMDD includes events later on that day
     const untilEv = {
@@ -879,14 +879,14 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           tokenEndpoint: 'http://oauth.example.com/token',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/HTTPS is required/i);
+      ).toThrow(/has to begin with https:/);
 
       // Legacy DB row with http:// tokenEndpoint is also rejected on refresh
       db.query(
         'INSERT INTO mod_calendar_accounts (id, label, provider, email_or_user, token_endpoint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       ).run('cal-legacy-http', 'Legacy', 'google-oauth', 'ada@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
       secrets.set('calendar.account.cal-legacy-http', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
-      await expect(store.accounts.resolveFreshAccessToken('cal-legacy-http')).rejects.toThrow(/HTTPS is required/i);
+      await expect(store.accounts.resolveFreshAccessToken('cal-legacy-http')).rejects.toThrow(/has to begin with https:/);
 
       // P3 #9a: CRLF / NUL ICS property injection rejected in patchAttendeePartstatInIcs, rsvp, and rsvpWithSync
       const baseIcs = [
@@ -975,7 +975,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           emailOrUser: 'ada@example.test',
           caldavUrl: 'http://169.254.169.254/latest/meta-data/',
         }),
-      ).toThrow(/cloud metadata/i);
+      ).toThrow(/never connects/);
 
       // Valid caldavUrl preserves trailing slash
       const okAcc = store.accounts.registerAccount({

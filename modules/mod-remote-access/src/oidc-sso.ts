@@ -325,7 +325,7 @@ export class OidcSsoService {
 
   private async resolvePinnedEndpoint(rawUrl: string, label: string): Promise<ResolvedDestination> {
     this.assertAllowedEndpointScheme(rawUrl, label);
-    const dest = await resolveSafeServiceDestination(rawUrl, label, {
+    const dest = await resolveSafeServiceDestination(rawUrl, `the ${label}`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),

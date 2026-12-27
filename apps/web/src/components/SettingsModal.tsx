@@ -28,7 +28,7 @@ import {
 } from '@goodvibes/contracts';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
-import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
 import { keyPlaceLine, onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
@@ -509,6 +509,9 @@ export function SettingsModal(props: {
   const voiceChoiceProblem = [readings['voiceProvider'], readings['voiceName']].find((reading) => reading?.problem !== undefined);
   const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
+  const { initialRow } = props;
+  const wantedProgram = initialRow === undefined ? undefined : programOfKey(initialRow);
+  const goneProvider = !wantedProgram && isRead(readings['providers']) && !providers.some(({ id }) => id === initialRow) ? initialRow : undefined;
   const filteredProviders = providers.filter(
     (p) => !p.isConnection && (!q
       || resolveProviderDisplayName(p).toLowerCase().includes(q)
@@ -864,7 +867,7 @@ export function SettingsModal(props: {
                     <span className="gv-muted" style={{ fontSize: 12 }}>
                       Programs sign in by themselves and keep the sign-in. GoodVibes does not read it.
                     </span>
-                    <ProgramAccounts client={client} live={state.programAccounts} project={activeProject} onNotify={onNotify} />
+                    <ProgramAccounts client={client} live={state.programAccounts} project={activeProject} wanted={wantedProgram} onNotify={onNotify} />
                   </>
                 )}
                 <SubscriptionCard
@@ -877,7 +880,7 @@ export function SettingsModal(props: {
                   onSignOut={() => void signOutOf('github-copilot', 'GitHub Copilot')}
                 />
                 {client && (
-                  <Connections client={client} state={state} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
+                  <Connections client={client} state={state} gone={goneProvider} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
                   <strong>All providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>

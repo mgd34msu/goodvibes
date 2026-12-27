@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
+  BlockedAddressError,
   isRestrictedHost,
+  onlyToTheInternet,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
@@ -540,7 +542,7 @@ export async function tryOpenViaCdpImpl(
           closePageImpl(host, assignedPageId);
         } else {
           if (!fatalSecurityError) {
-            fatalSecurityError = new Error(`Blocked DNS-rebinding response from restricted IP "${cleanIp}"`);
+            fatalSecurityError = URL.canParse(respUrl) ? onlyToTheInternet(new URL(respUrl).hostname, cleanIp) : onlyToTheInternet(cleanIp);
           }
           activeCdp.close();
           closeRemoteTargetsBestEffort();
@@ -1351,7 +1353,8 @@ export async function tryOpenViaCdpImpl(
       if (err instanceof Error) {
         const msg = err.message;
         const isSecurityOrBlockError =
-          msg.includes('Blocked ')
+          err instanceof BlockedAddressError
+          || msg.includes('Blocked ')
           || msg.includes('Refused ')
           || msg.includes('ERR_BLOCKED_BY_CLIENT')
           || msg.includes('ERR_BLOCKED_BY_RESPONSE')

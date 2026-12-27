@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
+import {
+  appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync,
+  statSync, symlinkSync, unlinkSync, type Dirent,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { dlopen, FFIType } from 'bun:ffi';
 import { isPlaceInHomes } from './account-homes.ts';
+import { LIBRARIES } from './connection-checks.ts';
 import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
@@ -107,7 +112,8 @@ export function shareSessionFolder(sessionId: string, agentSessionId: string, da
  * list of what they have made in it. `pool` and `poolInTmp` are where the helper for Landlock keeps what they make next.
  * `taken` is for one command: the names it wanted to use there and couldn't, because something of another session or
  * program has them. `above` is for `showWay`. `memory` is the folder for memory that programs share, where the same goes: on
- * both lists its names have `shm/` in front.
+ * both lists its names have `shm/` in front. `tmux` is where the sockets of tmux go if the one of the session has too long a
+ * path for them. Each command keeps `tmuxInUse` locked, and the last one that has it takes `tmux` away.
  */
 export interface SharedTmp {
   readonly path: string;
@@ -117,6 +123,8 @@ export interface SharedTmp {
   readonly pool: string;
   readonly poolInTmp: string | null;
   readonly above: string;
+  readonly tmux: string;
+  readonly tmuxInUse: string;
 }
 
 const TMP = '/tmp';
@@ -138,20 +146,80 @@ function idOf(path: string): string | null {
   return st ? `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` : null;
 }
 
+/** Has something in `/tmp` go with the session. */
+const noteInTmp = (folder: string, path: string): void => appendFileSync(listOfNames(folder), `${idOf(path)} ${basename(path)}\n`);
+
 /** A name from one of the helper's lists. */
 const unescaped = (name: string): string => name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char));
 
 const diskOf = (path: string): number | null => statSync(path, { throwIfNoEntry: false })?.dev ?? null;
 
+const FOR_TMUX = 'goodvibes-tmux-';
+
+const listOfNames = (folder: string): string => join(folder, 'tmp-names');
+export const tmuxFolder = (folder: string): string => join(TMP, `${FOR_TMUX}${Bun.hash(folder).toString(36)}`);
+const tmuxLock = (folder: string): string => join(folder, 'tmux');
+
+/** `folder` as `sessionFolder` returns it. */
 export const sharedTmp = (folder: string): SharedTmp => ({
   path: TMP,
   memory: memoryFolder(),
-  names: join(folder, 'tmp-names'),
+  names: listOfNames(folder),
   taken: join(folder, `taken-${randomUUID()}`),
   pool: join(folder, 'new'),
   poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
   above: join(folder, 'above'),
+  tmux: tmuxFolder(folder),
+  tmuxInUse: tmuxLock(folder),
 });
+
+/** What Linux says of all sockets that are open, with their paths at the ends of the lines. Null where it doesn't. */
+export function openSockets(): string | null {
+  try {
+    return readFileSync('/proc/net/unix', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** `LOCK_EX` and `LOCK_NB`. */
+const ALONE_AND_AT_ONCE = 2 | 4;
+
+/** Locks an open file as programs do with `flock`, if nobody else has it locked. */
+function lockAlone(file: number): boolean {
+  for (const library of LIBRARIES) {
+    try {
+      const { flock } = dlopen(library, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } }).symbols;
+      return flock(file, ALONE_AND_AT_ONCE) === 0;
+    } catch {
+      // Not the library of this system.
+    }
+  }
+  return false;
+}
+
+/**
+ * Takes away the folder that a session has in `/tmp` for the sockets of tmux when nobody uses it. The last command of a session
+ * does that itself (`end_tmux` in its helper), unless everything was ended by force.
+ */
+function removeUnusedTmux(folder: string): void {
+  let lock: number | undefined;
+  try {
+    lock = openSync(tmuxLock(folder), 'r');
+    const tmux = tmuxFolder(folder);
+    // A server of tmux goes on without GoodVibes.
+    if (!lockAlone(lock) || (openSockets()?.includes(` ${tmux}/`) ?? true)) return;
+    for (const { name } of entriesOf(tmux)) {
+      for (const entry of entriesOf(join(tmux, name))) if (entry.isSocket()) unlinkSync(join(tmux, name, entry.name));
+      rmdirSync(join(tmux, name));
+    }
+    rmdirSync(tmux);
+  } catch {
+    // Something else is in it, which goes with the session.
+  } finally {
+    if (lock !== undefined) closeSync(lock);
+  }
+}
 
 /** Browsers need the most of the path to a socket for themselves: 48 bytes after the folder for temporary files. */
 const LONGEST_TMP = (process.platform === 'darwin' ? 103 : 107) - 48;
@@ -172,7 +240,7 @@ export function temporaryPath(folder: string): string {
   try {
     const link = join(TMP, `gv-${randomUUID().slice(0, 8)}`);
     symlinkSync(tmp, link);
-    appendFileSync(sharedTmp(folder).names, `${idOf(link)} ${basename(link)}\n`);
+    noteInTmp(folder, link);
     if (known !== null) unlinkSync(note);
     symlinkSync(link, note);
     return link;
@@ -180,6 +248,16 @@ export function temporaryPath(folder: string): string {
     return tmp;
   }
 }
+
+/** What to say of paths that a command wanted to use and something else has. */
+export function noteOnNames(paths: readonly string[], more: string): readonly string[] {
+  if (paths.length === 0) return [];
+  const [is, it] = paths.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
+  return [`${paths.join(', ')} ${is} to another session or program, so this command could not use ${it}. ${more}`];
+}
+
+/** What a command can use in place of a name in `/tmp`. */
+export const OTHERS_IN_TMP = `$TMPDIR is a folder of this session's own, and other names in ${TMP} work too.`;
 
 /**
  * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
@@ -197,15 +275,10 @@ export function noteOnTaken({ path, memory, taken }: SharedTmp): readonly string
   const others = lines.filter((line) => line.startsWith('/'));
   const names = lines.filter((line) => !line.startsWith('/'));
   const inMemory = names.filter((name) => name.startsWith(IN_MEMORY));
-  const note = (paths: readonly string[], more: string): readonly string[] => {
-    if (paths.length === 0) return [];
-    const [is, it] = paths.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
-    return [`${paths.join(', ')} ${is} to another session or program, so this command could not use ${it}. ${more}`];
-  };
   return [
     ...others,
-    ...note(names.filter((name) => !name.startsWith(IN_MEMORY)).map((name) => join(path, name)), `$TMPDIR is a folder of this session's own, and other names in ${path} work too.`),
-    ...(memory ? note(inMemory.map((name) => join(memory, name.slice(IN_MEMORY.length))), `Other names in ${memory} work.`) : []),
+    ...noteOnNames(names.filter((name) => !name.startsWith(IN_MEMORY)).map((name) => join(path, name)), OTHERS_IN_TMP),
+    ...(memory ? noteOnNames(inMemory.map((name) => join(memory, name.slice(IN_MEMORY.length))), `Other names in ${memory} work.`) : []),
   ];
 }
 
@@ -270,6 +343,9 @@ function moveAway(folder: string, all: string): string | null {
   const old = join(all, `${DISCARDED}${randomUUID()}`);
   try {
     mkdirSync(all, { recursive: true, mode: 0o700 });
+    // It is called after the path that the folder has until now.
+    const tmux = tmuxFolder(join(realpathSync(all), basename(folder)));
+    if (lstatSync(tmux, { throwIfNoEntry: false })?.uid === process.getuid?.()) noteInTmp(folder, tmux);
     renameSync(folder, old);
     return old;
   } catch (err) {
@@ -324,13 +400,18 @@ export async function removeSessionFolder(sessionId: string, dataDir?: string): 
 const isOfOther = (name: string, dataDir?: string): boolean => name.includes('%2F') && existsSync(join(dataFolder(dataDir), decodeURIComponent(name)));
 
 /**
- * Deletes the folders that belong to none of the sessions there are. From the call on, a program that starts gets a new
- * one, also under a name that is there from the last time.
+ * Deletes the folders that belong to none of the sessions there are, and what the others have in `/tmp` for tmux and don't use.
+ * From the call on, a program that starts gets a new one, also under a name that is there from the last time.
  */
 export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
   const entries = entriesOf(all);
   if (entries.length === 0) return;
+  const forTmux = new Set(entriesOf(TMP).flatMap(({ name }) => (name.startsWith(FOR_TMUX) ? [name] : [])));
+  if (forTmux.size > 0) {
+    const real = realpathSync(all);
+    for (const { name } of entries) if (forTmux.has(basename(tmuxFolder(join(real, name))))) removeUnusedTmux(join(real, name));
+  }
   const kept = new Set([...sessionIds()].map(nameOf));
   const old = entries.filter(({ name }) => !kept.has(name) && !isOfOther(name, dataDir));
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));

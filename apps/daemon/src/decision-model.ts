@@ -292,5 +292,5 @@ export class DecisionModel {
 /** A name that nobody knows at the moment is no reason to refuse the address: each question looks it up and checks it again. */
 export async function checkAddress(address: string): Promise<void> {
   if (!isWebAddress(address) || new URL(address).search || new URL(address).hash) throw new Error(`"${address}" is not a web address. Example: http://localhost:8080`);
-  await assertSafeServiceBaseUrlResolved(address, 'the address of a decision model', ONLY_TO_SAVE);
+  await assertSafeServiceBaseUrlResolved(address, 'the address of the decision model', ONLY_TO_SAVE);
 }

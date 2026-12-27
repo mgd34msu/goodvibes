@@ -574,7 +574,7 @@ export class OtlpExporter {
       // Re-validate DNS/SSRF on EVERY retry attempt and pin sockets to validated IPs to prevent DNS rebinding
       let dest;
       try {
-        dest = await resolveSafeServiceDestination(targetUrl, 'address', {
+        dest = await resolveSafeServiceDestination(targetUrl, 'the address', {
           ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
           signal: stopSignal,
         });

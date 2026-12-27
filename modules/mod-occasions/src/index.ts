@@ -6,6 +6,7 @@ import {
   chatsOf,
   clockTime,
   defineModule,
+  firstChars,
   isTimeZone,
   MOD_OCCASIONS_DDL,
   unrefTimer,
@@ -154,6 +155,55 @@ export interface OccasionGiftRecord {
   readonly notes?: string | undefined;
   readonly createdAt: number;
 }
+
+interface GiftRow {
+  readonly id: string;
+  readonly occasion_id: string;
+  readonly year: number;
+  readonly item: string;
+  readonly price_usd: number | null;
+  readonly notes: string | null;
+  readonly created_at: number;
+}
+
+const giftOf = (r: GiftRow): OccasionGiftRecord => ({
+  id: r.id,
+  occasionId: r.occasion_id,
+  year: r.year,
+  item: r.item,
+  ...(r.price_usd !== null ? { priceUsd: r.price_usd } : {}),
+  ...(r.notes ? { notes: r.notes } : {}),
+  createdAt: r.created_at,
+});
+
+interface PlanRow {
+  readonly id: string;
+  readonly title: string;
+  readonly start_iso: string;
+  readonly end_iso: string | null;
+  readonly destination: string | null;
+  readonly notes: string | null;
+  readonly created_at: number;
+}
+
+const planOf = (r: PlanRow): AmbientPlanRecord => ({
+  id: r.id,
+  title: r.title,
+  startIso: r.start_iso,
+  ...(r.end_iso ? { endIso: r.end_iso } : {}),
+  ...(r.destination ? { destination: r.destination } : {}),
+  ...(r.notes ? { notes: r.notes } : {}),
+  createdAt: r.created_at,
+});
+
+/** A gift can have been given long ago. */
+const GiftYearSchema = z.number().int().min(1000).max(9999);
+/** What the decision model reads of a date, however much was written. */
+const toJudge = (title: string, notes: string) => ({ title: firstChars(title, 512), notes: firstChars(notes, 16_384) });
+
+const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_GIFT = 'This gift was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
 
 const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
@@ -324,6 +374,16 @@ function parseStrictIsoTimestamp(raw: string, label: string): { readonly ms: num
   return { ms, iso: new Date(ms).toISOString() };
 }
 
+/** When a plan begins and ends, as it is stored. */
+function planTimes(startIso: string, endIso: string | null | undefined): { readonly start: string; readonly end: string | null } {
+  const start = parseStrictIsoTimestamp(startIso, 'plan startIso');
+  if (endIso === null || endIso === undefined) return { start: start.iso, end: null };
+  const end = parseStrictIsoTimestamp(endIso, 'plan endIso');
+  // A last day without a time is that whole day, also when the plan begins at noon of it
+  if (end.ms < start.ms && end.iso !== `${start.iso.slice(0, 10)}T00:00:00.000Z`) throw new Error('Plan endIso cannot precede startIso');
+  return { start: start.iso, end: end.iso };
+}
+
 function isValidStrictIso(raw: string): boolean {
   try {
     parseStrictIsoTimestamp(raw, 'ISO date');
@@ -361,7 +421,6 @@ export class OccasionStore implements OutsideReminders {
     private readonly options?: {
       readonly getOwnerNames?: (() => readonly string[]) | undefined;
       readonly getTimeZone?: (() => string | undefined) | undefined;
-      readonly getOwnerTimezone?: (() => string | undefined) | undefined;
       readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -552,7 +611,7 @@ export class OccasionStore implements OutsideReminders {
     this.chats.ofCall(patch.sessionId);
     this.judgeMarkedDates();
     const existing = this.get(id);
-    if (!existing) throw new Error(`Unknown occasion: ${id}`);
+    if (!existing) throw new Error(DELETED_DATE);
     const month = patch.month ?? existing.month;
     const day = patch.day ?? existing.day;
     const year = patch.year !== undefined ? patch.year : existing.year;
@@ -645,7 +704,7 @@ export class OccasionStore implements OutsideReminders {
   }
 
   private timeZone(): string {
-    return userTimeZone(this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.());
+    return userTimeZone(this.options?.getTimeZone?.());
   }
 
   upcoming(
@@ -678,9 +737,7 @@ export class OccasionStore implements OutsideReminders {
   acknowledge(occasionId: string, year: number, note?: string, sessionId?: string): { readonly ok: boolean } {
     this.assertNotDisposed();
     this.chats.ofCall(sessionId);
-    if (!this.get(occasionId)) {
-      throw new Error(`Unknown occasion: ${occasionId}`);
-    }
+    if (!this.get(occasionId)) throw new Error(DELETED_DATE);
     this.db.query(
       'INSERT OR REPLACE INTO mod_occasion_acks (occasion_id, year, acked_at, note) VALUES (?, ?, ?, ?)',
     ).run(occasionId, year, Date.now(), note || null);
@@ -824,42 +881,65 @@ export class OccasionStore implements OutsideReminders {
   }): OccasionGiftRecord {
     this.assertNotDisposed();
     this.chats.ofCall(input.sessionId);
-    if (!this.get(input.occasionId)) {
-      throw new Error(`Unknown occasion: ${input.occasionId}`);
-    }
-    const id = `gift_${randomUUID().slice(0, 10)}`;
+    if (!this.get(input.occasionId)) throw new Error(DELETED_DATE);
     const item = input.item.trim();
     if (!item) throw new Error('Gift item cannot be empty');
-    const notes = input.notes || undefined;
-    const createdAt = Date.now();
-    this.db.query(
-      'INSERT INTO mod_occasion_gifts (id, occasion_id, year, item, price_usd, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(id, input.occasionId, input.year, item, input.priceUsd ?? null, notes ?? null, createdAt);
-    this.notice.changed();
-    return {
-      id,
-      occasionId: input.occasionId,
+    const gift: GiftRow = {
+      id: `gift_${randomUUID().slice(0, 10)}`,
+      occasion_id: input.occasionId,
       year: input.year,
       item,
-      ...(input.priceUsd !== undefined ? { priceUsd: input.priceUsd } : {}),
-      ...(notes ? { notes } : {}),
-      createdAt,
+      price_usd: input.priceUsd ?? null,
+      notes: input.notes || null,
+      created_at: Date.now(),
     };
+    this.db.query(
+      'INSERT INTO mod_occasion_gifts (id, occasion_id, year, item, price_usd, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(gift.id, gift.occasion_id, gift.year, gift.item, gift.price_usd, gift.notes, gift.created_at);
+    this.notice.changed();
+    return giftOf(gift);
+  }
+
+  /** What isn't given stays as it is. */
+  editGift(id: string, patch: {
+    readonly year?: number | undefined;
+    readonly item?: string | undefined;
+    /** `null` takes the price out. */
+    readonly priceUsd?: number | null | undefined;
+    readonly notes?: string | undefined;
+    readonly sessionId?: string | undefined;
+  }): OccasionGiftRecord {
+    this.assertNotDisposed();
+    this.chats.ofCall(patch.sessionId);
+    const before = this.db.query<GiftRow, [string]>('SELECT * FROM mod_occasion_gifts WHERE id = ?').get(id);
+    if (!before) throw new Error(DELETED_GIFT);
+    const item = patch.item?.trim() ?? before.item;
+    if (!item) throw new Error('Gift item cannot be empty');
+    const gift: GiftRow = {
+      ...before,
+      year: patch.year ?? before.year,
+      item,
+      price_usd: patch.priceUsd === undefined ? before.price_usd : patch.priceUsd,
+      notes: patch.notes === undefined ? before.notes : patch.notes || null,
+    };
+    this.db.query('UPDATE mod_occasion_gifts SET year = ?, item = ?, price_usd = ?, notes = ? WHERE id = ?')
+      .run(gift.year, gift.item, gift.price_usd, gift.notes, id);
+    this.notice.changed();
+    return giftOf(gift);
+  }
+
+  deleteGift(id: string, sessionId?: string): boolean {
+    this.assertNotDisposed();
+    this.chats.ofCall(sessionId);
+    const deleted = this.db.query('DELETE FROM mod_occasion_gifts WHERE id = ?').run(id).changes > 0;
+    if (deleted) this.notice.changed();
+    return deleted;
   }
 
   listGifts(occasionId: string): OccasionGiftRecord[] {
-    return this.db.query<
-      { id: string; occasion_id: string; year: number; item: string; price_usd: number | null; notes: string | null; created_at: number },
-      [string]
-    >('SELECT * FROM mod_occasion_gifts WHERE occasion_id = ? ORDER BY year DESC, created_at DESC').all(occasionId).map((r) => ({
-      id: r.id,
-      occasionId: r.occasion_id,
-      year: r.year,
-      item: r.item,
-      ...(r.price_usd !== null ? { priceUsd: r.price_usd } : {}),
-      ...(r.notes ? { notes: r.notes } : {}),
-      createdAt: r.created_at,
-    }));
+    return this.db.query<GiftRow, [string]>(
+      'SELECT * FROM mod_occasion_gifts WHERE occasion_id = ? ORDER BY year DESC, created_at DESC',
+    ).all(occasionId).map(giftOf);
   }
 
   savePlan(input: {
@@ -872,34 +952,54 @@ export class OccasionStore implements OutsideReminders {
   }): AmbientPlanRecord {
     this.assertNotDisposed();
     this.chats.ofCall(input.sessionId);
-    const { ms: startMs, iso: canonicalStartIso } = parseStrictIsoTimestamp(input.startIso, 'plan startIso');
-    let canonicalEndIso: string | undefined;
-    if (input.endIso !== undefined) {
-      const { ms: endMs, iso: endIso } = parseStrictIsoTimestamp(input.endIso, 'plan endIso');
-      if (endMs < startMs) {
-        throw new Error('Plan endIso cannot precede startIso');
-      }
-      canonicalEndIso = endIso;
-    }
-    const id = `plan_${randomUUID().slice(0, 10)}`;
+    const { start, end } = planTimes(input.startIso, input.endIso);
     const title = input.title.trim();
     if (!title) throw new Error('Plan title cannot be empty');
-    const destination = input.destination?.trim();
-    const notes = input.notes || undefined;
-    const createdAt = Date.now();
+    const plan: PlanRow = {
+      id: `plan_${randomUUID().slice(0, 10)}`,
+      title,
+      start_iso: start,
+      end_iso: end,
+      destination: input.destination?.trim() || null,
+      notes: input.notes || null,
+      created_at: Date.now(),
+    };
     this.db.query(
       'INSERT INTO mod_occasion_plans (id, title, start_iso, end_iso, destination, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(id, title, canonicalStartIso, canonicalEndIso ?? null, destination ?? null, notes ?? null, createdAt);
+    ).run(plan.id, plan.title, plan.start_iso, plan.end_iso, plan.destination, plan.notes, plan.created_at);
     this.notice.changed();
-    return {
-      id,
+    return planOf(plan);
+  }
+
+  /** What isn't given stays as it is. */
+  editPlan(id: string, patch: {
+    readonly title?: string | undefined;
+    readonly startIso?: string | undefined;
+    /** `null` takes the end out. */
+    readonly endIso?: string | null | undefined;
+    readonly destination?: string | undefined;
+    readonly notes?: string | undefined;
+    readonly sessionId?: string | undefined;
+  }): AmbientPlanRecord {
+    this.assertNotDisposed();
+    this.chats.ofCall(patch.sessionId);
+    const before = this.db.query<PlanRow, [string]>('SELECT * FROM mod_occasion_plans WHERE id = ?').get(id);
+    if (!before) throw new Error(DELETED_PLAN);
+    const { start, end } = planTimes(patch.startIso ?? before.start_iso, patch.endIso === undefined ? before.end_iso : patch.endIso);
+    const title = patch.title?.trim() ?? before.title;
+    if (!title) throw new Error('Plan title cannot be empty');
+    const plan: PlanRow = {
+      ...before,
       title,
-      startIso: canonicalStartIso,
-      ...(canonicalEndIso !== undefined ? { endIso: canonicalEndIso } : {}),
-      ...(destination ? { destination } : {}),
-      ...(notes ? { notes } : {}),
-      createdAt,
+      start_iso: start,
+      end_iso: end,
+      destination: patch.destination === undefined ? before.destination : patch.destination.trim() || null,
+      notes: patch.notes === undefined ? before.notes : patch.notes || null,
     };
+    this.db.query('UPDATE mod_occasion_plans SET title = ?, start_iso = ?, end_iso = ?, destination = ?, notes = ? WHERE id = ?')
+      .run(plan.title, plan.start_iso, plan.end_iso, plan.destination, plan.notes, id);
+    this.notice.changed();
+    return planOf(plan);
   }
 
   deletePlan(id: string, sessionId?: string): boolean {
@@ -911,18 +1011,7 @@ export class OccasionStore implements OutsideReminders {
   }
 
   listPlans(): AmbientPlanRecord[] {
-    return this.db.query<
-      { id: string; title: string; start_iso: string; end_iso: string | null; destination: string | null; notes: string | null; created_at: number },
-      []
-    >('SELECT * FROM mod_occasion_plans ORDER BY start_iso ASC').all().map((r) => ({
-      id: r.id,
-      title: r.title,
-      startIso: r.start_iso,
-      ...(r.end_iso ? { endIso: r.end_iso } : {}),
-      ...(r.destination ? { destination: r.destination } : {}),
-      ...(r.notes ? { notes: r.notes } : {}),
-      createdAt: r.created_at,
-    }));
+    return this.db.query<PlanRow, []>('SELECT * FROM mod_occasion_plans ORDER BY start_iso ASC').all().map(planOf);
   }
 
   async classifyOccasion(
@@ -943,7 +1032,7 @@ export class OccasionStore implements OutsideReminders {
       try {
         const i = await occasionInterestBattery.run(
           port,
-          { title, notes },
+          toJudge(title, notes),
           { site: 'mod-occasions.interest', signal: this.disposeController.signal },
         );
         if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
@@ -966,7 +1055,7 @@ export class OccasionStore implements OutsideReminders {
     try {
       const { readings: { subject } } = await occasionSubjectBattery.run(
         port,
-        { ownerNames: [...ownerNames], title, notes },
+        { ownerNames: [...ownerNames], ...toJudge(title, notes) },
         { site: 'mod-occasions.subject', signal: this.disposeController.signal },
       );
       if (subject.outcome === 'act') return subject.choice;
@@ -998,7 +1087,6 @@ export function createOccasionsModule(
   options?: {
     readonly getOwnerNames?: (() => readonly string[]) | undefined;
     readonly getTimeZone?: (() => string | undefined) | undefined;
-    readonly getOwnerTimezone?: (() => string | undefined) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -1024,8 +1112,8 @@ export function createOccasionsModule(
       description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
       capabilities: [
         'occasions.save', 'occasions.edit', 'occasions.classify', 'occasions.list', 'occasions.upcoming', 'occasions.sweepDue',
-        'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.list',
-        'occasions.plans.save', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
+        'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.edit', 'occasions.gifts.list', 'occasions.gifts.delete',
+        'occasions.plans.save', 'occasions.plans.edit', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
       ],
     },
     setup(ctx) {
@@ -1060,12 +1148,12 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save a date that comes every year',
         inputSchema: z.object({
-          title: z.string().trim().min(1).max(512),
+          title: z.string().trim().min(1),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().max(512).optional(),
@@ -1085,12 +1173,12 @@ export function createOccasionsModule(
         description: 'Edit an existing recurring date or occasion',
         inputSchema: z.object({
           id: z.string().min(1).max(128),
-          title: z.string().trim().min(1).max(512).optional(),
+          title: z.string().trim().min(1).optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12).optional(),
           day: z.number().int().min(1).max(31).optional(),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
           recipientName: z.string().max(512).optional(),
@@ -1110,8 +1198,8 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Classify an occasion subject attribution and gift/remember interest',
         inputSchema: z.object({
-          title: z.string().min(1).max(512),
-          notes: z.string().max(16_384).optional(),
+          title: z.string().min(1),
+          notes: z.string().optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
@@ -1211,16 +1299,47 @@ export function createOccasionsModule(
         description: 'Record a gift given for an occasion',
         inputSchema: z.object({
           occasionId: z.string().min(1).max(128),
-          year: z.number().int().min(2000).max(2200),
-          item: z.string().trim().min(1).max(512),
+          year: GiftYearSchema,
+          item: z.string().trim().min(1),
           priceUsd: z.number().nonnegative().optional(),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
           const sessionId = chats.ofCall(p.sessionId);
           return active.recordGift({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
+        },
+      });
+      ctx.registerRpc({
+        method: 'occasions.gifts.edit',
+        riskClass: 'admin',
+        description: 'Change a gift recorded for an occasion. What isn\'t given stays; `priceUsd: null` and empty notes take out what was there',
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          year: GiftYearSchema.optional(),
+          item: z.string().trim().min(1).optional(),
+          priceUsd: z.number().nonnegative().nullable().optional(),
+          notes: z.string().optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async ({ id, ...patch }) => {
+          const active = assertActive();
+          const sessionId = chats.ofCall(patch.sessionId);
+          return active.editGift(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
+        },
+      });
+      ctx.registerRpc({
+        method: 'occasions.gifts.delete',
+        riskClass: 'admin',
+        description: 'Delete a gift recorded for an occasion',
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          const active = assertActive();
+          return { deleted: active.deleteGift(p.id, chats.ofCall(p.sessionId)) };
         },
       });
       ctx.registerRpc({
@@ -1242,17 +1361,36 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save an ambient travel or personal event plan',
         inputSchema: z.object({
-          title: z.string().trim().min(1).max(512),
+          title: z.string().trim().min(1),
           startIso: z.string().trim().min(1).max(128),
           endIso: z.string().trim().min(1).max(128).optional(),
-          destination: z.string().max(512).optional(),
-          notes: z.string().max(16_384).optional(),
+          destination: z.string().optional(),
+          notes: z.string().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
           const sessionId = chats.ofCall(p.sessionId);
           return active.savePlan({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
+        },
+      });
+      ctx.registerRpc({
+        method: 'occasions.plans.edit',
+        riskClass: 'admin',
+        description: 'Change a saved travel or personal plan. What isn\'t given stays; `endIso: null`, an empty destination and empty notes take out what was there',
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          title: z.string().trim().min(1).optional(),
+          startIso: z.string().trim().min(1).max(128).optional(),
+          endIso: z.string().trim().min(1).max(128).nullable().optional(),
+          destination: z.string().optional(),
+          notes: z.string().optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async ({ id, ...patch }) => {
+          const active = assertActive();
+          const sessionId = chats.ofCall(patch.sessionId);
+          return active.editPlan(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
       ctx.registerRpc({
@@ -1314,11 +1452,11 @@ export function createOccasionsModule(
         description: 'Save a recurring birthday, anniversary, or important occasion.',
         riskClass: 'write',
         inputSchema: z.object({
-          title: z.string().min(1).max(512),
+          title: z.string().min(1),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
-          notes: z.string().max(16_384).optional(),
+          notes: z.string().optional(),
         }),
         activityLabel: (i) => `Saving occasion ${(i as { title?: string }).title ?? ''}`,
         execute: async (input, toolCtx) => {

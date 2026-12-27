@@ -9,6 +9,7 @@ import {
   type SavedTemplate,
   type TemplateToSave,
 } from '@goodvibes/client-runtime';
+import { shortTitle } from '@goodvibes/contracts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -432,7 +433,7 @@ export function LibraryView(props: {
   }));
   const confirmDeleteBookmark = useStableCallback((b: BookmarkItem) => setConfirmAction({
     title: 'Delete Bookmark?',
-    message: `The bookmark "${b.title}" is deleted for good.`,
+    message: `The bookmark "${shortTitle(b.title, 200)}" is deleted for good.`,
     confirmLabel: 'Delete Bookmark',
     danger: true,
     run: () => runGuardedMutation(

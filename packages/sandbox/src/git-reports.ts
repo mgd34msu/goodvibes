@@ -532,8 +532,8 @@ class Entrance {
 
   constructor(readonly folder: string) {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
-    // The socket lies in there too, unless its address would be too long.
-    const place = Buffer.byteLength(join(folder, 's')) <= MAX_ADDRESS_BYTES ? folder : mkdtempSync('/tmp/goodvibes-');
+    // The socket lies in there too, unless its address would be too long. "mac-tmp.ts" knows the other place by its name.
+    const place = Buffer.byteLength(join(folder, 's')) <= MAX_ADDRESS_BYTES ? folder : mkdtempSync('/tmp/gv-git-');
     this.address = join(place, 's');
     startForAfterEnd(['sh', '-c', AFTER_END, 'sh', folder.slice(0, -GATES.length - 1), place]);
   }

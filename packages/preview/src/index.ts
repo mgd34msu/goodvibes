@@ -198,7 +198,7 @@ export class PreviewRegistry {
       }
       normalizedProjectId = trimmedProjectId;
     }
-    const normalizedUrl = assertSafeServiceBaseUrl(trimmedUrl, 'Preview URL', {
+    const normalizedUrl = assertSafeServiceBaseUrl(trimmedUrl, 'the address of the preview', {
       allowQuery: true,
       preserveTrailingSlash: true,
     });
@@ -298,7 +298,7 @@ export class PreviewRegistry {
     readonly title: string;
   }): Promise<PreviewTargetRecord> {
     const validated = this.validateAndNormalizeTarget(input);
-    const resolved = await resolveSafeServiceDestination(validated.normalizedUrl, 'Preview URL', {
+    const resolved = await resolveSafeServiceDestination(validated.normalizedUrl, 'the address of the preview', {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),

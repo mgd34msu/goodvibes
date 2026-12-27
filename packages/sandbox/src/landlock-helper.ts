@@ -408,7 +408,8 @@ sub fill {
   $pool->{disk} = $s[0];
   # Commands that start at once have the same things in their lists, and take the oldest first. So each can use what the
   # other one makes.
-  open my $lock, '<', $path and flock $lock, 2;
+  open my $lock, '<', $path or return;
+  flock $lock, 2;
   opendir my $all, $path or return;
   my ($new, %age) = (time);
   for (readdir $all) {

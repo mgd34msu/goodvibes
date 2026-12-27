@@ -46,10 +46,12 @@ import {
   type ResolvedDestination,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, commitStaged, execHardenedGit, sendLfsFiles, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import {
+  buildHardenedGitArgs, commitStaged, execHardenedGit, type ForgeAddresses, isTrustedRepository, sendLfsFiles, stageFiles, type VcsContainmentOptions,
+} from '@goodvibes/vcs-git';
 import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, isOverPoints, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
-import { plainHost, readPushAddress, refusesFolder, refusesPrivate, startsProgram } from './push-address.ts';
+import { findServer, plainHost, type PushAddress, readPushAddress, refusesFolder, startsProgram } from './push-address.ts';
 import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
 
 export { ForgeGitHardeningError };
@@ -192,6 +194,8 @@ export interface GitHubForgeOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly savedKeys?: SavedKeys | undefined;
+  /** The servers that the person has entered. A push can go there from any folder, also when they are in a private network. */
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   /**
    * Enforce OS-level containment (`bwrap` / Seatbelt / Landlock) for git subprocesses
    * (`commit()` / `push()`). Accepts a boolean or live predicate (e.g. `() => policy.requiresOsContainment()`).
@@ -697,23 +701,17 @@ export class GitHubForgeService {
       stop?.throwIfAborted();
       throw failed(err instanceof Error ? err.message : String(err));
     };
-    const remotes = configuredUrls.map((written) => ({ written, address: readPushAddress(written, safeRemote, ownHost) }));
-    const allowHttps = remotes.some(({ address }) => address.kind === 'https');
+    const remotes = configuredUrls.map((written) => ({ written, address: readPushAddress(written, safeRemote) }));
+    const allowHttps = remotes.some(({ address }) => address.kind !== 'ssh');
     // Settings of the repository that can't count are named before a name is looked up.
     if (allowHttps) buildHardenedGitArgs(safeCwd, [], { allowHttpsProtocol: true });
-    /** The addresses of a server, where they are known here. It may not be this computer or one in a private network, except for the own GitHub server. */
-    const findServer = async (host: string, port: string, allowUnresolvedDns: boolean): Promise<readonly string[]> => {
-      const name = plainHost(host);
-      const origin = `https://${isIP(name) === 6 ? `[${name}]` : name}:${port}`;
-      if (name === ownHost) {
-        return (await resolveSafeServiceDestination(origin, `git remote "${safeRemote}"`, { dnsLookupFn: this.dnsLookupFn, allowUnresolvedDns, signal: stop })).addresses;
-      }
-      if (isRestrictedHost(name)) throw refusesPrivate(safeRemote, name);
-      return (await resolveSafePublicDestination(origin, this.dnsLookupFn, { requireHttps: true, allowUnresolvedDns, signal: stop }).catch((err: unknown) => {
-        throw err instanceof Error && err.message.startsWith('Blocked host ') ? refusesPrivate(safeRemote, name) : err;
-      })).addresses;
-    };
+    const isTrusted = isTrustedRepository(safeCwd);
+    const entered = new Set([ownHost, ...Object.values(this.options.forgeAddresses?.() ?? {}).map((one) => (one && URL.canParse(one) ? plainHost(new URL(one).hostname) : undefined))]);
+    const find = (kind: PushAddress['kind'], host: string, port: string, isByOther: boolean): Promise<readonly string[]> =>
+      findServer(safeRemote, kind, host, port, { mayBePrivate: isTrusted || entered.has(plainHost(host)), isByOther, dnsLookupFn: this.dnsLookupFn, signal: stop });
     const pinnedByHostPort = new Map<string, string>();
+    const portOf = ({ host, port }: { readonly host: string; readonly port: string }): string => `${plainHost(host)}:${port}`;
+    const overHttp = new Set(remotes.flatMap(({ address }) => (address.kind === 'http' ? [portOf(address)] : [])));
     // A proxy looks the names up itself, and behind one they may not be known here.
     const isByProxy = everyGitSetting(safeCwd).some(({ key, value }) => /^(?:http|remote)\.(?:[^]*\.)?proxy$/.test(key) && value);
     for (const { written, address } of remotes) {
@@ -721,14 +719,15 @@ export class GitHubForgeService {
         // SSH refuses any other server than the one whose key the person has accepted for this name, so it needs no address from here.
         const { host, port, isByOther, folder } = await placeOfSshRemote(safeCwd, written, stop).catch(inWords);
         if (folder !== undefined) throw refusesFolder(safeRemote, ', because SSH leads back here');
-        await findServer(host, port, isByOther);
+        await find('ssh', host, port, isByOther);
         continue;
       }
-      const hostPortKey = `${plainHost(address.host)}:${address.port}`;
+      const hostPortKey = portOf(address);
       if (pinnedByHostPort.has(hostPortKey)) {
         continue;
       }
-      const addresses = await findServer(address.host, address.port, isByProxy);
+      // Git gets one list of addresses for a port, also when two remotes go there in different ways.
+      const addresses = await find(overHttp.has(hostPortKey) ? 'http' : 'https', address.host, address.port, isByProxy);
       const pin = addresses.length > 0 ? formatPinnedCurloptResolve(address.host, address.port, addresses) : null;
       if (pin !== null) {
         pinnedByHostPort.set(hostPortKey, pin);
@@ -751,7 +750,7 @@ export class GitHubForgeService {
     const args = [
       ...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-verify', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', ...onServer, '--', safeRemote, refspec,
     ];
-    const res = await execHardenedGit(safeCwd, args, { ...c, allowHttps, allowSsh, signInTo: configuredUrls });
+    const res = await execHardenedGit(safeCwd, args, { ...c, allowHttps, allowHttp: overHttp.size > 0, allowSsh, signInTo: configuredUrls });
     if (res.exitCode !== 0) {
       stop?.throwIfAborted();
       if (/^fatal: transport '' not allowed$/m.test(res.stderr)) throw startsProgram(safeRemote);

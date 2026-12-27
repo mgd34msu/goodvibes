@@ -165,7 +165,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
-import { serverOfToken } from './forge-addresses.ts';
+import { forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -1503,6 +1503,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
       savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
+      forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 

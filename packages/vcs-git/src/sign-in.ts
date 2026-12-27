@@ -6,9 +6,12 @@
 import {
   everyGitSetting, forgetGitSettings, isTrustedFolder, noSignIn, ONLY_WHERE_TRUSTED, personIn, readServerAddress, refusedSignIn, type AsPerson, type GitFilterPlan, type SignInSource,
 } from '@goodvibes/sandbox';
-import { explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type RepositoryFilters, type WayToServer } from './hardening.ts';
+import { discoverRepoLayout, explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type RepositoryFilters, type WayToServer } from './hardening.ts';
 
 const isTrusted = ({ commonDir, worktreeRoot }: DiscoveredRepoLayout): boolean => [commonDir, worktreeRoot].some((path) => path !== undefined && isTrustedFolder(path));
+
+/** Whether the person trusts the repository that this folder is in. */
+export const isTrustedRepository = (folder: string): boolean => isTrusted(discoverRepoLayout(folder));
 
 /** Undefined in a folder that they don't trust. */
 export const personFor = (folder: string, layout: DiscoveredRepoLayout): AsPerson | undefined => (isTrusted(layout) ? personIn(folder) : undefined);

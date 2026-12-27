@@ -50,10 +50,11 @@ const NO_REPOSITORY: RepositoryFilters = {
 };
 
 /** The flags that keep the settings of a repository from starting programs, and what else they say. */
-function lookAt(cwd: string, args: readonly string[], { submodules, allowHttps }: GitExecOptions): { readonly safetyFlags: readonly string[]; readonly repository: RepositoryFilters } {
+function lookAt(cwd: string, args: readonly string[], { submodules, allowHttps, allowHttp }: GitExecOptions): { readonly safetyFlags: readonly string[]; readonly repository: RepositoryFilters } {
   let repository = NO_REPOSITORY;
   const safetyFlags = buildHardenedGitArgs(cwd, [], {
     allowHttpsProtocol: allowHttps,
+    allowHttpProtocol: allowHttp,
     submodules: leavesSubmodules(args) ? [] : submodules,
     // From here on it counts where they are now, and nowhere else.
     onRepository: (found) => { repository = { ...found, files: realPathsThere(found.files) }; },
@@ -342,7 +343,7 @@ function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects 
 }
 
 /** The environment of a run of Git, and which of its variables have to be let through although others could misuse them. */
-function environmentFor({ env, exactFiles, objects, allowHttps, allowSsh }: GitExecOptions): { readonly env: Record<string, string>; readonly allowed: readonly string[] } {
+function environmentFor({ env, exactFiles, objects, allowHttps, allowHttp, allowSsh }: GitExecOptions): { readonly env: Record<string, string>; readonly allowed: readonly string[] } {
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -351,7 +352,7 @@ function environmentFor({ env, exactFiles, objects, allowHttps, allowSsh }: GitE
   const hasOwnIndex = env?.['GIT_INDEX_FILE'] !== undefined;
   const gitEnv = buildHardenedGitEnv(
     buildSanitizedEnv(baseProcessEnv, env, [], hasOwnIndex ? ['GIT_INDEX_FILE'] : undefined),
-    { allowGitIndexFile: hasOwnIndex, allowHttpsProtocol: allowHttps, allowSshProtocol: allowSsh },
+    { allowGitIndexFile: hasOwnIndex, allowHttpsProtocol: allowHttps, allowHttpProtocol: allowHttp, allowSshProtocol: allowSsh },
   );
   // `/etc/gitattributes` could change files as well, and nothing in the project would tell.
   if (exactFiles) gitEnv['GIT_ATTR_NOSYSTEM'] = '1';

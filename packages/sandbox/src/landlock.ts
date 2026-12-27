@@ -30,6 +30,8 @@ import {
   isV4GoodVibesWorktreePath,
   leadsElsewhere,
   listGoodVibesProductHomes,
+  movedProfiles,
+  type OwnProfile,
   remembered,
   rememberedRealPaths,
 } from './paths.ts';
@@ -299,6 +301,8 @@ export function buildLandlockWrappedCommand(
     readonly ownFolders?: readonly string[] | undefined;
     /** The home folder a program has for itself. It lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly ownHome?: string | undefined;
+    /** See `wrapContainedCommand`. */
+    readonly ownProfile?: OwnProfile | undefined;
     /** What starts the command, put before it. */
     readonly before?: readonly string[] | undefined;
     /** `privateTmpDir` lies in GoodVibes' own folder as well. */
@@ -348,6 +352,7 @@ export function buildLandlockWrappedCommand(
   const productHomes = listGoodVibesProductHomes(realHome);
   const relocatedEnvEntries = [
     ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
+    ...movedProfiles(realHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
   const runLater = runLaterPlaces(realHome, 'linux', options.extraRwBinds);
@@ -733,6 +738,8 @@ export function buildLandlockWrappedCommand(
   openIn(cwdIsReadOnly ? attached : [realCwd, ...attached]);
 
   if (options.ownHome) rwSet.add(options.ownHome);
+  for (const path of options.ownProfile?.reads ?? []) if (existsSync(path)) roSet.add(resolveRealOrParent(path));
+  for (const path of options.ownProfile?.writes ?? []) if (existsSync(path)) rwSet.add(resolveRealOrParent(path));
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const folder of options.settingsFolders ?? []) if (folder) roSet.add(folder);

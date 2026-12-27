@@ -11,10 +11,12 @@ import {
   browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
+  HARNESS_PROFILES,
   isPathAtOrInside,
   isPathEqual,
   isPathStrictlyInside,
   listGoodVibesProductHomes,
+  movedProfiles,
   realPathsOf,
   resolveRealOrParent,
 } from './paths.ts';
@@ -60,22 +62,30 @@ function realHomeFolder(): string {
 
 const alsoReal = (paths: readonly string[]): readonly string[] => [...new Set([...paths, ...realPathsOf(paths)])];
 
-/** What no command can read, by the paths these places are known by and by their real ones. */
-export function placesClosedToCommands(realHome = realHomeFolder()): readonly string[] {
+/** `butProfiles`: see `canCommandsWriteTo`. */
+function closedPlaces(realHome: string, butProfiles = false): readonly string[] {
   return alsoReal([
-    ...(realHome ? closedInHome(realHome).map((sub) => join(realHome, sub)) : []),
+    ...(realHome ? closedInHome(realHome).filter((sub) => !butProfiles || sub !== HARNESS_PROFILES).map((sub) => join(realHome, sub)) : []),
     ...listGoodVibesProductHomes(realHome),
-    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...otherBrowserFolders(realHome, [])].map(({ path }) => path),
+    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...(butProfiles ? [] : movedProfiles(realHome)), ...otherBrowserFolders(realHome, [])].map(({ path }) => path),
   ]);
 }
 
-/** Whether a command of a session may write to everything in this folder, or to this file. It is given by its real path. */
-export function canCommandsWriteTo(folder: string): boolean {
+/** What no command can read, by the paths these places are known by and by their real ones. */
+export function placesClosedToCommands(realHome = realHomeFolder()): readonly string[] {
+  return closedPlaces(realHome);
+}
+
+/**
+ * Whether a command of a session may write to everything in this folder, or to this file. It is given by its real path.
+ * `butProfiles`: apart from what GoodVibes keeps for other programs. The person may have moved that there with a link.
+ */
+export function canCommandsWriteTo(folder: string, { butProfiles = false }: { readonly butProfiles?: boolean } = {}): boolean {
   const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
   const system = process.platform === 'darwin' ? 'macos' : 'linux';
   const closed = [
-    ...placesClosedToCommands(realHome),
+    ...closedPlaces(realHome, butProfiles),
     ...browsersToCome(realHome, system),
     ...alsoReal(runLaterPlaces(realHome, system).map(({ path }) => path)),
   ];

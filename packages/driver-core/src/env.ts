@@ -5,6 +5,7 @@ import type { DriverId } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
+  HARNESS_PROFILES,
   isCloudMetadataHost,
   listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
@@ -256,7 +257,7 @@ export function resolveIsolatedHarnessProfileDir(
     return relToGv === '' || (relToGv !== '..' && !relToGv.startsWith(`..${sep}`) && !isAbsolute(relToGv));
   });
   if (insideGoodVibes && home) {
-    return resolve(join(home, '.cache', 'goodvibes-harness-profiles', driverSubdir, safeProfileId));
+    return resolve(join(home, HARNESS_PROFILES, driverSubdir, safeProfileId));
   }
   return join(resolvedBase, 'profiles', driverSubdir, safeProfileId);
 }

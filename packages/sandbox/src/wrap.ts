@@ -40,6 +40,7 @@ import {
   escapesRelative,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  HARNESS_PROFILES,
   isInOneOf,
   isPathAtOrInside,
   isPathEqual,
@@ -49,6 +50,9 @@ import {
   leadsElsewhere,
   listGoodVibesProductHomes,
   matchesForbiddenSystemPath,
+  movedProfiles,
+  type OwnProfile,
+  pathsOfProfile,
   pathEntryLstat as readPathEntry,
   remembered,
   rememberedRealPaths,
@@ -194,6 +198,8 @@ export function wrapContainedCommand(
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    /** Unlike a folder in `extraRwBinds` or `extraRoBinds`, these are opened although they lie in a closed one. */
+    readonly ownProfile?: OwnProfile | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
     readonly ownFolderOnly?: boolean | undefined;
@@ -279,7 +285,8 @@ export function wrapContainedCommand(
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
-    for (const folder of [...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]) {
+    const { ownProfile } = options;
+    for (const folder of [...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...(ownProfile?.writes ?? []), ...(ownProfile?.reads ?? [])]) {
       if (folder) assertLeadsWhereAdded(folder, resolveRealOrParent(folder), true);
     }
     const rawHome = process.env['HOME']?.trim() || homedir();
@@ -287,6 +294,7 @@ export function wrapContainedCommand(
     const productHomes = listGoodVibesProductHomes(realHome);
     const relocatedEnvEntries = [
       ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
+      ...movedProfiles(realHome),
       ...otherBrowserFolders(realHome, [options.cwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
     ];
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
@@ -676,6 +684,7 @@ export function wrapContainedCommand(
         '.config/fish', '.config/direnv', '.config/autostart', '.config/systemd', '.config/environment.d',
         '.local/share/keyrings',
         'Library/LaunchAgents',
+        HARNESS_PROFILES,
       ]);
       const ALWAYS_COVER_HOME_FILES = new Set([
         '.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile',
@@ -1322,6 +1331,17 @@ export function wrapContainedCommand(
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
         ...missingLinks(forGit?.links ?? [], isShown),
       ];
+      /** On top of what covers the folders around them, under each path that the program may know them by. */
+      const profileMounts = ([['ro-bind', ownProfile?.reads], ['bind', ownProfile?.writes]] as const).flatMap(([kind, paths = []]) =>
+        paths.filter((path) => existsSync(path)).flatMap((path): readonly Mount[] => {
+          const [source = path, ...others] = pathsOfProfile(path, realHome);
+          const named = resolve(rawHome);
+          const byNamedHome = named === realHome || shownLinks.some((link) => link.path === named)
+            ? []
+            : [source, ...others].filter((at) => isPathAtOrInside(at, realHome)).map((at) => join(named, relative(realHome, at)));
+          return [source, ...[...others, ...byNamedHome].filter((at) => isInOneOf(at, seenCovers) || !hasUncoveredSymlinkAncestor(at))]
+            .map((at) => ({ kind, source, path: at }));
+        }));
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings
           ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
@@ -1339,7 +1359,7 @@ export function wrapContainedCommand(
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...databases];
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...openInCovers, ...pointers, ...settingsMounts, ...profileMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       let sessionArgs: readonly string[] = ownHome ? [] : Object.entries(browserHome('/tmp')).flatMap(([name, value]) => ['--setenv', name, value]);
       if (sessionFolder || helper) {
@@ -1352,6 +1372,7 @@ export function wrapContainedCommand(
           ...openInCovers,
           ...pointers,
           ...settingsMounts,
+          ...profileMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
           ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
@@ -1502,7 +1523,7 @@ export function wrapContainedCommand(
           ? [
               ...places.map((path) => [path, 'whole'] as const),
               ...gitFolders.flatMap((git) => git.fixed.map((path) => [path, isOfProject(path) ? 'open' : 'whole'] as const)),
-              ...places.filter(isClosed).flatMap(withEntries).map((path) => [path, 'no more'] as const),
+              ...places.filter(isClosed).flatMap((path) => withEntries(path)).map((path) => [path, 'no more'] as const),
             ]
           : []),
         ...rightsOfOthers(worktrees, isAlone),
@@ -1607,6 +1628,7 @@ export function wrapContainedCommand(
         gitCommand,
         ownFolders,
         ownHome,
+        ownProfile,
         isSessionTmp,
         readOnlyCwd: options.readOnlyCwd,
       }));
@@ -1672,6 +1694,7 @@ export function wrapContainedCommand(
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,
+        ownProfile,
         before: start,
         isSessionTmp,
         sessionFolder,

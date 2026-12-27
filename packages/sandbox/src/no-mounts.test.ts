@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { expectProfilesToStay } from './harness-profiles.testing.ts';
 import { detectLandlockBackend, detectSeatbeltPath, removeSessionFolder, runContained, sessionFolder } from './index.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
 import { expectSubmodulesToStay } from './submodules.testing.ts';
@@ -172,6 +173,10 @@ test('without bubblewrap a session keeps its files in /tmp, and neither sees tho
   } finally {
     rmSync(theirs, { recursive: true, force: true });
   }
+});
+
+test('a command does not get to what GoodVibes keeps for Antigravity, nor changes a folder that it only gets to read', async () => {
+  if (canRun) await expectProfilesToStay(home);
 });
 
 test('everything here ran without bubblewrap', () => {

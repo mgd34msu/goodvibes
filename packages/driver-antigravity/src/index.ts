@@ -32,7 +32,7 @@ import {
   type ProgramQuestion,
   type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
-import { removeTree } from '@goodvibes/sandbox';
+import { isPathAtOrInside, removeTree } from '@goodvibes/sandbox';
 import {
   ANTIGRAVITY_SIGN_IN_FIRST,
   ANTIGRAVITY_SIGN_IN_METHODS,
@@ -139,7 +139,7 @@ export interface AntigravityDriverOptions {
   readonly onModels?: ((list: DriverModelList) => void) | undefined;
 }
 
-/** In a folder outside `~/.goodvibes`, which a contained program may not see. */
+/** In a folder that is closed to commands. An Antigravity that is contained itself gets only its own part of it. */
 export function antigravityProfilePaths(baseHome: string, profile?: string): AntigravityProfilePaths {
   const profileDir = resolveIsolatedHarnessProfileDir('antigravity', baseHome, profile === undefined
     ? 'default'
@@ -234,8 +234,9 @@ export class AntigravityAgentDriver implements AgentDriver {
     return ['acp', '--gemini-dir', this.paths.geminiDir, '--app-data-dir', ANTIGRAVITY_APP_DATA_NAME];
   }
 
-  private readableFolders(): readonly string[] {
-    return [...userConfigReadBinds(join(homedir(), '.gemini')), ...(this.program.isOwnCopy ? [this.copyDir()] : [])];
+  /** What a contained `program` has to read besides its profile. Nothing else shows it the copy that it is itself. */
+  private readableFolders(program = this.program.path): readonly string[] {
+    return [...userConfigReadBinds(join(homedir(), '.gemini')), ...(isPathAtOrInside(program, this.copyDir()) ? [this.copyDir()] : [])];
   }
 
   /** One run of `agy` beside the conversations. */
@@ -250,7 +251,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       stateDir,
       spawnContainedImpl,
       stdin: 'pipe',
-      extraRoBinds: this.readableFolders(),
+      extraRoBinds: this.readableFolders(argv[0]),
       extraRwBinds: writable,
     });
     const { pid, stdin, stdout, stderr, exited } = handle;

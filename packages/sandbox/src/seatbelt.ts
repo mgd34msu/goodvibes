@@ -22,7 +22,10 @@ import {
   listV4GoodVibesWorktreeRoots,
   macPathVariants,
   matchesForbiddenSystemPath,
+  movedProfiles,
   normalizePathForCompare,
+  type OwnProfile,
+  pathsOfProfile,
   pathEntryLstat,
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
@@ -233,6 +236,8 @@ export function buildSeatbeltRules(
     readonly ownFolders?: readonly string[] | undefined;
     /** The home folder a program has for itself. It lies in GoodVibes' own folder as well. */
     readonly ownHome?: string | undefined;
+    /** See `wrapContainedCommand`. */
+    readonly ownProfile?: OwnProfile | undefined;
     /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly isSessionTmp?: boolean | undefined;
     readonly readOnlyCwd?: boolean | undefined;
@@ -265,6 +270,7 @@ export function buildSeatbeltRules(
   ];
   const relocatedEnvTargets = [
     ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
+    ...movedProfiles(realHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
   ].map((e) => e.path);
   const runLater = runLaterPlaces(realHome, 'macos', extra?.extraRwBinds);
@@ -565,6 +571,9 @@ export function buildSeatbeltRules(
     ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? []), ...(extra?.forGit?.reads ?? [])]),
   ];
   const ownPipes = variantsOf(extra?.forGit?.pipes ?? []);
+  const profileVariants = (paths: readonly string[] = []): readonly string[] => variantsOf(paths.flatMap((path) => pathsOfProfile(path, realHome)));
+  const profileWritable = profileVariants(extra?.ownProfile?.writes);
+  const profileReadable = [...profileWritable, ...profileVariants(extra?.ownProfile?.reads)];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
@@ -688,6 +697,9 @@ export function buildSeatbeltRules(
     ...(extra?.id ? [sandboxNameOf(extra.id)] : []),
   ];
   const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
+  /** Programs look at every folder above one to find its real path. */
+  const wayTo = (escaped: string): string =>
+    `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(escaped, '../'.repeat(up))}")`).join(' ')})`;
 
   const rules = [
     '(version 1)',
@@ -721,15 +733,14 @@ export function buildSeatbeltRules(
       ? listV4GoodVibesWorktreeRoots(homeDir).flatMap((root) => macPathVariants(root)).filter((root) => !root.includes('"'))
           .map((root) => `(allow file-read* (regex #"^${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/\\.git$"))`)
       : []),
-    // Programs look at every folder above it to find its real path.
-    ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map((p) =>
-      `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`),
+    ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map(wayTo),
     ...ownReadable.map((p) => `(allow file-read* (subpath "${p}"))`),
     ...(extra?.settingsFolders ?? []).flatMap((folder) => (folder
       ? [`(allow file-read* ${macPathVariants(folder).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
       : [])),
     ...otherDenyReadRules,
     ...variantsOf([...(extra?.openSettings ?? [])]).map((p) => `(allow file-read* (literal "${p}"))`),
+    ...profileReadable.flatMap((p) => [wayTo(p), `(allow file-read* (subpath "${p}"))`]),
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
@@ -749,7 +760,7 @@ export function buildSeatbeltRules(
       `(when (defined? 'file-write-acl) (deny file-write-acl (subpath "${p}")))`,
     ]),
     ...otherDenyWriteRules,
-    ...openInClosed.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...[...openInClosed, ...profileWritable].flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',
     '(allow system-socket (socket-domain AF_UNIX))',
@@ -758,7 +769,7 @@ export function buildSeatbeltRules(
     ...(isolateNetwork ? [] : [`(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog") (regex #"^${DATABASE_SOCKETS}$"))`]),
     ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
     ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets].map(escapeSbplString)),
-    ...socketRules('allow', ownWritable),
+    ...socketRules('allow', [...ownWritable, ...profileWritable]),
     ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
   ];
   const closed = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];

@@ -21,6 +21,7 @@ import {
   listenForPushes,
   markForCommand,
   openFolder,
+  openGitServers,
   openSafePublic,
   OUT_OF_MEMORY,
   readPieces,
@@ -62,6 +63,7 @@ import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
 import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
+import { gitServersFor } from './git-servers.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -1057,6 +1059,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
+          gitServers: gitServersFor(input.command, cwd, wsRoots.allRoots),
           timeoutMs,
           signal: ctx.signal,
         });
@@ -1421,11 +1424,6 @@ export function createBuiltinCoreTools(options?: {
       const evictExitedForSession = (sessionId: string): void => {
         sessionState.evictExitedBgProcesses(sessionId);
       };
-      evictExitedForSession(ctx.sessionId);
-      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
-      if (runningCount >= 8) {
-        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
-      }
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1442,6 +1440,14 @@ export function createBuiltinCoreTools(options?: {
       const safeWorkspaceRoot = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const bgBinds = resolveContainedWorkspaceBinds(ctx, safeCwd, wsRoots);
+      const servers = containment.useSandbox && !containment.isolateNetwork ? await openGitServers(gitServersFor(cmd, safeCwd, wsRoots.allRoots)) : undefined;
+      // From here on nothing else of the session starts before this one counts.
+      evictExitedForSession(ctx.sessionId);
+      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
+      if (runningCount >= 8) {
+        servers?.end();
+        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
+      }
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
       const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
@@ -1463,6 +1469,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           ...(folder ? { sessionFolder: folder, privateTmpDir } : {}),
+          serversFolder: servers?.folder,
           isDetached: true,
         });
         release = wrapped.release;
@@ -1470,6 +1477,7 @@ export function createBuiltinCoreTools(options?: {
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         const commandEnv = buildSanitizedEnv(env, { ...sshAgentFor(wrapped.containmentStatus, env), TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
+        servers?.addTo(commandEnv, wrapped);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);
         proc = startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
@@ -1481,6 +1489,7 @@ export function createBuiltinCoreTools(options?: {
       } catch (err) {
         release?.();
         void hearPushes?.();
+        servers?.end();
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -1519,6 +1528,7 @@ export function createBuiltinCoreTools(options?: {
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
+        servers?.end();
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
         // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
@@ -1538,7 +1548,7 @@ export function createBuiltinCoreTools(options?: {
           clearTimeout(drainGraceTimer);
         }
         const said = output.text();
-        notes.push(...(wrapped.explain?.(said) ?? []));
+        notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []));
         if (notes.length > 0) {
           void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
         }

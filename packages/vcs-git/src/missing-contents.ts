@@ -3,11 +3,11 @@
  * soon as it needs it. For that of GoodVibes, the person's own Git does it outside of the sandbox, see `prepareContents`. When
  * that fails, it is said what isn't there, and why.
  */
-import { forgetGitSettings, lineFor, NOT_STORED, type ContentsSource } from '@goodvibes/sandbox';
+import { forgetGitSettings, inOneLine, lineFor, NOT_STORED, type ContentsSource } from '@goodvibes/sandbox';
 import { listAllGit, nameText } from './file-names.ts';
 import { commandIn, explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type PartialRepository, type WayToServer } from './hardening.ts';
 import { pickContainment, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
-import { inOneLine, personFor } from './sign-in.ts';
+import { personFor } from './sign-in.ts';
 
 const NEEDS_CONTENTS = new Set([
   'apply', 'archive', 'checkout', 'checkout-index', 'cherry-pick', 'commit', 'merge', 'merge-recursive', 'merge-tree', 'read-tree', 'rebase', 'reset', 'restore',

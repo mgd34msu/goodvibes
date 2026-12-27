@@ -40,7 +40,8 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
   readonly zone: Named | undefined;
   /** What the key that was typed can see. */
   readonly onPlaces: (places: CloudflarePlaces) => void;
-  readonly onDone: () => void;
+  /** `keyFor` is the account that GoodVibes has a new key for. */
+  readonly onDone: (keyFor?: string) => void;
   /** The choice of the account and the domain. */
   readonly children: ReactNode;
 }) {
@@ -59,25 +60,39 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
   const type = (change: Typed): void => setTyped((now) => ({ ...now, ...change }));
   const where = { ...(account ? { accountId: account.id } : {}), ...(zone ? { zoneId: zone.id } : {}) };
 
+  /** The account that a key is for. When it doesn't work in the chosen one, those that it works in can be chosen, too. */
+  const accountFor = async (apiToken: string): Promise<string> => {
+    const found = await call('cloudflare.resources.list', { ...(account ? { accountId: account.id } : {}), apiToken, includeResources: false }) as CloudflarePlaces;
+    const wanted = account ?? found.selectedAccount;
+    // Not every key may read the accounts.
+    if (wanted && (found.accounts.length === 0 || found.accounts.some(({ id }) => id === wanted.id))) {
+      onPlaces(found);
+      return wanted.id;
+    }
+    onPlaces({ ...found, selectedAccount: undefined });
+    if (found.accounts.length === 0) throw new Error(found.warnings[0] ?? 'This key works for no account.');
+    throw new Error(account
+      ? `This key doesn't work in the account "${account.name}". Choose the one it is for, then press the button again.`
+      : found.accounts.length > 1
+        ? 'This key works for several accounts. Choose one, then press the button again.'
+        : 'This key is for another account than before. Choose that one, then press the button again.');
+  };
+
   const saveKey = (event: FormEvent): void => {
     event.preventDefault();
     const bootstrapToken = key.trim();
     const emptied = emptiedSince();
+    let accountId: string | undefined;
     void act(async () => {
-      if (!account) {
-        const found = await call('cloudflare.resources.list', { apiToken: bootstrapToken, includeResources: false }) as CloudflarePlaces;
-        onPlaces(found);
-        if (!found.selectedAccount) {
-          throw new Error(found.accounts.length > 1 ? 'This key works for several accounts. Choose one, then press the button again.' : found.warnings[0] ?? 'This key works for no account.');
-        }
-      }
+      accountId = await accountFor(bootstrapToken);
       const { warnings } = await call('cloudflare.token.create', {
-        ...where, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
+        ...where, accountId, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
       }) as { readonly warnings: readonly string[] };
       return ['GoodVibes has its own key for Cloudflare now.', ...warnings].join(' ');
     }).then((isSaved) => {
       if (isSaved) setKey(emptied(key));
-      onDone();
+      // Before the account is known nothing is changed, and what can be chosen stays.
+      if (accountId) onDone(isSaved ? accountId : undefined);
     });
   };
 
@@ -118,14 +133,14 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
         throw new Error('Switched off, but not everything that GoodVibes made at Cloudflare is deleted. What stays, and why, stands below.');
       }
       return `Switched off, and what GoodVibes had made at Cloudflare is deleted.${configured.operationalToken ? ' Only its key stays, for the next time.' : ''}`;
-    }).then(onDone);
+    }).then(() => onDone());
   };
 
   const connector = (isOpened: boolean): void => {
     void act(async () => {
       await call(isOpened ? 'cloudflare.connector.start' : 'cloudflare.connector.stop', {});
       return isOpened ? 'The tunnel is being opened.' : 'The tunnel is closed.';
-    }).then(onDone);
+    }).then(() => onDone());
   };
 
   const isOpen = isTunnelOpen(status);

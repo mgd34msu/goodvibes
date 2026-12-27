@@ -425,7 +425,7 @@ export function ModelPicker(props: {
 
   /** Which lists are not the ones there are now, and why. */
   const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
-  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].filter(Boolean);
+  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].flatMap((sentence) => sentence || []);
 
   const isAsking = discovering || isReading || !isLoaded;
 

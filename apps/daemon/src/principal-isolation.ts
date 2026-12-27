@@ -579,7 +579,7 @@ const limitedKindOf = (principal: AuthPrincipal | undefined): LimitedRights['kin
   principal?.kind === 'user' && principal.role === 'admin' ? 'projects' : 'chats';
 
 /** For the apps, as `authorizePrincipalRpc` decides about one that may not do everything. */
-const limitedRightsOf = (principal: AuthPrincipal | undefined): LimitedRights => ({
+const limitedRightsOf = (principal: AuthPrincipal): LimitedRights => ({
   kind: limitedKindOf(principal),
   may: CALLS_OF_PAGES.filter((call) => authorizePrincipalRpc(principal, call).ok),
 });
@@ -664,7 +664,7 @@ export async function sanitizeSnapshotForPrincipal(
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
-  if (isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
+  if (principal && isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
 
   if (stripPaths) {
     out = {

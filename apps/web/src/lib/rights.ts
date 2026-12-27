@@ -1,6 +1,6 @@
 /** What is shown on a connection that may not do everything: the pages GoodVibes answers there, and none that it refuses. */
 import { useSyncExternalStore, type ReactNode } from 'react';
-import { mayCall, type CallOfPage, type LimitedRights } from '@goodvibes/contracts';
+import { mayCall, type LimitedRights, type PageNeeds } from '@goodvibes/contracts';
 import type { Destination } from '../app/routes-and-cluster.ts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { SettingsSection } from '../components/settings-sections.ts';
@@ -25,7 +25,7 @@ export const mayDoEverything = (rights: Rights): boolean => rights === undefined
 export const WithFullRights = ({ children }: { readonly children: ReactNode }): ReactNode => (mayDoEverything(useRights()) ? children : null);
 
 /** What fills each page of a row. One without a call has something for every connection, or only for one with full rights. */
-export type PageCalls<Id extends string> = Readonly<Record<Id, CallOfPage | 'all' | 'full'>>;
+export type PageCalls<Id extends string> = Readonly<Record<Id, PageNeeds | 'all' | 'full'>>;
 
 /** Tells which pages of a row a connection may use. */
 export function pagesFor<Id extends string>(rights: Rights, calls: PageCalls<Id>): (id: Id) => boolean {
@@ -41,7 +41,7 @@ export function pageFor<Id extends string>(rights: Rights, calls: PageCalls<Id>,
   return isHere(chosen) ? chosen : (Object.keys(calls) as Id[]).find(isHere) ?? chosen;
 }
 
-const LIBRARY = ['memory.list', 'knowledge.list', 'templates.list'] as const satisfies readonly CallOfPage[];
+const LIBRARY = ['memory.list', 'knowledge.list', 'templates.list'] as const satisfies readonly PageNeeds[];
 
 /** Work lists the agents, and Places has the page of the device itself. */
 export function hasDestination(rights: Rights, destination: Destination): boolean {

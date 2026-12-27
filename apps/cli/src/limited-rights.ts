@@ -1,6 +1,6 @@
 /** What the terminal app offers on a connection that may not do everything. GoodVibes refuses the rest there, so none of it is offered. */
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { mayCall, type CallOfPage, type LimitedRights } from '@goodvibes/contracts';
+import { mayCall, type LimitedRights, type PageNeeds } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from './commands.ts';
 
 type Rights = LimitedRights | undefined;
@@ -20,7 +20,7 @@ export const keepOrSay = async (client: Pick<GoodVibesClient, 'call' | 'getState
   await keepChoice(client, key, value).then(() => undefined, (err: unknown) => whyNotDone(ONLY_HERE[key], err));
 
 /** What a command, screen or row needs. One with 'all' is about the chats themselves or about this window. */
-type Needs = CallOfPage | 'all';
+type Needs = PageNeeds | 'all';
 
 /** One that isn't in a table is only for a connection that may do everything. */
 const isOffered = (rights: Rights, needs: Needs | undefined): boolean =>

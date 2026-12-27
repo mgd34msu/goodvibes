@@ -516,16 +516,11 @@ async function runInBox(run: Run, settings: GitSettings, needs: Needs | undefine
     });
     const res = await runHere([...(filters.relay?.start ?? []), ...boxed.cmd], run, {
       env: { ...hardenedEnv, ...boxed.env, ...(seesAll ? {} : { GIT_CONFIG_GLOBAL: settingsFor(filters, settings) }), ...(taken ? { GIT_INDEX_FILE: taken.path } : {}) },
-      open: boxed.descriptors,
-      onStart: (pid) => {
-        boxed?.started();
-        run.begun(pid);
-      },
     });
     await taken?.putBack();
     return res;
   } finally {
-    boxed?.started();
+    boxed?.ended();
     if (workFolder !== undefined) removeTreeSync(workFolder);
   }
 }

@@ -265,6 +265,7 @@ export class FolderSet {
   }
 }
 
+/** Whether a path that `relative` gave leads out of its folder. The name of a file in it may begin with two dots too. */
 export function escapesRelative(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }

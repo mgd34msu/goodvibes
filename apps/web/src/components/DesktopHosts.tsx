@@ -18,6 +18,7 @@ import {
   accessOf,
   goToHost,
   hostOfEnvironment,
+  hostOfLeftOut,
   hostOfNewWindow,
   hostsView,
   openHost,
@@ -375,7 +376,7 @@ function HostDialog({ form, onClose, onSaved }: {
 
 /** The list in the settings. */
 export function DesktopHostsCard({ onNotify }: { readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void }) {
-  const { hosts, shownId, callingId } = useHostsView();
+  const { hosts, leftOut, shownId, callingId } = useHostsView();
   const [removing, setRemoving] = useState<SavedHost | undefined>(undefined);
   const say = useRef(onNotify);
   say.current = onNotify;
@@ -430,6 +431,28 @@ export function DesktopHostsCard({ onNotify }: { readonly onNotify: (message: st
           </div>
         </div>
       ))}
+      {leftOut?.map((entry) => {
+        const host = hostOfLeftOut(entry);
+        return (
+          <div key={host.id} className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+            <div className="gv-row-wrap" style={{ gap: 6 }}>
+              <strong>{host.label}</strong>
+              <span className="gv-pill gv-pill-warn">can’t be used</span>
+              <span className="gv-muted" style={{ overflowWrap: 'anywhere' }}>{entry.why}</span>
+            </div>
+            <div className="gv-row" style={{ gap: 6 }}>
+              {/^[\w.-]+$/.test(host.id) && (
+                <button type="button" className="gv-icon-btn" aria-label={`Change ${host.label}`} title="Change" onClick={() => showHosts({ form: { typed: { ...typedHostOf(host), routeTier: undefined }, goesThere: false } })}>
+                  <Pencil size={13} />
+                </button>
+              )}
+              <button type="button" className="gv-icon-btn" aria-label={`Remove ${host.label}`} title="Remove" onClick={() => setRemoving(host)}>
+                <Trash2 size={13} />
+              </button>
+            </div>
+          </div>
+        );
+      })}
       {removing && (
         <ConfirmDialog
           open

@@ -43,7 +43,7 @@ import {
 } from './plugin-build.ts';
 import { readRegularFileBounded, verifyCliMarketplaceCatalog } from './plugin-catalog-policy.ts';
 import { posixSingleQuote } from './ssh-remote.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { PLUGINS_OVER_SSH } from './tui/setting-switches.ts';
 import { doStoppably } from './waiting-note.ts';
 import type { SlashCommandContext } from './commands.ts';
@@ -314,7 +314,7 @@ export function formatRenderedPluginPanel(
     bodyParts.push(...formatStructuredPanelWidgetsText(structured));
   }
   if (bodyParts.length === 0 && typeof panel.content === 'string' && panel.content.length > 0) {
-    bodyParts.push(sanitizeDisplayText(panel.content));
+    bodyParts.push(plainLines(panel.content).join('\n'));
   }
 
   if (bodyParts.length > 0) {

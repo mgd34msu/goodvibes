@@ -25,7 +25,7 @@ import {
   type WorkflowRunView,
   type WorkflowUse,
 } from '@goodvibes/contracts';
-import { onceAfterImport, RunPlaces, runSchemaMigrations, type LeavePlace } from '@goodvibes/kernel';
+import { onceAfterImport, RunPlaces, runSchemaMigrations, withUnseenNamed, type LeavePlace } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
@@ -914,7 +914,7 @@ export class WorkflowEngine {
     return {
       stepId: stepRes.stepId,
       stepName: stepDef?.name ?? stepRes.stepId,
-      prompt: stepDef ? interpolateWorkflowPrompt(stepDef.prompt, inputs) : `Approve step ${stepRes.stepId}`,
+      prompt: stepDef ? withUnseenNamed(interpolateWorkflowPrompt(stepDef.prompt, inputs)) : `Approve step ${stepRes.stepId}`,
       ...(stepDef?.choices && stepDef.choices.length > 0 ? { choices: [...stepDef.choices] } : {}),
       requestedAt: stepRes.startedAt ?? stepRes.finishedAt ?? fallbackRequestedAt,
     };
@@ -2072,11 +2072,10 @@ export class WorkflowEngine {
             pendingSteps.delete(stepId);
             const requestedAt = Date.now();
             try {
-              const interpolatedPrompt = interpolateWorkflowPrompt(step.prompt, inputs);
               const pendingApproval: WorkflowPendingApproval = {
                 stepId: step.id,
                 stepName: step.name,
-                prompt: interpolatedPrompt,
+                prompt: withUnseenNamed(interpolateWorkflowPrompt(step.prompt, inputs)),
                 ...(step.choices && step.choices.length > 0 ? { choices: [...step.choices] } : {}),
                 requestedAt,
               };

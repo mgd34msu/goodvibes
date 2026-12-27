@@ -247,7 +247,6 @@ export const SHARED_MODULE_TABLE_DDLS: Readonly<Record<string, string>> = Object
   mod_workflows: MOD_WORKFLOWS_DDL,
   mod_bookmarks: MOD_BOOKMARKS_DDL,
   mod_channel_profiles: MOD_CHANNEL_PROFILES_DDL,
-  mod_channel_waiting_messages: MOD_CHANNEL_WAITING_MESSAGES_DDL,
   mod_memories: MOD_MEMORIES_DDL,
   mod_occasions: MOD_OCCASIONS_DDL,
   mod_owner_profile: MOD_OWNER_PROFILE_DDL,

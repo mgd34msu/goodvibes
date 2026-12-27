@@ -3,13 +3,16 @@ import type { CommitRun, CommitState, LimitedRights } from '@goodvibes/contracts
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
+import { collapseHome } from '../splash.ts';
 import {
   beginModal,
   clipText,
   computeModalFrameLayout,
   drawList,
+  drawNarrowList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -18,7 +21,6 @@ import {
   scrollCountText,
   searchRow,
   typedText,
-  wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
@@ -26,13 +28,23 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { failedNotice, noticeLine } from './notice.ts';
+import { failedNotice, narrowNoticeRows, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
 // ---------------------------------------------------------------------------
 
 export type ChangesViewScope = 'session' | 'working' | 'staged' | 'head';
+
+/** In the order in which the window shows them. */
+export const CHANGES_VIEWS: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
+
+const VIEW_NAMES: Readonly<Record<ChangesViewScope, string>> = {
+  working: 'Unstaged',
+  staged: 'Staged',
+  head: 'All',
+  session: 'This Chat',
+};
 
 export interface ChangedFileEntry {
   readonly path: string;
@@ -113,7 +125,7 @@ export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(ru
 const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
   ...(canStopCommit(commit?.run) && !commit?.isOnlyShown ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
-  ['tab', 'scope'],
+  ['tab', 'view'],
   ...(commit?.isOnlyShown ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
   ['c', 'comment'],
   ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
@@ -123,21 +135,19 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
   ['esc', 'close'],
 ];
 
+/** In a low window the changed lines need the row more than the last hints do. */
+const changesSize = (rows: number): { readonly height: number; readonly center: true; readonly mostHintRows: number } => {
+  const height = fitModalPresetHeight(rows, 'workspace');
+  return { height, center: true, mostHintRows: height < 18 ? 2 : 3 };
+};
+
 const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
 
 /** The line that says what was done, what went wrong, or what is being done. */
 const noticeOf = (input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): string | undefined =>
   (input.commit?.run ? `• ${commitRunLine(input.commit.run)}` : input.statusNotice);
 
-/** A text in at most so many rows. The last one ends with "…" when there is more. */
-function rowsOf(text: string, width: number, most: number): string[] {
-  const rows = wrapLines(sanitizeModalInput(text), width);
-  return rows.length > most ? [...rows.slice(0, most - 1), clipText(rows.slice(most - 1).join(' '), width)] : rows;
-}
-
-/** The notice above the list of a narrow window: one row where there is little room, at most three. */
-const narrowNoticeRows = (notice: string | undefined, width: number, room: number): string[] =>
-  (!notice || room < 1 ? [] : rowsOf(notice, width, Math.max(1, Math.min(3, Math.floor(room / 5)))));
+const rowsOf = (text: string, width: number, most: number): string[] => firstLines(sanitizeModalInput(text), width, most);
 
 /** What stands above the changed lines of a file, as rows. */
 function headOfFile(focused: ChangedFileEntry | undefined, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
@@ -196,8 +206,7 @@ export function measureChangesDiffMaxScroll(input: {
 
   const layout = computeModalFrameLayout(input.cols, input.rows, {
     hints: changesHints(input.scope, selected, input.commit),
-    height: fitModalPresetHeight(input.rows, 'workspace'),
-    center: true,
+    ...changesSize(input.rows),
   });
   const bodyTop = layout.top + 2;
   const innerW = layout.r - layout.l + 1;
@@ -219,7 +228,7 @@ export function measureChangesDiffMaxScroll(input: {
     wrapW = Math.max(1, insetW - 4);
     roomLines = Math.max(1, insetRoom - headOfFile(focused, notice, wrapW).length);
   } else {
-    const curTop = bodyTop + narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length;
+    const curTop = bodyTop + (notice ? narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length : 0);
     const availH = Math.max(0, listBottom - curTop + 1);
     if (availH >= 7) {
       const fileCount = Math.max(1, input.files.length);
@@ -272,19 +281,17 @@ export function buildChangesModal(input: {
     title: 'Changes',
     sub: subLabel,
     hints: changesHints(input.scope, selected, input.commit),
-    height: fitModalPresetHeight(input.rows, 'workspace'),
-    center: true,
+    ...changesSize(input.rows),
     tokens,
     isLight: input.isLight,
   });
 
-  const scopes: readonly ChangesViewScope[] = ['working', 'staged', 'head', 'session'];
   if (frame.top <= frame.bottom) {
     drawTabs(
       frame.canvas,
       frame.l,
       frame.top,
-      scopes.map((s) => ({ id: s, label: s, active: s === input.scope })),
+      CHANGES_VIEWS.map((s) => ({ id: s, label: VIEW_NAMES[s], active: s === input.scope })),
       frame.r,
     );
   }
@@ -341,9 +348,9 @@ export function buildChangesModal(input: {
     } else {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
-      const isProblem = notice === undefined && input.problem !== undefined && input.files.length === 0;
-      for (const row of narrowNoticeRows(isProblem ? input.problem : notice, innerW, listBottom - bodyTop + 1)) {
-        frame.canvas.put(frame.l, curTop, row, isProblem ? { fg: tokens.error } : noticeStyle);
+      const said = notice ?? (input.files.length === 0 ? input.problem : undefined);
+      for (const row of said ? narrowNoticeRows(said, innerW, listBottom - bodyTop + 1) : []) {
+        frame.canvas.put(frame.l, curTop, row, notice ? noticeStyle : { fg: tokens.error });
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);
@@ -454,14 +461,16 @@ export function buildBookmarksModal(input: {
       ? [
           { text: focused.label, style: { fg: tokens.text, bold: true } },
           { text: '' },
-          ...(focused.savedPath ? [{ text: `Saved file: ${focused.savedPath}`, style: { fg: tokens.textMuted } }] : []),
+          ...(focused.savedPath ? [{ text: `Saved file: ${collapseHome(focused.savedPath)}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Saved: ${new Date(focused.createdAt).toLocaleString()}`, style: { fg: tokens.textFaint } },
         ]
       : [{ text: 'What a bookmark is about stands here.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, bodyTop, focused && {
+      text: focused.savedPath ? `${focused.label} · Saved file: ${collapseHome(focused.savedPath)}` : focused.label,
+      style: { fg: tokens.textMuted },
+    });
   }
   return finishModal(frame);
 }

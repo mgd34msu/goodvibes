@@ -39,8 +39,19 @@
         "recommends": ["gstreamer1.0-libav", "gstreamer1.0-plugins-bad"]
       }
     },
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    },
     "category": "DeveloperTool",
-    "shortDescription": "GoodVibes v4 desktop shell",
-    "longDescription": "Thin Tauri v2 desktop application wrapping the GoodVibes v4 WebUI with local daemon discovery, hardened CSP, validated deep links, multi-host switching, and workspace-contained desktop integrations."
+    "shortDescription": "Coding agent and personal assistant",
+    "longDescription": "An autonomous coding agent and personal assistant that runs on your own machine, with the models and agent programs of your choice."
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["goodvibes"]
+      }
+    }
   }
 }

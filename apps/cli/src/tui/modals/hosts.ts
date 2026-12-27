@@ -10,8 +10,8 @@ import {
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
-  clipText,
   drawList,
+  drawNarrowList,
   finishModal,
   fitModalPresetHeight,
   inset,
@@ -26,7 +26,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { noticeLine, putNarrowNotice } from './notice.ts';
 
 export const HOST_ROUTE_TIERS: readonly RouteKind[] = [
   'loopback',
@@ -83,7 +83,18 @@ export function filterHostModalEntries(
 
 /** A host of the user's that wasn't called yet has no state to show. */
 const stateOf = ({ powerState, status }: HostModalEntry): string =>
-  powerState === 'unknown' ? 'not called yet' : status === powerState ? powerState : `${powerState}, ${status}`;
+  powerState === 'unknown' ? 'not called yet' : status === powerState ? powerState : `${powerState}, ${status === 'draining' ? 'takes no new work' : status}`;
+
+const pairingLine = ({ tokenRef }: HostModalEntry): string => (tokenRef?.startsWith('env:')
+  ? `Its key comes from the variable ${sanitizeModalInput(tokenRef.slice('env:'.length))}.`
+  : tokenRef ? 'Paired with this computer.' : 'Not paired with this computer yet.');
+
+const FORM_HELP = {
+  address: `The address begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`,
+  kept: 'It is kept in hosts.json, which only you can read. Keep keys and passwords out of the address.',
+  isDefault: 'GoodVibes opens on the default host as long as it can be reached.',
+  pairing: 'To pair this computer with it, run "goodvibes pair" there and enter the code here. A code works once and for 5 minutes.',
+} as const;
 
 export function buildHostsModal(input: {
   readonly mode: 'browse' | 'form';
@@ -196,20 +207,13 @@ export function buildHostsModal(input: {
       const detailH = Math.max(4, frame.bottom - curTop + 1);
       if (detailW >= 12 && detailH >= 4) {
         const p = inset(frame.canvas, listX1 + 3, curTop, detailW, detailH);
-        const lines: InsetLine[] = [
-          { text: `The address begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`, style: { fg: tokens.textMuted } },
-          { text: '' },
-          { text: 'It is kept in hosts.json, which only you can read. Keep keys and passwords out of the address.', style: { fg: tokens.textMuted } },
-          { text: '' },
-          { text: 'GoodVibes opens on the default host as long as it can be reached.', style: { fg: tokens.textMuted } },
-          { text: '' },
-          { text: 'To pair this computer with it, run "goodvibes pair" there and enter the code here. A code works once and for 5 minutes.', style: { fg: tokens.textMuted } },
-        ];
-        insetLines(frame.canvas, p, p.l, p.top, lines);
+        const lines: InsetLine[] = Object.values(FORM_HELP).flatMap((text) => [{ text, style: { fg: tokens.textMuted } }, { text: '' }]);
+        insetLines(frame.canvas, p, p.l, p.top, lines.slice(0, -1));
       }
     } else {
-      const res = drawList(frame.canvas, { rows: formRows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-      frame.hintRight = scrollCountText(res.above, res.below);
+      const { focusedField: at } = f;
+      const text = at === 0 ? FORM_HELP.kept : at === 4 ? FORM_HELP.isDefault : at === 5 ? FORM_HELP.pairing : FORM_HELP.address;
+      drawNarrowList(frame, formRows, curTop, { text, style: { fg: tokens.textMuted } });
     }
     return finishModal(frame);
   }
@@ -254,6 +258,10 @@ export function buildHostsModal(input: {
         };
       });
 
+  const toRemove = input.hosts.find(({ id }) => id === input.confirmRemoveId);
+  const question: InsetLine | undefined = input.confirmRemoveId
+    ? { text: `Remove the host "${sanitizeModalInput(toRemove?.label ?? input.confirmRemoveId)}"? (y/⏎ remove · n/esc keep)`, style: { fg: tokens.warning, bold: true } }
+    : input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
   if (twoCol) {
     const listX1 = frame.l + Math.floor(innerW * 0.56);
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
@@ -262,17 +270,8 @@ export function buildHostsModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     if (detailW >= 12 && detailH >= 4) {
       const p = inset(frame.canvas, listX1 + 3, bodyTop, detailW, detailH);
-      const noticeLines: InsetLine[] = [];
-      if (input.confirmRemoveId) {
-        noticeLines.push(
-          { text: `Remove the host "${sanitizeModalInput(input.confirmRemoveId)}"? (y/⏎ remove · n/esc keep)`, style: { fg: tokens.warning, bold: true } },
-          { text: '' },
-        );
-      } else if (input.statusNotice) {
-        noticeLines.push(noticeLine(input.statusNotice, tokens), { text: '' });
-      }
       const detailLines: InsetLine[] = [
-        ...noticeLines,
+        ...(question ? [question, { text: '' }] : []),
         ...(focused
           ? [
               { text: sanitizeModalInput(focused.label), style: { fg: tokens.text, bold: true } },
@@ -284,14 +283,7 @@ export function buildHostsModal(input: {
               { text: `State: ${stateOf(focused)}`, style: { fg: focused.powerState === 'online' ? tokens.success : tokens.warning } },
               { text: `Connection: ${sanitizeModalInput(focused.connection)}`, style: { fg: tokens.textFaint } },
               ...(focused.saved ? [{ text: 'You added it. Ctrl+D removes it.', style: { fg: tokens.textFaint } }] : []),
-              ...(focused.saved
-                ? [{
-                    text: focused.tokenRef?.startsWith('env:')
-                      ? `Its key comes from the variable ${sanitizeModalInput(focused.tokenRef.slice('env:'.length))}.`
-                      : focused.tokenRef ? 'This computer is paired with it.' : 'This computer is not paired with it yet.',
-                    style: { fg: tokens.textFaint },
-                  }]
-                : []),
+              ...(focused.saved ? [{ text: pairingLine(focused), style: { fg: tokens.textFaint } }] : []),
               ...(input.powerSummary ? [{ text: '' }, { text: sanitizeModalInput(input.powerSummary), style: { fg: tokens.textFaint } }] : []),
             ]
           : [{ text: 'Enter goes on with the selected host. Ctrl+N adds one.', style: { fg: tokens.textFaint } }]),
@@ -299,22 +291,11 @@ export function buildHostsModal(input: {
       insetLines(frame.canvas, p, p.l, p.top, detailLines);
     }
   } else {
-    let curTop = bodyTop;
-    if (input.confirmRemoveId && curTop < frame.bottom) {
-      frame.canvas.put(
-        frame.l,
-        curTop,
-        clipText(`Remove "${sanitizeModalInput(input.confirmRemoveId)}"? y/n`, innerW),
-        { fg: tokens.warning, bold: true },
-      );
-      curTop += 1;
-    } else if (input.statusNotice && curTop < frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    const listTop = question && bodyTop < frame.bottom ? putNarrowNotice(frame, bodyTop, question) : bodyTop;
+    drawNarrowList(frame, rows, listTop, focused && {
+      text: [`${sanitizeModalInput(focused.label)}: ${sanitizeModalInput(focused.url)}, ${stateOf(focused)}.`, focused.saved ? pairingLine(focused) : ''].join(' '),
+      style: { fg: tokens.textMuted },
+    });
   }
   return finishModal(frame);
 }

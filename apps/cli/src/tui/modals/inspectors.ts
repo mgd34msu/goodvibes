@@ -3,6 +3,7 @@ import type { ListedHook, ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
+import { collapseHome } from '../splash.ts';
 import {
   beginModal,
   clipText,
@@ -10,7 +11,9 @@ import {
   drawKeycap,
   drawList,
   drawMeter,
+  drawNarrowList,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -27,7 +30,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
 import { sanitizeModalInput, textRows } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Context Inspector Modal
@@ -39,24 +42,15 @@ export interface ContextMessageSummary {
   readonly tokens: number;
 }
 
-export function contextInspectorHeaderLines(warnCompact: boolean): number {
-  return warnCompact ? 4 : 3;
-}
-
 const CONTEXT_INSPECTOR_HINTS: readonly KitHint[] = [
   ['↑↓', 'scroll'],
   ['c', 'shorten the chat'],
   ['esc', 'close'],
 ];
 
-export function computeContextInspectorMaxScrollBack(
-  messageCount: number,
-  maxBodyRows: number,
-  warnCompact: boolean,
-): number {
-  const visibleRows = Math.max(1, maxBodyRows - contextInspectorHeaderLines(warnCompact));
-  return Math.max(0, messageCount - visibleRows);
-}
+/** The first of these texts that fits, or the last one. */
+const fitting = (width: number, ...texts: readonly string[]): string =>
+  clipText(texts.find((text) => getDisplayWidth(text) <= width) ?? texts.at(-1) ?? '', width);
 
 /** Measure exact visible message rows and maximum `scrollBack` for `buildContextInspectorModal`. */
 export function measureContextInspectorScroll(
@@ -123,35 +117,25 @@ export function buildContextInspectorModal(input: {
       gradient: !warnCompact,
     });
   }
+  const total = `${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)`;
+  const lastRequest = input.lastRequestTokens ? ` · last request ${input.lastRequestTokens.toLocaleString()}` : '';
+  const totals = input.program ? [`The messages take about ${totalMsgTokens.toLocaleString()} tokens`]
+    : input.contextWindow === undefined ? ['Counting the tokens…']
+    : [`Total: ${total}${lastRequest}`, `Total: ${total}`, total];
+  const tools = `tools ${input.toolSchemaTokens.toLocaleString()}`;
+  const rest = Math.max(0, (input.usedTokens ?? 0) - input.toolSchemaTokens).toLocaleString();
+  const parts = input.program ? [`Not counted: the instructions and tools of ${input.program}`]
+    : input.usedTokens !== undefined ? [`Of these: ${tools} · instructions, messages and tool output ${rest}`, `Of these: ${tools} · all the rest ${rest}`]
+    : input.contextWindow === undefined ? []
+    : [`Of these: instructions ${input.systemTokens.toLocaleString()} · ${tools} · messages ${totalMsgTokens.toLocaleString()}`];
   frame.canvas.put(
     input.program ? frame.l : frame.l + meterW + 2,
     y,
-    clipText(
-      input.program
-        ? `The messages take about ${totalMsgTokens.toLocaleString()} tokens`
-        : input.contextWindow === undefined
-        ? 'Counting the tokens…'
-        : `Total: ${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last request ${input.lastRequestTokens.toLocaleString()}` : ''}`,
-      Math.max(1, input.program ? innerW : innerW - meterW - 2),
-    ),
+    fitting(Math.max(1, input.program ? innerW : innerW - meterW - 2), ...totals),
     { fg: tokens.text, bold: true },
   );
   y += 1;
-  frame.canvas.put(
-    frame.l,
-    y,
-    clipText(
-      input.program
-        ? `Not counted: the instructions and tools of ${input.program}`
-        : input.usedTokens !== undefined
-        ? `Of these: tools ${input.toolSchemaTokens.toLocaleString()} · instructions, messages and tool output ${Math.max(0, input.usedTokens - input.toolSchemaTokens).toLocaleString()}`
-        : input.contextWindow === undefined
-          ? ''
-          : `Of these: instructions ${input.systemTokens.toLocaleString()} · tools ${input.toolSchemaTokens.toLocaleString()} · messages ${totalMsgTokens.toLocaleString()}`,
-      innerW,
-    ),
-    { fg: tokens.textMuted },
-  );
+  frame.canvas.put(frame.l, y, fitting(innerW, ...parts), { fg: tokens.textMuted });
   y += 1;
   if (warnCompact && y <= frame.bottom) {
     frame.canvas.put(
@@ -206,6 +190,10 @@ export interface CompactionHistoryEntry {
   readonly qualityScore?: number | undefined;
 }
 
+/** Below zero when what replaced the messages is longer than they were. */
+const percentShorter = ({ beforeTokens, afterTokens }: Pick<CompactionHistoryEntry, 'beforeTokens' | 'afterTokens'>): number =>
+  beforeTokens > 0 ? Math.round(((beforeTokens - afterTokens) / beforeTokens) * 100) : 0;
+
 export function buildCompactionModal(input: {
   readonly entries: readonly CompactionHistoryEntry[];
   readonly problem?: string | undefined;
@@ -229,15 +217,15 @@ export function buildCompactionModal(input: {
     isLight: input.isLight,
   });
   const rows: KitRow[] = input.entries.length === 0
-    ? [{ label: input.problem ? sanitizeModalInput(input.problem) : 'This chat has not been shortened yet.', muted: true }]
+    ? [{ label: input.problem ? NOT_LOADED : 'This chat has not been shortened yet.', muted: true }]
     : input.entries.map((e, idx) => {
-        const savingsPct = e.beforeTokens > 0 ? Math.round(((e.beforeTokens - e.afterTokens) / e.beforeTokens) * 100) : 0;
+        const savingsPct = percentShorter(e);
         const gradeStr = e.qualityGrade ? `grade ${e.qualityGrade}` : '';
         return {
           mark: e.trigger === 'manual' ? '◆' : '●',
           markFg: e.trigger === 'manual' ? tokens.brand : tokens.accent,
-          label: `${new Date(e.createdAt).toLocaleString()} · ${e.beforeMessages} → ${e.afterMessages} messages`,
-          right: [`-${savingsPct}%`, gradeStr].filter(Boolean).join(' · '),
+          label: `${new Date(e.createdAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })} · ${e.beforeMessages} → ${e.afterMessages} messages`,
+          right: [savingsPct > 0 ? `-${savingsPct}%` : 'not shorter', gradeStr].filter(Boolean).join(' · '),
           rightFg: savingsPct >= 30 ? tokens.success : tokens.textMuted,
           selected: idx === clamped,
           hitId: `compaction:${idx}`,
@@ -251,8 +239,9 @@ export function buildCompactionModal(input: {
     const res = drawList(frame.canvas, { rows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, frame.top, frame.r - (listX1 + 3) + 1, Math.max(6, frame.bottom - frame.top + 1));
+    const problem = input.problem ? [noticeLine(input.problem, tokens), { text: '' }] : [];
     if (focused) {
-      const savingsPct = focused.beforeTokens > 0 ? Math.max(0, (focused.beforeTokens - focused.afterTokens) / focused.beforeTokens) : 0;
+      const savingsPct = Math.max(0, percentShorter(focused));
       let y = p.top;
       frame.canvas.put(p.l, y, clipText(new Date(focused.createdAt).toLocaleString(), p.r - p.l + 1), { fg: tokens.text, bold: true, bg: p.bg });
       y += 1;
@@ -260,12 +249,14 @@ export function buildCompactionModal(input: {
       y += 2;
       if (y <= p.bottom) {
         const mw = Math.min(20, Math.max(8, Math.floor((p.r - p.l + 1) * 0.45)));
-        drawMeter(frame.canvas, p.l, y, mw, savingsPct, { gradient: true });
-        frame.canvas.put(p.l + mw + 2, y, `${Math.round(savingsPct * 100)}% shorter`, { fg: tokens.success, bold: true, bg: p.bg });
+        drawMeter(frame.canvas, p.l, y, mw, savingsPct / 100, { gradient: true });
+        const [said, fg] = savingsPct > 0 ? [`${savingsPct}% shorter`, tokens.success] : ['not shorter', tokens.textMuted];
+        frame.canvas.put(p.l + mw + 2, y, said, { fg, bold: true, bg: p.bg });
         y += 2;
       }
       if (y <= p.bottom) {
         insetLines(frame.canvas, p, p.l, y, [
+          ...problem,
           { text: `Messages: ${focused.beforeMessages} → ${focused.afterMessages}`, style: { fg: tokens.textMuted } },
           { text: `Tokens: ${focused.beforeTokens.toLocaleString()} → ${focused.afterTokens.toLocaleString()}`, style: { fg: tokens.textMuted } },
           ...(focused.qualityGrade ? [{ text: `Quality: Grade ${focused.qualityGrade}${focused.qualityScore !== undefined ? ` (${Math.round(focused.qualityScore * 100)}%)` : ''}`, style: { fg: tokens.accent } }] : []),
@@ -273,15 +264,14 @@ export function buildCompactionModal(input: {
       }
     } else {
       insetLines(frame.canvas, p, p.l, p.top, [
-        ...(input.problem ? [noticeLine(input.problem, tokens), { text: '' }] : []),
+        ...problem,
         { text: 'Shorten the chat now', style: { fg: tokens.text, bold: true } },
         { text: '' },
         { text: 'What the model reads becomes shorter when a chat has become long. You can bring back here what was shortened.', style: { fg: tokens.textMuted } },
       ]);
     }
   } else {
-    const res = drawList(frame.canvas, { rows, top: frame.top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, input.problem ? putNarrowNotice(frame, frame.top, noticeLine(input.problem, tokens)) : frame.top);
   }
   return finishModal(frame);
 }
@@ -391,7 +381,7 @@ export function buildShortcutsHelpModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     ...window,
     title: 'Keys',
-    sub: 'change them in ~/.goodvibes/v4/keybindings.json',
+    sub: `change them in ${input.keybindings?.filePath ? collapseHome(input.keybindings.filePath) : 'keybindings.json'}`,
     hints: firstRowOfEnd > 0 ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     tokens,
     isLight: input.isLight,
@@ -527,7 +517,7 @@ const openItemHints = (view: OpenItemView): readonly KitHint[] => [
 function openItemParts(item: ResourceInspectorItem, view: OpenItemView) {
   const layout = computeModalFrameLayout(view.cols, view.rows, { hints: openItemHints(view), height: fitModalPresetHeight(view.rows, 'tall'), center: true });
   const width = layout.innerWidth;
-  const notices = view.statusNotice ? wrapAnsiLine(sanitizeModalInput(view.statusNotice), width).slice(0, 5) : [];
+  const notices = view.statusNotice ? firstLines(sanitizeModalInput(view.statusNotice), width, 5) : [];
   const name = wrapAnsiLine(sanitizeModalInput(item.label), width);
   const desc = item.desc ? wrapAnsiLine(sanitizeModalInput(item.desc), width) : [];
   const lines = [...name, ...desc, '', ...textRows(item, item.detailLines.join('\n'), width)];
@@ -638,15 +628,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     insetLines(frame.canvas, p, p.l, p.top, lines);
     if (focused && !focused.isSearch && !focused.isNew) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
   } else {
-    let curTop = bodyTop;
-    const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, input.statusNotice ? putNarrowNotice(frame, bodyTop, noticeLine(input.statusNotice, tokens)) : bodyTop);
   }
   return finishModal(frame);
 }

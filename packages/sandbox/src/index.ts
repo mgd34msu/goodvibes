@@ -125,6 +125,7 @@ export {
   isInOneOf,
   isPathAtOrInside,
   isPathEqual,
+  escapesRelative,
   isV4GoodVibesWorktreePath,
   isWindowsStylePath,
   leadsElsewhere,

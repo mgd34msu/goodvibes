@@ -233,6 +233,12 @@ export function sanitizeDisplayText(input: string): string {
   return stripAllAnsi(input).replace(SINGLE_LINE_CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/** The lines of a text from outside with the columns they have, without anything that a terminal would act on. */
+export const plainLines = (text: string): readonly string[] => stripAllAnsi(text.replace(/\r\n?/g, '\n'))
+  .replace(/\t/g, '  ')
+  .trimEnd()
+  .split('\n');
+
 /** The output of a program with each line as it ended: progress bars write the same line again and again. */
 export function withLinesAsTheyEnded(output: string): string {
   if (!output.includes('\r')) return output;

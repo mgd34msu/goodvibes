@@ -39,8 +39,8 @@ export const NOTES_TABLE = 'decision_notes';
  * through the key.
  */
 export const QUESTIONS_TABLE = 'decision_questions';
-/** Small facts about the file itself: `carried_from_bytes`, the file's size when it was carried forward to version 6. */
-export const META_TABLE = 'decision_log_meta';
+/** For small facts about the file itself. Nothing is kept there now. */
+const META_TABLE = 'decision_log_meta';
 
 const QUESTIONS_SCHEMA = `
 CREATE TABLE ${QUESTIONS_TABLE} (
@@ -113,11 +113,8 @@ const MIGRATIONS: Readonly<Record<number, string>> = {
     `INSERT INTO ${NOTES_TABLE} (decision_id, kind, payload, at)
      SELECT id, '${kind}', ${kind}, NULL FROM ${TABLE} WHERE status = 'answered' AND ${kind} IS NOT NULL;`).join('\n'),
   4: 'SELECT 1;',
-  // Rows written before keep their questions in `entry` until the log's background pass moves them to the
-  // questions table (SqliteDecisionLog.carryForward); the size the file had now is kept for the notice that
-  // says how much space came back.
-  5: `ALTER TABLE ${TABLE} ADD COLUMN questions_hash ${declaration(written(false))};${QUESTIONS_SCHEMA}
-    INSERT INTO ${META_TABLE} (key, value) SELECT 'carried_from_bytes', CAST(page_count * page_size AS TEXT) FROM pragma_page_count(), pragma_page_size();`,
+  // Rows written before keep their questions in `entry`.
+  5: `ALTER TABLE ${TABLE} ADD COLUMN questions_hash ${declaration(written(false))};${QUESTIONS_SCHEMA}`,
 };
 
 const SCHEMA = `
@@ -205,9 +202,8 @@ export function openLog(path: string): Database {
   try {
     db.exec('PRAGMA trusted_schema = OFF;');
     db.exec('PRAGMA busy_timeout = 1000;');
-    // A new file frees the pages pruning empties a batch at a time (PRAGMA incremental_vacuum), so space comes
-    // back without a whole-file rewrite. It takes effect only before the first table exists; on an older file it
-    // waits for the one-time rewrite after its rows are carried forward (SqliteDecisionLog.finishCarryForward).
+    // The space of deleted entries goes back to the disk in small pieces (SqliteDecisionLog.forget), without a rewrite
+    // of the whole file. It takes effect only before the first table exists.
     db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     // This connection writes batched notes and pruning unsynced; entries go
     // through the synced writer (openSyncedWriter, sqlite.ts).

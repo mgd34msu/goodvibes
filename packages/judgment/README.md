@@ -99,10 +99,11 @@ the answer (`recordReadings`, `recordAction`) never throws: the work it
 describes already happened, so a failed note is counted and reported through
 `withDecisionLog`'s `onUnrecordedNote` instead.
 
-`SqliteDecisionLog.prune({ before, maxEntries, batch })` deletes, oldest first
-and at most `batch` at a time, the entries older than `before` or beyond the
-newest `maxEntries`, with their notes; an entry with a `truth` note is always
-kept. The engine applies 30 days and 100,000 entries after start-up and daily.
+`SqliteDecisionLog.forget(before)` deletes the entries recorded before that
+time with their notes, oldest first and in short pieces, and gives their space
+back to the disk; an entry with a `truth` note and one the user answered
+(`OWNER_ANSWERS`) are always kept. GoodVibes does it for what is older than 30
+days, shortly after its start and every hour.
 
 Decision IDs are opaque exact keys, not timestamps or a UUID-format contract.
 New SQLite IDs preserve every UUIDv7 hex nibble through a one-to-one a–p

@@ -1,11 +1,11 @@
-import { detailsNotice, listNotices, rankModels, rankProviders, type ModelLists } from '@goodvibes/client-runtime';
+import { detailsNotice, isModelMeant, listNotices, rankModels, rankProviders, type ModelLists } from '@goodvibes/client-runtime';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
-  clipText,
   drawList,
   drawMeter,
-  drawTabs,
+  drawNarrowList,
+  drawPills,
   finishModal,
   fitModalPresetHeight,
   inset,
@@ -19,7 +19,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { NOT_LOADED, noticeLine } from './notice.ts';
+import { isFailure, NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 /** The models that GoodVibes can get at more than one provider. */
 const SEVERAL_PROVIDERS = 'Several Providers';
@@ -134,17 +134,9 @@ function cleanDisplayModelName(m: ModelCatalogEntry): string {
   return raw;
 }
 
-/** Score a model STRICTLY against its bare model name / display name (never provider or upstream vendor prefix). */
-function scoreBareModelMatch(m: ModelCatalogEntry, q: string): number {
-  const bare = getBareModelName(m).toLowerCase();
-  const disp = cleanDisplayModelName(m).toLowerCase();
-  if (bare === q || disp === q) return 100;
-  if (bare.startsWith(q)) return 90;
-  if (disp.startsWith(q)) return 85;
-  if (bare.includes(q)) return 75;
-  if (disp.includes(q)) return 65;
-  return 0;
-}
+/** By its own name; its provider and the maker in front of it count only when a whole ID is typed. */
+const isMeant = (m: ModelCatalogEntry, q: string): boolean =>
+  isModelMeant(q, { id: m.id, provider: m.provider, names: [getBareModelName(m), cleanDisplayModelName(m)] });
 
 /** Score a provider STRICTLY against its provider ID and provider display name. */
 function scoreProviderMatch(p: ModelWorkspaceProviderSummary, q: string): number {
@@ -253,9 +245,9 @@ function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string):
  * - Level 1 (`selectedProvider === null`, empty query): Provider list first, those that are ready before the rest.
  * - Level 1 (`selectedProvider === null`, non-empty query): Strictly separated sections:
  *     1. `providers` (matched ONLY by provider ID / displayName)
- *     2. `several providers` (matched ONLY by bare model name)
- *     3. `models` (matched ONLY by bare model name — never provider or router vendor prefix!)
- * - Level 2 (`selectedProvider !== null`): Models inside that provider, filtered strictly by bare model name.
+ *     2. `several providers` and
+ *     3. `models` (matched by their own names, or by their whole ID when there is a "/" in the query)
+ * - Level 2 (`selectedProvider !== null`): Models inside that provider, filtered in the same way.
  */
 export function resolveModelWorkspaceView(input: {
   readonly models: readonly ModelCatalogEntry[];
@@ -339,7 +331,7 @@ function computeModelWorkspaceView(
     const inProvider = input.models.filter(
       (m) => m.provider === activeProv && matchesCategoryAndAvailability(m, input),
     );
-    const filtered = q ? inProvider.filter((m) => scoreBareModelMatch(m, q) > 0) : inProvider;
+    const filtered = q ? inProvider.filter((m) => isMeant(m, q)) : inProvider;
     const matched = rankCatalogModels(filtered, q);
     return {
       mode: 'provider-models',
@@ -362,7 +354,7 @@ function computeModelWorkspaceView(
     };
   }
 
-  // Global strict search: providers keyed ONLY on provider ID/displayName; models keyed ONLY on bare model name!
+  // Everywhere: providers by their own ID and name, models by theirs.
   const providerMatches = rankProviders(
     allProviders
       .filter((p) => !p.isSyntheticPool && scoreProviderMatch(p, q) > 0)
@@ -377,12 +369,12 @@ function computeModelWorkspaceView(
   ).map((r) => r.entry);
 
   const syntheticMatches = rankCatalogModels(
-    input.models.filter((m) => m.provider === 'multi' && matchesCategoryAndAvailability(m, input) && scoreBareModelMatch(m, q) > 0),
+    input.models.filter((m) => m.provider === 'multi' && matchesCategoryAndAvailability(m, input) && isMeant(m, q)),
     q,
   );
 
   const modelMatches = rankCatalogModels(
-    input.models.filter((m) => m.provider !== 'multi' && matchesCategoryAndAvailability(m, input) && scoreBareModelMatch(m, q) > 0),
+    input.models.filter((m) => m.provider !== 'multi' && matchesCategoryAndAvailability(m, input) && isMeant(m, q)),
     q,
   );
 
@@ -413,7 +405,7 @@ export function groupModelCatalog(
   const q = (opts.query ?? '').trim().toLowerCase();
   const filtered = models.filter((m) => {
     if (!matchesCategoryAndAvailability(m, opts)) return false;
-    if (q && scoreBareModelMatch(m, q) === 0 && !m.provider.toLowerCase().includes(q)) return false;
+    if (q && !isMeant(m, q) && !m.provider.toLowerCase().includes(q)) return false;
     return true;
   });
 
@@ -610,9 +602,11 @@ export function buildModelWorkspaceModal(input: {
         ? 'Loading the models…'
         : input.query.trim()
           ? `No provider and no model has "${input.query.trim()}" in its name.`
-          : input.models.length === 0
-            ? NOT_LOADED
-          : 'No model here.',
+          : input.models.length > 0
+            ? 'No model here.'
+            : isFailure(input.statusNotice)
+              ? NOT_LOADED
+              : `No models yet.${input.isLimited ? '' : ' Ctrl+P leads to the providers, where you sign in or enter a key.'}`,
       muted: true,
     });
   }
@@ -650,27 +644,17 @@ export function buildModelWorkspaceModal(input: {
 
   const searchPlaceholder = input.selectedProvider
     ? `Search ${activeProviderDisplay} models`
-    : 'Search providers or models by name';
+    : 'Search by name';
   searchRow(frame, frame.top, input.query, searchPlaceholder, countBadge);
 
   const cats: readonly ModelCategoryFilter[] = ['all', 'free', 'paid', 'subscription'];
-  if (frame.top + 2 <= frame.bottom) {
-    drawTabs(
-      frame.canvas,
-      frame.l,
-      frame.top + 2,
-      [
-        ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
-        ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
-        { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
-        { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
-        ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
-      ],
-      frame.r,
-    );
-  }
-
-  const bodyTop = frame.top + 4;
+  const bodyTop = 1 + drawPills(frame.canvas, frame.top + 2, frame.l, frame.r, [[
+    ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
+    ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
+    { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
+    { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
+    ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
+  ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= frame.bottom && twoCol) {
     const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
@@ -778,16 +762,8 @@ export function buildModelWorkspaceModal(input: {
       insetLines(frame.canvas, p, p.l, p.top, lines);
     }
   } else {
-    let curTop = bodyTop;
-    const innerW = Math.max(1, frame.r - frame.l + 1);
-    const notice = input.statusNotice ?? missing[0];
-    if (notice && curTop <= frame.bottom) {
-      const { text, style } = noticeLine(notice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    const notice = input.statusNotice ?? missing.join(' ');
+    drawNarrowList(frame, rows, notice ? putNarrowNotice(frame, bodyTop, noticeLine(notice, tokens)) : bodyTop);
   }
   return finishModal(frame);
 }

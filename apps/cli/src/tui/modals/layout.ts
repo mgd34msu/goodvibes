@@ -1,4 +1,4 @@
-import { stripAllAnsi } from '../ansi-sanitize.ts';
+import { plainLines, stripAllAnsi } from '../ansi-sanitize.ts';
 import { stringToLine, type SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -12,8 +12,7 @@ import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
 
 /**
- * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/*`) workspace modals onto
- * `surface-kit.ts`:
+ * How the windows look that are drawn with `surface-kit.ts`:
  * - Soft `brand -> brandEnd` horizontal RGB gradient `▄` top cap, `backgroundPanel` `▀` bottom cap
  * - Horizontal `brand -> brandEnd` RGB gradient selection bars with bold `selectedListItemText` ink
  * - Two-column split layout (`cols >= 90`) with elevated `inset` (`backgroundElement`) detail/help/preview panes
@@ -32,19 +31,7 @@ export interface SurfaceModalBuildOptions {
   readonly tokens?: TuiThemeTokens | undefined;
 }
 
-export function computeModalBodyHeight(rows: number): number {
-  const topY = Math.max(1, Math.round(rows * 0.08));
-  const h = Math.max(5, rows - topY * 2);
-  return Math.max(1, h - 6);
-}
-
 const wrappedTexts = new WeakMap<object, { readonly width: number; readonly lines: readonly string[] }>();
-
-/** The lines of a text from outside, without anything that a terminal would act on. */
-export const plainLines = (text: string): readonly string[] => stripAllAnsi(text.replace(/\r\n?/g, '\n'))
-  .replace(/\t/g, '  ')
-  .trimEnd()
-  .split('\n');
 
 /** The rows the text of `owner` takes, whole. They are kept, for scrolling asks for them with every step. */
 export function textRows(owner: object, text: string, width: number): readonly string[] {

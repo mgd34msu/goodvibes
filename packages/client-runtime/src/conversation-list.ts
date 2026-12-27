@@ -156,7 +156,7 @@ export class ConversationList {
   again(program?: string): void {
     if (!program) {
       this.problem = undefined;
-      if (this.isOff) this.sources = undefined;
+      if (this.isOff || this.sources?.length === 0) this.sources = undefined;
       this.askMissing();
     }
     for (const { source, reading } of this.shown()) {
@@ -353,7 +353,8 @@ export class ConversationList {
   private changed(): void {
     if (this.isClosed) return;
     const { search } = this;
-    const problem = this.problem ?? (this.isOff ? 'This program is off.' : undefined);
+    const problem = this.problem
+      ?? (this.sources?.length === 0 ? 'No other program is on.' : this.isOff ? 'This program is off.' : undefined);
     const shown = this.shown();
     const until = this.shownUntil(shown);
     const rows = shown

@@ -584,13 +584,13 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       states: [
         {
           stateLabel: 'rules-empty',
-          build: (cols, rows) => buildPermissionsModal({ tab: 'rules', permissionMode: 'ask', rules: [], neverRun: [], exposures: [], selectedIndex: 0, addingNeverRun: false, neverRunDraft: '', cols, rows }),
+          build: (cols, rows) => buildPermissionsModal({ tab: 'rules', level: 'low', rules: [], neverRun: [], exposures: [], selectedIndex: 0, addingNeverRun: false, neverRunDraft: '', cols, rows }),
         },
         {
           stateLabel: 'never-run-populated+draft+notice',
           build: (cols, rows) => buildPermissionsModal({
             tab: 'never-run',
-            permissionMode: 'plan',
+            level: 'off',
             rules: [{ id: 'r1', toolName: 'bash', action: 'allow', scope: 'session' }],
             neverRun: [{ id: 'nr1', pattern: 'rm -rf 日本語*', label: 'Block destructive 🚀' }],
             exposures: [{ surface: 'read', origin: '/tmp/日本語', at: 1_700_000_000_000 }],

@@ -5,7 +5,10 @@ pub mod files;
 pub mod hosts;
 pub mod installed;
 mod kept_dictations;
+#[cfg(target_os = "linux")]
+mod links;
 pub mod media;
+mod notifications;
 mod outside;
 pub mod preview_window;
 pub mod routes;
@@ -67,9 +70,8 @@ pub use window_state::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, PoisonError};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
@@ -98,8 +100,8 @@ use update::{
     windows_in, AppOnDisk, KeptWindow,
 };
 use window_state::{
-    apply_window_state, apply_window_zoom, capture_window_state, cleanup_window_zoom_state,
-    persist_window_state_now, set_window_zoom, window_zoom, WindowStateDebouncer, WindowZoomState,
+    apply_window_state, apply_window_zoom, capture_window_state, follow_window, forget_window,
+    persist_window_state_now, PlainWindows, WindowZoomState,
 };
 
 struct PendingDeepLink(Mutex<Option<String>>);
@@ -119,6 +121,8 @@ pub(crate) static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 static SETUP_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 const HOST_MENU_ITEM_PREFIX: &str = "host-switch:";
+/// In the menu of the tray and of the windows.
+const QUIT_MENU_ITEM: &str = "quit";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,14 +152,6 @@ fn computer_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
 }
 
-pub(crate) fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| format!("Spawn failed: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
 pub(crate) fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control() || *c == ' ')
@@ -165,11 +161,16 @@ pub(crate) fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
         .to_string()
 }
 
+/// Does what takes its time without holding up the windows. Only a fault of the app itself leaves it without a result.
+async fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_| "Something went wrong in the desktop app. Try it again.".to_string())
+}
+
 #[tauri::command]
 async fn discover_daemon() -> Result<DaemonDiscovery, String> {
-    tauri::async_runtime::spawn_blocking(discover_daemon_blocking)
-        .await
-        .map_err(|e| format!("Failed to join daemon discovery task: {e}"))?
+    beside(discover_daemon_blocking).await?
 }
 
 #[tauri::command]
@@ -186,56 +187,66 @@ fn get_desktop_info() -> DesktopInfo {
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     let address = validate_external_url(&url)?;
-    tauri::async_runtime::spawn_blocking(move || open_with_system(address, None))
-        .await
-        .map_err(|e| format!("This computer did not open it: {e}"))?
+    beside(move || open_with_system(address, None)).await?
 }
 
 /// Every window tells of the same thing with the same `tag`, and the first one is shown.
 #[tauri::command]
-fn send_notification(title: String, body: String, tag: String) -> Result<(), String> {
+fn send_notification(app: tauri::AppHandle, window: tauri::WebviewWindow, note: Note) -> Result<(), String> {
     static SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    if !SHOWN.lock().map_err(|e| e.to_string())?.insert(tag) {
+    if !SHOWN.lock().map_err(|e| e.to_string())?.insert(note.tag.clone()) {
         return Ok(());
     }
-    let safe_title = sanitize_notification_text(&title, 120);
-    let safe_body = sanitize_notification_text(&body, 300);
-    if safe_title.is_empty() && safe_body.is_empty() {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = outside::command("notify-send");
-        cmd.args([
-            "--app-name=GoodVibes",
-            "--",
-            if safe_title.is_empty() {
-                "GoodVibes"
-            } else {
-                &safe_title
-            },
-            &safe_body,
-        ]);
-        let _ = spawn_and_reap(cmd);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Escape AppleScript double quotes and backslashes cleanly
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(&safe_body),
-            esc(if safe_title.is_empty() {
-                "GoodVibes"
-            } else {
-                &safe_title
-            })
-        );
-        let mut cmd = outside::command("osascript");
-        cmd.args(["-e", &script]);
-        let _ = spawn_and_reap(cmd);
-    }
+    let shown = app.state::<WindowHosts>().0.lock().map_err(|e| e.to_string())?.by_window.get(window.label()).cloned();
+    let from = window.label().to_string();
+    let in_one_line = |text: &str, max: usize| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown = sanitize_notification_text(&text, max);
+        if text.chars().count() > max { format!("{shown}…") } else { shown }
+    };
+    let (title, body) = (in_one_line(&note.title, 120), in_one_line(&note.body, 300));
+    let handle = app.clone();
+    notifications::show(&app, title, body, Box::new(move |token| open_note(&handle, &note, &from, shown, token)));
     Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Note {
+    title: String,
+    body: String,
+    tag: String,
+    /// The chat it is about.
+    session_id: String,
+    /// What a window on that computer shows when it is pressed.
+    route: String,
+}
+
+/// Shows what a notification is about in a window on that computer: one with that chat, the one that told of it, any other, or
+/// a new one.
+fn open_note(app: &tauri::AppHandle, note: &Note, from: &str, on: Option<ShownHost>, token: Option<String>) {
+    let host = on.as_ref().and_then(|on| on.host_id.as_deref());
+    let chat = format!("session/{}", note.session_id);
+    let label = app.state::<WindowHosts>().0.lock().ok().and_then(|shown| {
+        let is_there = |shown: &&ShownHost| shown.host_id.as_deref() == host && (host.is_some() || Some(&shown.label) == on.as_ref().map(|on| &on.label));
+        let mut there: Vec<_> = shown.by_window.iter().filter(|(_, shown)| is_there(shown)).collect();
+        there.sort_by_key(|(label, shown)| (shown.shows.as_deref() != Some(&chat), *label != from));
+        there.first().map(|(label, _)| label.to_string())
+    });
+    if let Some(win) = label.and_then(|label| app.get_webview_window(&label)) {
+        #[cfg(target_os = "linux")]
+        if let (Some(token), Ok(window)) = (token, win.gtk_window()) {
+            use gtk::prelude::GtkWindowExt;
+            window.set_startup_id(&token);
+        }
+        deliver_deep_link_to_window(&win, &note.route);
+        return;
+    }
+    let route = host.map_or_else(|| "#/chat".to_string(), |host| format!("#/host/{host}/{chat}"));
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = build_new_window(&handle, Some(&route));
+    });
 }
 
 /// What the first window shows. The others that open with it have their own place in their address.
@@ -256,11 +267,7 @@ async fn open_preview_window(
     url: String,
     title: Option<String>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        open_preview_window_blocking(&app, &url, title.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Failed to join preview window task: {e}"))?
+    beside(move || open_preview_window_blocking(&app, &url, title.as_deref())).await?
 }
 
 #[tauri::command]
@@ -275,9 +282,7 @@ pub(crate) fn tell_of_preview_window(app: &tauri::AppHandle, is_open: bool) {
 
 #[tauri::command]
 async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || close_preview_window_blocking(&app))
-        .await
-        .map_err(|e| format!("Failed to join close preview window task: {e}"))?
+    beside(move || close_preview_window_blocking(&app)).await?
 }
 
 /// The bytes of a PNG, and none when the person gave it up.
@@ -285,12 +290,9 @@ async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
 async fn capture_desktop_screenshot(
     mode: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        capture_desktop_screenshot_blocking(mode.as_deref())
-    })
-    .await
-    .map_err(|e| format!("The picture of the screen could not be taken: {e}"))?
-    .map(|picture| tauri::ipc::Response::new(picture.unwrap_or_default()))
+    beside(move || capture_desktop_screenshot_blocking(mode.as_deref()))
+        .await?
+        .map(|picture| tauri::ipc::Response::new(picture.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -302,19 +304,13 @@ async fn transcribe_desktop_speech(
     let turn = Turn::next(window.label(), move || {
         emit_webview_window_event(&page, "goodvibes:dictation-has-sound", &());
     });
-    tauri::async_runtime::spawn_blocking(move || {
-        transcribe_desktop_speech_blocking(turn, language.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Failed to join speech transcription task: {e}"))
+    beside(move || transcribe_desktop_speech_blocking(turn, language.as_deref())).await
 }
 
 /// The dictations nobody has put into a message yet.
 #[tauri::command]
 async fn kept_dictations() -> Result<Vec<KeptDictation>, String> {
-    tauri::async_runtime::spawn_blocking(kept_dictations_blocking)
-        .await
-        .map_err(|e| format!("Failed to join dictation list task: {e}"))
+    beside(kept_dictations_blocking).await
 }
 
 #[tauri::command]
@@ -322,11 +318,7 @@ async fn write_down_dictation(
     id: String,
     language: Option<String>,
 ) -> Result<DesktopSpeechResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        write_down_dictation_blocking(&id, language.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Failed to join speech transcription task: {e}"))?
+    beside(move || write_down_dictation_blocking(&id, language.as_deref())).await?
 }
 
 #[tauri::command]
@@ -349,7 +341,7 @@ async fn save_file_piece(
     window: tauri::WebviewWindow,
     file: Option<u64>,
     name: String,
-    piece: String,
+    piece: Option<String>,
     is_last: bool,
 ) -> Result<SavedPiece, String> {
     let places = window.path();
@@ -357,29 +349,17 @@ async fn save_file_piece(
         .download_dir()
         .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
         .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
-    tauri::async_runtime::spawn_blocking(move || {
-        save_piece(&folder, &note_of_files(), window.label(), file, &name, &piece, is_last)
-    })
-    .await
-    .map_err(|e| format!("Failed to join save file task: {e}"))?
+    beside(move || save_piece(&folder, &note_of_files(), window.label(), file, &name, piece.as_deref(), is_last)).await?
 }
 
 #[tauri::command]
 async fn reveal_in_file_manager(path: String, workspace_root: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        reveal_in_file_manager_blocking(&path, &workspace_root)
-    })
-    .await
-    .map_err(|e| format!("Failed to join reveal file task: {e}"))?
+    beside(move || reveal_in_file_manager_blocking(&path, &workspace_root)).await?
 }
 
 #[tauri::command]
 async fn open_workspace_file(path: String, workspace_root: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        open_workspace_file_blocking(&path, &workspace_root)
-    })
-    .await
-    .map_err(|e| format!("Failed to join open workspace file task: {e}"))?
+    beside(move || open_workspace_file_blocking(&path, &workspace_root)).await?
 }
 
 fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<String, String> {
@@ -392,7 +372,7 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
     let url = WebviewUrl::App(PathBuf::from(safe_route));
-    WebviewWindowBuilder::new(app, &label, url)
+    let win = WebviewWindowBuilder::new(app, &label, url)
         .title("GoodVibes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
@@ -400,7 +380,8 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
         .disable_drag_drop_handler()
         .initialization_script(nth.map(|nth| format!("window.goodvibesWindow = {nth};")).unwrap_or_default())
         .build()
-        .map_err(|e| format!("Failed to open new window: {e}"))?;
+        .map_err(|e| format!("The window could not be opened: {e}"))?;
+    follow_window(&win);
     Ok(label)
 }
 
@@ -514,76 +495,50 @@ async fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, St
         return Ok(hash_route);
     }
     let route_for_window = hash_route.clone();
-    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, Some(&route_for_window)))
-        .await
-        .map_err(|e| format!("Failed to join new window task: {e}"))??;
+    beside(move || build_new_window(&app, Some(&route_for_window))).await??;
     Ok(hash_route)
 }
 
 #[tauri::command]
 async fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || build_new_window(&app, route.as_deref()))
-        .await
-        .map_err(|e| format!("Failed to join new window task: {e}"))?
+    beside(move || build_new_window(&app, route.as_deref())).await?
 }
 
 #[tauri::command]
 async fn start_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        ensure_local_daemon_and_notify(&app, &resolve_v4_home())
-    })
-    .await
-    .map_err(|e| format!("Failed to join daemon start task: {e}"))
+    beside(move || ensure_local_daemon_and_notify(&app, &resolve_v4_home())).await
 }
 
 #[tauri::command]
 async fn get_daemon_boot_diagnostics(app: tauri::AppHandle) -> Result<DaemonBootDiagnostics, String> {
     let last_error = get_last_boot_error(&app);
-    tauri::async_runtime::spawn_blocking(move || {
-        collect_daemon_boot_diagnostics_in(&resolve_v4_home(), last_error)
-    })
-    .await
-    .map_err(|e| format!("Failed to join daemon boot diagnostics task: {e}"))
+    beside(move || collect_daemon_boot_diagnostics_in(&resolve_v4_home(), last_error)).await
 }
 
 #[tauri::command]
 async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        restart_local_daemon_and_notify(&app, &resolve_v4_home())
-    })
-    .await
-    .map_err(|e| format!("Failed to join daemon restart task: {e}"))
+    beside(move || restart_local_daemon_and_notify(&app, &resolve_v4_home())).await
 }
 
 #[tauri::command]
 async fn start_without_secrets() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| ask_to_start_without_secrets(&resolve_v4_home()))
-        .await
-        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))?
+    beside(|| ask_to_start_without_secrets(&resolve_v4_home())).await?
 }
 
 /// The app that starts the next time, for a page that offers to start it when it is another version.
 #[tauri::command]
 async fn get_app_on_disk() -> Result<AppOnDisk, String> {
-    tauri::async_runtime::spawn_blocking(app_on_disk)
-        .await
-        .map_err(|e| format!("Could not look for another version of the app: {e}"))
+    beside(app_on_disk).await
 }
 
 #[tauri::command]
 async fn look_for_app_update() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(|| update_app(true, &mut |_| {}))
-        .await
-        .map_err(|e| format!("Could not look for a new version of the desktop app: {e}"))?
+    beside(|| update_app(true, &mut |_| {})).await?
 }
 
 #[tauri::command]
 async fn install_app_update(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        update_app(false, &mut |state| emit_webview_app_event(&app, "goodvibes:app-update", state))
-    })
-    .await
-    .map_err(|e| format!("The desktop app can't be updated: {e}"))?
+    beside(move || update_app(false, &mut |state| emit_webview_app_event(&app, "goodvibes:app-update", state))).await?
 }
 
 /// The windows that are opened again when the app is started again, in that order: the main one first.
@@ -594,24 +549,37 @@ fn windows_to_keep(app: &tauri::AppHandle) -> Vec<(String, tauri::WebviewWindow)
     windows
 }
 
-/// Has the page in each window keep what is typed and open there for the window that takes its place, and waits for that. A
-/// page that hangs is no longer waited for once the app is asked again to start again.
-fn keep_pages(app: &tauri::AppHandle) {
-    static IS_ASKED: AtomicBool = AtomicBool::new(false);
-    if IS_ASKED.swap(true, Ordering::AcqRel) {
-        return;
+/// Runs a script in the page of each window, and waits for what it gives back. Pages that hang are no longer waited for once
+/// the app is asked again to start again.
+fn ask_pages(app: &tauri::AppHandle, script: impl Fn(usize) -> String) -> Vec<String> {
+    static IS_ASKING: AtomicBool = AtomicBool::new(false);
+    if IS_ASKING.swap(true, Ordering::AcqRel) {
+        return Vec::new();
     }
     let windows = windows_to_keep(app);
-    let (tell, kept) = std::sync::mpsc::channel();
+    let (tell, answers) = std::sync::mpsc::channel();
     for (nth, (_, win)) in windows.iter().enumerate() {
         let tell = tell.clone();
-        let script = format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))");
-        let _ = win.eval_with_callback(script, move |_| {
-            let _ = tell.send(());
+        let _ = win.eval_with_callback(script(nth), move |answer| {
+            let _ = tell.send(answer);
         });
     }
     drop(tell);
-    let _ = kept.iter().take(windows.len()).count();
+    let answers = answers.iter().take(windows.len()).collect();
+    IS_ASKING.store(false, Ordering::Release);
+    answers
+}
+
+/// Has the page in each window keep what is typed and open there for the window that takes its place.
+fn keep_pages(app: &tauri::AppHandle) {
+    ask_pages(app, |nth| {
+        format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))")
+    });
+}
+
+/// Whether a page still sends a file. One that was loaded anew in the middle of it can leave the first pieces behind.
+fn is_a_page_saving(app: &tauri::AppHandle) -> bool {
+    is_a_file_arriving() && ask_pages(app, |_| "window.goodvibesSaves > 0".to_string()).iter().any(|answer| answer == "true")
 }
 
 /// Those windows as they are now.
@@ -623,7 +591,6 @@ fn windows_now(app: &tauri::AppHandle) -> Vec<KeptWindow> {
         .map(|(label, win)| KeptWindow {
             route: shown.get(label).and_then(route_of),
             state: capture_window_state(win),
-            zoom: window_zoom(app, label),
         })
         .collect()
 }
@@ -634,16 +601,16 @@ async fn restart_desktop_app(app: tauri::AppHandle) -> Result<(), String> {
     if is_recording() {
         return Err("End the dictation first, then start the app again.".to_string());
     }
-    if is_a_file_arriving() {
-        return Err("A file is still being saved. Start the app again when that is done.".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
+    beside(move || {
+        if is_a_page_saving(&app) {
+            return Err("A file is still being saved. Start the app again when that is done.".to_string());
+        }
         keep_pages(&app);
         start_again_with(windows_now(&app));
         app.exit(0);
+        Ok(())
     })
-    .await
-    .map_err(|e| format!("The app could not be started again: {e}"))
+    .await?
 }
 
 fn build_hosts_submenu(
@@ -671,20 +638,35 @@ fn build_app_menu(
     store: &DesktopHostsStore,
     marked: Option<&str>,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let app_menu = SubmenuBuilder::new(app, "GoodVibes")
+    let is_mac = cfg!(target_os = "macos");
+    let mut app_menu = SubmenuBuilder::new(app, "GoodVibes")
         .item(
             &MenuItemBuilder::with_id("new-window", "New Window")
                 .accelerator("CmdOrCtrl+Shift+N")
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("open-settings", "Settings...")
+            &MenuItemBuilder::with_id("open-settings", "Settings…")
                 .accelerator("CmdOrCtrl+,")
                 .build(app)?,
         )
-        .separator()
-        .item(&PredefinedMenuItem::quit(app, None)?)
-        .build()?;
+        .separator();
+    if is_mac {
+        app_menu = app_menu
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, None)?);
+    } else {
+        // GTK has none of its own
+        app_menu = app_menu.item(
+            &MenuItemBuilder::with_id(QUIT_MENU_ITEM, "Quit")
+                .accelerator("Ctrl+Q")
+                .build(app)?,
+        );
+    }
+    let app_menu = app_menu.build()?;
     let edit_menu = SubmenuBuilder::new(app, "Edit")
         .item(&PredefinedMenuItem::undo(app, None)?)
         .item(&PredefinedMenuItem::redo(app, None)?)
@@ -702,7 +684,7 @@ fn build_app_menu(
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("toggle-inspector", "Toggle Inspector")
+            &MenuItemBuilder::with_id("toggle-inspector", "Show or Hide the Side Panel")
                 .accelerator("CmdOrCtrl+J")
                 .build(app)?,
         )
@@ -723,9 +705,16 @@ fn build_app_menu(
                 .build(app)?,
         )
         .build()?;
-    MenuBuilder::new(app)
-        .items(&[&app_menu, &edit_menu, &hosts_menu, &view_menu])
-        .build()
+    let menu = MenuBuilder::new(app).items(&[&app_menu, &edit_menu, &hosts_menu, &view_menu]);
+    if !is_mac {
+        return menu.build();
+    }
+    // macOS has these keys only for what stands in a menu
+    let window_menu = SubmenuBuilder::new(app, "Window")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::close_window(app, None)?)
+        .build()?;
+    menu.item(&window_menu).build()
 }
 
 fn build_tray_menu(
@@ -740,7 +729,7 @@ fn build_tray_menu(
         .separator()
         .item(&hosts_menu)
         .separator()
-        .item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?)
+        .item(&MenuItemBuilder::with_id(QUIT_MENU_ITEM, "Quit").build(app)?)
         .build()
 }
 
@@ -777,7 +766,17 @@ fn note_shown_hosts(app: &tauri::AppHandle, change: impl FnOnce(&mut ShownHosts)
         shown.marked.clone_from(&marked);
         marked
     };
-    draw_host_menus(app, &load_desktop_hosts_from(&resolve_v4_home()), marked.as_deref());
+    draw_host_menus(app, &read_desktop_hosts(), marked.as_deref());
+}
+
+/// The list, with the place of an earlier one that couldn't be read since this app was started.
+fn read_desktop_hosts() -> DesktopHostsStore {
+    static PUT_ASIDE: Mutex<Option<String>> = Mutex::new(None);
+    let store = load_desktop_hosts_from(&resolve_v4_home());
+    let mut earlier = PUT_ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+    let put_aside = store.put_aside.or_else(|| earlier.take());
+    earlier.clone_from(&put_aside);
+    DesktopHostsStore { put_aside, ..store }
 }
 
 fn announce_hosts(app: &tauri::AppHandle, store: &DesktopHostsStore) {
@@ -810,7 +809,7 @@ fn choose_host(app: &tauri::AppHandle, host_id: &str) {
 
 #[tauri::command]
 fn list_desktop_hosts() -> DesktopHostsStore {
-    load_desktop_hosts_from(&resolve_v4_home())
+    read_desktop_hosts()
 }
 
 #[tauri::command]
@@ -874,6 +873,7 @@ pub fn run() {
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
+        .manage(PlainWindows::default())
         .manage(WindowHosts(Mutex::default()))
         // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
@@ -884,7 +884,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed => {
-                cleanup_window_zoom_state(window.app_handle(), window.label());
+                forget_window(window.app_handle(), window.label());
                 if window.label() == PREVIEW_WINDOW_LABEL {
                     tell_of_preview_window(window.app_handle(), false);
                     return;
@@ -927,6 +927,9 @@ pub fn run() {
                 }
             }
 
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(|| links::take_links(&resolve_v4_home()));
+
             let unfinished = read_note(&note_of_files());
             if !unfinished.is_empty() {
                 std::thread::spawn(move || clear_unfinished(&unfinished, &note_of_files()));
@@ -944,7 +947,7 @@ pub fn run() {
             }
 
             // Native App, Edit, Hosts & View Menus with standard accelerators aligned with WebUI shortcuts
-            let initial_hosts = load_desktop_hosts_from(&resolve_v4_home());
+            let initial_hosts = read_desktop_hosts();
             let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
             app.on_menu_event(|app_handle, event| {
@@ -1000,7 +1003,7 @@ pub fn run() {
                     "tray-show" => {
                         show_or_open_window(app_handle);
                     }
-                    "tray-quit" => {
+                    QUIT_MENU_ITEM => {
                         if let Some(win) = find_primary_window(app_handle) {
                             persist_window_state_now(&win);
                         }
@@ -1035,39 +1038,19 @@ pub fn run() {
                 if let Some(state) = main_window.state.or_else(|| load_window_state_from(&resolve_v4_home())) {
                     apply_window_state(&win, state);
                 }
-                if let Some(zoom) = main_window.zoom {
-                    set_window_zoom(app.handle(), &win, zoom);
-                }
                 // Reveal window only after geometry is validated and positioned (eliminates startup flash)
                 let _ = win.show();
                 let _ = win.set_focus();
-
-                let win_clone = win.clone();
-                let debouncer = Arc::new(WindowStateDebouncer::new());
-                win.on_window_event(move |ev| match ev {
-                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                        debouncer.schedule(&win_clone);
-                    }
-                    tauri::WindowEvent::CloseRequested { .. } => {
-                        debouncer.cancel_pending();
-                        persist_window_state_now(&win_clone);
-                    }
-                    _ => {}
-                });
+                follow_window(&win);
             }
             if kept_windows.len() > 0 {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    for (KeptWindow { route, state, zoom }, nth) in kept_windows.zip(1..) {
+                    for (KeptWindow { route, state }, nth) in kept_windows.zip(1..) {
                         let label = build_window(&handle, route.as_deref(), Some(nth));
-                        let Some(win) = label.ok().and_then(|label| handle.get_webview_window(&label)) else {
-                            continue;
-                        };
-                        if let Some(state) = state {
+                        let win = label.ok().and_then(|label| handle.get_webview_window(&label));
+                        if let Some((win, state)) = win.zip(state) {
                             apply_window_state(&win, state);
-                        }
-                        if let Some(zoom) = zoom {
-                            set_window_zoom(&handle, &win, zoom);
                         }
                     }
                 });

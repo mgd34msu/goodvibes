@@ -1817,8 +1817,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       const curModel = getActiveSession(tui).model;
-      const [catRes, provListRes] = await Promise.all([
-        tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
+      const [{ answer: catRes, problem }, provListRes] = await Promise.all([
+        answered('The models', tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false })),
         tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
@@ -1848,7 +1848,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         groupBy: 'provider',
         selectedIndex: 0,
         refreshing: false,
-        lists: modelListsOf(catRes),
+        ...(models.length === 0 && problem !== undefined ? { statusNotice: problem } : {}),
+        lists: modelListsOf(catRes ?? null),
         loadTicket: ticket,
       };
       tui.activeWorkspaceModal = nextModelModal;

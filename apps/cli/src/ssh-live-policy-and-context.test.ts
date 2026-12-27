@@ -12,9 +12,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import { parseSshTarget, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import {
   buildContextInspectorModal,
-  computeContextInspectorMaxScrollBack,
-  computeModalBodyHeight,
-  contextInspectorHeaderLines,
+  measureContextInspectorScroll,
 } from './tui/modals.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -309,20 +307,15 @@ describe('ssh live policy and context', () => {
   });
 
   test('F--1: Context Inspector maxScrollBack matches identically for <80% (3 headers) vs >=80% (4 headers) with zero dead Down keypress', async () => {
-    // 1. Direct helper & modal parity check across <80% and >=80%
-    expect(contextInspectorHeaderLines(false)).toBe(3);
-    expect(contextInspectorHeaderLines(true)).toBe(4);
+    // 1. What is measured fits what is drawn, across <80% and >=80%
     const rows = 20;
-    const maxBodyRows = computeModalBodyHeight(rows);
-    expect(computeContextInspectorMaxScrollBack(25, maxBodyRows, false)).toBe(25 - Math.max(1, maxBodyRows - 3));
-    expect(computeContextInspectorMaxScrollBack(25, maxBodyRows, true)).toBe(25 - Math.max(1, maxBodyRows - 4));
 
     const smallMsgs = Array.from({ length: 25 }, (_, i) => ({
       role: 'user' as const,
       label: `msg-${i + 1}`,
       tokens: 100,
     }));
-    const lowMax = computeContextInspectorMaxScrollBack(smallMsgs.length, maxBodyRows, false);
+    const lowMax = measureContextInspectorScroll(smallMsgs.length, 90, rows, false).maxScrollBack;
     const lowAtTop = buildContextInspectorModal({
       messages: smallMsgs,
       contextWindow: 128_000,
@@ -341,7 +334,7 @@ describe('ssh live policy and context', () => {
       label: `heavy-${i + 1}`,
       tokens: 4_500,
     }));
-    const highMax = computeContextInspectorMaxScrollBack(highMsgs.length, maxBodyRows, true);
+    const highMax = measureContextInspectorScroll(highMsgs.length, 90, rows, true).maxScrollBack;
     expect(highMax).toBe(lowMax + 1);
     const highAtTop = buildContextInspectorModal({
       messages: highMsgs,

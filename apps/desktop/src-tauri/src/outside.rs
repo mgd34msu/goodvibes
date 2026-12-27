@@ -58,7 +58,7 @@ pub(crate) fn remember_plugins(state_dir: &Path) {
     let cache = state_dir.join("cache");
     let libraries = cache.join("appimage-lib");
     let next = cache.join(format!("appimage-lib.{}", std::process::id()));
-    let is_placed = ensure_safe_state_dir(state_dir, "data folder").is_ok()
+    let is_placed = ensure_safe_state_dir(state_dir).is_ok()
         && fs::create_dir_all(&cache).is_ok()
         && std::os::unix::fs::symlink(Path::new(&content).join("usr/lib"), &next).is_ok()
         && fs::rename(&next, &libraries).is_ok();

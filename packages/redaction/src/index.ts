@@ -41,7 +41,7 @@ export interface ExportRedactionContext {
   readonly secretValues?: readonly string[] | undefined;
 }
 
-const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-]+(?:[:=]+[A-Za-z0-9._~+/-]+)*(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
+const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-](?:[A-Za-z0-9._~+/:=-]*[A-Za-z0-9._~+/-])?(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
 const BASIC_SCAN_RE = /\b(Basic\s+)((?=[A-Za-z0-9+/=]{4,})[A-Za-z0-9+/]+(?:=+(?![A-Za-z0-9+/=-]))?)/gi;
 const TRAILING_AUTH_SCHEME_RE = /(?<![A-Za-z0-9_])(?:Bearer|Basic)$/i;
 const TRAILING_CREDENTIAL_KEY_DELIM_RE =
@@ -1076,7 +1076,9 @@ export { cleanLogOutput, hideInLogs } from './log-output.ts';
 export { TextCleaner, type CleanedPlace } from './text-cleaner.ts';
 export {
   CardMaterialRedactor,
+  digitRuns,
   safeDecodePercent,
   type CardFieldGuard,
+  type DigitGroup,
   type LiveCardFillBinding,
 } from './card-redaction.ts';

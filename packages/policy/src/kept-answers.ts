@@ -10,7 +10,7 @@ import { shortTitle } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { relative } from 'node:path';
 import { isLongNumber } from '@goodvibes/redaction';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { escapesRelative, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { isSafeRememberedCommandPrefix } from './command-expansion.ts';
 import { extractInlineCodeForTool } from './inline-code-inspection.ts';
 import type { PolicyRequest } from './policy-types.ts';
@@ -146,7 +146,7 @@ function followLinks(path: string): string {
 function fileWords(req: PolicyRequest, paths: readonly string[]): string {
   const { lex, real } = canonicalizeWorkspaceRoot(req.workspaceRoot);
   const shown = paths.slice(0, 3).map((path) =>
-    [lex, real].map((root) => relative(root, path)).find((inside) => inside && !inside.startsWith('..')) ?? path);
+    [lex, real].map((root) => relative(root, path)).find((inside) => inside && !escapesRelative(inside)) ?? path);
   const more = paths.length - shown.length;
   return more > 0 ? `${shown.join(', ')} and ${more} more` : shown.join(', ');
 }

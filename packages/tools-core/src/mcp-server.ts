@@ -811,22 +811,14 @@ export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
   readonly maxStreams?: number | undefined;
   readonly maxStreamsPerSession?: number | undefined;
   readonly sessionTtlMs?: number | undefined;
-  readonly maxReplayEvents?: number | undefined;
   readonly sseHighWaterMark?: number | undefined;
   readonly keepaliveIntervalMs?: number | undefined;
   readonly now?: (() => number) | undefined;
 }
 
 interface SseStreamHandle {
-  readonly prefix: string;
   readonly enqueue: (frame: string) => boolean;
   readonly close: () => void;
-}
-
-interface ReplayEvent {
-  readonly id: string;
-  readonly seq: number;
-  readonly frame: string;
 }
 
 interface HttpMcpSession {
@@ -840,8 +832,6 @@ interface HttpMcpSession {
   pinnedWorkspaceRoot?: string | undefined;
   pinnedProjectId?: string | undefined;
   readonly streams: Set<SseStreamHandle>;
-  readonly replayByPrefix: Map<string, ReplayEvent[]>;
-  nextEventSeq: number;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -945,7 +935,7 @@ export interface UniversalHttpMcpHandler {
 
 /**
  * Universal HTTP MCP handler serving both:
- * - Streamable HTTP (`/mcp`, `/api/mcp`) with `POST`, `GET` standalone SSE + `Last-Event-ID` replay, and `DELETE`
+ * - Streamable HTTP (`/mcp`, `/api/mcp`) with `POST`, `GET` standalone SSE, and `DELETE`
  * - Legacy `2024-11-05` HTTP+SSE (`/mcp/sse` + `/mcp/messages`, `/api/mcp/sse` + `/api/mcp/messages`)
  * with DNS-rebinding (`Host`/`Origin`) defense, optional owner-key isolation, 192-bit session IDs, and strict caps.
  */
@@ -957,8 +947,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
   const maxStreams = options.maxStreams ?? 256;
   const maxStreamsPerSession = options.maxStreamsPerSession ?? 4;
   const sessionTtlMs = options.sessionTtlMs ?? 30 * 60_000;
-  const maxReplayEvents = options.maxReplayEvents ?? 128;
-  const sseHighWaterMark = options.sseHighWaterMark ?? Math.max(128, maxReplayEvents);
+  const sseHighWaterMark = options.sseHighWaterMark ?? 128;
   const keepaliveIntervalMs = options.keepaliveIntervalMs ?? 30_000;
   const nowFn = options.now ?? Date.now;
 
@@ -975,8 +964,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
   };
 
   /** A session with a running call or an open stream is in use, however quiet it is. */
-  const isExpired = (session: HttpMcpSession): boolean =>
-    session.running === 0 && session.streams.size === 0 && nowFn() - session.lastActiveAt > sessionTtlMs;
+  const isIdle = (session: HttpMcpSession): boolean => session.running === 0 && session.streams.size === 0;
+  const isExpired = (session: HttpMcpSession): boolean => isIdle(session) && nowFn() - session.lastActiveAt > sessionTtlMs;
 
   const answer = async (
     session: HttpMcpSession | undefined,
@@ -993,13 +982,24 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     }
   };
 
+  const endSession = (id: string): void => {
+    core.abortSession(id);
+    sessions.delete(id);
+  };
+
   const evictExpiredSessions = (): void => {
     for (const [id, session] of sessions.entries()) {
-      if (isExpired(session)) {
-        core.abortSession(id);
-        sessions.delete(id);
-      }
+      if (isExpired(session)) endSession(id);
     }
+  };
+
+  /** Lets go of the session that has been idle longest. Its program is asked to begin a new one when it comes back. */
+  const endLongestIdle = (): void => {
+    let longest: HttpMcpSession | undefined;
+    for (const session of sessions.values()) {
+      if (isIdle(session) && (!longest || session.lastActiveAt < longest.lastActiveAt)) longest = session;
+    }
+    if (longest) endSession(longest.id);
   };
 
   const getLiveSession = (
@@ -1011,8 +1011,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     const session = sessions.get(sid);
     if (!session) return undefined;
     if (isExpired(session)) {
-      core.abortSession(sid);
-      sessions.delete(sid);
+      endSession(sid);
       return undefined;
     }
     if (session.ownerKey !== ownerKey) return undefined;
@@ -1022,6 +1021,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
 
   const createSession = (ownerKey: string, protocolVersion: McpProtocolVersion, isLegacy = false): HttpMcpSession | undefined => {
     evictExpiredSessions();
+    if (sessions.size >= maxSessions) endLongestIdle();
     if (sessions.size >= maxSessions) return undefined;
     const id = randomBytes(24).toString('base64url');
     const session: HttpMcpSession = {
@@ -1032,36 +1032,14 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       lastActiveAt: nowFn(),
       running: 0,
       streams: new Set(),
-      replayByPrefix: new Map(),
-      nextEventSeq: 1,
     };
     sessions.set(id, session);
     return session;
   };
 
-  const recordReplayEvent = (session: HttpMcpSession, prefix: string, seq: number, frame: string, eventId: string): void => {
-    let list = session.replayByPrefix.get(prefix);
-    if (list) {
-      session.replayByPrefix.delete(prefix);
-    } else {
-      list = [];
-    }
-    session.replayByPrefix.set(prefix, list);
-    list.push({ id: eventId, seq, frame });
-    if (list.length > maxReplayEvents) {
-      list.splice(0, list.length - maxReplayEvents);
-    }
-    while (session.replayByPrefix.size > maxReplayEvents) {
-      const oldestPrefix = session.replayByPrefix.keys().next().value;
-      if (oldestPrefix === undefined) break;
-      session.replayByPrefix.delete(oldestPrefix);
-    }
-  };
-
   const openSseResponse = (
     req: Request,
     session: HttpMcpSession,
-    prefix: string,
     initialFrames: readonly string[],
     extraHeaders?: Record<string, string>,
     reqSignal?: AbortSignal | undefined,
@@ -1097,7 +1075,6 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     };
 
     const handle: SseStreamHandle = {
-      prefix,
       enqueue: (frame: string): boolean => {
         if (closed || !controllerRef) return false;
         if (options.isStreamAlive && !options.isStreamAlive(req)) {
@@ -1126,10 +1103,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         session.streams.delete(handle);
         session.lastActiveAt = nowFn();
         allStreams.delete(handle);
-        if (session.isLegacy) {
-          core.abortSession(session.id);
-          sessions.delete(session.id);
-        }
+        if (session.isLegacy) endSession(session.id);
         try { controllerRef?.close(); } catch { /* already closed */ }
         try { options.onStreamClose?.(req); } catch { /* observer never breaks stream teardown */ }
       },
@@ -1258,7 +1232,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       await resolveHttpWorkspace('initialize', session);
       const baseSegment = pathname.slice(0, -4).replace(/^\/+/, '');
       const messagesPath = `${baseSegment ? `/${baseSegment}` : ''}/messages?sessionId=${encodeURIComponent(session.id)}`;
-      const sseResp = openSseResponse(req, session, 'legacy', [`event: endpoint\ndata: ${messagesPath}\n\n`], undefined, req.signal);
+      const sseResp = openSseResponse(req, session, [`event: endpoint\ndata: ${messagesPath}\n\n`], undefined, req.signal);
       if (!sseResp) {
         sessions.delete(session.id);
         return new Response('Too Many Streams', { status: 503 });
@@ -1392,7 +1366,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       return new Response(null, { status: 204 });
     }
 
-    // Streamable HTTP: GET (standalone SSE + Last-Event-ID replay)
+    // Streamable HTTP: GET (standalone SSE). No answer goes out over it, so there is nothing to send again after a `Last-Event-ID`.
     if (req.method === 'GET') {
       const verHdr = req.headers.get('mcp-protocol-version')?.trim() || undefined;
       if (verHdr && !isSupportedMcpProtocolVersion(verHdr)) {
@@ -1416,37 +1390,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         }
       }
       session.lastActiveAt = nowFn();
-      const lastEventId = req.headers.get('last-event-id')?.trim();
-      let prefix = 'standalone';
-      const initialFrames: string[] = [];
-      if (lastEventId) {
-        const colonIdx = lastEventId.lastIndexOf(':');
-        if (colonIdx > 0) {
-          prefix = lastEventId.slice(0, colonIdx);
-        }
-        const history = session.replayByPrefix.get(prefix) ?? [];
-        const startIdx = history.findIndex((e) => e.id === lastEventId);
-        if (startIdx !== -1) {
-          for (const evt of history.slice(startIdx + 1)) {
-            initialFrames.push(evt.frame);
-          }
-        } else if (colonIdx > 0) {
-          const seqStr = lastEventId.slice(colonIdx + 1);
-          if (/^\d+$/.test(seqStr)) {
-            const parsedSeq = Number.parseInt(seqStr, 10);
-            if (Number.isSafeInteger(parsedSeq)) {
-              for (const evt of history) {
-                if (evt.seq > parsedSeq) {
-                  initialFrames.push(evt.frame);
-                }
-              }
-            }
-          }
-        }
-      } else {
-        initialFrames.push(`id: ${prefix}:0\n\n`);
-      }
-      const resp = openSseResponse(req, session, prefix, initialFrames, undefined, req.signal);
+      const resp = openSseResponse(req, session, ['id: standalone:0\n\n'], undefined, req.signal);
       if (!resp) return new Response('Too Many Streams', { status: 503 });
       return resp;
     }
@@ -1634,14 +1578,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     }
 
     if (acceptPrefersSse(req.headers.get('accept'))) {
-      const postPrefix = `post-${randomBytes(6).toString('hex')}`;
-      const seq = sessionStillLive && session ? session.nextEventSeq++ : 1;
-      const eventId = `${postPrefix}:${seq}`;
-      const frame = `id: ${eventId}\nevent: message\ndata: ${JSON.stringify(reply)}\n\n`;
-      if (sessionStillLive && session) {
-        recordReplayEvent(session, postPrefix, seq, frame, eventId);
-      }
-      return new Response(frame, {
+      return new Response(`event: message\ndata: ${JSON.stringify(reply)}\n\n`, {
         status: 200,
         headers: {
           'Content-Type': 'text/event-stream; charset=utf-8',

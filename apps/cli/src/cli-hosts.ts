@@ -443,7 +443,7 @@ export function formatClusterPowerSummary(power: ClusterRoutesSnapshot['power'])
 
 export function formatCliHostList(result: CliHostsListResult): string {
   const lines = result.hosts.map((h) => {
-    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not called yet' : h.status;
+    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not called yet' : h.status === 'draining' ? 'takes no new work' : h.status;
     return `  ${h.active ? '▸' : ' '} ${sanitizeDisplayText(h.id).padEnd(18)} ${sanitizeDisplayText(h.label).padEnd(18)} ${sanitizeDisplayText(h.url)}  (${formatRouteTierBadge(h.routeTier)}, ${sanitizeDisplayText(state)})`;
   });
   if (result.powerSummary) lines.push(result.powerSummary);

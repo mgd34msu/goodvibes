@@ -5,6 +5,7 @@ import {
   createSystemOnePort,
   HOSTED_BASE_URL,
   JudgmentError,
+  OWNER_ANSWERS,
   truthOf,
   withDecisionLog,
   type AnswerWatches,
@@ -317,14 +318,15 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         const actions = entry.notes
           .filter((n): n is Extract<typeof n, { kind: 'action' }> => n.kind === 'action')
           .map((n) => n.action);
-        const lastOwner = [...actions].reverse().find((a) => a === 'owner:approved' || a === 'owner:denied');
-        const firstGate = actions.find((a) => a !== 'owner:approved' && a !== 'owner:denied');
-        if (lastOwner === 'owner:approved') ownerApproved += 1;
-        else if (lastOwner === 'owner:denied') ownerDenied += 1;
+        const isOwners = (action: string): boolean => action === OWNER_ANSWERS.approved || action === OWNER_ANSWERS.denied;
+        const lastOwner = actions.findLast(isOwners);
+        const firstGate = actions.find((action) => !isOwners(action));
+        if (lastOwner === OWNER_ANSWERS.approved) ownerApproved += 1;
+        else if (lastOwner === OWNER_ANSWERS.denied) ownerDenied += 1;
         const isActionOverride = Boolean(
           lastOwner && (
-            (lastOwner === 'owner:denied' && (firstGate === 'allow' || firstGate === 'autonomy:act'))
-            || (lastOwner === 'owner:approved' && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
+            (lastOwner === OWNER_ANSWERS.denied && (firstGate === 'allow' || firstGate === 'autonomy:act'))
+            || (lastOwner === OWNER_ANSWERS.approved && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
           ),
         );
         const truth = truthOf(entry);

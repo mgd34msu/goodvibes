@@ -984,7 +984,7 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
     });
   });
 
-  test('M-12 & L-6: CoreToolSessionState + ReplHistoryStore enforce bounded LRU session caps, and clearSession', async () => {
+  test('CoreToolSessionState keeps the plan and the edits of every session until clearSession, and ReplHistoryStore those of the last ones', async () => {
     const dir = makeTmp('gv-session-state-');
     try {
       const state = new CoreToolSessionState({ maxSessions: 3 });
@@ -998,7 +998,6 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
         { workspaceRoot: dir, sessionId: 's0', signal: toolSignal },
       );
 
-      // M-12: LRU cap across sessions (maxSessions=3)
       for (const sid of ['s1', 's2', 's3', 's4']) {
         await todo.execute(
           { action: 'set', items: [{ text: `Task ${sid}`, status: 'pending' }] },
@@ -1010,16 +1009,17 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
         );
         state.replHistory.push(sid, { ts: new Date().toISOString(), runtime: 'javascript', expression: '1+1', result: '2' });
       }
-      expect(state.todoLists.size).toBe(3);
-      expect(state.undoStacks.size).toBe(3);
+      const planOf = async (sessionId: string): Promise<string> =>
+        (await todo.execute({ action: 'list' }, { workspaceRoot: dir, sessionId, signal: toolSignal })).output;
+      expect(await planOf('s0')).toContain('Task s0');
+      expect(await planOf('s4')).toContain('Task s4');
+      expect(state.memory.list('s1', 'edits').length).toBe(1);
       expect(state.replHistory.sessionCount).toBe(3);
-      expect(state.todoLists.has('s0')).toBe(false);
-      expect(state.todoLists.has('s1')).toBe(false);
 
-      // clearSession clears all state for that session
       state.clearSession('s4');
-      expect(state.todoLists.has('s4')).toBe(false);
-      expect(state.undoStacks.has('s4')).toBe(false);
+      expect(await planOf('s4')).toBe('(empty work plan)');
+      expect(await planOf('s0')).toContain('Task s0');
+      expect(state.memory.list('s4', 'edits')).toEqual([]);
       expect(state.replHistory.page('s4').total).toBe(0);
 
       // Standalone ReplHistoryStore LRU cap

@@ -808,6 +808,8 @@ export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
   readonly isStreamAlive?: ((req: Request) => boolean) | undefined;
   /** Optional callback invoked whenever an MCP SSE stream closes (server-initiated, TTL eviction, HWM drop, or client cancel). */
   readonly onStreamClose?: ((req: Request) => void) | undefined;
+  /** The program has left, or was not heard of for so long that it has to begin a new session. */
+  readonly onSessionEnd?: ((sessionId: string) => void) | undefined;
   readonly maxBodyBytes?: number | undefined;
   readonly maxBatchSize?: number | undefined;
   readonly maxSessions?: number | undefined;
@@ -987,7 +989,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
 
   const endSession = (id: string): void => {
     core.abortSession(id);
-    sessions.delete(id);
+    if (sessions.delete(id)) options.onSessionEnd?.(id);
   };
 
   const evictExpiredSessions = (): void => {
@@ -1363,9 +1365,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (verHdr && verHdr !== session.protocolVersion) {
         return versionMismatchResponse(verHdr, session.protocolVersion);
       }
-      core.abortSession(session.id);
+      endSession(session.id);
       for (const s of [...session.streams]) s.close();
-      sessions.delete(session.id);
       return new Response(null, { status: 204 });
     }
 

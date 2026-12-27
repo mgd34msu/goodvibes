@@ -103,6 +103,7 @@ export class PluginRuntimeHost {
   private readonly beside: PluginHostLifecycleContext['beside'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
+  private readonly ranLast = new Map<string, ActivePluginRecord>();
   private readonly valuesInMemory = new ValuesInMemory();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
@@ -170,6 +171,7 @@ export class PluginRuntimeHost {
       beside: this.beside,
       replacing: this.replacing,
       saving: this.saving,
+      ranLast: this.ranLast,
       hostEventListeners: this.hostEventListeners,
       hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
@@ -368,11 +370,12 @@ export class PluginRuntimeHost {
     for (const [key, state] of states) {
       if (id !== undefined && !isNamed(key, id)) continue;
       for (const again of this.comingBack) again.delete(key);
+      const pluginId = pluginIdOf(key);
+      if (pluginId !== undefined) this.ranLast.delete(pluginId);
       // One that is blocked doesn't run, and says why.
       if (state === 'quarantined' || state === 'disabled') continue;
       this.unwanted.add(key);
       ended.push(key);
-      const pluginId = pluginIdOf(key);
       if (pluginId === undefined) continue;
       this.beingLoaded.get(pluginId)?.abort();
       const status = this.statuses.get(pluginId);
@@ -388,7 +391,7 @@ export class PluginRuntimeHost {
    * - Unloads removed, revoked, or tampered bundles immediately.
    * - Loads new or changed trusted/limited plugins in fresh QuickJS sandboxes.
    * - Ends the version that runs once the new one's script has been read, and lets the new one begin when the other has saved
-   *   what it wants to keep. If the new one fails then, the other starts again.
+   *   what it wants to keep. If the new one fails then, the one that ran last starts again.
    * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at. A new version that
    * did not start before is tried again when it is `askedFor`.
    */

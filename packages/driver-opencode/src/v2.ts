@@ -497,6 +497,7 @@ class OpenCodeV2Conversation implements DriverSession {
       signal: AbortSignal.any([input.serverExited, this.closing.signal]),
       isEnding: () => this.isClosed,
       tell: (result) => { isolated(() => { sessionOpts.onLateResult?.(result); }); },
+      onUnread: () => { this.stream?.abort(); },
     }, sessionOpts.resumeOpenCalls ?? []);
     // What an earlier server of GoodVibes ran ended with it. One the user runs is asked with the first message.
     if (!input.isShared) this.left.lookForEnds(() => false);
@@ -513,8 +514,12 @@ class OpenCodeV2Conversation implements DriverSession {
 
   async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
     const { known } = this;
-    // A server the user runs tells of it itself.
-    if (this.input.isShared || !known || !this.isAlive() || this.turn || this.ownReply || this.isAtWork) return undefined;
+    if (this.input.isShared) {
+      // It tells of it itself, as long as somebody listens.
+      if (this.isAlive() && !this.turn && !this.left.isEmpty) await this.askForEnds(signal);
+      return undefined;
+    }
+    if (!known || !this.isAlive() || this.turn || this.ownReply || this.isAtWork) return undefined;
     const ofTurns = idsOfTurns(this.rewindPoints);
     const { newest, ...added } = await readAddedV2({
       server: this.server,
@@ -1254,7 +1259,8 @@ class OpenCodeV2Conversation implements DriverSession {
     const signal = AbortSignal.any([reopening.signal, this.closing.signal, this.input.serverExited]);
     let reached = performance.now();
     let failed = 0;
-    while (this.turn || this.hasBackgroundWork()) {
+    // A call can wait for an end that came while the connection was already broken.
+    while (this.turn || this.hasBackgroundWork() || !this.left.isEmpty) {
       this.reopenings += 1;
       await doneOrAborted(pause(reopenDelayMs(this.reopenings)), signal);
       if (signal.aborted) break;
@@ -1359,7 +1365,20 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     for (const id of active ?? []) if (id !== this.ownId && !this.begun.has(id)) this.onHelperEvent('session.execution.started', id);
     for (const info of shells ?? []) if (!this.begun.has(String(info['id']))) this.onEvent({ type: 'shell.created', data: { info } });
+    this.lookForEnds(active, shells);
+  }
+
+  private lookForEnds(active: ReadonlySet<string> | undefined, shells: readonly Fields[] | undefined): void {
+    const runs = new Set(shells?.map(({ id }) => id));
     this.left.lookForEnds((id, isHelper) => (isHelper ? active?.has(id) : shells && runs.has(id)));
+  }
+
+  /** Asks the server for the ends that calls still wait for. Nobody waits for the answer. */
+  private async askForEnds(signal: AbortSignal): Promise<void> {
+    // Where that is in vain, it is tried on by itself.
+    if (!this.isFollowing) return this.follow(signal).catch(() => {});
+    void Promise.all([this.readActive(signal), readRunningShells(this.server, this.input.sessionOpts.cwd, signal)])
+      .then(([active, shells]) => { this.lookForEnds(active, shells); }, () => {});
   }
 
   /** The sessions OpenCode works in now; undefined when it does not say. Rejects when there is no answer at all. */
@@ -1378,7 +1397,8 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   private async isOurs(sessionId: string): Promise<boolean> {
-    return sessionId === this.ownId || this.input.helpers.isHelper(sessionId);
+    // Where the server can't say it, the call that began the helper does.
+    return sessionId === this.ownId || await this.input.helpers.isHelper(sessionId) || this.left.has(sessionId);
   }
 
   private onEvent({ type, data }: OpenCodeEvent): void {
@@ -1627,6 +1647,8 @@ class OpenCodeV2Conversation implements DriverSession {
     const nativeId = leftBy(metadata);
     if (nativeId === undefined) return false;
     this.left.leave(String(id), nativeId, { isShown, isRunning: this.begun.has(nativeId) });
+    // Whose helper it is may have been asked in vain before.
+    if (this.begun.get(nativeId) === 'subagent' && !this.work.has(nativeId)) this.onHelperEvent('session.execution.started', nativeId);
     return true;
   }
 

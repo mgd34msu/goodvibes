@@ -6,7 +6,6 @@ import {
 } from '@goodvibes/sandbox';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
-import { describeDeployedResources } from './provisioned.ts';
 import { requestPublic } from './request.ts';
 import {
   extractVaultSecretKey,
@@ -103,7 +102,7 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     configured,
     config,
     warnings,
-    deployed: describeDeployedResources(record, ctx.state.readBegun()),
+    deployed: ctx.state.deployedThings(config.accountId),
     tunnelConnector: connectorStatus,
   };
 }

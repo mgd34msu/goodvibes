@@ -14,6 +14,7 @@ import {
   type StepUpChallengePrompt,
   type StepUpRpcClient,
 } from './step-up-rpc.ts';
+import { useIsThere } from './use-on-change.ts';
 
 interface PendingStepUpCall {
   readonly promptId: string;
@@ -54,7 +55,9 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
   const queueRef = useRef<PendingStepUpCall[]>([]);
   const latestClientRef = useRef<StepUpRpcClient | null>(rawClient);
   latestClientRef.current = rawClient;
+  /** Also while the view is only hidden. */
   const unmountedRef = useRef(false);
+  const isThere = useIsThere();
 
   const drainQueueWithCancel = useCallback((reason: string, onlyDifferentClient?: StepUpRpcClient | null): void => {
     const queue = queueRef.current;
@@ -112,7 +115,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       if (isStepUpCancelledError(err)) {
         throw err;
       }
-      if (unmountedRef.current) {
+      if (!isThere.current) {
         throw new StepUpCancelledError('The view was closed before the passkey was used.', { cause: err });
       }
       if (latestClientRef.current !== reqClient) {
@@ -125,12 +128,13 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
         path: binding.path,
         ...(binding.sessionId ? { sessionId: binding.sessionId } : {}),
       });
+      // While another page is open, only the passkey can't be asked for. What else went wrong is said there.
       if (!extracted) {
         throw err;
       }
       return new Promise<TResult>((resolve, reject) => {
         if (unmountedRef.current) {
-          reject(new StepUpCancelledError('The view was closed before the passkey was used.'));
+          reject(new StepUpCancelledError('The view was closed before the passkey was used.', { cause: err }));
           return;
         }
         if (latestClientRef.current !== reqClient) {

@@ -309,6 +309,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
     { baseTable: 'mod_memories', ftsTable: 'mod_memories_fts', prefix: 'mod_memories', cols: ['title', 'content', 'tags_json'] },
     { baseTable: 'mod_knowledge_nodes', ftsTable: 'mod_knowledge_fts', prefix: 'mod_knowledge', cols: ['title', 'body', 'slug'] },
     { baseTable: 'mod_emails', ftsTable: 'mod_emails_fts', prefix: 'mod_emails', cols: ['body'] },
+    { baseTable: 'mod_email_text_pieces', ftsTable: 'mod_email_text_pieces_fts', prefix: 'mod_email_text_pieces', cols: ['text'] },
   ];
   for (const spec of externalFtsSpecs) {
     if (!sqlTableExists(db, spec.baseTable)) continue;

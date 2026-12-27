@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
-  type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
+  TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -256,6 +256,7 @@ function Column(props: {
               <strong>{card.title}</strong>
               {projectOf && <div className="gv-muted">{projectOf(card)}</div>}
               {card.quarantined && <div style={{ color: 'var(--warn)' }}>{heldBackLine(card.quarantineReason)}</div>}
+              {card.unchecked && <div style={{ color: 'var(--warn)' }}>{TEXT_NOT_CHECKED}</div>}
               {form ?? <CardText card={card} />}
               {taken && <div className="gv-muted" style={{ marginTop: 4 }}>{taken}</div>}
               <div className="gv-row-wrap" style={{ marginTop: 6 }}>

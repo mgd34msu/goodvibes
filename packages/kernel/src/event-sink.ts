@@ -2479,14 +2479,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
   }
 
-  /** The newest turn with a call of this id, which the program that made it gave. */
-  turnOfCall(sessionId: string, callId: string): string | undefined {
-    return this.db.query<{ turn_id: string }, [string, string]>(`
+  /** The newest turn with a call of this id, which the program that made it gave. With `turnId` only that one, if it has such a call. */
+  turnOfCall(sessionId: string, callId: string, turnId?: string): string | undefined {
+    return this.db.query<{ turn_id: string }, [string, string, string | null]>(`
       SELECT turn_id FROM messages
-      WHERE session_id = ?1 AND role = 'assistant' AND turn_id IS NOT NULL AND INSTR(tools_json, ?2) > 0
+      WHERE session_id = ?1 AND role = 'assistant' AND turn_id IS NOT NULL AND (?3 IS NULL OR turn_id = ?3) AND INSTR(tools_json, ?2) > 0
         AND EXISTS (SELECT 1 FROM json_each(tools_json) WHERE json_extract(value, '$.callId') = ?2)
       ORDER BY created_at DESC, rowid DESC LIMIT 1
-    `).get(sessionId, callId)?.turn_id;
+    `).get(sessionId, callId, turnId ?? null)?.turn_id;
   }
 
   /** The calls of a turn that still run. */

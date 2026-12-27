@@ -298,7 +298,8 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         | { type: 'printed'; text: string }
         | { type: 'waiting'; answersTaken: number }
         | { type: 'done'; result: CodemodeExecutionResult }
-        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown>; leftMs: number; size: number };
+        | { type: 'time-up'; ranMs: number }
+        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown>; ranMs: number; size: number };
 
       if (msg.type === 'begun') {
         if (settled) return;
@@ -323,9 +324,15 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         replayController?.scriptWaits(msg.answersTaken);
         return;
       }
+      if (msg.type === 'time-up') {
+        const leftMs = hardLimit ? hardLimit.hasRun(msg.ranMs) - STUCK_AFTER_MS : 0;
+        if (leftMs > 0) Atomics.store(interruptView, 3, Math.min(Math.ceil(leftMs), 2 ** 31 - 1));
+        else Atomics.compareExchange(interruptView, 0, CODEMODE_INTERRUPT_RUNNING, CODEMODE_INTERRUPT_TIMEOUT);
+        return;
+      }
       if (msg.type === 'tool-call') {
         if (settled) return;
-        hardLimit?.callStarted(msg.leftMs + STUCK_AFTER_MS);
+        hardLimit?.callStarted(msg.ranMs);
         // At once: its number in the journal is its place in the order in which the script makes its calls.
         void (async () => effectiveCallTool(msg.name, msg.args))()
           .then(

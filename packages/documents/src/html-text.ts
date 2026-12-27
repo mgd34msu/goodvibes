@@ -1,5 +1,5 @@
 /** What an HTML mail or a page of the web says, as plain text. */
-import { doAtOnce } from '@goodvibes/sandbox';
+import { changedInSteps, doAtOnce, textPieces } from '@goodvibes/sandbox';
 import { decodeHTML, decodeHTMLAttribute } from 'entities/decode';
 import { saysItself, shownAddress } from './links.ts';
 
@@ -32,6 +32,24 @@ function attribute(tag: string, name: string): string | undefined {
     if (found!.toLowerCase() === name) return decodeHTMLAttribute(a ?? b ?? c ?? '');
   }
   return undefined;
+}
+
+/** A longer tag holds a file, as a rule a picture. */
+const LONG_TAG = 16 * 1024;
+
+/** A tag without the files that stand in it, which can have many megabytes and say nothing. */
+function withoutFiles(tag: string): string {
+  if (tag.length <= LONG_TAG) return tag;
+  const file = /=\s*(["'])\s*data:/gi;
+  let rest = '';
+  for (let at = 0; ;) {
+    file.lastIndex = at;
+    const [, sign] = file.exec(tag) ?? [];
+    const end = sign === undefined ? -1 : tag.indexOf(sign, file.lastIndex);
+    if (end === -1) return rest + tag.slice(at);
+    rest += tag.slice(at, file.lastIndex);
+    at = end;
+  }
 }
 
 /** Where the tag that began before `from` ends; -1 when it never does. */
@@ -194,8 +212,9 @@ interface ReadOptions extends HtmlTextOptions {
   readonly from?: URL;
 }
 
-/** After so many tags of a page, something else has its turn. */
+/** After so many tags of a page or so much of it, something else has its turn. */
 const TAGS_AT_ONCE = 256;
+const CHARS_AT_ONCE = 64 * 1024;
 
 function* read(
   html: string,
@@ -240,26 +259,33 @@ function* read(
   /** Hidden elements that no longer end anywhere. */
   const endless = new Set<string>();
   let at = 0;
-  const write = (until: number): void => {
+  const write = function* (until: number): Generator<void> {
     if (until <= at) return;
-    const raw = decodeHTML(html.slice(at, until));
-    if (kept) page.asWritten(raw.replace(/\r\n?/g, '\n'));
-    else page.words(raw);
+    for (const piece of textPieces(html.slice(at, until), CHARS_AT_ONCE)) {
+      const raw = decodeHTML(piece);
+      if (kept) page.asWritten(raw.replace(/\r\n?/g, '\n'));
+      else page.words(raw);
+      if (piece.length >= CHARS_AT_ONCE) yield;
+    }
   };
   let open = html.indexOf('<');
+  let restedAt = 0;
   while (open !== -1) {
     tags += 1;
-    if (tags % TAGS_AT_ONCE === 0) yield;
+    if (tags % TAGS_AT_ONCE === 0 || open - restedAt >= CHARS_AT_ONCE) {
+      restedAt = open;
+      yield;
+    }
     const next = html[open + 1] ?? '';
     if (!/[a-z/!?]/i.test(next)) {
       open = html.indexOf('<', open + 1);
       continue;
     }
-    write(open);
+    yield* write(open);
     const isComment = html.startsWith('!--', open + 1);
     const end = isComment ? html.indexOf('-->', open + 2) : tagEnd(html, open + 1);
     at = end === -1 ? html.length : end + (isComment ? 3 : 1);
-    const tag = isComment || end === -1 ? '' : html.slice(open + 1, end);
+    const tag = isComment || end === -1 ? '' : withoutFiles(html.slice(open + 1, end));
     const isClosing = next === '/';
     const name = /^\/?([a-z][^\s/>]*)/i.exec(tag)?.[1]?.toLowerCase() ?? '';
 
@@ -328,14 +354,14 @@ function* read(
     }
     open = html.indexOf('<', at);
   }
-  write(html.length);
+  yield* write(html.length);
   endLink();
   parts.push(page.take());
   // No spaces at the end of a line, and never more than one empty line
-  const marked = parts.join('').replace(/(?<![ \t])[ \t]*\n[ \t\n]*/g, (ends) => {
+  const marked = (yield* changedInSteps(parts.join(''), (piece) => piece.replace(/(?<![ \t])[ \t]*\n[ \t\n]*/g, (ends) => {
     const last = ends.lastIndexOf('\n');
     return `${ends.indexOf('\n') === last ? '\n' : '\n\n'}${ends.slice(last + 1)}`;
-  }).trim();
+  }))).trim();
   const text = new TextWithoutMarks();
   const places = marked.split(PICTURE).map((piece, i) => {
     text.add(piece, i > 0);
@@ -355,9 +381,9 @@ export interface HtmlTextOptions {
   readonly keepsLines?: boolean;
 }
 
-function readPage(html: string, options: ReadOptions): PageText {
-  const page = doAtOnce(read(html, options, new Set()));
-  return page.again.size > 0 ? doAtOnce(read(html, options, page.again)) : page;
+function* readPage(html: string, options: ReadOptions): Generator<void, PageText> {
+  const page = yield* read(html, options, new Set());
+  return page.again.size > 0 ? yield* read(html, options, page.again) : page;
 }
 
 export interface WebPageText {
@@ -380,10 +406,10 @@ export function* webPageText(html: string, url: string): Generator<void, WebPage
  * are the address already. A link that is only a picture is left out when another one goes to the same place.
  */
 export function stripHtmlToText(html: string, options: HtmlTextOptions = {}): string {
-  return readPage(html, options).text;
+  return doAtOnce(readPage(html, options)).text;
 }
 
-/** The same for the HTML of a mail, with the places of the pictures that come with the mail. */
-export function readHtmlMail(html: string): PageText {
+/** The same for the HTML of a mail in steps for `doInSteps`, with the places of the pictures that come with the mail. */
+export function htmlMailText(html: string): Generator<void, PageText> {
   return readPage(html, { showsPictures: true });
 }

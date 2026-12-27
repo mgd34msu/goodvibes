@@ -458,6 +458,16 @@ export interface CloudflareTunnelConnectorStatus {
   readonly next?: readonly string[] | undefined;
 }
 
+/** Something at Cloudflare that GoodVibes made or uses. */
+export interface CloudflareDeployedThing {
+  readonly kind: string;
+  readonly id: string;
+  /** For a person. */
+  readonly message: string;
+  /** False for what was there before. GoodVibes uses it and doesn't delete it. */
+  readonly isMade?: false | undefined;
+}
+
 export interface CloudflareControlPlaneStatus {
   readonly enabled: boolean;
   readonly ready: boolean;
@@ -485,7 +495,7 @@ export interface CloudflareControlPlaneStatus {
   };
   readonly config: CloudflareControlPlaneConfig;
   readonly warnings: readonly string[];
-  readonly deployed: readonly { readonly kind: string; readonly id: string; readonly message: string }[];
+  readonly deployed: readonly CloudflareDeployedThing[];
   readonly tunnelConnector?: CloudflareTunnelConnectorStatus | undefined;
 }
 
@@ -624,7 +634,7 @@ export interface CloudflareDisableInput extends CloudflareValidateInput {
 export interface CloudflareDisableResult {
   readonly ok: boolean;
   readonly steps: readonly CloudflareProvisionStep[];
-  readonly remainingDeployed: readonly { readonly kind: string; readonly id: string; readonly message: string }[];
+  readonly remainingDeployed: readonly CloudflareDeployedThing[];
 }
 
 export interface CloudflareVerifyInput {
@@ -647,4 +657,6 @@ export interface CloudflareClientOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly baseUrl?: string | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** Ends every request, also those under way. */
+  readonly stop?: AbortSignal | undefined;
 }

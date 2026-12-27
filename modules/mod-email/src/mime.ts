@@ -1,17 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { firstChars, readCharacters } from '@goodvibes/contracts';
+import { charactersInSteps, firstChars, readCharacters } from '@goodvibes/contracts';
 import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
-import type { MailPart } from './mail-content.ts';
+import { DEEPEST_PART, type MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
  * and RFC 5322 message composition.
  */
-
-const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;
-const MAX_BODYSTRUCTURE_DEPTH = 24;
 
 /** A part of a mail on an IMAP server. */
 export interface ImapPart extends MailPart {
@@ -54,13 +51,12 @@ export interface ComposedMail {
 type SExpr = string | null | SExpr[];
 
 /**
- * Depth- and size-bounded RFC 3501 S-expression tokenizer/parser for IMAP BODYSTRUCTURE.
+ * Depth-bounded RFC 3501 S-expression tokenizer/parser for IMAP BODYSTRUCTURE.
  * Never throws on malformed server input.
  */
 function parseSExpr(input: string): SExpr | null {
   if (!input) return null;
   const buf = Buffer.from(input, 'utf8');
-  if (buf.length > MAX_BODYSTRUCTURE_BYTES) return null;
   let pos = 0;
   const len = buf.length;
 
@@ -76,7 +72,7 @@ function parseSExpr(input: string): SExpr | null {
   };
 
   const parseNode = (depth: number): SExpr | undefined => {
-    if (depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
+    if (depth > DEEPEST_PART) return undefined;
     skipWs();
     if (pos >= len) return undefined;
     const b = buf[pos]!;
@@ -97,22 +93,11 @@ function parseSExpr(input: string): SExpr | null {
       return list;
     }
     if (b === 0x22) { // '"'
+      const start = pos + 1;
+      for (pos = start; pos < len && buf[pos] !== 0x22;) pos += buf[pos] === 0x5c ? 2 : 1; // '\\'
+      const text = buf.toString('utf8', start, pos);
       pos += 1;
-      const bytes: number[] = [];
-      while (pos < len) {
-        const c = buf[pos]!;
-        if (c === 0x5c && pos + 1 < len) { // '\\'
-          bytes.push(buf[pos + 1]!);
-          pos += 2;
-        } else if (c === 0x22) { // '"'
-          pos += 1;
-          return Buffer.from(bytes).toString('utf8');
-        } else {
-          bytes.push(c);
-          pos += 1;
-        }
-      }
-      return Buffer.from(bytes).toString('utf8');
+      return text.includes('\\') ? text.replace(/\\([^])/g, '$1') : text;
     }
     const literal = readImapLiteralSize(buf, pos);
     if (literal) {
@@ -183,7 +168,7 @@ function parseParamList(node: SExpr | undefined): Record<string, string> {
 }
 
 function readBodyStructure(node: SExpr | undefined, prefix: string, depth: number): ImapPart | undefined {
-  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
+  if (!Array.isArray(node) || node.length === 0 || depth > DEEPEST_PART) return undefined;
 
   // Multipart: starts with one or more nested arrays followed by subtype string
   if (Array.isArray(node[0])) {
@@ -320,17 +305,37 @@ function* readQuotedPrintable(raw: Uint8Array): Generator<void, Buffer> {
   return bytes.subarray(0, written);
 }
 
+/** Decodes base64 in small steps. What is no sign of it is left out, as the lines are. */
+function* readBase64(raw: Buffer): Generator<void, Buffer> {
+  const bytes = Buffer.allocUnsafe(Math.ceil((raw.length * 3) / 4));
+  let size = 0;
+  /** The last signs, which make no whole group yet. */
+  let text = '';
+  for (let at = 0; at < raw.length; at += BYTES_AT_ONCE) {
+    const runs = (text + raw.toString('latin1', at, at + BYTES_AT_ONCE).replace(/[^\w+/=-]+/g, '')).split(/=+/);
+    text = runs.pop()!;
+    // A mailing list can put its own text behind the end of the first one
+    for (const run of runs) size += bytes.write(run, size, 'base64');
+    const whole = text.length - (text.length % 4);
+    size += bytes.write(text.slice(0, whole), size, 'base64');
+    text = text.slice(whole);
+    yield;
+  }
+  size += bytes.write(text, size, 'base64');
+  return bytes.subarray(0, size);
+}
+
 /** The bytes of a part, from the form it travels in. */
 export async function decodeTransferEncoding(raw: Uint8Array, encoding: string): Promise<Buffer> {
   const enc = encoding.trim().toLowerCase();
   const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (enc === 'base64') return Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
+  if (enc === 'base64') return doInSteps(readBase64(bytes));
   return enc === 'quoted-printable' ? doInSteps(readQuotedPrintable(bytes)) : bytes;
 }
 
 export async function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): Promise<string> {
   if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
-  return readCharacters(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
+  return doInSteps(charactersInSteps(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset));
 }
 
 /**

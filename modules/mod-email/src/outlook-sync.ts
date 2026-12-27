@@ -13,7 +13,7 @@ import {
 import { addressHeader, replyAddresses } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
-import { cutText, KEEP_AFTER_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { KEEP_AFTER_MS, MailTextError, readLongTextJson, type MissingText } from './mail-text.ts';
 import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
 import type { FoundMail } from './old-mails.ts';
 import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
@@ -45,18 +45,10 @@ function peopleOf(m: OutlookMail): { readonly from: string; readonly to: string;
   return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
 }
 
-/** Whether something of a text is missing that another try can bring. */
-function isIncomplete({ missing }: WrittenText): boolean {
-  return missing !== undefined && missing !== 'too-long';
-}
-
 /** When a mail came in, in milliseconds; 0 when Outlook does not say. */
 function receivedAt(m: OutlookMail): number {
   return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
 }
-
-/** What `MAX_TEXT_BYTES` of text can take up in JSON, where one character can become six. */
-const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
 
 const INBOX = `${OUTLOOK_MAILBOX}/mailFolders/inbox/messages`;
 const LISTED = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,replyTo,receivedDateTime,hasAttachments';
@@ -102,7 +94,7 @@ async function readBody(
       );
       const resp = await request(url, signal);
       if (resp.ok) {
-        item = (await readLongTextJson(resp, MAX_JSON_TEXT_BYTES)) as OutlookMail;
+        item = (await readLongTextJson(resp, 'Outlook')) as OutlookMail;
         rawBody = item.body?.content ?? '';
         contentType = item.body?.contentType?.toLowerCase() ?? '';
       } else {
@@ -117,7 +109,7 @@ async function readBody(
     }
   }
   if (!rawBody) return { text: m.bodyPreview ?? '', ...(missing ? { missing } : {}), isHtml: false, retry, item };
-  return { ...cutText(rawBody), isHtml: contentType === 'html', retry: false, item };
+  return { text: rawBody, isHtml: contentType === 'html', retry: false, item };
 }
 
 /** A mail in Outlook as it is there now; undefined when it is gone. */
@@ -128,8 +120,8 @@ export async function readOutlookMail(request: AccountRequest, outlookId: string
   if (body.retry) throw new Error('Outlook did not send the mail');
   const { text, attachments } = await outlookContent(body, files);
   return {
-    ...(text && !isIncomplete(body) ? { text } : {}),
-    isIncomplete: isIncomplete(body),
+    ...(text && !body.missing ? { text } : {}),
+    isIncomplete: body.missing !== undefined,
     attachments,
     ...(body.item ? { ...peopleOf(body.item), subject: body.item.subject } : {}),
   };
@@ -165,7 +157,7 @@ async function fetchListed(
       body: text,
       receivedAt: receivedAt(m) || Date.now(),
       received: files ? attachments : 'not known',
-      isIncomplete: isIncomplete(body),
+      isIncomplete: body.missing !== undefined,
     },
   };
 }

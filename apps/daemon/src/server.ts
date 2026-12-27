@@ -176,6 +176,7 @@ import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
 import { DriverStatuses } from './driver-statuses.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { LeftCalls } from './left-calls.ts';
 import { LentDevices } from './lent-devices.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
@@ -1691,6 +1692,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const started = Promise.withResolvers<void>();
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
+    let leftCalls: LeftCalls | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1744,6 +1746,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get programAdditions() {
         return (programAdditions ??= new ProgramAdditions(daemonCtx));
+      },
+      get leftCalls() {
+        return (leftCalls ??= new LeftCalls(daemonCtx));
       },
       nextMessages,
       modelChoices,
@@ -1969,7 +1974,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       preview,
       previewGates,
       fleet,
-      activeDriverSessions,
       sessionMutationLocks,
       sessionScopeLookup,
       getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,

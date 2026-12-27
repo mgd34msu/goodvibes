@@ -73,14 +73,20 @@ export async function giveBackBoardCard(call: ProgramRpcCall, card: BoardCard): 
   }));
 }
 
-/** What became of the item, and whether the decision model that is set failed to check it. With the chat it is done in, that chat counts as having read the text. */
+/**
+ * What became of the item, and whether the decision model that is set failed to check it. `inOneLine` is for a line that can be
+ * cut off: a failure stands first there. With the chat it is done in, that chat counts as having read the text.
+ */
 export async function putOnBoard(
   call: ProgramRpcCall, item: IncomingItem, sessionId?: string,
-): Promise<{ readonly said: string; readonly modelFailed: boolean }> {
+): Promise<{ readonly said: string; readonly inOneLine: string; readonly modelFailed: boolean }> {
   const { card, notChecked } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as {
     readonly card: BoardCard; readonly notChecked?: string;
   };
-  return { said: incomingCardLine(card, notChecked), modelFailed: notChecked !== undefined };
+  const said = incomingCardLine(card, notChecked);
+  return notChecked === undefined
+    ? { said, inOneLine: said, modelFailed: false }
+    : { said, inOneLine: `The decision model did not check the new card. ${notChecked}`, modelFailed: true };
 }
 
 /** The proposals that were neither taken nor turned down, the newest first. */

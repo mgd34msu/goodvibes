@@ -13,6 +13,7 @@ import {
   type ModelOption,
   type OptionValue,
 } from './model-options.ts';
+import type { ProgramRef } from './program-accounts.ts';
 
 export * from './model-options.ts';
 export * from './mcp-server-variables.ts';
@@ -53,6 +54,13 @@ export function programKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'acp' && acpAgentId ? `acp:${acpAgentId}` : driverId;
 }
 
+/** The program `programKey` gave this name; undefined when there is none. */
+export function programOfKey(key: string): ProgramRef | undefined {
+  const isAgent = key.startsWith('acp:');
+  const driverId = DRIVER_IDS.find((id) => id === (isAgent ? 'acp' : key));
+  return driverId && (isAgent ? { driverId, acpAgentId: key.slice('acp:'.length) } : { driverId });
+}
+
 /** The setting that keeps the model last picked for a program, or for GoodVibes' own agent. */
 export function modelSettingKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'native' ? 'model.default' : `drivers.${programKey(driverId, acpAgentId)}.model`;
@@ -71,9 +79,8 @@ export function optionsSettingKey(driverId: DriverId, acpAgentId?: string): stri
 /** Whether a setting keeps the model or the thinking level last picked for an outside program. */
 export function isProgramChoiceKey(key: string): boolean {
   const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79})\.(?:reasoningEffort|model)$/.exec(key)?.[1];
-  if (program === undefined) return false;
-  const driverId = program.startsWith('acp:') ? 'acp' : program;
-  return driverId !== 'native' && DRIVER_IDS.some((id) => id === driverId);
+  const driverId = program === undefined ? undefined : programOfKey(program)?.driverId;
+  return driverId !== undefined && driverId !== 'native';
 }
 
 export interface ProgramSwitch {

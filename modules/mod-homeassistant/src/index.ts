@@ -588,30 +588,36 @@ export class HomeAssistantClient {
     if (host !== undefined) throw new Error(httpsNeeded(host));
   }
 
-  configure(baseUrl: string, token: string): void {
+  /** What is not given stays as it is. */
+  configure(baseUrl: string | undefined, token?: string): void {
     this.assertNotDisposed();
-    const validUrl = validateHaBaseUrl(baseUrl);
-    const validToken = validateHaToken(token);
+    const validUrl = baseUrl === undefined ? undefined : validateHaBaseUrl(baseUrl);
+    const validToken = token === undefined ? undefined : validateHaToken(token);
     // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
-    // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
-    if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
+    // in ha.configure, which takes the token itself.
+    if (validToken !== undefined && UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
       throw new Error('Enter the token itself, not where it is kept.');
     }
     const secrets = this.options?.secretStore;
     const db = this.ensureConfigTable();
     const at = Date.now();
     const save = (): void => {
-      db?.query(
-        `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
-         VALUES (1, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
-      ).run(validUrl, at);
-      secrets?.setAll({ HOME_ASSISTANT_TOKEN: validToken, [SAVED_ADDRESS]: addressToSave(validUrl, at) });
+      if (validUrl !== undefined) {
+        db?.query(
+          `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
+        ).run(validUrl, at);
+      }
+      secrets?.setAll({
+        ...(validToken === undefined ? {} : { HOME_ASSISTANT_TOKEN: validToken }),
+        ...(validUrl === undefined ? {} : { [SAVED_ADDRESS]: addressToSave(validUrl, at) }),
+      });
     };
     if (db) db.transaction(save)();
     else save();
-    this.baseUrl = secrets ? undefined : validUrl;
-    this.token = secrets ? undefined : validToken;
+    this.baseUrl = secrets ? undefined : validUrl ?? this.baseUrl;
+    this.token = secrets ? undefined : validToken ?? this.token;
   }
 
   /** `raw`: what stands under the name `key`. */
@@ -1060,15 +1066,15 @@ export function createHomeAssistantModule(
       ctx.registerRpc({
         method: 'ha.configure',
         riskClass: 'admin',
-        description: 'Configure Home Assistant base URL and long-lived access token',
+        description: 'Configure Home Assistant base URL and long-lived access token. The one that is left out stays as it is saved',
         inputSchema: z.object({
-          baseUrl: z.string().url().max(2048),
-          token: z.string().trim().min(1).max(4096),
+          baseUrl: z.string().url().max(2048).optional(),
+          token: z.string().trim().min(1).max(4096).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           chats.ofCall(p.sessionId);
-          await activeClient().checkAddress(p.baseUrl);
+          if (p.baseUrl !== undefined) await activeClient().checkAddress(p.baseUrl);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },

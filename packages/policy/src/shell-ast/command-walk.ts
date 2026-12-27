@@ -351,7 +351,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;
     namesKsh ||= text.includes('ksh');
-    const others = otherReadings(text, parsed, namesKsh).map((other) => ({ other, own: cloneWalkState(state) }));
+    const { texts, isCut } = otherReadings(text, parsed, namesKsh);
+    if (isCut) {
+      noteWork(Infinity);
+      noteTooDeep(DOES_TOO_MUCH);
+    }
+    const others = texts.map((other) => ({ other, own: cloneWalkState(state) }));
     if (node) walkNode(node, state, depth, pipedStdin);
     for (const { other, own } of others) {
       walkText(other, own, depth, pipedStdin);

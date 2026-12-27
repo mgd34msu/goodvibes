@@ -44,7 +44,7 @@ import {
   extractUnquotedHeredocSubstitutions,
 } from './substitutions.ts';
 import { hasUnquotedBraceExpansionAt } from './braces-and-globs.ts';
-import { Memory, remembered, remembering } from './remembered.ts';
+import { isInHaste, Memory, remembered, remembering } from './remembered.ts';
 
 
 export interface ShellWord {
@@ -78,7 +78,12 @@ export interface ShellWord {
 
 export type ShellToken =
   | { readonly kind: 'word'; readonly word: ShellWord }
-  | { readonly kind: 'op'; readonly op: string };
+  | {
+      readonly kind: 'op';
+      readonly op: string;
+      /** The first bracket of `((…))`. */
+      readonly opensSum?: boolean | undefined;
+    };
 
 /** Characters that mean nothing but themselves within a word, wherever in it they stand. */
 const PLAIN_CHARS_RE = /[\w@%+:.,/=~^#-]+/y;
@@ -914,31 +919,49 @@ interface ShellTokens {
   readonly text: string;
 }
 
-const NONE: readonly string[] = [];
+interface OtherReadings {
+  readonly texts: readonly string[];
+  /** There are too many places in it where they read otherwise to find out what comes of it. */
+  readonly isCut: boolean;
+}
+
+const NONE: OtherReadings = { texts: [], isCut: false };
+/** The text is read anew from each such place on. So many characters are read that way for one shell, and so many where everything else stands still for it. */
+const MOST_READ_ANEW = 128 * 1024 * 1024;
+const MOST_READ_ANEW_IN_HASTE = 1024 * 1024;
 
 /**
  * The text as other shells read it, where a here-document or an array in it ends elsewhere for them: written so that it ends there for all.
- * Empty when they read the same. What only ksh reads otherwise counts where it may be the one that reads it.
+ * None when they read the same. What only ksh reads otherwise counts where it may be the one that reads it.
  */
-export function otherReadings(text: string, { endsOtherwise }: Pick<ShellTokens, 'endsOtherwise'>, isForKsh: boolean): readonly string[] {
+export function otherReadings(text: string, { endsOtherwise }: Pick<ShellTokens, 'endsOtherwise'>, isForKsh: boolean): OtherReadings {
   if (!endsOtherwise || (endsOtherwise === 'in ksh' && !isForKsh)) return NONE;
-  return remembered(`other readings ${isForKsh}`, text, () => {
+  return remembered(`other readings ${isForKsh} ${isInHaste()}`, text, () => {
     const readers: readonly Reader[] = [
       { rule: 'bash', losesRest: false },
       { rule: 'bash', losesRest: true },
       { rule: isForKsh ? 'ksh' : 'older bash', losesRest: false },
     ];
-    const read = readers.map((reader) => withOwnParenMemos(() => remembering(() => readAs(text, reader), new Memory())));
-    return [...new Set(read.filter((each) => each !== undefined))];
+    const texts = new Set<string>();
+    const most = isInHaste() ? MOST_READ_ANEW_IN_HASTE : MOST_READ_ANEW;
+    for (const reader of readers) {
+      const read = readAs(text, reader, most);
+      if (read === 'cut') return { texts: [], isCut: true };
+      if (read) texts.add(read.text);
+    }
+    return { texts: [...texts], isCut: false };
   });
 }
 
 type Reader = Pick<OtherReading, 'rule' | 'losesRest'>;
 
-function readAs(text: string, reader: Reader): string | undefined {
+/** Nothing when it reads it no other way. */
+function readAs(text: string, reader: Reader, most: number): { readonly text: string } | 'cut' | undefined {
   let isOther = false;
   let settled = '';
-  for (let rest = text; ;) {
+  let left = most;
+  for (let rest = text; ; left -= rest.length) {
+    if (left < 0) return 'cut';
     const reading: OtherReading = { ...reader, whole: rest, settled: 0 };
     const withEnds = (read: string, ends: Iterable<number>, upTo = read.length): string => {
       let at = 0;
@@ -951,9 +974,9 @@ function readAs(text: string, reader: Reader): string | undefined {
       return out + read.slice(at, upTo);
     };
     try {
-      const { text: read, ends } = readingAs(reading, () => readTokens(rest, Infinity));
+      const { text: read, ends } = withOwnParenMemos(() => remembering(() => readingAs(reading, () => readTokens(rest, Infinity)), new Memory()));
       settled += withEnds(read, ends);
-      return isOther ? settled : undefined;
+      return isOther ? { text: settled } : undefined;
     } catch (error) {
       if (!(error instanceof ReadsAs)) throw error;
       isOther = true;
@@ -1168,12 +1191,15 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
       || ((ch === '<' || ch === '>') && input[skipLineContinuations(input, i + 1)] !== '(')
     ) {
       awaitingHeredocOp = undefined;
+      let opensSum = false;
       if (arithCloseIndex < 0 && ch === '(') {
         const secondOpen = skipLineContinuations(input, i + 1);
         if (input[secondOpen] === '(') {
           const close = findArithmeticParenClose(input, i);
-          if (close >= 0) arithCloseIndex = close;
-          else {
+          if (close >= 0) {
+            arithCloseIndex = close;
+            opensSum = true;
+          } else {
             if (memo.arithScanBudgetExceeded || memo.depthLimitExceeded) truncated = true;
             // Bash `parse_dparen` rolls back nested subshells `(( ... ) ...)` and does NOT consume
             // heredoc bodies inside the inner `(` at newlines; suppress heredoc swallowing until inner `)` closes.
@@ -1186,7 +1212,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
         }
       }
       if (reading?.rule === 'ksh' && ch === '(' && i > bracketsUntil) bracketsUntil = findBalancedParenClose(input, i);
-      if (!pushToken({ kind: 'op', op: ch })) break;
+      if (!pushToken(opensSum ? { kind: 'op', op: ch, opensSum } : { kind: 'op', op: ch })) break;
       i += 1;
       continue;
     }

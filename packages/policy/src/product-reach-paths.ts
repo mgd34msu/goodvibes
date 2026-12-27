@@ -1137,6 +1137,8 @@ export function substituteShellHomeVars(text: string, homeDir: string): string |
 const MAX_ASSIGNED_VALUES_PER_VAR = 16;
 const MAX_ASSIGNED_VAR_EXPANSIONS = 32;
 const MAX_ASSIGNED_VAR_PASSES = 16;
+/** Of all that a text can come to together: a value that holds itself more than once gets larger than the memory otherwise. */
+const MAX_ASSIGNED_VAR_CHARS = 4 * 1024 * 1024;
 
 /**
  * Build a map of variable names to their tracked concrete assignment values from shell-AST
@@ -1363,6 +1365,7 @@ export function expandShellAssignedVars(
 
   for (let pass = 0; pass < MAX_ASSIGNED_VAR_PASSES; pass += 1) {
     const nextSet = new Set<string>();
+    let chars = 0;
     let anyChanged = false;
     for (const cand of current) {
       if (POSITIONAL_OR_SPECIAL_VAR_RE.test(cand)) {
@@ -1473,6 +1476,10 @@ export function expandShellAssignedVars(
                   pushCand(rawSub);
                   return cands;
                 }
+                if ((rawSub.split('&').length - 1) * matched.length > MAX_ASSIGNED_VAR_CHARS) {
+                  hasUnsupportedExpansion = true;
+                  return cands;
+                }
                 // Bash 5.2+ `patsub_replacement` expands unescaped `&` to the matched text and `\&` to `&`.
                 let expandedAmp = '';
                 let literalUnesc = '';
@@ -1511,8 +1518,10 @@ export function expandShellAssignedVars(
                 }
               } else if (effPat) {
                 if (subMode === 'all') {
+                  const around = baseVal.split(effPat);
                   for (const repStr of buildReplacementCandidates(effPat)) {
-                    pushRep(baseVal.split(effPat).join(repStr));
+                    if (baseVal.length + (around.length - 1) * repStr.length > MAX_ASSIGNED_VAR_CHARS) hasUnsupportedExpansion = true;
+                    else pushRep(around.join(repStr));
                   }
                 } else if (baseVal.includes(effPat)) {
                   for (const repStr of buildReplacementCandidates(effPat)) {
@@ -1597,6 +1606,12 @@ export function expandShellAssignedVars(
           for (const rep of replacements) {
             if (nextSet.size >= MAX_ASSIGNED_VAR_EXPANSIONS) {
               truncated = true;
+              break;
+            }
+            chars += prefix.length + rep.length + suffix.length;
+            if (chars > MAX_ASSIGNED_VAR_CHARS) {
+              truncated = true;
+              nextSet.add(cand);
               break;
             }
             nextSet.add(`${prefix}${rep}${suffix}`);

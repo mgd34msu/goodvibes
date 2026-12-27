@@ -115,9 +115,9 @@ function readParts(command: string, cwd: string | undefined, values: ReadonlyMap
   if (parsed.endsOtherwise !== 'in bash') return own;
   // A line of a commit message can be the end of the here-document for bash. It is only text when every shell has it in one.
   const { ast } = parsed;
-  const others = otherReadings(command, parsed, false).filter((other) => runsAnythingElse(other, ast))
-    .map((other) => readParts(other, cwd, values, depth, { ...room }));
-  if (others.some(({ text }) => text !== own.text)) return asWritten;
+  const { texts, isCut } = otherReadings(command, parsed, false);
+  const others = texts.filter((other) => runsAnythingElse(other, ast)).map((other) => readParts(other, cwd, values, depth, { ...room }));
+  if (isCut || others.some(({ text }) => text !== own.text)) return asWritten;
   return { text: own.text, inner: [...new Set([own, ...others].flatMap(({ inner }) => inner))] };
 }
 

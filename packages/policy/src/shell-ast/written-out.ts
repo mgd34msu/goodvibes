@@ -16,7 +16,8 @@ import {
   stripRedirectFdPrefix,
 } from './delimiters.ts';
 import { DoneBefore } from './done-before.ts';
-import { OneForSeveral, isSameList, isSameStart, isSameVariable } from './one-for-several.ts';
+import { NamesSet } from './names-set.ts';
+import { MOST_ITEMS_APART, OneForSeveral, isSameList, isSameStart, isSameVariable } from './one-for-several.ts';
 import {
   parseCommandASTBounded,
   type BraceGroupNode,
@@ -53,11 +54,13 @@ import {
   type Group,
 } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
-import { upToItsEnd, withoutPacked } from './script-end.ts';
-import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
+import { isNumber, partsOfScript, withoutPacked, type End, type ScriptPart } from './script-end.ts';
+import { CLASSES, PatternWithLists, ShellPattern, type Around, type PatternList, type PatternPart, type PatternPlace, type PatternSet } from './shell-pattern.ts';
+import { printsNothing } from './silent-programs.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
+import { sumIn, type Sum } from './sums.ts';
 import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
-import { NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
+import { IS_ARRAY, NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
 
 export interface Surroundings {
   /** What a variable holds that the command doesn't set itself. */
@@ -92,6 +95,8 @@ export interface CarriedOut {
 const MAX_STEPS = 80_000;
 /** One that starts a script. What takes longer than that is gone through as a whole, which costs less, and what was done until then is lost. */
 const STEPS_FOR_A_SCRIPT = 5_000;
+/** What goes round gets half of what is left, but never less than that as long as there is more: what is nested is halved each time. */
+const LEAST_FOR_A_PART = 1_000;
 /** No script of more characters comes to its end that way, so that isn't tried. */
 const LONGEST_IN_STEPS = 100_000;
 const CHARS_A_STEP = 200;
@@ -111,6 +116,20 @@ const MAX_DEPTH = 1_000;
 const MIN_NODES = 16_384;
 /** As long as a script can be. Of a longer value is kept what matters in it. */
 const MAX_VALUE_CHARS = 4 * 1024 * 1024;
+/**
+ * So many characters can come about in texts and lists that are put together from others, and so many for each one that is written in the
+ * command or in a script. Behind that only what matters is kept of such a text: a short command can make one that is larger than the
+ * memory. What isn't longer than SHORT_TEXT isn't counted. The scripts of a whole system don't come to a tenth of it.
+ */
+const MOST_PUT_TOGETHER = 1_000_000;
+const PUT_TOGETHER_A_CHAR = 4;
+const SHORT_TEXT = 1_000;
+/** An entry of a list takes as much beside its text. */
+const CHARS_AN_ITEM = 20;
+/** From so many characters at once it is told what matters in them. */
+const CHARS_AT_A_TIME = 1_000_000;
+/** So many texts of which only that was kept can stand in another one. */
+const MOST_GISTS = 4;
 /** How often a loop goes round whose end can't be told. */
 const MAX_ROUNDS = 4;
 /** How often a command is gone through as a whole while something new comes of it, and with how much work. */
@@ -133,19 +152,23 @@ const UNKNOWN_WORD = 'gv-unknown';
 const UNKNOWN_FOLDER = `/${UNKNOWN_WORD}`.repeat(8);
 /** These characters without quotes are more than themselves. In a text they stand as a mark then. */
 const LIVE = '*?[]~';
+/** With these it is the other way round: in a pattern they can be more than themselves, and in quotes a mark stands for them there. */
+const QUOTED_IN_PATTERNS = '-!^()|+@';
+const QUOTED_IN_PATTERNS_RE = /[-!^()|+@]/g;
+const MARKED = `${LIVE}${QUOTED_IN_PATTERNS}`;
 const LIVE_FROM = 0xe010;
 const LIVE_TILDE = String.fromCharCode(LIVE_FROM + LIVE.indexOf('~'));
 const MARKS_RE = /[\uE000-\uE01F]/g;
+const live = (char: string): string => String.fromCharCode(LIVE_FROM + MARKED.indexOf(char));
 /** Without one, a pattern stands for nothing but itself, and is looked for as it is, however long it is. */
-const HAS_MARKS_RE = /[\uE000-\uE01F]/;
-const live = (char: string): string => String.fromCharCode(LIVE_FROM + LIVE.indexOf(char));
+const HAS_WILDCARDS_RE = new RegExp(`[\\uE000-\\uE00F${live('*')}${live('?')}${live('[')}]`);
 const UNKNOWN_RE = /[\uE000\uE001]/g;
 const isUnknown = (text: string): boolean => text.includes(UNKNOWN) || text.includes(UNKNOWN_WORDS);
 
 /** A text as the shell would read it as a command. */
-const asSource = (text: string): string => text.replace(MARKS_RE, (mark) => LIVE[mark.charCodeAt(0) - LIVE_FROM] ?? UNKNOWN_SOURCE);
+const asSource = (text: string): string => text.replace(MARKS_RE, (mark) => MARKED[mark.charCodeAt(0) - LIVE_FROM] ?? UNKNOWN_SOURCE);
 /** A text by itself. What isn't known stays marked. */
-const plain = (text: string): string => text.replace(/[\uE010-\uE01F]/g, (mark) => LIVE[mark.charCodeAt(0) - LIVE_FROM] ?? '');
+const plain = (text: string): string => text.replace(/[\uE010-\uE01F]/g, (mark) => MARKED[mark.charCodeAt(0) - LIVE_FROM] ?? '');
 /** With `\n` and the like in it. Marks stay. */
 const decoded = (text: string): string => (text.includes('\\') ? text.replace(/[^\uE000-\uF8FF]+/g, (piece) => withoutMarks(decodeAnsiCBody(piece))) : text);
 /** What comes behind it can belong to the last of them. */
@@ -229,6 +252,37 @@ const CARRIES_OUT_INPUT = new Set([
 const AS_A_SHELL_RE = /^(?:-[a-zA-Z]*[si]|--shell|--login)$/;
 const STARTS_ITSELF_RE =/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
 const NAME_RE = /^[A-Za-z_]\w*$/;
+/** A variable, or one entry of it. */
+const ENTRY_RE = /^([A-Za-z_]\w*)(?:\[([^]+)\])?$/;
+/** bash follows so many names in a row that each stand for the next one. */
+const MOST_REFERENCES = 8;
+const HAS_REFERENCES_RE = /\b(?:local|declare|typeset)\s+-\w*n/;
+/** While a function has a variable of its own with that name, the one outside of all functions is kept under this one. */
+const outsideOf = (name: string): string => `__gv_outside_${name}`;
+
+/** What a name goes on to when its variable stands for that. Itself: it ends there. Nothing: it leads nowhere. */
+function goesOnTo(from: string, standsFor: string): string {
+  if (standsFor === UNSET || standsFor === '') return from;
+  if (isUnknown(standsFor)) return UNKNOWN;
+  const place = ENTRY_RE.exec(from)?.[2];
+  if (place === undefined) return standsFor;
+  // An entry has no entries itself.
+  return NAME_RE.test(standsFor) ? `${standsFor}[${place}]` : '';
+}
+/** What is known of a variable when it is set, beside its value. */
+interface Setting {
+  readonly isAdded?: boolean | undefined;
+  readonly isExported?: boolean | undefined;
+  readonly letters?: Variable['letters'];
+  /** It is a new one of the function, whatever has that name outside of it. */
+  readonly isNew?: boolean | undefined;
+  /** It is set, or declared, as an array: `NAME[place]=…`, `declare -a NAME`. */
+  readonly isArray?: boolean | undefined;
+}
+const NO_ITEMS: ReadonlyMap<string, string> = new Map<string, string>();
+const orNothing = (text: string): string | undefined => (text === UNSET ? undefined : text);
+/** Whether what is declared with it in a function is only there for the function. */
+const canBeOwn = (kind: string, world: World): boolean => kind !== 'export' && kind !== 'readonly' && world.outer !== undefined;
 const NAME_AT_RE = /[A-Za-z_]\w*|[0-9@*#?$!-]/y;
 const LEAVES = new Set(['break', 'return', 'exit', 'continue']);
 const READS = new Set(['read']);
@@ -297,6 +351,10 @@ const IS_STDOUT_RE = /^\/(?:dev\/(?:stdout|fd\/1)|proc\/self\/fd\/1)$/;
 const KEEPS_NOTHING_RE = /^\/(?:dev\/(?:null|stderr|tty|fd\/2)|proc\/self\/fd\/2)$/;
 /** A part of a loop that hasn't read a line of its input yet. */
 const NOTHING_READ = { hasRead: false, hasInputEnded: false, canInputHaveEnded: false } as const;
+/** A word of `[ … ]` as it is written: an argument, or signs that no shell changes. */
+const COMPARED_RE = /^(?:[\w./:,+%@=!\]-]+|"[\w./:,+%@=!\] -]*"|'[^'\\]*'|\$[\d#]|\$\{(?:\d+|#)\}|"\w*(?:\$[\d#]|\$\{(?:\d+|#)\})")$/;
+/** It isn't only about texts. */
+const ASKS_MORE_RE = /^["']?-(?![nz]?["']?$)/;
 /** For the body of a function that has no variables of its own yet. */
 const NONE_BEFORE: ReadonlyMap<string, Before> = new Map();
 /** In front of the number of a function that is called, to tell it from a text. */
@@ -308,11 +366,14 @@ class Words {
   private open: string | undefined;
   /** How many `"$@"` and the like were put in. */
   lists = 0;
+  /** How many characters all of it has by now. */
+  chars = 0;
 
   constructor(private readonly texts: PossibleTexts, private readonly separators: string | undefined) {}
 
   /** A piece in quotes, or as it is written: it is a word, whatever a place in it comes to. */
   add(text: string): void {
+    this.chars += text.length;
     this.open = (this.open ?? '') + (text === '' || hasPlaces(text) ? `${EMPTY}${text}` : text);
   }
 
@@ -322,8 +383,14 @@ class Words {
     this.open = undefined;
   }
 
+  /** What there is by now of the present word becomes another text. */
+  change(open: (text: string) => string): void {
+    if (this.open !== undefined) this.open = open(this.open);
+  }
+
   /** Whole words, as `joined` writes them. */
   addWords(text: string): void {
+    this.chars += text.length;
     text.split(BREAK).forEach((piece, i) => {
       if (i > 0) this.next();
       if (piece !== '') this.open = (this.open ?? '') + piece;
@@ -387,14 +454,15 @@ const CONVERSION_RE = /%(?:%|[-+ #0]*\d*(?:\.(\d+))?([A-Za-z])|\([^)]*\)T)/g;
 /** With such a format a value goes in as it is. */
 const PUTS_IN_RE = /^[^%\\]*(?:(?:%%|%s|\\[^xuU0-7c])[^%\\]*)*$/;
 
-/** What `printf` makes of it. */
-function formatted(format: string, args: readonly string[]): string {
+/** What `printf` makes of it. It ends early where that comes to more than so many characters. */
+function withFormat(format: string, args: readonly string[], most: number): string {
   let out = '';
   let at = 0;
   do {
     const from = at;
     let end = 0;
     for (const match of format.matchAll(CONVERSION_RE)) {
+      if (out.length > most) return out;
       out += decoded(format.slice(end, match.index));
       end = match.index + match[0].length;
       const [whole, precision, kind] = match;
@@ -413,8 +481,81 @@ function formatted(format: string, args: readonly string[]): string {
     }
     out += decoded(format.slice(end));
     if (at === from) break;
-  } while (at < args.length && out.length < MAX_VALUE_CHARS);
+  } while (at < args.length && out.length <= most);
   return out;
+}
+
+/** A value that is put into a pattern without quotes: its wildcards count, and a `\` in it holds. */
+const asPattern = (value: string): string => (/[\\*?[\]]/.test(value) ? value.replace(/\\([^])|[*?[\]]/g, (all, escaped: string | undefined) => {
+  if (escaped === undefined) return live(all);
+  return QUOTED_IN_PATTERNS.includes(escaped) ? live(escaped) : escaped;
+}) : value);
+/** The same in quotes: none of its signs is more than itself. */
+const asQuotedPattern = (value: string): string => value.replace(QUOTED_IN_PATTERNS_RE, live);
+/** `[:…:]`, `[=…=]` or `[.….]` in brackets. No name of a class is longer than that. */
+const NAMED_IN_SET_RE = new RegExp(`${live('[')}(?:([:=])([^\\]${live(']')}]{0,60}?)\\1|(\\.)([^]{1,60}?)\\.)${live(']')}`, 'y');
+/** Behind a bracket that is never closed. */
+const OPEN_SET_RE = new RegExp(`${live('*')}|${live('[')}[:.=]`);
+/** What begins a list of patterns in front of a bracket. Only with a setting of bash (`extglob`), and not in every shell. */
+const LISTS: Readonly<Record<string, PatternList['kind'] | undefined>> = { [live('?')]: '?', [live('*')]: '*', '+': '+', '@': '@', '!': '!' };
+const BEGINS_LIST_RE = new RegExp(`[${live('?')}${live('*')}+@!]\\(`);
+function hasLists(pattern: string): boolean {
+  const from = pattern.search(BEGINS_LIST_RE);
+  return from >= 0 && pattern.includes(')', from);
+}
+/** So deep they are read within each other. */
+const MOST_LISTS_WITHIN = 32;
+/** Under this name stands whether that setting is on: `1` or `0`. */
+const EXTENDED = '__gv_extglob__';
+
+/**
+ * What stands in brackets, read from behind the first one on, and where it ends. Nothing when no bracket closes it, `unknown` when it
+ * can't be told. `isOdd`: bash finds the end of it in more than one way.
+ */
+function setIn(pattern: string, from: number): { readonly place: PatternSet; readonly end: number; readonly isOdd: boolean } | 'unknown' | undefined {
+  const isNot = /[!^]/.test(pattern[from] ?? '');
+  const first = isNot ? from + 1 : from;
+  const ranges: number[] = [];
+  const classes: RegExp[] = [];
+  let at = first;
+  let isOdd = false;
+  const named = (): RegExpExecArray | null => {
+    NAMED_IN_SET_RE.lastIndex = at;
+    return NAMED_IN_SET_RE.exec(pattern);
+  };
+  const next = (): number | undefined => {
+    const [whole, , , dot, name = ''] = named() ?? [];
+    if (whole !== undefined) {
+      at += whole.length;
+      // As the end of a range a class doesn't mean anything, and bash looks for the last bracket in more than one way then.
+      return dot !== undefined && [...name].length === 1 ? name.codePointAt(0) : undefined;
+    }
+    const code = pattern.codePointAt(at) ?? 0;
+    // It begins like a name and is none.
+    isOdd ||= pattern[at] === live('[') && /[:.=]/.test(pattern[at + 1] ?? '');
+    at += code > 0xffff ? 2 : 1;
+    return code > 0xffff ? code : plain(String.fromCharCode(code)).charCodeAt(0);
+  };
+  while (at < pattern.length) {
+    if (pattern[at] === live(']') && at > first) return { place: { isNot, ranges, classes }, end: at, isOdd: isOdd || (isNot && pattern[first] === live(']')) };
+    const [whole, kind, name = ''] = named() ?? [];
+    if (whole !== undefined && kind !== undefined) {
+      const known = kind === ':' ? CLASSES[plain(name)] : undefined;
+      if (known) classes.push(known);
+      else if (kind === '=' && [...name].length === 1) ranges.push(name.codePointAt(0)!, name.codePointAt(0)!);
+      at += whole.length;
+      continue;
+    }
+    const start = next();
+    let end = start;
+    if (pattern[at] === '-' && at + 1 < pattern.length && pattern[at + 1] !== live(']')) {
+      at += 1;
+      end = next();
+    }
+    if (start === undefined || end === undefined) return 'unknown';
+    ranges.push(start, end);
+  }
+  return undefined;
 }
 
 /** A pattern of the shell, read. Nothing when it can't be told. */
@@ -422,25 +563,132 @@ function shellPattern(pattern: string): ShellPattern | undefined {
   if (isUnknown(pattern)) return undefined;
   let places: PatternPlace[] = [];
   const pieces = [places];
+  const lastClose = pattern.lastIndexOf(live(']'));
+  // Before bash 5 replaces something, it counts how many characters the pattern stands for, and counts these wrongly.
+  let canBeMissed = false;
+  const isOddWhenOpen = OPEN_SET_RE.test(pattern);
   for (let i = 0; i < pattern.length; i += 1) {
     const char = pattern[i]!;
-    if (char === live('*')) pieces.push((places = []));
+    const set = char === live('[') && i < lastClose ? setIn(pattern, i + 1) : undefined;
+    if (set === 'unknown') return undefined;
+    if (char === live('[')) canBeMissed ||= set ? set.isOdd : pieces.length === 1 && isOddWhenOpen;
+    if (set) {
+      places.push(set.place);
+      i = set.end;
+    } else if (char === live('*')) pieces.push((places = []));
     else if (char === live('?')) places.push('any');
-    else if (char === live('[')) {
-      const close = pattern.indexOf(live(']'), i + 2);
-      const inside = close < 0 ? '' : plain(pattern.slice(i + 1, close));
-      if (close < 0 || inside.includes('[:')) return undefined;
-      const isNot = /^[!^]/.test(inside);
-      const ranges = [...inside.slice(isNot ? 1 : 0).matchAll(/([^])(?:-([^]))?/gu)].flatMap(([, from = '', to = from]) => [from.codePointAt(0)!, to.codePointAt(0)!]);
-      places.push({ isNot, ranges });
-      i = close;
-    } else {
+    else {
       const code = pattern.codePointAt(i)!;
-      places.push(plain(char) === char ? code : plain(char).charCodeAt(0));
+      places.push(code > 0xffff ? code : plain(char).charCodeAt(0));
       if (code > 0xffff) i += 1;
     }
   }
-  return new ShellPattern(pieces);
+  return new ShellPattern(pieces, canBeMissed);
+}
+
+/** The same where lists of patterns count (`extglob`). */
+function patternWithLists(pattern: string): PatternWithLists | undefined {
+  if (isUnknown(pattern)) return undefined;
+  const lastClose = pattern.lastIndexOf(live(']'));
+  let at = 0;
+  let canBeMissed = false;
+  const read = (within: number): PatternPart[] | undefined => {
+    const parts: PatternPart[] = [];
+    // Other brackets in a list belong to it.
+    let open = 0;
+    while (at < pattern.length) {
+      const char = pattern[at]!;
+      const kind = pattern[at + 1] === '(' ? LISTS[char] : undefined;
+      const set = char === live('[') && at < lastClose ? setIn(pattern, at + 1) : undefined;
+      if (within > 0 && open === 0 && (char === ')' || char === '|')) return parts;
+      if (kind) {
+        if (within >= MOST_LISTS_WITHIN) return undefined;
+        at += 1;
+        const options: PatternPart[][] = [];
+        do {
+          at += 1;
+          const option = read(within + 1);
+          if (!option || at >= pattern.length) return undefined;
+          options.push(option);
+        } while (pattern[at] === '|');
+        at += 1;
+        parts.push({ kind, options });
+      } else if (set === 'unknown' || (char === live('[') && !set && within > 0)) return undefined;
+      else if (set) {
+        canBeMissed ||= set.isOdd;
+        parts.push(set.place);
+        at = set.end + 1;
+      } else {
+        if (char === live('[')) canBeMissed = true;
+        if (within > 0 && (char === '(' || char === ')')) open += char === '(' ? 1 : -1;
+        const code = pattern.codePointAt(at)!;
+        parts.push(char === live('*') ? '*' : char === live('?') ? 'any' : code > 0xffff ? code : plain(char).charCodeAt(0));
+        at += code > 0xffff ? 2 : 1;
+      }
+    }
+    return parts;
+  };
+  const parts = read(0);
+  return parts && new PatternWithLists(parts, canBeMissed);
+}
+
+/** In what is put in for a pattern, newer versions of bash put in for `&` what was found. */
+const withFound = (other: string, found: string): string => other.replaceAll('&', () => found);
+/** The same where it comes out of a value: a `\` in front of it holds there. */
+const withFoundAndEscapes = (other: string, found: string): string => other.replace(/\\[\\&]|&/g, (each) => each[1] ?? found);
+
+/** Where the pattern in `${X/…/…}` ends: at the first `/` that isn't written in quotes or in something that is put in. */
+function endOfPattern(raw: string, from: number): number {
+  let isQuoted = false;
+  for (let i = from; i < raw.length; i += 1) {
+    const char = raw[i]!;
+    if (char === '\\') i += 1;
+    else if (char === '"') isQuoted = !isQuoted;
+    else if (char === "'" && !isQuoted) i = (raw.indexOf("'", i + 1) + 1 || raw.length + 1) - 1;
+    else if (char === '/' && !isQuoted) return i;
+    else if (char === '`' || (char === '$' && /[({]/.test(raw[i + 1] ?? ''))) {
+      const close = char === '`' ? findBacktickClose(raw, i + 1) : raw[i + 1] === '(' ? findDollarParenClose(raw, i + 1) : findParamExpansionClose(raw, i + 1, isQuoted);
+      if (close > i) i = close;
+    }
+  }
+  return raw.length;
+}
+
+/**
+ * A long text with every four of its lines that follow each other once, or of its words when it hardly has lines. One that is put
+ * together mostly has the same ones again and again. What was left out between two others isn't known any more.
+ */
+function eachOnce(text: string): string {
+  const separator = ['\n', BREAK, ' '].find((char) => text.split(char).length > text.length / SHORT_TEXT);
+  if (separator === undefined) return text;
+  const pieces = text.split(separator);
+  const numbers = new Map<string | number, number>();
+  const numberOf = (it: string | number): number => {
+    const known = numbers.get(it) ?? numbers.size + 1;
+    if (known > numbers.size) numbers.set(it, known);
+    return known;
+  };
+  const together = (one: number, other: number): number => one * 2 ** 26 + other;
+  const seen = new Set<number>();
+  const out: string[] = [];
+  let done = 0;
+  const upTo = (i: number): void => {
+    const from = Math.max(done, i - 3);
+    if (from > done) out.push(separator === BREAK ? UNKNOWN_WORDS : UNKNOWN);
+    for (done = from; done <= i; done += 1) out.push(pieces[done]!);
+  };
+  // The last piece, and the last two pairs of them.
+  let [last, pair, before] = [0, 0, 0];
+  for (const [i, piece] of pieces.entries()) {
+    const number = numberOf(piece);
+    const next = numberOf(together(last, number));
+    const four = together(before, next);
+    if (!seen.has(four)) upTo(i);
+    seen.add(four);
+    [last, before, pair] = [number, pair, next];
+  }
+  if (done < pieces.length) upTo(pieces.length - 1);
+  return out.join(separator);
 }
 
 /** The texts that were read as commands: they are the same however they are gone through. */
@@ -479,12 +727,20 @@ class Reader {
   private limit: number;
   /** How much more it gets for the scripts that are carried out, or how much less. */
   private forScripts = 0;
+  /** How many characters were put together so far, and how many can be. */
+  protected putTogetherSoFar = 0;
+  private mostPutTogether: number;
+  /** What is kept of a text there was no room for. */
+  private readonly gists = new Map<string, string>();
   /** What is being carried out, and how often within itself. */
   private readonly open = new Map<string | ShellNode, number>();
   /** What was broken off once. It is gone through only once from then on. */
   private readonly endless = new Set<string | ShellNode>();
   /** The texts of scripts that are there already. */
   private readonly scripts = new Set<string | ShellNode>();
+  private readonly partsOfScripts = new Map<string, readonly ScriptPart[]>();
+  /** Something can have been done that lets a script go on behind an `exit` or an `exec`. */
+  private goesOnBehindEnds = false;
   private namesKsh = false;
   nested = 0;
   isLimited = false;
@@ -494,10 +750,21 @@ class Reader {
   inValue = 0;
   /** How many values were put in, and how many before the present command. */
   puts = 0;
+  /** The places of entries that are just worked out. */
+  private readonly openPlaces = new Set<string>();
   private putsBefore = 0;
   tries = 1;
   private piped = 0;
   private readonly bodies: ShellNode[] = [];
+  /** The numbers of functions that are read-only, and by which number they had before. */
+  private readonly keptBodies = new Set<string>();
+  private readonly keptNumbers = new Map<string, string>();
+  /** Somewhere a function has names that stand for others. */
+  private hasReferences = false;
+  /** Where the ways of an `if` met, by what it asked. */
+  private readonly askedBefore = new Map<string, number>();
+  /** The arguments aren't everywhere those from the beginning any more. */
+  private hasOtherArgs = false;
   private readonly bodyNumbers = new WeakMap<ShellNode, string>();
   private readonly sameBodies = new Map<string, string>();
   private readonly longTexts = new Map<string, number>();
@@ -505,6 +772,7 @@ class Reader {
   private lastNumber = 0;
   /** The loops looked through already for a word that ends them. */
   private readonly canBeLeft = new WeakMap<ShellNode, boolean>();
+  private readonly sums = new WeakMap<SubshellNode, Sum | undefined>();
   private readonly hasLists = new WeakMap<ReadonlyMap<string, string>, boolean>();
   private readonly harmlessWords = new Map<string, boolean>();
   /** What places come to when they are read with the variables of that moment. */
@@ -514,6 +782,7 @@ class Reader {
   private readonly scriptTexts = new Map<string, string | undefined>();
 
   private readonly used = new Set<string>();
+  private readonly namesSet = new NamesSet();
   /** How often something came to what names can mean everywhere. What was found out before that has to be found out again. */
   protected changes = 0;
   protected startFolder = '/';
@@ -522,6 +791,7 @@ class Reader {
 
   constructor(protected readonly around: Surroundings, private readonly parsed: Parsed, length: number, mostSteps = MAX_STEPS) {
     this.limit = mostSteps + length / CHARS_A_COMMAND;
+    this.mostPutTogether = MOST_PUT_TOGETHER + length * PUT_TOGETHER_A_CHAR;
     this.bigFolders = bigFoldersFor(around.variable('HOME') ?? '');
   }
 
@@ -628,12 +898,84 @@ class Reader {
     return this.steps > this.limit + this.forScripts;
   }
 
+  /** Whether there is room for so many characters more in a text, which has `whole` with them. */
+  private hasRoomFor(more: number, whole = more): boolean {
+    if (whole <= SHORT_TEXT) return true;
+    if (this.putTogetherSoFar + more > this.mostPutTogether) return false;
+    this.putTogetherSoFar += more;
+    return true;
+  }
+
+  /** `more` of them are new: all but those of the longest one, when nothing else is said. */
+  protected putTogether(parts: readonly string[], between = '', more?: number): string {
+    let chars = 0;
+    let longest = 0;
+    for (const { length } of parts) {
+      chars += length + between.length;
+      longest = Math.max(longest, length);
+    }
+    return this.hasRoomFor(more ?? chars - longest, chars) ? this.withFewGists(parts.join(between)) : this.gistOf(parts, between);
+  }
+
+  /** What matters in the text that these come to. Where in it that stands isn't known any more. */
+  private gistOf(parts: readonly string[], between = ''): string {
+    let text = '';
+    for (const [i, part] of parts.entries()) {
+      text += `${i > 0 ? this.gist(between) : ''}${this.gist(part)}`;
+      if (text.length > CHARS_AT_A_TIME) text = this.gist(text);
+    }
+    return this.gist(text);
+  }
+
+  private gist(text: string): string {
+    if (text.length <= SHORT_TEXT && this.gistsIn(text) <= MOST_GISTS) return text;
+    const known = this.gists.get(text);
+    if (known !== undefined) return known;
+    this.spend(0, text.length);
+    const isOfWords = isList(text) || text.includes(BREAK);
+    const gist = this.texts.wide([isOfWords ? UNKNOWN_WORDS : UNKNOWN, eachOnce(text)], isOfWords, 'worst');
+    for (const [place] of gist.matchAll(PLACES_RE)) this.texts.gists.add(place);
+    this.gists.set(text, gist);
+    return gist;
+  }
+
+  private gistsIn(text: string): number {
+    const { gists } = this.texts;
+    return gists.size > 0 && hasPlaces(text) ? (text.match(PLACES_RE) ?? []).filter((place) => gists.has(place)).length : 0;
+  }
+
+  /** With each of them there are more ways to read it. */
+  private withFewGists(text: string): string {
+    return this.gistsIn(text) > MOST_GISTS ? this.gist(text) : text;
+  }
+
+  /** The same for a list of these words. */
+  private gistOfWords(words: readonly string[]): string {
+    return this.gistOf(words.map(asItem), BREAK);
+  }
+
+  /** What an array has in it when it is made from these. */
+  private itemsOf(values: readonly string[]): Map<string, string> {
+    return this.hasRoomFor(values.length * CHARS_AN_ITEM) ? new Map(values.map((value, i) => [String(i), value])) : new Map([['0', this.gistOfWords(values)]]);
+  }
+
+  /** What was printed by now, with what is printed behind it. */
+  withMore(printed: string, more: string): string {
+    if (printed === '') return more;
+    if (!this.hasRoomFor(more.length, printed.length + more.length)) return this.gistOf([printed, more]);
+    return this.gistsIn(more) > 0 ? this.withFewGists(printed + more) : printed + more;
+  }
+
   /** What takes more than half of the work that is left is broken off there, so that what stands behind it is still read. */
   private isEndless(it: string | ShellNode, run: () => void): boolean {
     const { limit } = this;
-    this.limit = Math.min(limit, (this.steps + limit) / 2);
+    this.limit = Math.min(limit, Math.max((this.steps + limit - this.forScripts) / 2, this.steps + LEAST_FOR_A_PART - this.forScripts));
     run();
-    if (this.isSpent) this.endless.add(it);
+    if (this.isSpent) {
+      this.endless.add(it);
+      // With the few steps that a script gets it was only long perhaps.
+      this.isCut ||= this.forScripts < 0;
+    }
     this.limit = limit;
     return this.endless.has(it);
   }
@@ -675,7 +1017,13 @@ class Reader {
     if (itself !== undefined || !source.trim()) return world;
     const parsed = this.parsed.get(source) ?? this.parse(source);
     this.namesKsh ||= source.includes('ksh');
-    const others = otherReadings(source, parsed, this.namesKsh);
+    this.hasReferences ||= HAS_REFERENCES_RE.test(source);
+    const { texts: others, isCut } = otherReadings(source, parsed, this.namesKsh);
+    if (isCut) {
+      this.isCut = true;
+      // Where nothing else has to wait for it, more is tried.
+      this.around.onWork?.(Infinity);
+    }
     if (others.length === 0) return this.inOneReading(source, parsed, world, isFromValue);
     if (this.scripts.has(source)) for (const other of others) this.scripts.add(other);
     return this.branches(world, [
@@ -689,14 +1037,37 @@ class Reader {
     const node = parsed.ok ? parsed.ast : parsed.runs;
     if (!node) return world;
     this.noteNames(source);
+    this.namesSet.add(source);
     const isNew = isFromValue || !parsed.ok;
-    const carriedOut = this.scripts.has(source) ? upToItsEnd(node, source) : node;
     return this.once(isNew ? `\0new\0${source}` : source, world, (start) => this.within(source, start, () => {
       if (isNew) this.inValue += 1;
-      const after = this.all(carriedOut, start);
+      const after = this.scripts.has(source) ? this.upToItsEnd(source, node, start) : this.all(node, start);
       if (isNew) this.inValue -= 1;
       return after;
     }));
+  }
+
+  /** What stands behind the end of a script isn't carried out. */
+  private upToItsEnd(script: string, node: ShellNode, start: World): World {
+    const parts = this.partsOfScripts.get(script) ?? partsOfScript(node);
+    this.partsOfScripts.set(script, parts);
+    let world = start;
+    for (const { node: each, end } of parts) {
+      world = this.all(each, world);
+      if (end && this.isOver(end, world)) break;
+    }
+    return world;
+  }
+
+  /** Whether the script ends there for certain: with a function of that name, or without the command of the shell, it goes on. */
+  private isOver({ name, word, isBehindOthers }: End, world: World): boolean {
+    if (isBehindOthers || this.goesOnBehindEnds || world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return false;
+    if (word === undefined || (name === 'exit' && isNumber(word))) return true;
+    const [first = '', ...others] = this.words(word, world);
+    const texts = [...this.texts.textsOf(first, world.ways)].map((text) => text.replaceAll(EMPTY, ''));
+    if (name === 'exec') return texts.every((text) => /^[^-\uE000-\uF8FF]/.test(text));
+    const canBeNothing = !word.startsWith('"');
+    return others.length === 0 && texts.every((text) => /^-?\d{1,18}$/.test(text) || (text === '' && canBeNothing));
   }
 
   /** What was left for the end with `trap`. */
@@ -716,7 +1087,7 @@ class Reader {
   }
 
   private behind(start: World, after: World): World {
-    after.printed = start.printed + after.printed;
+    after.printed = this.withMore(start.printed, after.printed);
     return after;
   }
 
@@ -775,18 +1146,22 @@ class Reader {
     const known = each.find((variable) => variable !== undefined);
     if (!known) return undefined;
     const outside = each.includes(undefined) ? this.outside(start, name) : undefined;
-    const items = each.map((variable) => variable?.items ?? new Map([['0', outside ?? UNSET]]));
+    const onlyStandsFor = (variable: Variable | undefined): boolean => variable?.standsFor !== undefined && variable.items.size === 0;
+    const items = each.map((variable) => (onlyStandsFor(variable) ? new Map([['0', '']]) : variable?.items ?? new Map([['0', outside ?? UNSET]])));
     const merged = new Map<string, string>();
     for (const place of new Set(items.flatMap((own) => [...own.keys()]))) {
       const texts = items.map((own) => own.get(place));
       const isOfWords = texts.some((text) => text === undefined || isList(text));
       merged.set(place, this.texts.either(meeting, texts.map((text) => (text === undefined ? '' : isOfWords ? asItem(text) : text)), isOfWords));
     }
+    // One that is missing in some of the ways leaves its place empty there.
+    if (!items.some((own) => this.isListed(own))) this.hasLists.set(merged, false);
     return {
       items: merged,
       isExported: each.some((variable) => (variable ? variable.isExported : outside !== undefined)),
       letters: known.letters,
-      isReference: known.isReference,
+      standsFor: each.every((variable) => variable?.standsFor === undefined) ? undefined : this.texts.either(meeting, each.map((variable) => variable?.standsFor ?? UNSET)),
+      kind: each.every((variable) => variable?.kind === known.kind) ? known.kind : this.texts.either(meeting, each.map((variable) => variable?.kind ?? '')),
     };
   }
 
@@ -1003,7 +1378,7 @@ class Reader {
   }
 
   private textOf(words: readonly string[]): string {
-    return words.map((word) => asText(this.texts, word)).join(' ');
+    return this.putTogether(words.map((word) => asText(this.texts, word)), ' ');
   }
 
   /** An argument that can be an option or any number of words. Until that is told, what stands behind it can't be read. */
@@ -1079,8 +1454,8 @@ class Reader {
           for (const body of this.bodiesOf(world.functions.get(name))) add(this.writtenIn(body));
         }
         for (const [, name = '', change = ''] of piece.matchAll(NAMED_RE)) {
-          const values = /\d/.test(name) || name === '@' || name === '*' ? world.args : world.variables.get(this.nameOf(world, name))?.items.values();
-          for (const value of values ?? []) {
+          const values = /^\d|^[@*]$/.test(name) ? world.args ?? [] : this.basesOf(world, name).flatMap((each) => [...world.variables.get(each)?.items.values() ?? []]);
+          for (const value of values) {
             // What is left of it when it is cut can be anything that stands in it.
             if (this.texts.any(value, change ? 'letter' : 'part of a name', change ? (part) => /[a-z/]/i.test(part) : isPartOfAName)) return true;
             add(value);
@@ -1177,7 +1552,18 @@ class Reader {
 
   private group(node: SubshellNode | BraceGroupNode | CompoundNode, world: World): World {
     if (node.kind === 'compound') return this.compound(node, world);
-    return node.kind === 'brace-group' ? this.all(node.body, world) : this.child(world, world.copy(), (own) => this.all(node.body, own));
+    if (node.kind === 'brace-group') return this.all(node.body, world);
+    const sum = node.isSum ? this.sumIn(node) : undefined;
+    if (!sum || sum.starts.some((name) => world.functions.get(name) !== undefined)) return this.child(world, world.copy(), (own) => this.all(node.body, own));
+    return this.child(world, world.copy(), (own) => {
+      for (const { raw } of sum.doing) this.value(raw, own);
+      return own;
+    });
+  }
+
+  private sumIn(node: SubshellNode): Sum | undefined {
+    if (!this.sums.has(node)) this.sums.set(node, sumIn(node.body, (name) => OWN_WAYS.has(name)));
+    return this.sums.get(node);
   }
 
   private list(items: ListNode['items'], start: World): World {
@@ -1198,7 +1584,7 @@ class Reader {
       const ended = this.all(command, world);
       world = start.copy();
       world.files = ended.files;
-      if (i === commands.length - 1) world.printed = start.printed + ended.printed;
+      if (i === commands.length - 1) world.printed = this.withMore(start.printed, ended.printed);
       else Object.assign(world, { input: ended.printed, inputPath: undefined, printed: '', isHeard: start.isHeard || i < commands.length - 2 });
     });
     return world;
@@ -1210,7 +1596,7 @@ class Reader {
     inside.atEnd = [];
     const ended = this.withEnd(run(inside));
     const after = world.copy();
-    after.printed = world.printed + ended.printed;
+    after.printed = this.withMore(world.printed, ended.printed);
     if (!ended.isElsewhere) after.files = ended.files;
     return after;
   }
@@ -1219,7 +1605,11 @@ class Reader {
     switch (keyword) {
       case 'function': {
         const [first] = body;
-        if (name !== undefined && first) world.functions = world.functions.with(name, this.bodyNumber(first));
+        if (name === undefined || !first) return world;
+        const number = this.bodyNumber(first);
+        const kept = this.keptFunction(name, world);
+        // Not every shell knows functions that are read-only.
+        world.functions = world.functions.with(name, kept === undefined ? number : this.texts.either(this.texts.meeting(), [kept, number]));
         return world;
       }
       case '[[':
@@ -1236,7 +1626,11 @@ class Reader {
           if (!then) break;
           ends.push(this.all(then, asked));
         }
-        return this.behind(world, this.meet(this.texts.meeting(), [...ends, asked], start));
+        // Two that ask the same go the same way.
+        const question = ends.length === 1 ? this.questionIn(body[0]!, start) : undefined;
+        const meeting = this.askedBefore.get(question ?? '') ?? this.texts.meeting();
+        if (question !== undefined) this.askedBefore.set(question, meeting);
+        return this.behind(world, this.meet(meeting, [...ends, asked], start));
       }
       case 'while':
       case 'until': return this.whileLoop(body, world);
@@ -1244,16 +1638,51 @@ class Reader {
     }
   }
 
+  /** What a condition asks that only compares texts which are known, or the arguments as they were from the beginning: the answer to that is always the same. */
+  private questionIn(condition: ShellNode, world: World): string | undefined {
+    const [only, ...more] = condition.kind === 'list' ? condition.items : [{ node: condition, operator: undefined }];
+    if (this.isAsAWhole || this.namesSet.canBeAny || !only || more.length > 0 || only.operator === '&') return undefined;
+    const { node } = only;
+    if (node.kind !== 'command' || node.assignments.length > 0 || node.redirects.length > 0) return undefined;
+    const written = node.words.map(({ raw }) => raw);
+    const [name = ''] = written;
+    if ((name !== '[' && name !== 'test') || !written.slice(1).every((raw) => COMPARED_RE.test(raw))) return undefined;
+    if (world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return undefined;
+    if (!world.args) return this.hasOtherArgs || written.some((raw) => ASKS_MORE_RE.test(raw)) ? undefined : written.join(' ');
+    const words = written.flatMap((raw) => (raw.includes('$') ? this.words(raw, world) : [raw]));
+    return words.slice(1).some((word) => /[*?[\uE000-\uF8FF]/.test(word) || ASKS_MORE_RE.test(word)) ? undefined : JSON.stringify(words);
+  }
+
   private bodyNumber(body: ShellNode): string {
     const known = this.bodyNumbers.get(body);
     if (known !== undefined) return known;
-    // Two that are written the same are the same, wherever they come from.
-    const written = JSON.stringify(body);
+    // Two that are written the same are the same, wherever they come from and wherever their words stand.
+    const written = JSON.stringify(body).replace(/,"at":\d+/g, '');
     this.spend(0, written.length / 4);
     const number = this.sameBodies.get(written) ?? String(this.bodies.push(body) - 1);
     this.sameBodies.set(written, number);
     this.bodyNumbers.set(body, number);
     return number;
+  }
+
+  /** `readonly -f NAME`: the function has another number from then on. */
+  private keepFunction(name: string, world: World): void {
+    const own = world.functions.get(name);
+    if (own === undefined) return;
+    world.functions = world.functions.with(name, this.texts.mapped(own, world.ways, (number) => {
+      const body = this.bodies[Number(number)];
+      if (number === UNSET || !body || this.keptBodies.has(number)) return number;
+      const kept = this.keptNumbers.get(number) ?? String(this.bodies.push(body) - 1);
+      this.keptNumbers.set(number, kept);
+      this.keptBodies.add(kept);
+      return kept;
+    }));
+  }
+
+  /** The function of that name as far as it is read-only. Nothing when it isn't. */
+  private keptFunction(name: string, world: World): string | undefined {
+    const own = this.keptBodies.size > 0 ? world.functions.get(name) : undefined;
+    return own === undefined ? undefined : orNothing(this.texts.mapped(own, world.ways, (number) => (this.keptBodies.has(number) ? number : UNSET)));
   }
 
   protected whileLoop([condition, body]: readonly ShellNode[], start: World): World {
@@ -1325,11 +1754,18 @@ class Reader {
     if (!body || !name) return start;
     const isNamed = !isCounted && NAME_RE.test(name.raw);
     const items = !isNamed ? ['', ''] : joint?.value === 'in' ? words.flatMap(({ raw }) => this.words(raw, start)) : start.args ?? [UNKNOWN];
-    return this.rounds(items, body, start, (item, before) => {
+    const go = (over: readonly string[], from: World): World => this.rounds(over, body, from, (item, before) => {
       const inside = before.copy();
-      if (isNamed) this.set(inside, name.raw, '0', item.replaceAll(UNKNOWN_WORDS, UNKNOWN));
+      if (isNamed) this.setInLoop(inside, name.raw, item.replaceAll(UNKNOWN_WORDS, UNKNOWN));
       return this.all(body, inside);
     });
+    // Standing for others, it can't stand for itself or for what isn't a name: the loop ends there.
+    const standsFor = isNamed ? this.kindOf(start, name.raw)?.standsFor : undefined;
+    const last = standsFor === undefined ? '' : this.lastReference(start, name.raw);
+    const end = standsFor === undefined ? -1 : items.findIndex((item) => item === last || (!hasPlaces(item) && !isUnknown(item) && !ENTRY_RE.test(item)));
+    if (end < 0) return go(items, start);
+    const ended = (from: World): World => go(items.slice(0, end), from);
+    return this.holdsValue(standsFor!) ? this.branches(start, [ended, (inside) => go(items, inside)]) : ended(start);
   }
 
   /** Goes round once with each of them. */
@@ -1409,7 +1845,7 @@ class Reader {
 
   /** What goes into a file at that place of the command: instead of what was in it, or behind that. */
   protected write(world: World, path: string, given: string, isAdded: boolean, _place: object): void {
-    const text = isAdded ? `${this.known(this.contentOf(path, world) ?? '', '')}${given}` : given;
+    const text = isAdded ? this.putTogether([this.known(this.contentOf(path, world) ?? '', ''), given]) : given;
     for (const [own, each] of this.filesAt(path, world)) {
       const old = hasPlaces(path) ? world.files.get(own) : undefined;
       world.files = world.files.with(own, hasPlaces(path) ? this.texts.mapped(path, world.ways, (one) => (one === each ? text : old ?? UNSET)) : text);
@@ -1447,18 +1883,19 @@ class Reader {
   private command({ words, assignments, redirects }: CommandNode, world: World): World {
     const [first, ...others] = words;
     if (first && assignments.length === 0 && DECLARES.has(first.value)) return this.declare(first.value, others, world);
-    const all = words.flatMap(({ raw }) => this.words(raw, world));
+    let all = words.flatMap(({ raw }) => this.words(raw, world));
+    if (all.length > words.length && !this.hasRoomFor(all.reduce((chars, word) => chars + word.length + CHARS_AN_ITEM, 0))) all = [all[0]!, this.gistOfWords(all.slice(1))];
     const isAlone = words.length === 0;
     const before = new Map<string, Variable | undefined>();
     for (const { raw } of assignments) {
       const name = /^\w+/.exec(raw)?.[0] ?? '';
-      if (!before.has(name)) before.set(name, world.variables.own(name));
-      this.assign(raw, world, isAlone ? undefined : true);
+      for (const each of isAlone ? [] : this.basesOf(world, name)) if (!before.has(each)) before.set(each, world.variables.own(each));
+      this.assign(raw, world, isAlone ? {} : { isExported: true });
     }
     const after = this.redirected(redirects, world, (inside) => {
       if (!isAlone) return this.run(all, inside);
       // `$(<file)`
-      if (assignments.length === 0 && inside.isHeard) inside.printed += this.known(inside.input ?? '');
+      if (assignments.length === 0 && inside.isHeard) inside.printed = this.withMore(inside.printed, this.known(inside.input ?? ''));
       return inside;
     }, all.length === 1 && all[0] === 'exec');
     if (isAlone || before.size === 0) return after;
@@ -1493,7 +1930,7 @@ class Reader {
         inside.aliases = aliases.with(name, undefined);
         const after = text === undefined
           ? this.runNamed(name, args, inside, isFirst)
-          : this.text(`${text} ${args.map((arg) => (hasPlaces(arg) || /[\uE000-\uE01F]/.test(arg) ? this.texts.literal(arg) : quoted(arg))).join(' ')}`, inside, true);
+          : this.text(this.putTogether([text, ...args.map((arg) => (hasPlaces(arg) || /[\uE000-\uE01F]/.test(arg) ? this.texts.literal(arg) : quoted(arg)))], ' '), inside, true);
         after.aliases = aliases;
         return after;
       });
@@ -1504,7 +1941,11 @@ class Reader {
     if (DECLARES.has(base)) return this.declareWords(base, args, world);
     const again = (next: readonly string[], inside: World): World => this.runNamed(name, next, inside, false);
     switch (base) {
-      case 'eval': return this.text(this.textOf(args[0] === '--' ? args.slice(1) : args), world, this.isPut);
+      case 'eval': {
+        const text = this.textOf(args[0] === '--' ? args.slice(1) : args);
+        if (this.texts.any(text, 'unknown', isUnknown)) this.canSetAny();
+        return this.text(text, world, this.isPut);
+      }
       case '.':
       case 'source': return this.source(args, world);
       case 'command':
@@ -1524,6 +1965,8 @@ class Reader {
         if (this.isOpen(args[0])) return this.cleared(name, args, 0, world, again);
         const [action = ''] = args[0] === '--' ? args.slice(1) : args;
         this.spend(0, world.atEnd.length);
+        // Before the next command it can still make a function of that name.
+        this.goesOnBehindEnds ||= args.some((arg) => hasPlaces(arg) || /^(?:SIG)?(?:DEBUG|ERR|RETURN)$/i.test(arg));
         if (args.length > 1 && action !== '' && !/^-/.test(action) && !world.atEnd.includes(action)) world.atEnd = [...world.atEnd, action];
         return world;
       }
@@ -1532,22 +1975,48 @@ class Reader {
           const arg = this.plain(given);
           const [whole, alias = ''] = /^([^=]+)=/.exec(arg) ?? [];
           if (isList(given) || hasPlaces(whole ?? arg)) return this.cleared(name, args, i, world, again);
-          if (whole) world.aliases = world.aliases.with(alias, given.slice(whole.length));
+          // In a script not every shell puts it in, and none does on the same line.
+          if (whole) world.aliases = world.aliases.with(alias, this.texts.either(this.texts.meeting(), [given.slice(whole.length), UNSET]));
         }
+        return world;
+      }
+      case 'unalias': {
+        const open = args.findIndex(hasPlaces);
+        if (open >= 0) return this.cleared(name, args, open, world, again);
+        for (const arg of args) world.aliases = world.aliases.with(arg, undefined);
         return world;
       }
       case 'unset': {
         const open = args.findIndex(hasPlaces);
         if (open >= 0) return this.cleared(name, args, open, world, again);
-        const isFunction = args[0] === '-f';
+        const options = args.filter((each) => each.startsWith('-')).join('');
         for (const arg of args.filter((each) => !each.startsWith('-'))) {
-          if (isFunction) world.functions = world.functions.with(arg, undefined);
-          else if (NAME_RE.test(arg)) this.put(world, arg, { items: new Map(), isExported: false });
+          if (options.includes('f')) world.functions = world.functions.with(arg, this.keptFunction(arg, world));
+          else if (options.includes('n')) this.endReference(arg, world, true);
+          else if (NAME_RE.test(arg)) {
+            const body = options.includes('v') ? undefined : world.functions.get(arg);
+            // Where there is no variable of that name it takes away the function.
+            const value = body === undefined || world.variables.get(arg)?.items.size === 0 ? UNSET : this.get(world, arg) ?? UNSET;
+            if (body !== undefined) world.functions = world.functions.with(arg, orNothing(this.texts.mapped(value, world.ways, (each) => (each === UNSET ? this.keptFunction(arg, world) ?? UNSET : body))));
+            this.takeAway(world, this.nameOf(world, arg, true));
+          }
         }
         return world;
       }
+      case 'enable':
+      case 'disable':
+      case 'shopt':
+        this.goesOnBehindEnds ||= args.some((arg) => hasPlaces(arg) || arg === 'execfail' || (base === 'enable' ? /^-\w*[nfd]/.test(arg) : /^(?:exit|exec)$/.test(arg)));
+        if (base === 'shopt' && args.some((arg) => hasPlaces(arg) || isUnknown(arg) || arg === 'extglob')) {
+          const given = args.filter((arg) => arg.startsWith('-')).join('');
+          const isKnown = !args.some((arg) => hasPlaces(arg) || isUnknown(arg));
+          // Asked only whether it is on, nothing changes.
+          if (!isKnown || /[su]/.test(given)) this.put(world, EXTENDED, { items: new Map([['0', isKnown ? (given.includes('s') ? '1' : '0') : '']]), isExported: false });
+        }
+        break;
       case 'set': return this.setOptions(args, world);
       case 'shift': {
+        this.hasOtherArgs = true;
         if (hasPlaces(args[0] ?? '')) return this.cleared(name, args, 0, world, again);
         const count = Number(args[0] ?? 1);
         this.spendOnItems(world.args?.length);
@@ -1564,10 +2033,8 @@ class Reader {
       case 'readarray': {
         const into = args.findLast((arg) => NAME_RE.test(arg)) ?? 'MAPFILE';
         const lines = world.input === undefined ? [UNKNOWN] : this.known(world.input).replace(/\n$/, '').split('\n');
-        this.put(world, into, {
-          items: new Map(lines.map((line, i) => [String(i), hasPlaces(line) ? this.texts.over(line, 'lines', (piece) => piece.replaceAll('\n', BREAK), true) : line])),
-          isExported: false,
-        });
+        const items = this.itemsOf(lines.map((line) => (hasPlaces(line) ? this.texts.over(line, 'lines', (piece) => piece.replaceAll('\n', BREAK), true) : line)));
+        this.setItems(world, into, items, { isExported: false });
         if (world.input !== undefined) world.input = '';
         this.puts += 1;
         return world;
@@ -1599,7 +2066,7 @@ class Reader {
       case 'cat': {
         const files = args.filter((arg) => arg === '-' || !arg.startsWith('-')).map((arg) => asText(this.texts, arg));
         const texts = files.length === 0 ? [world.input] : files.map((file) => this.contentOf(file, world));
-        return this.say(world, texts.map((text) => (text === undefined ? `${UNKNOWN}\n` : this.known(text, `${UNKNOWN}\n`))).join(''));
+        return this.say(world, this.putTogether(texts.map((text) => (text === undefined ? `${UNKNOWN}\n` : this.known(text, `${UNKNOWN}\n`)))));
       }
       case 'base64': {
         const { input } = world;
@@ -1613,7 +2080,10 @@ class Reader {
         const input = world.input === undefined ? `${UNKNOWN}\n` : this.known(world.input);
         this.note([name, ...args], world);
         const isAdded = args.some((arg) => /^(?:-\w*a\w*|--append)$/.test(arg));
-        for (const arg of args) if (!arg.startsWith('-')) this.write(world, this.plain(asText(this.texts, arg)), input, isAdded, BY_TEE);
+        for (const arg of args) {
+          if (this.isSpent) break;
+          if (!arg.startsWith('-')) this.write(world, this.plain(asText(this.texts, arg)), input, isAdded, BY_TEE);
+        }
         return this.say(world, input);
       }
       case 'xargs': return this.xargs(args, world);
@@ -1626,13 +2096,14 @@ class Reader {
     if (hasPlaces(args[at] ?? '')) return this.cleared(name, args, at, world, again);
     if (!QUIET.has(base)) this.note([name, ...args], world);
     if (isStarter) {
-      if (at < 0) return this.say(world, undefined);
+      if (at < 0) return printsNothing(name, args) ? world : this.say(world, undefined);
       if (ELSEWHERE.has(base)) return this.elsewhere(world, (inside) => this.run(args.slice(at), inside, false));
       return this.child(world, world.copy(), (inside) => {
         for (const arg of args.slice(0, at)) this.setWritten(inside, asText(this.texts, arg), true);
         return this.run(args.slice(at), inside, false);
       });
     }
+    if (printsNothing(name, args)) return world;
     if (!name.includes('/')) return this.say(world, undefined);
     return this.withScript(name, world, (script, own) => (!script ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
       inside.args = args;
@@ -1672,6 +2143,18 @@ class Reader {
   }
 
   private formatted(format: string, args: readonly string[], world: World): string {
+    let isTooLong = false;
+    const text = this.filledIn(format, args, world, (own, values) => {
+      const filled = withFormat(own, values, Math.max(SHORT_TEXT, this.mostPutTogether - this.putTogetherSoFar));
+      isTooLong ||= !this.hasRoomFor(filled.length);
+      return isTooLong ? '' : filled;
+    });
+    if (!isTooLong) return text;
+    const few = args.length > MOST_TRIED ? [this.gistOfWords(args)] : args.map((arg) => this.gist(arg));
+    return this.gist(this.filledIn(this.gist(format), few, world, (own, values) => withFormat(own, values, CHARS_AT_A_TIME)));
+  }
+
+  private filledIn(format: string, args: readonly string[], world: World, formatted: (format: string, args: readonly string[]) => string): string {
     if (!hasPlaces(format)) {
       if (!args.some(hasPlaces) || (PUTS_IN_RE.test(format) && !args.some(isList))) return formatted(format, args);
       // With one value at a time each of them makes its own text.
@@ -1763,7 +2246,8 @@ class Reader {
   /** What a program prints. Nothing: that can't be known. */
   protected say(world: World, printed: string | undefined): World {
     const unknown = `${UNKNOWN}\n`;
-    if (world.isHeard && (printed !== undefined || !world.printed.endsWith(unknown))) world.printed += printed ?? unknown;
+    if (!world.isHeard || (printed === undefined && world.printed.endsWith(unknown))) return world;
+    world.printed = this.withMore(world.printed, printed ?? unknown);
     return world;
   }
 
@@ -1793,15 +2277,32 @@ class Reader {
 
   private call(body: ShellNode, args: readonly string[], world: World): World {
     const ended = this.once(`${CALL}${this.bodyNumber(body)}`, Object.assign(world.copy(), { args, outer: NONE_BEFORE }), (start) => this.within(body, start, () => {
+      const { variables } = start;
       const after = this.all(body, start);
       for (const [name, { variable, only }] of after.outer ?? []) {
         const now = after.variables.get(name);
-        after.put(name, only ? this.meetVariable(only.meeting, name, Array.from({ length: only.count }, (_, way) => (only.ways.has(way) ? variable : now)), after) : variable);
+        // Through a name that stands for it this function can have set the one outside of all functions.
+        const outside = this.hasReferences && !variables.get(outsideOf(name)) ? after.variables.get(outsideOf(name)) : undefined;
+        if (outside) after.put(outsideOf(name), undefined);
+        const before = !outside || (!variable && outside.items.size === 0) ? variable : { ...outside, isExported: variable?.isExported ?? this.outside(start, name) !== undefined };
+        after.put(name, only ? this.meetVariable(only.meeting, name, Array.from({ length: only.count }, (_, way) => (only.ways.has(way) ? before : now)), after) : before);
       }
       after.outer = start.outer;
       return after;
     }));
     return Object.assign(ended, { args: world.args, outer: world.outer });
+  }
+
+  /** Something is carried out here that isn't known. */
+  private canSetAny(): void {
+    if (this.namesSet.canBeAny) return;
+    this.namesSet.canBeAny = true;
+    this.changes += 1;
+  }
+
+  /** Whether it is certain that a name without a value holds nothing. Elsewhere it can have one that isn't known here. */
+  private isNowhere(name: string, world: World): boolean {
+    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.namesSet.isNowhere(name);
   }
 
   /** A script by its path: one that this command wrote before, or one that is there. */
@@ -1822,7 +2323,10 @@ class Reader {
     if (!this.scriptTexts.has(whole)) {
       const text = this.around.script(whole);
       this.scriptTexts.set(whole, text === undefined ? undefined : withoutPacked(withoutMarks(text), (own) => this.parse(own)));
-      if (text !== undefined) this.forScripts = this.isAsAWhole ? this.forScripts + text.length / CHARS_A_COMMAND : text.length > LONGEST_IN_STEPS ? -Infinity : Math.min(this.forScripts, STEPS_FOR_A_SCRIPT - MAX_STEPS);
+      if (text !== undefined) {
+        this.forScripts = this.isAsAWhole ? this.forScripts + text.length / CHARS_A_COMMAND : text.length > LONGEST_IN_STEPS ? -Infinity : Math.min(this.forScripts, STEPS_FOR_A_SCRIPT - MAX_STEPS);
+        this.mostPutTogether += text.length * PUT_TOGETHER_A_CHAR;
+      }
     }
     const text = this.scriptTexts.get(whole);
     if (text === undefined) return undefined;
@@ -1833,7 +2337,10 @@ class Reader {
   private source([path = '', ...others]: readonly string[], world: World): World {
     if (isList(path)) return this.cleared('.', [path, ...others], 0, world, (next, inside) => this.source(next, inside));
     return this.withScript(this.plain(path), world, (script, inside) => {
-      if (!script) return inside;
+      if (!script) {
+        this.canSetAny();
+        return inside;
+      }
       const { args } = inside;
       if (others.length > 0) inside.args = others;
       const after = this.text(script.text, inside, script.isNew);
@@ -1950,7 +2457,7 @@ class Reader {
         return this.isSpent ? inside : this.run(words, inside.copy(), false);
       };
       if (replaced === undefined && !isSingle) return run([...command, ...pieces], start);
-      const runWith = (piece: string, inside: World): World => run(replaced === undefined ? [...command, piece] : command.map((word) => word.replaceAll(replaced, piece)), inside);
+      const runWith = (piece: string, inside: World): World => run(replaced === undefined ? [...command, piece] : command.map((word) => this.putTogether(replaced === '' ? [word] : word.split(replaced), piece)), inside);
       // Without anything to put in it runs all the same, once.
       const isEmpty = pieces.every((piece) => isList(piece) && this.texts.canBeEmpty(piece));
       if (isEmpty && replaced === undefined) start = pieces.length === 0 ? run(command, start) : this.branches(start, [(inside) => run(command, inside), (inside) => inside]);
@@ -1981,7 +2488,11 @@ class Reader {
     for (let i = 0; i < args.length; i += 1) {
       const arg = args[i]!;
       if (this.isOpen(arg)) return this.cleared('set', args, i, world, (next, inside) => this.setOptions(next, inside));
-      if (arg === '--' || !/^[-+]/.test(arg)) { world.args = args.slice(arg === '--' ? i + 1 : i); return world; }
+      if (arg === '--' || !/^[-+]/.test(arg)) {
+        this.hasOtherArgs = true;
+        world.args = args.slice(arg === '--' ? i + 1 : i);
+        return world;
+      }
       if (/^[-+]\w*a/.test(arg) || (/^[-+]o$/.test(arg) && args[i + 1] === 'allexport')) world.isAllExported = arg.startsWith('-');
       if (/^[-+]\w*o$/.test(arg)) i += 1;
     }
@@ -2049,7 +2560,7 @@ class Reader {
     };
     if (into !== undefined) {
       const pieces = this.texts.entriesOf(this.texts.mapped(line, world.ways, (text) => joined(fieldsOf(text)), true));
-      this.put(world, into, { items: new Map(pieces.map((piece, i) => [String(i), piece])), isExported: false });
+      this.setItems(world, into, this.itemsOf(pieces), { isExported: false });
       return;
     }
     if (names.length === 0) this.set(world, 'REPLY', '0', line);
@@ -2063,56 +2574,192 @@ class Reader {
   private declare(kind: string, words: readonly ShellWord[], world: World): World {
     let isExported: boolean | undefined = kind === 'export' ? true : undefined;
     let letters: 'l' | 'u' | undefined;
+    /** `-n`, or `+n`: it isn't one any more. */
     let isReference: boolean | undefined;
     let isFunction = false;
+    let isKept = kind === 'readonly';
+    let isArray = false;
     let after = world;
-    const isOwn = kind !== 'export' && kind !== 'readonly' && world.outer !== undefined;
+    let isOwn = canBeOwn(kind, world);
     for (const { raw } of words) {
       if (/^[-+]\w/.test(raw)) {
         if (raw.startsWith('-')) {
           if (raw.includes('x')) isExported = true;
           letters = raw.includes('l') ? 'l' : raw.includes('u') ? 'u' : letters;
-          isReference ||= raw.includes('n') && kind !== 'export';
+          if (raw.includes('n') && kind !== 'export') isReference = true;
+          if (raw.includes('g')) isOwn = false;
           isFunction ||= /[fF]/.test(raw);
-        } else if (raw.includes('x')) isExported = false;
+          isKept ||= raw.includes('r');
+          isArray ||= /[aA]/.test(raw);
+        } else {
+          if (raw.includes('x')) isExported = false;
+          if (raw.includes('n')) isReference = false;
+        }
         continue;
       }
-      if (isFunction) continue;
+      if (isFunction) {
+        if (isKept) for (const word of this.words(raw, after)) this.keepFunction(this.plain(word), after);
+        continue;
+      }
       const name = /^[A-Za-z_]\w*/.exec(raw)?.[0];
       if (name === undefined) {
-        after = this.declareWords(kind, this.words(raw, after), after);
+        after = this.declareWords(kind, this.words(raw, after), after, isReference, isOwn);
         continue;
       }
-      const old = isOwn ? this.kindOf(after, name) : after.variables.get(name);
-      if (isOwn && after.outer && !after.outer.has(name)) after.outer = new Map(after.outer).set(name, { variable: old });
-      if (/^[A-Za-z_]\w*(?:\[|\+?=)/.test(raw)) {
-        if (letters !== undefined) this.put(after, name, { items: old?.items ?? new Map(), isExported: old?.isExported ?? false, letters });
-        this.assign(raw, after, isExported, isReference);
-      } else {
-        const outside = old || isOwn ? undefined : this.get(after, name);
-        this.put(after, name, {
-          items: isOwn ? new Map() : old?.items ?? new Map(outside === undefined ? [] : [['0', outside]]),
-          isExported: isExported ?? old?.isExported ?? false,
-          letters: letters ?? old?.letters,
-          isReference: isReference ?? old?.isReference,
-        });
+      const isSet = /^[A-Za-z_]\w*(?:\[|\+?=)/.test(raw);
+      if (isReference === true) {
+        const target = /^\w+\+?=([^]*)$/.exec(raw)?.[1];
+        after = this.declareReference(name, target === undefined ? undefined : this.plain(this.value(target, after)), isOwn, after);
+        continue;
       }
+      const isNew = isOwn && after.outer !== undefined && !after.outer.has(name);
+      if (isNew) this.keepOuter(after, name);
+      const how = { isExported, letters, isNew, isArray };
+      if (isSet) this.assign(raw, after, how);
+      else this.declareNames(name, after, how, isOwn);
+      if (isReference === false) this.endReference(name, after);
     }
     return after;
   }
 
-  /** The same for words that came from values. */
-  private declareWords(kind: string, words: readonly string[], world: World): World {
-    const isExported = kind === 'export' ? true : undefined;
-    return words.reduce((before, word) => {
-      if (!isList(word) && !hasPlaces(word.slice(0, Math.max(0, word.indexOf('='))))) {
-        this.setWritten(before, word, isExported);
-        return before;
+  /** From here on the name is the function's own one, and what it was before comes back behind it. */
+  private keepOuter(world: World, name: string): void {
+    const variable = this.kindOf(world, name);
+    world.outer = new Map(world.outer).set(name, { variable });
+    // In the first function with one of that name it is the one outside of all functions.
+    if (!this.hasReferences || this.isAsAWhole || world.variables.get(outsideOf(name))) return;
+    const value = variable ? undefined : this.outside(world, name);
+    world.put(outsideOf(name), world.variables.get(name) ?? { items: value === undefined ? NO_ITEMS : new Map([['0', value]]), isExported: false });
+  }
+
+  /** `declare NAME` without a value. */
+  private declareNames(given: string, world: World, { isExported, letters, isNew, isArray }: Setting, isOwn: boolean): void {
+    for (const name of isNew ? [given] : this.basesOf(world, given)) {
+      const old = isOwn ? this.kindOf(world, name) : world.variables.get(name);
+      const outside = old || isOwn ? undefined : this.outside(world, name);
+      const isKept = !isOwn || (!isNew && (name !== given || old?.standsFor !== undefined));
+      this.put(world, name, {
+        items: !isKept ? NO_ITEMS : old?.items ?? (outside === undefined ? NO_ITEMS : new Map([['0', outside]])),
+        isExported: isExported ?? old?.isExported ?? false,
+        letters: letters ?? old?.letters,
+        standsFor: isNew ? undefined : old?.standsFor,
+        kind: isArray ? IS_ARRAY : isNew ? undefined : old?.kind,
+      });
+    }
+  }
+
+  /** `declare -n NAME=target`. Without a target it is what the variable holds. */
+  private declareReference(name: string, target: string | undefined, isOwn: boolean, world: World): World {
+    const isItself = (text: string): boolean => ENTRY_RE.exec(text)?.[1] === name;
+    if (target !== undefined && hasPlaces(target) && [...this.texts.textsOf(target, world.ways)].some(isItself)) {
+      return this.settled(target, world, (text, inside) => this.declareReference(name, text, isOwn, inside), () => true);
+    }
+    if (target !== undefined && isItself(target)) {
+      // In a function that is the one outside of all functions. Elsewhere there is no such thing.
+      if (target !== name || !isOwn || world.outer === undefined) return world;
+      if (!world.outer.has(name)) this.keepOuter(world, name);
+      if (world.variables.get(outsideOf(name))) this.standFor(world, name, outsideOf(name), undefined);
+      return world;
+    }
+    const isNew = isOwn && world.outer !== undefined && !world.outer.has(name);
+    if (isNew) this.keepOuter(world, name);
+    const old = isNew ? undefined : world.variables.get(name);
+    if (target === undefined && old?.standsFor !== undefined) return world;
+    const own = target ?? this.known(old?.items.get('0') ?? '');
+    // An array stays what it is.
+    this.standFor(world, name, this.texts.mapped(old?.kind ?? '', world.ways, (kind) => (kind === IS_ARRAY ? UNSET : own)), old);
+    return world;
+  }
+
+  /** Makes a variable stand for what is named like that. What can't be a name leaves it as it was. */
+  private standFor(world: World, name: string, target: string, old: Variable | undefined): void {
+    const names = this.texts.mapped(target, world.ways, (each) => (each === '' || isUnknown(each) || ENTRY_RE.test(each) ? each : UNSET));
+    if (names === UNSET && old) return;
+    this.put(world, name, {
+      items: this.holdsValue(names) ? old?.items ?? NO_ITEMS : NO_ITEMS,
+      isExported: old?.isExported ?? false,
+      letters: old?.letters,
+      standsFor: names === UNSET ? undefined : names,
+      kind: old?.kind,
+    });
+  }
+
+  /** Whether one of the things that it can stand for is a value of its own. */
+  private holdsValue(standsFor: string): boolean {
+    return this.texts.any(standsFor, 'has a value', (piece) => piece.includes(UNSET));
+  }
+
+  /** `declare +n NAME`: it holds the name then. `unset -n NAME`: it is gone. One that stands for nothing else stays as it is. */
+  private endReference(name: string, world: World, isGone = false): void {
+    const variable = world.variables.get(name);
+    if (variable?.standsFor === undefined) return;
+    const own = variable.items.get('0') ?? '';
+    const held = this.texts.mapped(variable.standsFor, world.ways, (each) => (each === UNSET ? own : isGone ? '' : each));
+    this.put(world, name, { ...variable, items: new Map([...variable.items, ['0', held]]), standsFor: undefined });
+  }
+
+  /** The last one in a row of names that each stand for the next one, or the name itself. */
+  private lastReference(world: World, name: string): string {
+    const known = new Map<string, string>();
+    const lastFrom = (from: string, left: number): string => {
+      const before = known.get(from);
+      if (before !== undefined) return before;
+      this.spend(1);
+      // In a circle none is the last one.
+      known.set(from, from);
+      const last = this.texts.mapped(this.kindOf(world, from)?.standsFor ?? '', world.ways, (to) =>
+        (left > 0 && NAME_RE.test(to) && this.kindOf(world, to)?.standsFor !== undefined ? lastFrom(to, left - 1) : from));
+      known.set(from, last);
+      return last;
+    };
+    return lastFrom(name, MOST_REFERENCES);
+  }
+
+  /** What a loop goes round with. A variable that stands for others stands for each of these in turn, as far as it can. */
+  private setInLoop(world: World, name: string, item: string): void {
+    const last = this.lastReference(world, name);
+    for (const each of this.texts.textsOf(last, world.ways)) {
+      const standsFor = this.kindOf(world, each)?.standsFor;
+      const now = (text: string, before: string): string => (last === each ? text : this.forOneOf(last, each, text, before, world));
+      if (standsFor === undefined || this.holdsValue(standsFor)) this.setEntry(world, each, '0', now(item, this.valueOf(world, each, '0') ?? UNSET), {});
+      const old = world.variables.peek(each);
+      if (standsFor === undefined || !old) continue;
+      const canBe = (to: string): boolean => isUnknown(to) || (ENTRY_RE.exec(to)?.[1] ?? each) !== each;
+      this.put(world, each, {
+        ...old,
+        standsFor: now(this.texts.mapped(standsFor, world.ways, (one) => (one === UNSET ? one : this.texts.mapped(item, world.ways, (to) => (canBe(to) ? to : one)))), standsFor),
+      });
+    }
+  }
+
+  /** `unset`: of several only one is taken away. */
+  private takeAway(world: World, names: string): void {
+    for (const each of this.texts.textsOf(names, world.ways)) {
+      const [, name, place] = ENTRY_RE.exec(each) ?? [];
+      if (name === undefined) continue;
+      if (names === each && place === undefined) this.put(world, name, { items: NO_ITEMS, isExported: false });
+      else {
+        const key = place === undefined ? '0' : this.placeOnce(place, world);
+        this.setEntry(world, name, key, this.forOneOf(names, each, '', this.valueOf(world, name, key) ?? UNSET, world), {});
       }
-      return this.settled(word, before, (text, inside) => {
-        for (const each of isList(word) ? wordsOf(text) : [text]) this.setWritten(inside, each, isExported);
-        return inside;
-      }, this.texts.canBePart);
+    }
+  }
+
+  /** The same for words that came from values. */
+  private declareWords(kind: string, words: readonly string[], world: World, areReferences = false, areOwn = canBeOwn(kind, world)): World {
+    const isExported = kind === 'export' ? true : undefined;
+    let [isReference, isOwn] = [areReferences, areOwn];
+    const written = (word: string, inside: World): World => {
+      const [, name = '', value] = /^([A-Za-z_]\w*)(?:=([^]*))?$/.exec(word) ?? [];
+      if (isReference && name !== '') return this.declareReference(name, value, isOwn, inside);
+      if (/^-\w*n/.test(word) && kind !== 'export') isReference = true;
+      if (/^-\w*g/.test(word)) isOwn = false;
+      this.setWritten(inside, word, isExported);
+      return inside;
+    };
+    return words.reduce((before, word) => {
+      if (!isList(word) && !hasPlaces(word.slice(0, Math.max(0, word.indexOf('='))))) return written(word, before);
+      return this.settled(word, before, (text, inside) => (isList(word) ? wordsOf(text) : [text]).reduce((after, each) => written(each, after), inside), this.texts.canBePart);
     }, world);
   }
 
@@ -2123,7 +2770,7 @@ class Reader {
   }
 
   /** `NAME=value`, `NAME+=value`, `NAME[place]=value` or `NAME=(…)`, as it is written. */
-  private assign(raw: string, world: World, isExported?: boolean, isReference?: boolean): void {
+  private assign(raw: string, world: World, how: Setting = {}): void {
     const name = /^[A-Za-z_]\w*/.exec(raw)?.[0] ?? '';
     let at = name.length;
     let key = '0';
@@ -2135,21 +2782,22 @@ class Reader {
     }
     const isAdded = raw[at] === '+';
     const right = raw.slice(at + (isAdded ? 2 : 1));
+    // The same for one entry of an array.
+    if (at > name.length && !how.isNew && this.nameOf(world, name, true) === '') this.put(world, name, { items: NO_ITEMS, isExported: false });
     if (!right.startsWith('(') || !right.endsWith(')')) {
       const value = this.value(right, world);
       if (!hasPlaces(key)) {
-        this.set(world, name, key, value, { isAdded, isExported, isReference });
+        this.set(world, name, key, value, { ...how, isAdded, isArray: how.isArray || at > name.length });
         return;
       }
       for (const each of this.texts.textsOf(key, world.ways, ALL_TRIED)) {
         const old = this.get(world, name, each) ?? '';
-        const next = isAdded ? `${old}${value}` : value;
-        this.set(world, name, each, this.texts.mapped(key, world.ways, (one) => (one === each ? next : old)), { isExported, isReference });
+        const next = isAdded ? this.putTogether([old, value]) : value;
+        this.set(world, name, each, this.texts.mapped(key, world.ways, (one) => (one === each ? next : old)), how);
       }
       return;
     }
-    const old = isAdded ? world.variables.get(name) : this.kindOf(world, name);
-    const items = new Map(isAdded ? old?.items ?? [] : []);
+    const items = new Map(isAdded && !how.isNew ? this.itemsIn(world, name) : []);
     let next = [...items.keys()].reduce((after, place) => (/^\d+$/.test(place) ? Math.max(after, Number(place) + 1) : after), 0);
     for (const token of tokenizeShell(right.slice(1, -1)).tokens) {
       if (token.kind !== 'word') continue;
@@ -2167,7 +2815,47 @@ class Reader {
       }
     }
     this.spendOnItems(items.size);
-    this.put(world, name, { items, isExported: isExported ?? old?.isExported ?? false, letters: old?.letters });
+    this.setItems(world, name, items, how);
+  }
+
+  /** What something is added to that nobody has set. Gone through as a whole it can still be set by what comes later. */
+  private get unset(): string {
+    return this.isAsAWhole ? UNKNOWN : '';
+  }
+
+  /** The whole of an array. */
+  private setItems(world: World, given: string, items: ReadonlyMap<string, string>, { isExported, isNew, letters }: Setting): void {
+    // An array ends a circle: it can't stand for something else.
+    const names = isNew ? given : this.nameOf(world, given, true) || given;
+    for (const name of this.texts.textsOf(names, world.ways)) {
+      if (!NAME_RE.test(name)) continue;
+      const old = this.kindOf(world, name);
+      this.put(world, name, {
+        items: names === name ? items : this.itemsForOneOf(names, name, items, world.variables.get(name)?.items ?? NO_ITEMS, world),
+        isExported: isExported ?? old?.isExported ?? false,
+        letters: letters ?? old?.letters,
+        standsFor: names === name ? undefined : old?.standsFor,
+        kind: names === name ? IS_ARRAY : this.forOneOf(names, name, IS_ARRAY, old?.kind ?? '', world),
+      });
+    }
+  }
+
+  /** What an array holds when only that one of several is set. */
+  private itemsForOneOf(names: string, name: string, items: ReadonlyMap<string, string>, old: ReadonlyMap<string, string>, world: World): ReadonlyMap<string, string> {
+    const all = (each: ReadonlyMap<string, string>): string => joined([...each.values()]);
+    if (this.isListed(items) || this.isListed(old) || items.size + old.size > MOST_ITEMS_APART) return new Map([['0', this.forOneOf(names, name, all(items), all(old), world, true)]]);
+    const each = new Map([...new Set([...items.keys(), ...old.keys()])].map((place) => {
+      const [now, before] = [items.get(place), old.get(place)];
+      if (now !== undefined && before !== undefined) return [place, this.forOneOf(names, name, now, before, world)];
+      return [place, this.forOneOf(names, name, now === undefined ? '' : asItem(now), before === undefined ? '' : asItem(before), world, true)];
+    }));
+    this.hasLists.set(each, false);
+    return each;
+  }
+
+  /** What a variable holds when only that one of several is set. */
+  protected forOneOf(names: string, name: string, value: string, old: string, world: World, asWholeWords = false): string {
+    return this.texts.mapped(names, world.ways, (each) => (each === name ? value : old), asWholeWords);
   }
 
   /** The place in an array that stands in the brackets. */
@@ -2179,40 +2867,55 @@ class Reader {
 
   private setByName(world: World, given: string, value: string): void {
     for (const name of this.texts.textsOf(given, world.ways, ALL_TRIED)) {
-      const [, into, key = '0'] = /^([A-Za-z_]\w*)(?:\[([^\]]*)\])?$/.exec(name) ?? [];
+      const [, into, place] = /^([A-Za-z_]\w*)(?:\[([^\]]*)\])?$/.exec(name) ?? [];
       if (!into) continue;
+      const key = place ?? '0';
       const old = this.get(world, into, key);
-      this.set(world, into, key, hasPlaces(given) ? this.texts.mapped(given, world.ways, (one) => (one === name ? value : old ?? UNSET)) : value);
+      this.set(world, into, key, hasPlaces(given) ? this.texts.mapped(given, world.ways, (one) => (one === name ? value : old ?? UNSET)) : value, { isArray: name === given && place !== undefined });
     }
   }
 
-  private set(
-    world: World,
-    given: string,
-    key: string,
-    value: string,
-    { isAdded = false, isExported, isReference }: { readonly isAdded?: boolean; readonly isExported?: boolean | undefined; readonly isReference?: boolean | undefined } = {},
-  ): void {
-    const name = isReference ? given : this.nameOf(world, given);
-    if (hasPlaces(name)) {
-      const next = isAdded ? `${this.known(this.get(world, given, key) ?? UNKNOWN)}${value}` : value;
-      if (key === '0') this.setByName(world, name, next);
+  private set(world: World, given: string, key: string, value: string, how: Setting = {}): void {
+    const names = how.isNew ? given : this.nameOf(world, given, true);
+    if (names === given) {
+      this.setEntry(world, given, key, value, how);
       return;
     }
-    const isWhole = key === '0' && (this.kindOf(world, name, kindAndSize)?.items.size ?? 0) < 2;
-    const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
-    let text = isAdded ? `${this.known(this.get(world, name, key) ?? UNKNOWN)}${value}` : value;
-    if (old?.letters) text = this.texts.over(text, `letters${old.letters}`, old.letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
-    if (text.length > MAX_VALUE_CHARS) {
-      this.spend(0, text.length);
-      text = this.texts.wide([text], isList(text), 'worst');
+    const next = how.isAdded ? this.putTogether([this.known(this.get(world, given, key) ?? this.unset, this.unset), value]) : value;
+    for (const each of this.texts.textsOf(names, world.ways)) {
+      const [, name, place] = ENTRY_RE.exec(each) ?? [];
+      // An entry has no entries itself, not even with the place 0.
+      if (name === undefined || (place !== undefined && (key !== '0' || how.isArray))) continue;
+      const own = place === undefined ? key : this.placeOnce(place, world);
+      // What an entry is set of is an array from then on, also when it stood for something else.
+      const before = place === undefined ? undefined : this.kindOf(world, name);
+      if (before?.standsFor !== undefined) this.put(world, name, { ...before, standsFor: names === each ? undefined : this.forOneOf(names, each, UNSET, before.standsFor, world) });
+      const old = world.variables.get(name)?.items.get(own) ?? (own === '0' ? this.outside(world, name) : undefined) ?? UNSET;
+      this.setEntry(world, name, own, names === each ? next : this.forOneOf(names, each, next, old, world), { ...how, isAdded: false, isArray: (how.isArray || place !== undefined) && names === each });
     }
+  }
+
+  /** The same for a variable itself, whatever it stands for. */
+  private setEntry(world: World, name: string, key: string, value: string, { isAdded, isExported, letters: ownLetters, isNew, isArray = false }: Setting): void {
+    const isWhole = isNew || (key === '0' && (this.kindOf(world, name, kindAndSize)?.items.size ?? 0) < 2);
+    const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
+    let text = isAdded && !isNew ? this.putTogether([this.known(this.valueOf(world, name, key) ?? this.unset, this.unset), value]) : value;
+    const letters = ownLetters ?? old?.letters;
+    if (letters) text = this.texts.over(text, `letters${letters}`, letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
+    text = text.length > MAX_VALUE_CHARS ? this.gist(text) : this.withFewGists(text);
     if (!isWhole) this.spendOnItems(old?.items.size);
+    const standsFor = isNew || key !== '0' ? undefined : old?.standsFor;
+    // Where nobody has said yet what it stands for, that is what it is given.
+    const names = standsFor === undefined ? undefined
+      : this.texts.mapped(standsFor, world.ways, (each) => (each !== '' ? each : this.texts.mapped(text, world.ways, (to) => (isUnknown(to) || ENTRY_RE.test(to) ? to : ''))));
+    const items: ReadonlyMap<string, string> = names !== undefined && !this.holdsValue(names) ? NO_ITEMS : isWhole ? new Map([[key, text]]) : new Map(old?.items ?? []).set(key, text);
+    if (!isWhole && !isList(text) && old && !this.isListed(old.items)) this.hasLists.set(items, false);
     this.put(world, name, {
-      items: isWhole ? new Map([['0', text]]) : new Map(old?.items ?? []).set(key, text),
+      items,
       isExported: isExported ?? (world.isAllExported || (old ? old.isExported : this.outside(world, name) !== undefined)),
-      letters: old?.letters,
-      isReference: isReference ?? old?.isReference,
+      letters,
+      standsFor: names,
+      kind: isArray ? IS_ARRAY : isNew ? undefined : old?.kind,
     });
   }
 
@@ -2220,11 +2923,49 @@ class Reader {
     world.put(name, variable);
   }
 
-  /** The variable that a name stands for. With a place in it, it is one of several. */
-  private nameOf(world: World, name: string): string {
-    const variable = this.kindOf(world, name);
-    const target = variable?.isReference ? variable.items.get('0') : undefined;
-    return target !== undefined && (hasPlaces(target) || NAME_RE.test(target)) ? target : name;
+  /**
+   * What a name stands for: a variable, or one entry of it as `name[place]`. With a place in it, it is one of several. Empty: nothing, it
+   * goes round in a circle or on for longer than bash follows. Who sets an entry sets it in the variable that is named with it.
+   */
+  private nameOf(world: World, name: string, isToSet = false): string {
+    return this.kindOf(world, name)?.standsFor === undefined ? name : this.followed(world, name, isToSet);
+  }
+
+  /** From one to the next, as far as bash goes. */
+  protected followed(world: World, from: string, isToSet: boolean): string {
+    const ends = new Map<string, string>();
+    const endOf = (entry: string, left: number): string => {
+      const key = `${left} ${entry}`;
+      const known = ends.get(key);
+      if (known !== undefined) return known;
+      this.spend(1);
+      const end = this.texts.mapped(this.heldBy(world, entry, isToSet), world.ways, (held) => {
+        const to = goesOnTo(entry, held);
+        if (to === entry || to === '' || to === UNKNOWN) return to;
+        return left === 0 ? '' : endOf(to, left - 1);
+      });
+      ends.set(key, end);
+      return end;
+    };
+    return endOf(from, MOST_REFERENCES);
+  }
+
+  /** What the variable that is named there stands for. */
+  protected heldBy(world: World, entry: string, isToSet: boolean): string {
+    const [, name = '', place] = ENTRY_RE.exec(entry) ?? [];
+    return (isToSet && place !== undefined ? undefined : this.kindOf(world, name)?.standsFor) ?? UNSET;
+  }
+
+  /** The variables that a name can stand for, also where only an entry of one is meant. */
+  private basesOf(world: World, given: string): string[] {
+    const names = this.nameOf(world, given, true);
+    if (names === given) return [given];
+    return [...new Set([...this.texts.textsOf(names, world.ways)].flatMap((each) => ENTRY_RE.exec(each)?.[1] ?? []))];
+  }
+
+  /** What comes of it with each of these names. */
+  protected withEach(names: string, world: World, of: (name: string) => string, asWholeWords = false): string {
+    return this.texts.mapped(names, world.ways, of, asWholeWords);
   }
 
   /** For what is asked about it without its value. */
@@ -2246,21 +2987,54 @@ class Reader {
     return value === undefined ? undefined : withoutMarks(value);
   }
 
+  /** Whether an entry can be several words, or none, so that the ones behind it are at another place. */
   private isListed(items: ReadonlyMap<string, string>): boolean {
-    if (items.size < 2) return isList(items.get('0') ?? '');
-    const known = this.hasLists.get(items) ?? [...items.values()].some(isList);
-    this.hasLists.set(items, known);
-    return known;
+    const known = this.hasLists.get(items);
+    if (known !== undefined || items.size < 2) return known ?? isList(items.get('0') ?? '');
+    const isIt = [...items.values()].some(isList);
+    this.hasLists.set(items, isIt);
+    return isIt;
   }
 
   /** What a variable holds. Nothing when that can't be known. */
   private get(world: World, given: string, key = '0'): string | undefined {
-    const name = this.nameOf(world, given);
-    const orNothing = (text: string): string | undefined => (text === UNSET ? undefined : text);
-    if (hasPlaces(name)) return orNothing(this.texts.mapped(name, world.ways, (each) => (each === given ? UNKNOWN : this.get(world, each, key) ?? UNSET)));
+    const names = this.nameOf(world, given);
+    return names === given ? this.valueOf(world, given, key) : orNothing(this.withEach(names, world, (each) => this.entryOf(world, each, key) ?? UNSET));
+  }
+
+  /** The same for what a name stands for: a variable, or one entry of it. */
+  private entryOf(world: World, entry: string, key: string): string | undefined {
+    if (entry === '') return '';
+    const [, name, place] = ENTRY_RE.exec(entry) ?? [];
+    if (name === undefined) return undefined;
+    if (place === undefined) return this.valueOf(world, name, key);
+    if (key !== '0') return '';
+    if (place !== '@' && place !== '*') return this.valueOf(world, name, this.placeOnce(place, world));
+    return this.putTogether([...world.variables.get(name)?.items.values() ?? []].map((value) => asText(this.texts, value)), ' ');
+  }
+
+  /** The place in the brackets of a name that others stand for. It can ask for what stands for itself. */
+  private placeOnce(raw: string, world: World): string {
+    if (this.openPlaces.has(raw) || this.isSpent) return '';
+    this.openPlaces.add(raw);
+    this.spend(1, raw.length);
+    const place = this.place(raw, world);
+    this.openPlaces.delete(raw);
+    return place;
+  }
+
+  /** The entries of an array. */
+  private itemsIn(world: World, given: string): ReadonlyMap<string, string> {
+    const names = this.nameOf(world, given);
+    const own = (name: string): ReadonlyMap<string, string> => (NAME_RE.test(name) ? world.variables.get(name)?.items ?? NO_ITEMS : NO_ITEMS);
+    return hasPlaces(names) ? new Map([['0', this.withEach(names, world, (name) => joined([...own(name).values()]), true)]]) : own(names);
+  }
+
+  /** What a variable itself holds, whatever it stands for. */
+  private valueOf(world: World, name: string, key: string): string | undefined {
     const variable = world.variables.get(name);
     if (!variable) return key === '0' ? this.outside(world, name) : undefined;
-    if (hasPlaces(key)) return orNothing(this.texts.mapped(key, world.ways, (each) => this.get(world, name, each) ?? UNSET));
+    if (hasPlaces(key)) return orNothing(this.texts.mapped(key, world.ways, (each) => this.valueOf(world, name, each) ?? UNSET));
     if (isUnknown(key)) return undefined;
     const { items } = variable;
     if (this.isListed(items) && /^-?\d+$/.test(key)) return this.nth([...items.values()], Number(key), world) ?? '';
@@ -2339,6 +3113,8 @@ class Reader {
     this.nestedValues += 1;
     let isQuoted = mode === 'text';
     let listsBefore = words.lists;
+    const isInPattern = mode === 'pattern' && /[[($`]/.test(raw);
+    const inQuotes = (text: string): string => (isInPattern ? asQuotedPattern(text) : text);
     const put = (value: string | undefined): void => {
       const instead = isQuoted || mode !== 'word' ? UNKNOWN : UNKNOWN_WORDS;
       if (value === undefined || value === UNSET) {
@@ -2346,17 +3122,23 @@ class Reader {
         return;
       }
       this.puts += 1;
-      this.spend(0, value.length);
-      const known = this.known(value, instead);
-      if (isQuoted) words.add(known);
+      // By itself it is only named once more. When it is split, each word is a text.
+      const more = isQuoted || mode !== 'word' ? Math.min(words.chars, value.length) : 2 * value.length;
+      const hasRoom = this.hasRoomFor(more, words.chars + value.length);
+      if (!hasRoom) words.change((text) => this.gist(text));
+      const own = hasRoom ? value : this.gist(value);
+      this.spend(0, own.length);
+      const known = this.known(own, instead);
+      if (mode === 'pattern') words.add(isQuoted ? this.texts.over(known, 'in a pattern', asQuotedPattern) : this.texts.over(known, 'as a pattern', asPattern));
+      else if (isQuoted) words.add(known);
       else words.addValue(known);
     };
     for (let i = 0; i < raw.length;) {
       const char = raw[i]!;
       if (char === '\\') {
         const next = raw[i + 1] ?? '';
-        if (isQuoted && (!ESCAPE_IN_TEXT_RE.test(next) || (mode === 'text' && next === '"'))) words.add(`\\${next}`);
-        else if (next !== '\n') words.add(next);
+        if (isQuoted && (!ESCAPE_IN_TEXT_RE.test(next) || (mode === 'text' && next === '"'))) words.add(`\\${inQuotes(next)}`);
+        else if (next !== '\n') words.add(inQuotes(next));
         i += 2;
       } else if (char === '"' && mode !== 'text') {
         // With nothing between them they are a word, but not around a list that is empty.
@@ -2366,7 +3148,7 @@ class Reader {
         i += 1;
       } else if (char === "'" && !isQuoted) {
         const close = raw.indexOf("'", i + 1);
-        words.add(raw.slice(i + 1, close < 0 ? raw.length : close));
+        words.add(inQuotes(raw.slice(i + 1, close < 0 ? raw.length : close)));
         i = close < 0 ? raw.length : close + 1;
       } else if (char === '`') {
         const close = findBacktickClose(raw, i + 1);
@@ -2405,7 +3187,7 @@ class Reader {
       } else if (isQuoted) {
         const from = i;
         for (i += 1; i < raw.length && !/["$`\\\uE100-\uEFFF]/.test(raw[i]!);) i += 1;
-        words.add(raw.slice(from, i));
+        words.add(inQuotes(raw.slice(from, i)));
       } else if (char === '~' && mode !== 'pattern' && (i === 0 || (mode === 'value' && raw[i - 1] === ':')) && /^(?:[/:]|$)/.test(raw.slice(i + 1, i + 2))) {
         words.add(world.variables.get('HOME') ? this.known(this.get(world, 'HOME') ?? UNKNOWN) : LIVE_TILDE);
         i += 1;
@@ -2432,10 +3214,11 @@ class Reader {
     }
     if (next === '"' && !isQuoted) return at + 1;
     if (next === '(') {
-      const isNumber = raw[at + 2] === '(';
-      const close = isNumber ? findArithmeticParenClose(raw, at + 1) : findDollarParenClose(raw, at + 1);
+      const end = raw[at + 2] === '(' ? findArithmeticParenClose(raw, at + 1) : -1;
+      // Without a `))` it is a command that begins with a bracket.
+      const close = end >= 0 ? end : findDollarParenClose(raw, at + 1);
       if (close >= 0) {
-        const isReckoned = isNumber && raw[close - 1] === ')';
+        const isReckoned = end >= 0 && raw[close - 1] === ')';
         // What it comes to isn't known, but commands in it are carried out.
         if (isReckoned) this.value(raw.slice(at + 3, close - 1), world, 'text');
         put(isReckoned ? undefined : this.printedBy(raw.slice(at + 2, close), world));
@@ -2466,7 +3249,7 @@ class Reader {
   /** What `$(…)` comes to. */
   private printedBy(source: string, world: World): string | undefined {
     const inside = Object.assign(world.copy(), { printed: '', isHeard: true, atEnd: [] });
-    const text = this.trimmed(this.withoutRepeats(this.withEnd(this.text(source, inside, false)).printed));
+    const text = this.withFewGists(this.trimmed(this.withoutRepeats(this.withEnd(this.text(source, inside, false)).printed)));
     this.spend(0, text.length);
     return isUnknown(text) && text.replaceAll(UNKNOWN, '').trim() === '' ? undefined : text;
   }
@@ -2503,7 +3286,7 @@ class Reader {
       rest = rest.slice(close + 1);
     }
     if (place === '@' || place === '*' || (place === undefined && (name === '@' || name === '*'))) {
-      const items = world.variables.get(this.nameOf(world, name))?.items ?? new Map<string, string>();
+      const items = this.itemsIn(world, name);
       // One that isn't set in one of the ways has no word there.
       let values = place === undefined ? world.args : [...prefix === '!' ? items.keys() : items.values()].map((value) => (value === UNSET ? UNKNOWN_WORDS : this.known(value, UNKNOWN_WORDS)));
       const part = /^:\s*(\d+)(?::\s*(\d+))?$/.exec(rest);
@@ -2517,11 +3300,13 @@ class Reader {
       if (!values) put(undefined);
       else if (prefix === '#' && values.some(isList)) put(this.texts.isMany(joined(values)) ? undefined : this.texts.mapped(joined(values), world.ways, (text) => String(wordsOf(text).length)));
       else if (prefix === '#') put(String(values.length));
-      else if (isQuoted && (place ?? name) === '*') put(values.map((value) => asText(this.texts, value)).join(this.separators(world).slice(0, 1)));
+      else if (isQuoted && (place ?? name) === '*') put(this.putTogether(values.map((value) => asText(this.texts, value)), this.separators(world).slice(0, 1)));
       else {
         this.puts += 1;
-        this.spend(0, values.reduce((chars, value) => chars + value.length + 1, 0));
-        words.addList(values, isQuoted);
+        const chars = values.reduce((sum, value) => sum + value.length + 1, 0);
+        this.spend(0, chars);
+        const more = (isQuoted ? 0 : chars) + values.length * CHARS_AN_ITEM;
+        words.addList(this.hasRoomFor(more, words.chars + chars) ? values : [this.gistOfWords(values)], isQuoted);
       }
       return;
     }
@@ -2531,20 +3316,43 @@ class Reader {
       if (each === '#') return world.args && (world.args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS) ? undefined : String(world.args.length));
       return NAME_RE.test(each) ? this.get(world, each, key) : undefined;
     };
-    let value = get(name, place === undefined ? undefined : this.place(place, world));
-    if (prefix === '!' && value !== undefined) {
-      value = this.texts.mapped(value, world.ways, (text) => {
+    const names = prefix === '!' && place === undefined ? this.nameOf(world, name) : name;
+    let value = names === name ? get(name, place === undefined ? undefined : this.place(place, world)) : undefined;
+    if (prefix === '!') {
+      const byName = (given: string): string => this.texts.mapped(given, world.ways, (text) => {
         const [, target, key] = /^([A-Za-z_]\w*|\d+)(?:\[([^\]]*)\])?$/.exec(text) ?? [];
         return (target === undefined ? undefined : get(target, key)) ?? UNSET;
       });
+      if (value !== undefined) value = byName(value);
+      // Of one that stands for another it is the name of that.
+      else if (names !== name) value = this.withEach(names, world, (each) => (each === name ? byName(this.valueOf(world, name, '0') ?? UNSET) : each));
+    }
+    // For `${X-…}` and the like that it isn't set is enough.
+    if (value === undefined && prefix === '' && names === name && !/^:?[-=?]/.test(rest) && this.isNowhere(name, world)) {
+      if (/^:?\+/.test(rest)) rest = '';
+      value = '';
     }
     if (prefix === '#') {
-      put(value === undefined || this.texts.isMany(value) ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
+      put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
       return;
     }
     const result = rest ? this.changed(value === UNSET ? undefined : value, rest, world, isQuoted) : value;
     if (/^:?=/.test(rest) && result !== undefined && NAME_RE.test(name)) this.set(world, name, '0', result);
     put(result);
+  }
+
+  /** What comes of it with a pattern. Where it can't be told whether lists count in it, both. */
+  private withPattern(
+    given: string, world: World, either: (...texts: readonly string[]) => string, change: (pattern: ShellPattern | PatternWithLists | undefined) => string | undefined,
+  ): string | undefined {
+    const extended = hasLists(given) ? world.variables.get(EXTENDED)?.items.get('0') ?? '' : '0';
+    const asItIs = extended === '1' ? undefined : change(HAS_WILDCARDS_RE.test(given) ? shellPattern(given) : new ShellPattern([plain(given)]));
+    if (extended === '0') return asItIs;
+    const pattern = patternWithLists(given);
+    const withLists = change(pattern);
+    this.spend(0, pattern?.noted);
+    if (extended === '1') return withLists;
+    return asItIs === undefined || withLists === undefined ? undefined : either(asItIs, withLists);
   }
 
   /** What `${X…}` makes of the value with what stands behind the name. */
@@ -2566,52 +3374,63 @@ class Reader {
     }
     if (value === undefined) return undefined;
     const anyPartOf = (...texts: readonly string[]): string => this.texts.wide([UNKNOWN, ...texts], false, 'worst');
+    const either = (...texts: readonly string[]): string => {
+      const different = [...new Set(texts)];
+      return different.length > 1 ? this.texts.either(this.texts.meeting(), different) : different[0] ?? '';
+    };
     const kept = (texts: readonly string[], change: (texts: readonly string[]) => string | undefined): string | undefined => {
-      // When both can be very many.
-      if (this.isAsAWhole && texts.length > 1 && this.texts.isMany(texts.join(BETWEEN))) return anyPartOf(...texts.filter((_, i) => i !== 1));
+      // When both can be very many, or it isn't known any more what stands where in it.
+      if (texts.length > 1 && (this.gistsIn(texts[0]!) > 0 || (this.isAsAWhole && this.texts.isMany(texts.join(BETWEEN))))) return anyPartOf(...texts.filter((_, i) => i !== 1));
       const text = this.texts.together(texts, world.ways, (each) => (each[0] === UNSET ? UNSET : change(each) ?? UNSET));
       return text === UNSET ? undefined : text;
     };
     const cut = /^(##?|%%?)/.exec(rest)?.[0];
     if (cut) {
       const isFront = cut.startsWith('#');
-      return kept([value, this.value(rest.slice(cut.length), world, 'pattern')], ([text = '', given = '']) => {
-        if (!HAS_MARKS_RE.test(given)) {
-          this.spend(0, given.length);
-          if (isFront) return text.startsWith(given) ? text.slice(given.length) : text;
-          return text.endsWith(given) ? text.slice(0, text.length - given.length) : text;
-        }
-        this.spend(0, text.length + given.length);
-        const pattern = shellPattern(given);
-        if (!pattern) return undefined;
-        const isLongest = cut.length === 2;
+      const isLongest = cut.length === 2;
+      return kept([value, this.value(rest.slice(cut.length), world, 'pattern')], ([text = '', given = '']) => this.withPattern(given, world, either, (pattern) => {
+        this.spend(0, given.length + (HAS_WILDCARDS_RE.test(given) ? text.length : 0));
+        if (!pattern) return isUnknown(given) ? undefined : anyPartOf(text);
+        if (pattern.hasClasses && isUnknown(text)) return undefined;
         const left = isFront ? text.slice(pattern.endOfStart(text, isLongest) ?? 0) : text.slice(0, pattern.startOfEnd(text, isLongest) ?? text.length);
-        return pattern.isTooMuch ? anyPartOf(text) : left;
-      });
+        if (pattern.isTooMuch) return anyPartOf(text);
+        return pattern instanceof PatternWithLists && pattern.canBeMissed ? anyPartOf(text, left) : left;
+      }));
     }
     if (rest.startsWith('/')) {
-      const kind = /^\/[/#%]?/.exec(rest)?.[0] ?? '/';
-      const [, from = '', to = ''] = /^([^\\/]*(?:\\[^][^\\/]*)*)(?:\/([^]*))?$/.exec(rest.slice(kind.length)) ?? [];
-      return kept([value, this.value(from, world, 'pattern'), this.value(to, world)], ([text = '', given = '', other = '']) => {
-        if (given === '') return text;
-        if (!HAS_MARKS_RE.test(given)) {
-          this.spend(0, text.length + given.length);
-          if (kind === '/#') return text.startsWith(given) ? other + text.slice(given.length) : text;
-          if (kind === '/%') return text.endsWith(given) ? text.slice(0, text.length - given.length) + other : text;
-          return kind === '//' ? text.replaceAll(given, () => other) : text.replace(given, () => other);
+      const isEach = rest[1] === '/';
+      const from = rest.slice(isEach ? 2 : 1);
+      const close = endOfPattern(from, from.startsWith('/') ? 1 : 0);
+      const to = from.slice(close + 1);
+      const putsIn = /[&$`\uE100-\uEFFF]/.test(to.replace(/\\[^]|'[^']*'|"[^"$`]*"/g, ''));
+      const isEdge = !isEach && !/^[\\'"]/.test(from);
+      return kept([value, this.value(from.slice(0, close), world, 'pattern'), this.value(to, world)], ([text = '', read = '', other = '']) => {
+        const edge = isEdge ? /^[#%]/.exec(read)?.[0] : undefined;
+        const given = edge ? read.slice(1) : read;
+        if (given === '') {
+          const added = putsIn ? either(other, withFound(other, ''), withFoundAndEscapes(other, '')) : other;
+          return edge === '#' ? added + text : edge === '%' ? text + added : text;
         }
-        this.spend(0, text.length + given.length);
-        const pattern = shellPattern(given);
-        if (!pattern) return undefined;
-        let changed: string;
-        if (kind === '/#') {
-          const end = pattern.endOfStart(text, true);
-          changed = end === undefined ? text : other + text.slice(end);
-        } else if (kind === '/%') {
-          const start = pattern.startOfEnd(text, true);
-          changed = start === undefined ? text : text.slice(0, start) + other;
-        } else changed = pattern.replaced(text, other, kind === '//');
-        return pattern.isTooMuch ? anyPartOf(text, other) : changed;
+        return this.withPattern(given, world, either, (pattern) => {
+          this.spend(0, text.length + given.length);
+          if (!pattern) return isUnknown(given) ? undefined : anyPartOf(text, other);
+          if (pattern.hasClasses && isUnknown(text)) return undefined;
+          const start = edge === '#' ? 0 : edge === '%' ? pattern.startOfEnd(text, true) : undefined;
+          // At the beginning of nothing at all, bash only looks for what begins with a `*`.
+          const end = edge !== '#' ? text.length : text === '' && pattern instanceof PatternWithLists && !pattern.beginsWithAny ? undefined : pattern.endOfStart(text, true);
+          const { parts, found }: Around = !edge ? pattern.around(text, isEach)
+            : start === undefined || end === undefined ? { parts: [text], found: [] } : { parts: [text.slice(0, start), text.slice(end)], found: [text.slice(start, end)] };
+          if (pattern.isTooMuch) return anyPartOf(text, other);
+          const changed = this.putTogether(parts, other);
+          const withLists = pattern instanceof PatternWithLists;
+          if (withLists ? pattern.canBeMissedWithin : pattern.canBeMissed && found.length > 0) return anyPartOf(text, other, changed);
+          // Nothing at all isn't always found at the end, nor where there is nothing else.
+          const canBeKept = withLists && found[0] === '' && (edge === '%' || text === '') ? [text] : [];
+          if (found.length === 0 || !putsIn || !/&|\\\\/.test(other)) return either(changed, ...canBeKept);
+          const more = found.reduce((chars, each) => chars + each.length, 0) * (other.split('&').length - 1);
+          if (!this.hasRoomFor(more, text.length + more)) return anyPartOf(text, other);
+          return either(changed, ...canBeKept, ...[withFound, withFoundAndEscapes].map((put) => parts.map((part, i) => (i === 0 ? part : put(other, found[i - 1]!) + part)).join('')));
+        });
       });
     }
     const letters = /^(\^\^?|,,?|@[ULu])/.exec(rest)?.[0];
@@ -2720,6 +3539,7 @@ class AllAtOnce extends Reader {
     this.own.clear();
     for (this.round = 1; ; this.round += 1) {
       this.isNew = false;
+      this.putTogetherSoFar = 0;
       this.calls.clear();
       this.texts.keepsFew = this.isEarly;
       this.withEnd(this.text(command, new World(this.done.asked), all));
@@ -2805,7 +3625,7 @@ class AllAtOnce extends Reader {
       if (piece.text === was) continue;
       const all = [...pieces.values()];
       const first = this.oneOfThem(all.flatMap(({ isAdded, text }) => (isAdded || text === undefined ? [] : [text])));
-      this.everywhere.files = this.everywhere.files.with(own, [first, ...all.map(({ isAdded, text }) => (isAdded ? text : ''))].join(''));
+      this.everywhere.files = this.everywhere.files.with(own, this.putTogether([first, ...all.map(({ isAdded, text }) => (isAdded ? text ?? '' : ''))], '', piece.text.length));
       this.changes += 1;
     }
     world.files = this.everywhere.files;
@@ -2879,6 +3699,36 @@ class AllAtOnce extends Reader {
     this.spend(1);
     const variables = world.variables.only(({ isExported }, name) => isExported || SET_LAST.includes(name), this.otherwise(undefined));
     return Object.assign(world.copy(), { outer: undefined, args: [], variables });
+  }
+
+  /** Every one that can be reached. That one can go round in a circle only counts when nothing else is reached: it can be another each time. */
+  protected override followed(world: World, from: string, isToSet: boolean): string {
+    const ends = new Set<string>();
+    const seen = new Set([from]);
+    let now: readonly string[] = [from];
+    for (let left = MOST_REFERENCES; now.length > 0; left -= 1) {
+      const next: string[] = [];
+      for (const entry of now) {
+        const held = this.texts.textsOf(this.heldBy(world, entry, isToSet), ALL_WAYS);
+        this.spend(held.size);
+        for (const each of held) {
+          const to = goesOnTo(entry, each);
+          if (to === entry || to === UNKNOWN) ends.add(to);
+          else if (to !== '' && left > 0 && !seen.has(to)) next.push(to);
+          seen.add(to);
+        }
+      }
+      now = next;
+    }
+    return ends.size > 0 ? this.texts.eachOf([...ends]) : '';
+  }
+
+  protected override withEach(names: string, _: World, of: (name: string) => string, asWholeWords = false): string {
+    return this.texts.wide([...this.texts.textsOf(names, ALL_WAYS)].map(of), asWholeWords, 'worst');
+  }
+
+  protected override forOneOf(_: string, __: string, value: string, old: string, ___: World, asWholeWords = false): string {
+    return this.texts.wide([value, old], asWholeWords, 'worst');
   }
 
   private withoutThese(world: World, names: ReadonlySet<string>): World {
@@ -2980,7 +3830,7 @@ class AllAtOnce extends Reader {
   private behindOne(world: World, { start, end }: ForEverybody): World {
     const after = this.withAll(world).copy();
     if (!end) return this.say(after, undefined);
-    if (world.isHeard) after.printed += end.printed;
+    if (world.isHeard) after.printed = this.withMore(after.printed, end.printed);
     if (!isSameList(start.args, end.args)) after.args = end.args;
     if (start.input !== end.input) after.input = end.input;
     if (start.inputPath !== end.inputPath) after.inputPath = end.inputPath;

@@ -6,8 +6,11 @@ export interface EventReader {
   readonly sessionId?: string | undefined;
   /** Whether it has read nearly all it was given. If not, `readOn` is to be called once it has. */
   readonly hasRoom: () => boolean;
-  /** When it is gone, `end` is to be called. */
-  readonly give: (envelope: EventEnvelope) => void;
+  /**
+   * When it is gone, `end` is to be called. Returns false after only a part of a long event went out: then it is given
+   * once more for the next part, as soon as there is room.
+   */
+  readonly give: (envelope: EventEnvelope) => boolean;
   /**
    * Gives it the state as a whole, and returns how far in the log that goes, or undefined when it is gone. `after` is
    * where the log no longer goes on for it.
@@ -66,9 +69,10 @@ export class EventFeed {
     if (!this.isUpToDate || envelope.seq <= (this.seq ?? 0)) return;
     this.isUpToDate = this.reader.hasRoom();
     this.isBehind = !this.isUpToDate;
-    if (this.isBehind) return;
-    this.seq = envelope.seq;
-    this.reader.give(envelope);
+    if (this.isBehind || this.giveWhole(envelope)) return;
+    // The rest comes from the log
+    this.isUpToDate = false;
+    this.isBehind = !this.isOver;
   }
 
   /** A piece of a running reply. It may go missing: the log gets it a moment later. */
@@ -92,6 +96,17 @@ export class EventFeed {
     this.letGoOn();
   }
 
+  /** Gives the event with all its parts, unless there is no more room before the last. */
+  private giveWhole(envelope: EventEnvelope): boolean {
+    this.seq = envelope.seq;
+    while (!this.reader.give(envelope)) {
+      if (!this.isOver && this.reader.hasRoom()) continue;
+      this.seq = envelope.seq - 1;
+      return false;
+    }
+    return true;
+  }
+
   private letGoOn(): void {
     if (this.isUpToDate || this.isOver) this.isBehind = false;
     for (const one of this.waiting) {
@@ -112,9 +127,7 @@ export class EventFeed {
     } else {
       for (const envelope of page.events) {
         // What is left of the page is read again
-        if (this.isOver || !reader.hasRoom()) return;
-        this.seq = envelope.seq;
-        reader.give(envelope);
+        if (this.isOver || !reader.hasRoom() || !this.giveWhole(envelope)) return;
       }
       this.seq = page.upTo;
     }

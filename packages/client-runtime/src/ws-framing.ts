@@ -97,6 +97,12 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly webSocketImpl?: typeof WebSocket | undefined;
 }
 
+/** With what the client adds by itself. */
+export interface ClientWireOptions extends GoodVibesClientOptions {
+  /** The name under which it gets its events with `textsOnce`, so that loading a session can say which ones those are. */
+  readonly stream?: string | undefined;
+}
+
 export interface GoodVibesResumeOptions {
   readonly resumeReplacementAfterMs?: number | undefined;
   readonly existingProbeTimeoutMs?: number | undefined;
@@ -260,13 +266,14 @@ export function decodeIncomingWirePayload<T>(compactOption: boolean | undefined,
 
 /** The address of a socket, which tells the service what this client can do. */
 export function withWireParams(
-  { compact, showsFiles, textsOnce }: Pick<GoodVibesClientOptions, 'compact' | 'showsFiles' | 'textsOnce'>,
+  { compact, showsFiles, textsOnce, stream }: Pick<ClientWireOptions, 'compact' | 'showsFiles' | 'textsOnce' | 'stream'>,
   rawUrl: string,
 ): string {
   const wanted = {
     ...(compact ? { compact: '1' } : {}),
     ...(showsFiles !== undefined ? { files: 'later' } : {}),
     ...(textsOnce ? { texts: 'once' } : {}),
+    ...(stream ? { stream } : {}),
   };
   let url = rawUrl;
   for (const [name, value] of Object.entries(wanted)) {
@@ -282,7 +289,7 @@ export function withWireParams(
 }
 
 export function buildRelativeSsePath(
-  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact' | 'showsFiles' | 'textsOnce'>,
+  options: Pick<ClientWireOptions, 'sessionId' | 'domains' | 'compact' | 'showsFiles' | 'textsOnce' | 'stream'>,
   cursor: number,
 ): string {
   const params = new URLSearchParams();
@@ -299,6 +306,7 @@ export function buildRelativeSsePath(
   // Clients up to 4.4.0 don't have this one, and can't take a long event
   params.set('files', options.showsFiles === undefined ? 'whole' : 'later');
   if (options.textsOnce) params.set('texts', 'once');
+  if (options.stream) params.set('stream', options.stream);
   return `/api/events?${params.toString()}`;
 }
 
@@ -313,7 +321,7 @@ export interface OldStream {
 }
 
 export interface ClientTransportContext {
-  readonly options: GoodVibesClientOptions;
+  readonly options: ClientWireOptions;
   readonly environmentId: string;
   readonly pendingRpc: Map<string, PendingRpc>;
   readonly pendingPongWaiters: Set<(alive: boolean) => void>;

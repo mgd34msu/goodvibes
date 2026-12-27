@@ -50,7 +50,17 @@ import {
   type ClientRelayOptions,
   type RelayTunnelConnection,
 } from './relay-client.ts';
-import { applyFirstDetail, applyReply, askForReply, isAboutMessagesOf, withTextsHere, type LackingReply } from './replies-here.ts';
+import {
+  applyDetailAgain,
+  applyFirstDetail,
+  applyReply,
+  askForReply,
+  askForSession,
+  isAboutMessagesOf,
+  lackingAfter,
+  withTextsHere,
+  type LackingReply,
+} from './replies-here.ts';
 import {
   DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
   DEFAULT_ROUTE_ENVIRONMENT,
@@ -66,6 +76,7 @@ import {
   type ResumeProbeResult,
 } from './routes.ts';
 import {
+  newIdempotencyKey,
   parseStructuredRpcError,
   serializeStepUpAssertion,
   type GoodVibesRpcCallOptions,
@@ -74,7 +85,6 @@ import { postRpc, resultIn, type SendRequest } from './rpc-post.ts';
 import {
   applyEnvelope,
   applyOlderMessages,
-  applySessionDetail,
   applyShellSnapshot,
   createInitialClientState,
   getOwn,
@@ -93,6 +103,7 @@ import {
   type ActiveClientTransport,
   type ClientAccess,
   type ClientTransportContext,
+  type ClientWireOptions,
   type EventListener,
   type GoodVibesClientOptions,
   type GoodVibesResumeOptions,
@@ -114,8 +125,8 @@ const LARGEST_PART_CHARS = 16 * 1024 * 1024;
 /** What comes in pieces, many of them a second. */
 const PIECES: ReadonlySet<string | undefined> = new Set(['turn.delta', 'turn.thinking_delta', 'turn.delta_ack', 'turn.tool_progress', 'pty.output']);
 
-/** A session that is loaded for the first time, with the events that have come of it since. */
-interface FirstLoad {
+/** A session that is being loaded, with the events that have come of it since. */
+interface SessionLoad {
   readonly sessionId: string;
   readonly events: EventEnvelope[];
 }
@@ -149,7 +160,7 @@ export class GoodVibesClient {
   private readonly openedSessions = new Set<string>();
   /** The session the app shows. After a gap in the events it is loaded again at once. */
   private lastOpened: string | undefined;
-  private readonly firstLoads = new Set<FirstLoad>();
+  private readonly sessionLoads = new Set<SessionLoad>();
   /** The replies that are asked for right now, because they are not here as the service has them. */
   private readonly repliesAsked = new Set<string>();
   private readonly lateFiles = new LateFiles(
@@ -191,8 +202,11 @@ export class GoodVibesClient {
   private stateFlushRafId: number | null = null;
   private stateFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: ClientTransportContext;
+  private readonly options: ClientWireOptions;
 
-  constructor(private readonly options: GoodVibesClientOptions) {
+  constructor(given: GoodVibesClientOptions) {
+    const options: ClientWireOptions = given.textsOnce ? { ...given, stream: newIdempotencyKey() } : given;
+    this.options = options;
     this.environmentId = options.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
     this.authToken = options.token;
     const routeSelector = options.routeSelector ?? new MultiRouteSelector();
@@ -866,8 +880,14 @@ export class GoodVibesClient {
         }
         if (this.cameOverTheOther(frame.envelope)) break;
         const isDuplicateDurable = frame.envelope.seq > 0 && frame.envelope.seq <= t.state.cursor;
+        /** What is missing of its text comes with the session. */
+        let isBeingLoaded = false;
         if (!isDuplicateDurable) {
-          for (const { sessionId, events } of this.firstLoads) if (isAboutMessagesOf(sessionId, frame.envelope)) events.push(frame.envelope);
+          for (const { sessionId, events } of this.sessionLoads) {
+            if (!isAboutMessagesOf(sessionId, frame.envelope)) continue;
+            events.push(frame.envelope);
+            isBeingLoaded = true;
+          }
         }
         const { envelope, lacking } = withTextsHere(t.state, frame.envelope);
         const ev = envelope.event;
@@ -918,7 +938,7 @@ export class GoodVibesClient {
         }
         if (!isDuplicateDurable && !t.closed && !t.disposed) {
           if (lacking) {
-            void this.loadReply(lacking);
+            if (!isBeingLoaded) void this.loadReply(lacking);
           } else if (ev.type === 'session.updated') {
             // Also when a load runs already, which may have begun before the switch
             if (ev.branchSwitched && this.openedSessions.has(ev.session.id)) this.loadAgain(ev.session.id);
@@ -926,6 +946,7 @@ export class GoodVibesClient {
             (ev.type === 'turn.delta_ack' || ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta' || ev.type === 'session.rewound')
             && nextState.needsResync
             && nextState.resyncSessionIds?.includes(ev.sessionId)
+            && !isBeingLoaded
             && !this.loadsAgain.has(ev.sessionId)
             // Others that are behind are loaded when they are opened
             && (!this.isBehind(ev.sessionId) || ev.sessionId === this.lastOpened)
@@ -1341,6 +1362,19 @@ export class GoodVibesClient {
     }
   }
 
+  /** Asks for the newest part of a session, or for the one before the message `before` that is here from before a gap. */
+  private askForPart(sessionId: string, before?: string): Promise<SessionDetailSnapshot> {
+    const part = { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, ...(before === undefined ? {} : { before }) };
+    const { stream } = this.options;
+    const ask = (more: object): Promise<SessionDetailSnapshot> => this.callUntilAnswered(
+      'session.detail',
+      { ...part, ...this.filesAlong(), ...more },
+      { isShown: before !== undefined },
+    );
+    if (!stream) return ask({});
+    return askForSession(this.transport.state, part, (held) => ask({ ...held, ...(before === undefined ? { stream } : {}) }));
+  }
+
   private async loadNewestPart(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
     const epoch = this.sourceEpoch;
@@ -1348,19 +1382,25 @@ export class GoodVibesClient {
     const wasBehind = this.isBehind(sessionId);
     this.openedSessions.add(sessionId);
     const isLoaded = (): boolean => getOwn(t.state.loadedSessions, sessionId) === true && !this.isBehind(sessionId);
-    const firstLoad: FirstLoad | undefined = isLoaded() ? undefined : { sessionId, events: [] };
-    if (firstLoad) this.firstLoads.add(firstLoad);
-    const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
-      'session.detail',
-      { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, ...this.filesAlong() },
-    ).finally(() => { if (firstLoad) this.firstLoads.delete(firstLoad); });
+    const isFirst = !isLoaded();
+    const load: SessionLoad = { sessionId, events: [] };
+    this.sessionLoads.add(load);
+    let detail: SessionDetailSnapshot;
+    try {
+      detail = await this.askForPart(sessionId);
+    } catch (err) {
+      this.sessionLoads.delete(load);
+      if (!t.closed && this.sourceEpoch === epoch) {
+        for (const reply of lackingAfter(t.state, load.events)) void this.loadReply(reply);
+      }
+      throw err;
+    }
+    this.sessionLoads.delete(load);
     if (t.closed || this.sourceEpoch !== epoch) return detail;
     // What came in with a gap is shown until the session is here whole
     const hasGap = t.state.resyncEpoch !== gaps;
     if (hasGap && isLoaded()) return this.loadNow(sessionId);
-    const loaded = firstLoad && !isLoaded()
-      ? applyFirstDetail(t.state, detail, firstLoad.events)
-      : { state: applySessionDetail(t.state, detail), lacking: [] };
+    const loaded = (isFirst && !isLoaded() ? applyFirstDetail : applyDetailAgain)(t.state, detail, load.events);
     const filled = this.withFiles(loaded.state, detail.session.id);
     const nextState = hasGap && filled !== t.state
       ? { ...filled, behindSessions: setOwnRecordEntry(filled.behindSessions, sessionId, true as const) }
@@ -1381,6 +1421,8 @@ export class GoodVibesClient {
       }
     }
     if (hasGap) return this.loadNow(sessionId);
+    // A piece that came meanwhile goes on after text that is in neither
+    if (nextState.resyncSessionIds?.includes(sessionId)) this.loadAgain(sessionId);
     const firstId = detail.messages[0]?.id;
     if (wasBehind && firstId !== undefined && mergedMessages[0]?.id !== firstId) void this.renewBefore(sessionId, firstId).catch(() => {});
     return detail;
@@ -1392,8 +1434,7 @@ export class GoodVibesClient {
     const epoch = this.sourceEpoch;
     const gaps = t.state.resyncEpoch;
     for (let next: string | undefined = before; next !== undefined;) {
-      const params = { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, before: next, ...this.filesAlong() };
-      const detail: SessionDetailSnapshot = await this.callUntilAnswered('session.detail', params, { isShown: true });
+      const detail: SessionDetailSnapshot = await this.askForPart(sessionId, next);
       if (t.closed || this.sourceEpoch !== epoch || t.state.resyncEpoch !== gaps) return;
       const renewed = renewOlderMessages(t.state, detail, next);
       if (renewed === t.state) return;

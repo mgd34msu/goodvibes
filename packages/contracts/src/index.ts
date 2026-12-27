@@ -440,6 +440,9 @@ export type TextMark = z.infer<typeof TextMarkSchema>;
 /** Of the text of a reply, and of its thinking. */
 export const ReplyMarksSchema = z.object({ content: TextMarkSchema, thinking: TextMarkSchema.optional() });
 export type ReplyMarks = z.infer<typeof ReplyMarksSchema>;
+/** Of what an app has of the texts of one message. */
+export const MessageMarksSchema = ReplyMarksSchema.extend({ messageId: z.string().min(1) });
+export type MessageMarks = z.infer<typeof MessageMarksSchema>;
 
 export const EventEnvelopeSchema = z.object({
   seq: z.number().int().nonnegative(),
@@ -448,9 +451,9 @@ export const EventEnvelopeSchema = z.object({
   sessionId: z.string().optional(),
   event: SessionEventSchema,
   /**
-   * The text of a reply, and its thinking, that the event would bring once more after they went out piece by piece. They
-   * are empty in it. Only an app that said it keeps the pieces (`texts=once`) gets events like that; `session.reply` has
-   * the reply for one that lacks some of them.
+   * The text of a message, and its thinking, that the event would bring once more after they went out piece by piece or
+   * with the session. They are empty in it. Only an app that said it keeps those (`texts=once`) gets events like that;
+   * `session.reply` has the message for one that lacks some of them.
    */
   textsLeftOut: ReplyMarksSchema.optional(),
 });
@@ -511,6 +514,12 @@ export const SessionDetailSnapshotSchema = z.object({
   programServers: z.array(ProgramServerSchema).optional(),
   /** All accounts of the outside programs. */
   programAccounts: z.array(ProgramAccountSettingsSchema).optional(),
+  /** For an app that said what it has of the messages: how many characters of their texts are left out in front. */
+  goesOnAt: z.array(z.object({
+    messageId: z.string().min(1),
+    content: z.number().int().nonnegative(),
+    thinking: z.number().int().nonnegative(),
+  })).optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 

@@ -13,6 +13,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  MessageMarksSchema,
   notAllowed,
   PDF_QUESTION,
   PermissionModeSchema,
@@ -109,7 +110,7 @@ import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
-import { withoutHeld } from './texts-once.ts';
+import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -157,6 +158,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     markTriggerOrigin,
     isTriggerOrigin,
     deleteSessionProvenance,
+    auth,
   } = daemon;
 
   const buildExportRedactionContext = () =>
@@ -854,6 +856,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       filesLater: z.boolean().optional(),
       /** The same, with a size of its own: how much of the files of each message comes along, in characters of base64. */
       filesUpTo: z.number().int().nonnegative().optional(),
+      /** What the app has of the texts already. Of one that begins like that it gets the rest. */
+      held: z.array(MessageMarksSchema).optional(),
+      /** The app keeps the answer, and has given its events this name. They bring none of these texts once more. */
+      stream: z.string().min(1).optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
@@ -864,10 +870,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
       if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
-      if (p.before === undefined) programAdditions.lookLater(p.sessionId);
+      if (p.before === undefined) {
+        programAdditions.lookLater(p.sessionId);
+        if (p.stream && caller) auth.eventStreams.loads(caller, p.stream, detail);
+      }
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
-      return doInSteps(sanitizeSessionDetailForPrincipal(
+      const shown = await doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
           messages: detail.messages.map((message) => withFilesUpTo(message, room)),
@@ -883,6 +892,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       ));
+      return p.held?.length ? withoutHeldTexts(shown, p.held) : shown;
     },
   });
 

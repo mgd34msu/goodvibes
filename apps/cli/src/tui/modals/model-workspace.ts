@@ -19,7 +19,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
+import { isFailure, NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 /** The models that GoodVibes can get at more than one provider. */
 const SEVERAL_PROVIDERS = 'Several Providers';
@@ -602,9 +602,11 @@ export function buildModelWorkspaceModal(input: {
         ? 'Loading the models…'
         : input.query.trim()
           ? `No provider and no model has "${input.query.trim()}" in its name.`
-          : input.models.length === 0
-            ? NOT_LOADED
-          : 'No model here.',
+          : input.models.length > 0
+            ? 'No model here.'
+            : isFailure(input.statusNotice)
+              ? NOT_LOADED
+              : `No models yet.${input.isLimited ? '' : ' Ctrl+P leads to the providers, where you sign in or enter a key.'}`,
       muted: true,
     });
   }

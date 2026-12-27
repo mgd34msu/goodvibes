@@ -1133,7 +1133,8 @@ export class NativeAgentDriver implements AgentDriver {
           const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
           // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
           const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
+          const who = spec?.displayName ?? id;
+          return new Error(who ? noKeyYet(who, model, SIGN_IN_PROVIDERS.has(id)) : noProviderFor(model));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;

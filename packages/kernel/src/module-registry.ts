@@ -37,10 +37,11 @@ import {
   STOPPED_CODE,
   StoppedError,
   unrefTimer,
-  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
+  WEBSOCKET_MAX_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import { jsonOf } from '@goodvibes/contracts/long-json';
+import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS } from '@goodvibes/sandbox';
 import { CallBook, DONE_ALREADY } from './call-book.ts';
 import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
@@ -52,7 +53,7 @@ import {
 } from './module-storage-namespace.ts';
 import { ClientLiveDeltaTracker } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
-import { lengthOf, WebSocketMessageAssembler } from './ws-transport.ts';
+import { lengthOf, NoRoomForMessageError, WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
   'remote.',
@@ -99,6 +100,20 @@ function answerToSave(result: unknown, riskClass: RiskClass): string {
   return Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES || IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized)
     ? ''
     : serialized;
+}
+
+/** What tells the params of one call from those of another. With a very long text in them it is worked out in steps. */
+function digestOf(params: unknown): string | Generator<void, string> {
+  const json = jsonOf(params ?? null);
+  const hash = createHash('sha256');
+  if (typeof json === 'string') return hash.update(json).digest('hex');
+  return (function* () {
+    for (const piece of json) {
+      hash.update(piece);
+      yield;
+    }
+    return hash.digest('hex');
+  })();
 }
 
 export interface ModuleToolBridge {
@@ -933,15 +948,22 @@ export class ModuleRegistry {
         status: 400,
       };
     }
-    const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
-      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
-      : undefined;
-    return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
+    const nameOfKey = idempotencyKey && isDoneOncePerKey(reg.method) ? { principalScope, idempotencyKey } : undefined;
+    return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, nameOfKey));
   }
 
-  private async handle(reg: RpcMethodRegistration, params: unknown, call: RpcCall, scopedIdemKey: string | undefined): Promise<RpcOutcome> {
+  private async handle(
+    reg: RpcMethodRegistration,
+    params: unknown,
+    call: RpcCall,
+    nameOfKey: { readonly principalScope: string; readonly idempotencyKey: string } | undefined,
+  ): Promise<RpcOutcome> {
     const { method } = reg;
-    if (scopedIdemKey) {
+    let scopedIdemKey: string | undefined;
+    if (nameOfKey) {
+      const digest = digestOf(params);
+      const hash = typeof digest === 'string' ? digest : await doInSteps(digest);
+      scopedIdemKey = `${nameOfKey.principalScope}:${hash.slice(0, 16)}:${nameOfKey.idempotencyKey}`;
       const here = this.keyedCalls.get(`${method}\0${scopedIdemKey}`);
       if (here) return here;
       try {
@@ -1040,7 +1062,7 @@ export interface WsRpcRejection {
   readonly next?: readonly string[] | undefined;
 }
 
-/** What an adapter returns for a frame that no message can hold (`WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS`). Nothing was sent. */
+/** What an adapter returns for a frame that no message can hold (`WEBSOCKET_MAX_MESSAGE_CHARS`). Nothing was sent. */
 export const WS_FRAME_TOO_LARGE = 'too-large';
 
 export interface WsConnectionAdapter {
@@ -1232,7 +1254,7 @@ export class KernelWsHub {
     const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
     const serialized = adapter.sendRaw ? this.getSerializedEventFrame(envelope, sent) : null;
     if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent }, envelope);
-    return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
+    return serialized.length > WEBSOCKET_MAX_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }
 
   /** An event can't be sent: the client starts over behind it, and loads the conversation that it shows anew. */
@@ -1302,24 +1324,42 @@ export class KernelWsHub {
     };
     this.clients.add(state);
 
+    /** How long it took to read what came since everything else had its turn, and when that was read. */
+    let busyMs = 0;
+    let readAt = 0;
+    /** What came before is still being read. What comes now is read behind it. */
+    let reading: Promise<unknown> | undefined;
+    const read = (raw: string): unknown => {
+      const from = performance.now();
+      try {
+        return this.readFrame(state, raw);
+      } finally {
+        readAt = performance.now();
+        busyMs += readAt - from;
+      }
+    };
     const onMessage = async (raw: string): Promise<void> => {
-      if (!this.clients.has(state)) return;
-      let rawJson: unknown;
-      try {
-        rawJson = JSON.parse(raw);
-      } catch {
-        state.assembler.reset();
-        return;
-      }
+      if (performance.now() - readAt >= STEP_MS) busyMs = 0;
       let assembled: unknown;
-      try {
-        assembled = state.assembler.accept(rawJson);
-      } catch (err) {
-        state.assembler.reset();
-        this.sendFrame(state, { kind: 'error', code: 'INVALID_FRAME', message: err instanceof Error ? err.message : 'Invalid WebSocket chunk frame' });
-        return;
+      if (reading || busyMs >= STEP_MS) {
+        // The chunks of a long message come one right after the other, and nothing else would go on until they end
+        assembled = (reading ?? Promise.resolve()).then(async () => {
+          if (busyMs >= STEP_MS) {
+            await rest();
+            busyMs = 0;
+          }
+          return read(raw);
+        });
+      } else {
+        assembled = read(raw);
       }
-      if (assembled === undefined) return;
+      if (assembled instanceof Promise) {
+        const mine: Promise<unknown> = assembled;
+        reading = mine;
+        assembled = await mine;
+        if (reading === mine) reading = undefined;
+      }
+      if (assembled === undefined || !this.clients.has(state)) return;
       const parsed = WsClientFrameSchema.safeParse(assembled);
       if (!parsed.success) {
         this.sendFrame(state, { kind: 'error', code: 'INVALID_PARAMS', message: parsed.error.issues.map((i) => `${i.path.join('.') || 'frame'}: ${i.message}`).join('; ') });
@@ -1337,6 +1377,37 @@ export class KernelWsHub {
       onLoads: (sessionId, cursor) => state.liveDeltas.loads(sessionId, cursor),
       onClose: () => this.forget(state),
     };
+  }
+
+  /** The message that a frame is, or that is whole with it. Undefined when none is yet, or it was refused. */
+  private readFrame(client: ClientSubState, raw: string): unknown {
+    if (!this.clients.has(client)) return undefined;
+    const refuse = (err: unknown): undefined => {
+      const message = err instanceof Error ? err.message : 'Invalid WebSocket chunk frame';
+      if (err instanceof NoRoomForMessageError && err.requestId !== undefined) {
+        this.sendFrame(client, { kind: 'rpc.response', requestId: err.requestId, ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message, status: 413 } });
+      } else {
+        this.sendFrame(client, { kind: 'error', code: 'INVALID_FRAME', message });
+      }
+    };
+    const accept = (frame: unknown): unknown => {
+      try {
+        const message = client.assembler.accept(frame);
+        return message instanceof Promise ? message.catch(refuse) : message;
+      } catch (err) {
+        client.assembler.reset();
+        return refuse(err);
+      }
+    };
+    const isNoJson = (): undefined => { client.assembler.reset(); };
+    if (isLongJson(raw)) return parseLongJson(raw).then(accept, isNoJson);
+    let frame: unknown;
+    try {
+      frame = JSON.parse(raw);
+    } catch {
+      return isNoJson();
+    }
+    return accept(frame);
   }
 
   private async buildSnapshotForClientAsync(client: ClientSubState): Promise<ShellSnapshot | undefined> {

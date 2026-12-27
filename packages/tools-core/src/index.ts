@@ -195,7 +195,7 @@ export {
 } from './mcp-workspace-binding.ts';
 export {
   createUniversalHttpMcpHandler,
-  McpStdioServer, OperatorMcpServer, serveOperatorMcp,
+  McpStdioServer, OperatorMcpServer, serveOperatorMcp, tooLargeAnswer,
   type McpPromptDefinition, type McpResourceDefinition, type McpResourceTemplate,
   type McpStdioServerOptions, type OperatorMcpServerOptions,
   type UniversalHttpMcpHandler, type UniversalHttpMcpOptions,

@@ -2,12 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  WEBSOCKET_CHUNK_CHARS,
-  WEBSOCKET_MAX_MESSAGE_CHARS,
-  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
-} from '@goodvibes/contracts';
+import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
 import { cutAnew, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/long-json';
+import { JSON_AT_ONCE_CHARS, noRoomText, readRestOfJson, roomForGrowing } from '@goodvibes/sandbox';
 
 /** Up to 4.4.0 a service kept what waits for its clients in such folders of the temporary folder. */
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
@@ -91,29 +88,45 @@ export function* framesOf(message: string | Iterable<string>, chunkChars: () => 
 }
 
 export function* encodeWebSocketMessage(message: string | LongJson): Generator<string> {
-  if (isLongerThan(message, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS)) {
-    throw new Error(`WebSocket message exceeds the ${WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS} character limit`);
+  if (isLongerThan(message, WEBSOCKET_MAX_MESSAGE_CHARS)) {
+    throw new Error(`WebSocket message exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
   }
   for (const { text } of framesOf(message, () => WEBSOCKET_CHUNK_CHARS)) yield text;
 }
 
-const MAX_WEBSOCKET_CHUNK_PARTS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
+/** The request in a message that wasn't kept, so far as its first chunk names it: what stands before its id are short texts. */
+const REQUEST_ID = /^\{(?:"(?:kind|method|callId|idempotencyKey|stepUpAssertion)":"[^"\\]*",)*"requestId":"([^"\\]+)"/;
+const START_CHARS = 8 * 1024;
+
+/** There is no memory free for a message. `requestId` is what its client waits for an answer to. */
+export class NoRoomForMessageError extends Error {
+  constructor(chars: number, readonly requestId: string | undefined) {
+    super(noRoomText(chars));
+  }
+}
 
 /** One ordered connection owns one partial message assembler. Never share across reconnects. */
 export class WebSocketMessageAssembler {
   private id: string | undefined;
   private message = new JsonReader();
+  private start = '';
   private chunks = 0;
   private chars = 0;
+  private hasRoom = roomForGrowing();
+  /** The message that there was no room for. The rest of it is left out. */
+  private leftOut: string | undefined;
 
   reset(): void {
     this.id = undefined;
     this.message = new JsonReader();
+    this.start = '';
     this.chunks = 0;
     this.chars = 0;
+    this.hasRoom = roomForGrowing();
   }
 
-  accept(frame: unknown): unknown | undefined {
+  /** The message that is whole with this frame; undefined when there is none yet. One that is long is read in steps, and comes later. */
+  accept(frame: unknown): unknown {
     if (!frame || typeof frame !== 'object' || (frame as { type?: unknown }).type !== 'chunk') {
       if (this.id !== undefined) {
         this.reset();
@@ -122,6 +135,10 @@ export class WebSocketMessageAssembler {
       return frame;
     }
     const chunk = frame as Record<string, unknown>;
+    if (this.leftOut !== undefined && chunk['id'] === this.leftOut) {
+      if (chunk['final']) this.leftOut = undefined;
+      return undefined;
+    }
     if (
       typeof chunk['id'] !== 'string'
       || chunk['id'].length === 0
@@ -132,23 +149,25 @@ export class WebSocketMessageAssembler {
       || chunk['index'] !== this.chunks
       || (this.id !== undefined && chunk['id'] !== this.id)
       || (!chunk['final'] && (chunk['data'] as string).length === 0)
-      || this.chunks >= MAX_WEBSOCKET_CHUNK_PARTS
     ) {
       this.reset();
       throw new Error('Invalid or out-of-order WebSocket chunk');
     }
     const data = chunk['data'] as string;
-    if (this.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
-      this.reset();
-      throw new Error(`WebSocket message exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
-    }
     this.id = chunk['id'] as string;
+    if (this.chunks === 0) this.start = data.slice(0, START_CHARS);
     this.chars += data.length;
     this.chunks += 1;
-    const { message } = this;
+    const { message, chars } = this;
+    if (!this.hasRoom(chars)) {
+      const requestId = REQUEST_ID.exec(this.start)?.[1];
+      if (!chunk['final']) this.leftOut = this.id;
+      this.reset();
+      throw new NoRoomForMessageError(chars, requestId);
+    }
     message.add(data);
     if (!chunk['final']) return undefined;
     this.reset();
-    return message.end();
+    return chars <= JSON_AT_ONCE_CHARS ? message.end() : message.endInSteps(readRestOfJson);
   }
 }

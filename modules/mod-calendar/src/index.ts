@@ -2,8 +2,8 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved, cantBeRead, chatsOf, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
-  whyNotSent, type GoodVibesModule, type RpcMethodRegistration,
+  addressNotSaved, chatsOf, defineModule, firstChars, HeldKeys, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
+  whyNotRead, whyNotSent, type GoodVibesModule, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
@@ -846,6 +846,7 @@ export class CalendarStore {
   private readonly wishes = new Map<string, Wish[]>();
   /** The calendars set up without an account, which are looked for now and then only. */
   private withoutAccount: { readonly at: number; readonly providers: ReadonlyArray<keyof typeof FROM_ENVIRONMENT> } | undefined;
+  private readonly heldKeys = new HeldKeys((source) => this.keysOutside(source));
 
   constructor(
     private readonly db: Database,
@@ -853,9 +854,11 @@ export class CalendarStore {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      /** What is known of a key, or of what a reference leads to, that another password manager keeps, without waiting for that one. */
+      readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
       readonly secretStore?: CalendarSecretStorePort | undefined;
       /** The server that a saved password was saved for. */
-      readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+      readonly serverOfToken?: ((key: string) => Promise<string | undefined> | string | undefined) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly exposure?: ExposureTracker | undefined;
@@ -887,6 +890,7 @@ export class CalendarStore {
           this.beginAnew(id);
         },
       },
+      this.options?.outsideKey,
     );
   }
 
@@ -935,7 +939,8 @@ export class CalendarStore {
     const failing = kept.filter((calendar) => calendar.problem !== undefined);
     // Mostly it is the same with all of them, such as a sign-in that has ended. Otherwise the reason stands beside each.
     const isSame = kept.every((calendar) => calendar.problem === kept[0]?.problem);
-    const problem = this.keeper.problemOf(syncKey(listOf(source)))
+    const problem = this.heldKeys.awaited(source)
+      ?? this.keeper.problemOf(syncKey(listOf(source)))
       ?? (isSame ? kept[0]?.problem : failing.length === 1 ? `${failing[0]!.name} is not up to date` : `${failing.length} of its calendars are not up to date`);
     return {
       calendars,
@@ -953,13 +958,35 @@ export class CalendarStore {
     for (const id of [FROM_ENVIRONMENT[provider], ...accounts.map((acc) => acc.id)]) this.beginAnew(id);
   }
 
+  /** What is known of the keys of an account, or of one of `FROM_ENVIRONMENT`, that another password manager keeps. */
+  private keysOutside(source: string): readonly (OutsideKey | undefined)[] {
+    const { outsideKey } = this.options ?? {};
+    if (!outsideKey) return [];
+    if (source === FROM_ENVIRONMENT['google-oauth']) return [outsideKey('GOOGLE_CALENDAR_ACCESS_TOKEN')];
+    // A CalDAV account without a sign-in of its own takes the one of the settings.
+    const isWithSettings = source === FROM_ENVIRONMENT.caldav
+      || (this.accounts.getAccount(source)?.provider === 'caldav' && !this.accounts.readCredentials(source));
+    if (!isWithSettings) return this.accounts.keysOutside(source);
+    // The address the password was saved for can be another one than that in force.
+    const isFor = this.options?.secretStore?.savedFor?.('CALDAV_PASSWORD');
+    return ['CALDAV_PASSWORD', 'CALDAV_URL', 'CALDAV_USERNAME', ...(isFor ? [isFor] : [])].map((key) => outsideKey(key));
+  }
+
+  /** Another password manager gave a key, or said why it doesn't: the lists show that, and what could not be synced without the key is synced now. */
+  outsideKeysHeard(): void {
+    const changed = this.heldKeys.changed();
+    for (const { id, isGiven } of changed) if (isGiven && this.keeper.hasProblem(id)) this.beginAnew(id);
+    if (changed.length > 0) this.notice.changed();
+  }
+
   /** The kinds of calendars that are set up through secrets or environment values. An account of the same kind takes their place. */
   async calendarsWithoutAccount(): Promise<ReadonlyArray<keyof typeof FROM_ENVIRONMENT>> {
     const now = Date.now();
     if (!this.withoutAccount || hasPassed(this.withoutAccount.at, SYNC_EVERY_MS, now)) {
-      // One whose key can't be read is among them: syncing it gives the reason.
-      const isSetUp = async (keys: readonly string[]): Promise<boolean> =>
-        (await Promise.all(keys.map((key) => this.lookupDetailedAsync(key).then(({ present }) => present, () => true)))).every(Boolean);
+      // One whose key can't be read is among them: syncing it gives the reason. Nothing here waits for another password manager.
+      const isThere = async (key: string): Promise<boolean> =>
+        this.options?.outsideKey?.(key) !== undefined || this.lookupDetailedAsync(key).then(({ present }) => present, () => true);
+      const isSetUp = async (keys: readonly string[]): Promise<boolean> => (await Promise.all(keys.map(isThere))).every(Boolean);
       const [google, caldav] = await Promise.all([isSetUp(['GOOGLE_CALENDAR_ACCESS_TOKEN']), isSetUp(['CALDAV_URL', 'CALDAV_PASSWORD'])]);
       this.withoutAccount = { at: now, providers: [...(google ? ['google-oauth' as const] : []), ...(caldav ? ['caldav' as const] : [])] };
     }
@@ -1241,14 +1268,17 @@ export class CalendarStore {
 
   /**
    * Gets from the connected calendars what they have in this time and did not give yet, or as much of it as holds the first
-   * `limit` events. Says which of them could not give it. One that has a problem already is not asked: that is tried again by itself.
+   * `limit` events. Says which of them could not give it. One that has a problem already is not asked, nor one whose key
+   * another password manager has not given yet: that is tried again by itself.
    */
   async readTime(wanted: Stretch, limit: number): Promise<NotRead[]> {
     const notRead = await Promise.all((await this.accountsByTime()).map(async (account) => {
       const { source, provider } = account;
-      await this.awaitList(source, provider);
+      const awaited = this.heldKeys.awaited(source);
+      if (awaited === undefined) await this.awaitList(source, provider);
       const asked = this.keptOf(source, provider).filter((calendar) => this.missingOf(calendar, wanted).length > 0);
-      const problems = await Promise.all(asked.map((calendar) => this.keeper.problemOf(syncKey(calendar))
+      const problems = await Promise.all(asked.map((calendar) => awaited
+        ?? this.keeper.problemOf(syncKey(calendar))
         ?? problemOf(this.lookAt(calendar, provider, { wanted, limit }))));
       return this.namesOfUnread(account, asked, problems);
     }));
@@ -1422,6 +1452,10 @@ export class CalendarStore {
     if (!raw) return { present: false, value: undefined };
     const resolved = await this.resolveExternalRefAsync(raw, isUrlKey);
     return { present: true, value: resolved };
+  }
+
+  private unreadable(key: string): Error {
+    return new Error(whyNotRead(key, this.options?.outsideKey?.(key)));
   }
 
   private async lookupDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
@@ -1767,10 +1801,9 @@ export class CalendarStore {
   }
 
   /** Refuses when the address was changed after the password was saved. */
-  private assertPasswordIsFor(password: string, url: string): void {
-    const problem = whyNotSent(
-      'CALDAV_PASSWORD', { value: password, isSaved: true }, { value: url, isSaved: true }, { env: process.env, savedFor: this.options?.serverOfToken },
-    );
+  private async assertPasswordIsFor(password: string, url: string): Promise<void> {
+    const isFor = await this.options?.serverOfToken?.('CALDAV_PASSWORD');
+    const problem = whyNotSent('CALDAV_PASSWORD', { value: password, isSaved: true }, { value: url, isSaved: true }, { env: process.env, savedFor: () => isFor });
     if (problem !== undefined) throw new Error(problem);
   }
 
@@ -1778,23 +1811,23 @@ export class CalendarStore {
     const vaultPassword = await this.lookupVaultDetailedAsync('CALDAV_PASSWORD', false);
     if (vaultPassword.present) {
       if (!vaultPassword.value) {
-        throw new Error(cantBeRead('CALDAV_PASSWORD'));
+        throw this.unreadable('CALDAV_PASSWORD');
       }
       const vaultUrl = await this.lookupVaultDetailedAsync('CALDAV_URL', true);
       if (vaultUrl.present && !vaultUrl.value) {
-        throw new Error(cantBeRead('CALDAV_URL'));
+        throw this.unreadable('CALDAV_URL');
       }
       if (!vaultUrl.value) return null;
       const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
       if (new URL(safeVaultUrl).origin !== targetOrigin) return null;
-      this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
+      await this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
       const vaultUser = await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
       if (vaultUser.present && !vaultUser.value) {
-        throw new Error(cantBeRead('CALDAV_USERNAME'));
+        throw this.unreadable('CALDAV_USERNAME');
       }
       const envUser = vaultUser.present ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
       if (envUser.present && !envUser.value) {
-        throw new Error(cantBeRead('CALDAV_USERNAME'));
+        throw this.unreadable('CALDAV_USERNAME');
       }
       return {
         username: vaultUser.value ?? envUser.value ?? '',
@@ -1803,11 +1836,11 @@ export class CalendarStore {
     }
     const envPassword = await this.lookupEnvDetailedAsync('CALDAV_PASSWORD', false);
     if (envPassword.present && !envPassword.value) {
-      throw new Error(cantBeRead('CALDAV_PASSWORD'));
+      throw this.unreadable('CALDAV_PASSWORD');
     }
     const envUrl = await this.lookupEnvDetailedAsync('CALDAV_URL', true);
     if (envUrl.present && !envUrl.value) {
-      throw new Error(cantBeRead('CALDAV_URL'));
+      throw this.unreadable('CALDAV_URL');
     }
     if (envPassword.present) {
       if (!envUrl.value) return null;
@@ -1815,7 +1848,7 @@ export class CalendarStore {
       if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
       const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
       if (envUser.present && !envUser.value) {
-        throw new Error(cantBeRead('CALDAV_USERNAME'));
+        throw this.unreadable('CALDAV_USERNAME');
       }
       return {
         username: envUser.value ?? '',
@@ -1829,7 +1862,7 @@ export class CalendarStore {
       if (rawCombinedPass) {
         const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
         if (!resolvedPass) {
-          throw new Error(cantBeRead('CALDAV_PASSWORD'));
+          throw this.unreadable('CALDAV_PASSWORD');
         }
         if (process.env['CALDAV_URL']?.trim()) {
           return null;
@@ -1838,14 +1871,14 @@ export class CalendarStore {
         if (!rawCombinedUrl) return null;
         const resolvedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
         if (!resolvedUrl) {
-          throw new Error(cantBeRead('CALDAV_URL'));
+          throw this.unreadable('CALDAV_URL');
         }
         const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
         if (new URL(safeCombinedUrl).origin !== targetOrigin) return null;
         const rawCombinedUser = (await this.options.secretResolverAsync('CALDAV_USERNAME'))?.trim();
         const resolvedUser = rawCombinedUser ? await this.resolveExternalRefAsync(rawCombinedUser, false) : undefined;
         if (rawCombinedUser && !resolvedUser) {
-          throw new Error(cantBeRead('CALDAV_USERNAME'));
+          throw this.unreadable('CALDAV_USERNAME');
         }
         return { username: resolvedUser ?? '', password: resolvedPass };
       }
@@ -1855,7 +1888,7 @@ export class CalendarStore {
     if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
     const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
     if (envUser.present && !envUser.value) {
-      throw new Error(cantBeRead('CALDAV_USERNAME'));
+      throw this.unreadable('CALDAV_USERNAME');
     }
     return {
       username: envUser.value ?? '',
@@ -2421,7 +2454,7 @@ export class CalendarStore {
       const hasExplicitCreds = explicitUser !== undefined && explicitPass !== undefined;
       if (hasExplicitCreds) {
         if (!input.url && vaultUrl.present && !vaultUrl.value) {
-          throw new Error(cantBeRead('CALDAV_URL'));
+          throw this.unreadable('CALDAV_URL');
         }
         let combinedUrl: string | undefined;
         if (!input.url && !vaultUrl.value && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
@@ -2429,7 +2462,7 @@ export class CalendarStore {
           if (rawCombinedUrl) {
             combinedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
             if (!combinedUrl) {
-              throw new Error(cantBeRead('CALDAV_URL'));
+              throw this.unreadable('CALDAV_URL');
             }
           }
         }
@@ -2442,10 +2475,10 @@ export class CalendarStore {
         pass = explicitPass;
       } else if (vaultPassword.present) {
         if (!vaultPassword.value) {
-          throw new Error(cantBeRead('CALDAV_PASSWORD'));
+          throw this.unreadable('CALDAV_PASSWORD');
         }
         if (vaultUrl.present && !vaultUrl.value) {
-          throw new Error(cantBeRead('CALDAV_URL'));
+          throw this.unreadable('CALDAV_URL');
         }
         if (!vaultUrl.value) {
           throw new Error(
@@ -2455,25 +2488,25 @@ export class CalendarStore {
         const rawUrl = input.url ?? vaultUrl.value;
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
         this.assertSignInIsFor(assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
-        if (explicitPass === undefined) this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
+        if (explicitPass === undefined) await this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
         const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
         if (vaultUser.present && !vaultUser.value) {
-          throw new Error(cantBeRead('CALDAV_USERNAME'));
+          throw this.unreadable('CALDAV_USERNAME');
         }
         const envUser = (explicitUser !== undefined || vaultUser.present)
           ? { present: false, value: undefined }
           : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
-          throw new Error(cantBeRead('CALDAV_USERNAME'));
+          throw this.unreadable('CALDAV_USERNAME');
         }
         user = explicitUser ?? vaultUser.value ?? envUser.value ?? '';
         pass = explicitPass ?? vaultPassword.value;
       } else if (envPassword.present) {
         if (!envPassword.value) {
-          throw new Error(cantBeRead('CALDAV_PASSWORD'));
+          throw this.unreadable('CALDAV_PASSWORD');
         }
         if (envUrl.present && !envUrl.value) {
-          throw new Error(cantBeRead('CALDAV_URL'));
+          throw this.unreadable('CALDAV_URL');
         }
         if (!envUrl.value) {
           throw new Error(
@@ -2485,7 +2518,7 @@ export class CalendarStore {
         this.assertSignInIsFor(assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true }), safeUrl, source);
         const envUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
-          throw new Error(cantBeRead('CALDAV_USERNAME'));
+          throw this.unreadable('CALDAV_USERNAME');
         }
         user = explicitUser ?? envUser.value ?? '';
         pass = explicitPass ?? envPassword.value;
@@ -2498,13 +2531,13 @@ export class CalendarStore {
         if (rawCombinedPass) {
           const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
           if (!resolvedPass) {
-            throw new Error(cantBeRead('CALDAV_PASSWORD'));
+            throw this.unreadable('CALDAV_PASSWORD');
           }
           if (process.env['CALDAV_URL']?.trim()) throw new Error(addressNotSaved('CALDAV_PASSWORD', 'CALDAV_URL'));
           const rawCombinedUrl = (await this.options!.secretResolverAsync!('CALDAV_URL'))?.trim();
           const resolvedCombinedUrl = rawCombinedUrl ? await this.resolveExternalRefAsync(rawCombinedUrl, true) : undefined;
           if (rawCombinedUrl && !resolvedCombinedUrl) {
-            throw new Error(cantBeRead('CALDAV_URL'));
+            throw this.unreadable('CALDAV_URL');
           }
           if (!resolvedCombinedUrl) throw new Error(notEntered('CALDAV_URL'));
           const rawUrl = input.url ?? resolvedCombinedUrl;
@@ -2516,7 +2549,7 @@ export class CalendarStore {
             if (rawCombinedUser) {
               resolvedUser = await this.resolveExternalRefAsync(rawCombinedUser, false);
               if (!resolvedUser) {
-                throw new Error(cantBeRead('CALDAV_USERNAME'));
+                throw this.unreadable('CALDAV_USERNAME');
               }
             }
           }
@@ -2524,10 +2557,10 @@ export class CalendarStore {
           pass = explicitPass ?? resolvedPass;
         } else {
           if (vaultUrl.present && !vaultUrl.value) {
-            throw new Error(cantBeRead('CALDAV_URL'));
+            throw this.unreadable('CALDAV_URL');
           }
           if (!vaultUrl.present && envUrl.present && !envUrl.value) {
-            throw new Error(cantBeRead('CALDAV_URL'));
+            throw this.unreadable('CALDAV_URL');
           }
           const useVaultTier = Boolean(vaultUrl.value);
           const configuredGlobalUrl = useVaultTier ? vaultUrl.value : envUrl.value;
@@ -2544,7 +2577,7 @@ export class CalendarStore {
             ? { present: false, value: undefined }
             : (useVaultTier ? await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false) : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false));
           if (tierUser.present && !tierUser.value) {
-            throw new Error(cantBeRead('CALDAV_USERNAME'));
+            throw this.unreadable('CALDAV_USERNAME');
           }
           user = explicitUser ?? tierUser.value ?? '';
           pass = explicitPass ?? '';
@@ -2808,7 +2841,7 @@ export class CalendarStore {
   /** Asks Google with the token set up without an account. Nothing is known to renew it with. */
   private async withConfiguredToken(): Promise<SignedRequest> {
     const { present, value: token } = await this.lookupDetailedAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
-    if (!token) throw new Error((present ? cantBeRead : notEntered)('GOOGLE_CALENDAR_ACCESS_TOKEN'));
+    if (!token) throw present ? this.unreadable('GOOGLE_CALENDAR_ACCESS_TOKEN') : new Error(notEntered('GOOGLE_CALENDAR_ACCESS_TOKEN'));
     return async (url, init) => {
       const resp = await this.accounts.askUntilSilent('Google', url, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
       if (resp.status !== 401) return resp;
@@ -3457,8 +3490,11 @@ export function createCalendarModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
+    /** Calls `listener` when `outsideKey` can say something else than before, until what it returns is called. */
+    readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
     readonly secretStore?: CalendarSecretStorePort | undefined;
-    readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+    readonly serverOfToken?: ((key: string) => Promise<string | undefined> | string | undefined) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly exposure?: ExposureTracker | undefined;
@@ -3520,7 +3556,8 @@ export function createCalendarModule(
       const requireStore = (): CalendarStore => getStore(gen);
       const opened = requireStore();
       void options?.whenStarted?.().then(() => opened.keepInStep(), () => {});
-      stopListening = options?.onSecretChanged?.((key) => opened.secretChanged(key));
+      const listening = [options?.onSecretChanged?.((key) => opened.secretChanged(key)), options?.onOutsideKeys?.(() => opened.outsideKeysHeard())];
+      stopListening = () => { for (const stop of listening) stop?.(); };
       const chats = chatsOf({ ...options, isKnownSession: (id) => requireStore().isVerifiedSession(id) }, 'your calendar');
       const listAccounts = async () => {
         const active = requireStore();

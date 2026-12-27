@@ -65,6 +65,7 @@ import type {
 import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
+import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
@@ -519,9 +520,10 @@ export function createDefaultOptInCatalog(deps: {
   }) | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
     list?: (() => readonly { readonly key: string }[]) | undefined;
+    savedFor?: ((key: string) => string | undefined) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
-    resolveSecretStringAsync?: ((raw: string) => Promise<string | undefined>) | undefined;
+    resolveSecretStringAsync?: ((raw: string, options?: { readonly isStillThere?: (() => boolean) | undefined }) => Promise<string | undefined>) | undefined;
     outsideKey?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => OutsideKey | undefined) | undefined;
     warmExternalRefsAsync?: ((keys?: readonly string[], env?: Readonly<Record<string, string | undefined>>, options?: { readonly bypassCache?: boolean | undefined }) => Promise<void>) | undefined;
   }) | undefined;
@@ -641,8 +643,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly githubForge?: GitHubForgeService | undefined;
   readonly findRepository?: RepositoryFinder | undefined;
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
-  /** For which server the stored token of a forge or a tracker is. */
+  /** For which server a stored token or password is. Refuses while another password manager has not given its address. */
   readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
+  /** The same for where there is time to wait for that one. */
+  readonly serverOfTokenAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -657,6 +661,7 @@ export function createDefaultOptInCatalog(deps: {
   /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
+  readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
   readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
   readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
@@ -681,6 +686,11 @@ export function createDefaultOptInCatalog(deps: {
   // and dereferences terminal vault-stored external refs (e.g. `op://`) fail-closed.
   const hasVaultKey = (key: string): boolean =>
     Boolean(deps.secretPort?.has?.(key) || deps.secretPort?.get(key) !== undefined);
+  // What is saved comes first, so with that the variables of the same name count for nothing.
+  const outsideKey = (key: string): OutsideKey | undefined => {
+    if (isInternalVaultUriRef(key)) return undefined;
+    return deps.secretsStore?.outsideKey?.(key, canBeStoredAs(key) && !hasVaultKey(key) ? process.env : {});
+  };
   const resolveVaultOnlyKey = (
     key: string,
     allowHopTarget?: (targetKey: string) => boolean,
@@ -758,11 +768,14 @@ export function createDefaultOptInCatalog(deps: {
       const parsed = parseInternalVaultUriRef(raw);
       if (!parsed) {
         if (isSecretRefString(raw)) {
+          const name = curKey;
+          const isStillThere = (): boolean => deps.secretPort?.get(name) === raw;
           const resolved = deps.secretsStore?.resolveSecretStringAsync
-            ? await deps.secretsStore.resolveSecretStringAsync(raw)
+            ? await deps.secretsStore.resolveSecretStringAsync(raw, { isStillThere })
             : deps.secretsStore?.resolveRefAsync
               ? await deps.secretsStore.resolveRefAsync(raw, {})
               : await resolveSecretAsync(curKey);
+          if (resolved === undefined && !isStillThere()) return resolveVaultOnlyKeyAsync(key, allowHopTarget);
           if (resolved === undefined || isSecretRefString(resolved)) return undefined;
           return `${authPrefix}${resolved}`;
         }
@@ -1306,8 +1319,11 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
+        onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
         serverOfToken: deps.serverOfToken,
+        serverOfTokenAsync: deps.serverOfTokenAsync,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1335,8 +1351,10 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
+        onOutsideKeys: deps.onOutsideKeys,
         secretStore: resolvedSecretPort,
-        serverOfToken: deps.serverOfToken,
+        serverOfToken: deps.serverOfTokenAsync,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1369,8 +1387,8 @@ export function createDefaultOptInCatalog(deps: {
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
-          deps.serverOfToken,
-          (key) => deps.secretsStore?.outsideKey?.(key, hasVaultKey(key) ? {} : process.env),
+          deps.serverOfTokenAsync,
+          outsideKey,
         );
         deps.onVoiceReady?.(service);
         return service;
@@ -1405,7 +1423,7 @@ export function createDefaultOptInCatalog(deps: {
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
-          serverOfToken: deps.serverOfToken,
+          serverOfToken: deps.serverOfTokenAsync,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),

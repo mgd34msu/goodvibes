@@ -40,3 +40,43 @@ export interface OutsideKey {
   /** Why it was not given when it was last asked for. */
   readonly problem?: string | undefined;
 }
+
+/** What keeps something from the keys it needs: one that is on its way comes before one that was not given. */
+export function holdOfKeys(keys: readonly (OutsideKey | undefined)[]): KeyHold | undefined {
+  const missing = keys.flatMap((key) => (key && key.value === undefined ? [key] : []));
+  const awaited = missing.find(({ problem }) => problem === undefined);
+  if (awaited) return { why: 'awaited', by: awaited.by };
+  return missing.flatMap(({ by, problem }): KeyHold[] => (problem === undefined ? [] : [{ why: 'not-given', by, problem }]))[0];
+}
+
+/** What the lists of the mailboxes and calendars said of keys that are kept outside, so that they can be told when it is different. */
+export class HeldKeys {
+  /** By the ID of a mailbox or calendar. */
+  private readonly said = new Map<string, string>();
+
+  constructor(private readonly keysOf: (id: string) => readonly (OutsideKey | undefined)[]) {}
+
+  private of(id: string): { readonly hold: KeyHold | undefined; readonly reason: string | undefined } {
+    const hold = holdOfKeys(this.keysOf(id));
+    return { hold, reason: hold && keyHoldReason(hold) };
+  }
+
+  /** What to say while its keys are on their way. When they were not given, the failed attempt to sign in with them says more. */
+  awaited(id: string): string | undefined {
+    const { hold, reason } = this.of(id);
+    // What was said before stands in other lists until those are told.
+    if (reason !== undefined && !this.said.has(id)) this.said.set(id, reason);
+    return hold?.why === 'awaited' ? reason : undefined;
+  }
+
+  /** Those of which something else is to be said by now, and whether they have what they need. */
+  changed(): readonly { readonly id: string; readonly isGiven: boolean }[] {
+    return [...this.said].flatMap(([id, before]) => {
+      const { hold, reason } = this.of(id);
+      if (reason === before) return [];
+      if (reason === undefined) this.said.delete(id);
+      else this.said.set(id, reason);
+      return [{ id, isGiven: !hold }];
+    });
+  }
+}

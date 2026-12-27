@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -361,6 +361,7 @@ export class CalendarAccountRegistry {
       /** An account or a feed was added, or has a new sign-in. */
       readonly connected: (id: string) => void;
     } = { changed: () => {}, connected: () => {} },
+    private readonly outsideKey?: ((ref: string) => OutsideKey | undefined) | undefined,
   ) {
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -606,6 +607,19 @@ export class CalendarAccountRegistry {
     }
   }
 
+  /** What is known of the parts of a sign-in that another password manager keeps, without waiting for that one. */
+  keysOutside(id: string): readonly OutsideKey[] {
+    const { outsideKey } = this;
+    const account = this.getAccount(id);
+    // As when they are read: for any other server nothing is asked.
+    if (!outsideKey || !account || account.provider === 'caldav' || account.tokenEndpoint) return [];
+    return Object.values(this.readRawCredentials(id) ?? {}).flatMap((part: unknown) => {
+      const kept = typeof part === 'string' ? part.trim() : '';
+      const ref = CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(kept) ? kept : CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(kept)?.[2];
+      return (ref === undefined ? undefined : outsideKey(ref)) ?? [];
+    });
+  }
+
   private async readRawCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
     const key = `calendar.account.${id}`;
     const raw = this.secretStore?.getAsync
@@ -765,7 +779,7 @@ export class CalendarAccountRegistry {
     }
     const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
     if (unresolvedFields.includes('accessToken')) {
-      throw new Error(partsNotRead('this calendar', ['accessToken']));
+      throw new Error(partsNotRead('this calendar', ['accessToken'], this.keysOutside(accountId)));
     }
     const { accessToken, expiresAt } = creds;
     const canRenew = Boolean(creds.refreshToken && creds.clientId);
@@ -889,7 +903,7 @@ export class CalendarAccountRegistry {
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
-    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this calendar', refreshUnresolved));
+    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this calendar', refreshUnresolved, this.keysOutside(accountId)));
     if (!creds.refreshToken || !creds.clientId) {
       throw new CalendarSyncError('refused', `The access token of ${SIGN_IN_AT[provider]} for this calendar has run out. ${CONNECT_WITH_TOKENS}`);
     }

@@ -828,7 +828,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         id: connection.id,
         displayName: connection.name,
         connection,
-        configured: connection.problem === undefined && connection.key !== 'missing',
+        configured: connection.problem === undefined && connection.key !== 'missing' && connection.hold?.why !== 'not-given',
         defaultModels: connection.models,
         modelCount: counts.get(connection.id.toLowerCase()) ?? 0,
       })),

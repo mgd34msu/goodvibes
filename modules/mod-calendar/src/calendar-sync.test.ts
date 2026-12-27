@@ -645,7 +645,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
 
-    // MS Graph sends Prefer: outlook.timezone="UTC", converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
+    // MS Graph is asked for UTC and for notes as text, converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
     store.accounts.registerAccount({
       id: 'ms-tz',
       label: 'MS TZ',
@@ -655,7 +655,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     });
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
     const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/calendars/work/events'));
-    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
+    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC", outlook.body-content-type="text"');
     const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');
     expect(msEv?.endIso).toBe('2026-06-15T15:00:00.000Z');

@@ -1174,10 +1174,19 @@ export interface MovedProfile {
   readonly names: 0 | 1;
 }
 
+/** The real path of `HARNESS_PROFILES`, which need not be there. `undefined` where a link leads to itself. */
+function profilesIn(home: string): string | undefined {
+  try {
+    return resolveRealOrParent(join(home, HARNESS_PROFILES));
+  } catch {
+    return undefined;
+  }
+}
+
 /** What the person has moved out of `HARNESS_PROFILES` and put a link there for, such as to another drive. `home` is a real path. */
 export function movedProfiles(home: string): readonly MovedProfile[] {
-  const usual = join(home, HARNESS_PROFILES);
-  if (home === '' || !isThere(usual)) return [];
+  const top = home !== '' && isThere(join(home, HARNESS_PROFILES)) ? profilesIn(home) : undefined;
+  if (top === undefined) return [];
   const entriesOf = (folder: string): readonly { readonly link: string; readonly path: string }[] => {
     let names: string[];
     try {
@@ -1194,7 +1203,6 @@ export function movedProfiles(home: string): readonly MovedProfile[] {
       }
     });
   };
-  const top = resolveRealOrParent(usual);
   const programs = entriesOf(top);
   const moved = (entries: typeof programs, names: 0 | 1): readonly MovedProfile[] => entries.flatMap(({ link, path }) =>
     (link === path || isPathAtOrInside(path, top) || isProtectedCoverRoot(path) || isPathAtOrInside(home, path) ? [] : [{ link, path, kind: 'dir', names }]));
@@ -1223,7 +1231,8 @@ export function harnessProfileOf(path: string, home = process.env['HOME']?.trim(
 export function isInHarnessProfile(path: string): boolean {
   const home = resolveRealOrParent(process.env['HOME']?.trim() || homedir());
   const real = resolveRealOrParent(path);
-  return [{ path: resolveRealOrParent(join(home, HARNESS_PROFILES)), names: 2 }, ...movedProfiles(home)].some(({ path: folder, names }) =>
+  const top = profilesIn(home);
+  return [...(top === undefined ? [] : [{ path: top, names: 2 }]), ...movedProfiles(home)].some(({ path: folder, names }) =>
     isPathAtOrInside(real, folder) && relative(folder, real).split('/').filter(Boolean).length >= names);
 }
 

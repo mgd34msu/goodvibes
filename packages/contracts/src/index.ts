@@ -40,6 +40,8 @@ import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './approval-questions.ts';
+export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
 export * from './chat-state.ts';
@@ -50,6 +52,7 @@ export * from './decision-model.ts';
 export * from './device-removed.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
+export * from './fleet-nodes.ts';
 export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
@@ -81,6 +84,7 @@ export type * from './commits.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
+export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
 export * from './recordings.ts';
@@ -92,6 +96,7 @@ export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './texts-once.ts';
 export * from './character-sets.ts';
+export * from './file-size.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
@@ -121,6 +126,7 @@ export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
+export * from './unref-timer.ts';
 
 // ---------------------------------------------------------------------------
 // Wire Protocol Version & Non-Breaking Compatibility Handshake
@@ -399,8 +405,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('skill-proposals.updated') }),
   /** A connection to a proxy or model server came, changed or went, or its server was asked. A screen that shows them loads them again. Not stored. */
   z.object({ type: z.literal('connections.updated') }),
-  /** Something in a list of a module came, changed or went. A screen that shows the list reads it again. Not stored. */
-  z.object({ type: z.literal('list.updated'), list: ChangingListSchema }),
+  /**
+   * Something in a list of a module came, changed or went. A screen that shows the list reads it again. With the machines
+   * comes what the computer of the service is called now, as in the snapshot. Not stored.
+   */
+  z.object({ type: z.literal('list.updated'), list: ChangingListSchema, computerName: z.string().optional() }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -965,21 +974,6 @@ export interface GoodVibesModule {
 
 export function defineModule(mod: GoodVibesModule): GoodVibesModule {
   return Object.freeze(mod);
-}
-
-/**
- * Safely calls `.unref()` on a Node/Bun timer handle without requiring
- * `as unknown as { unref?: () => void }` double-casts across cross-runtime code.
- */
-export function unrefTimer(timer: unknown): void {
-  if (
-    typeof timer === 'object' &&
-    timer !== null &&
-    'unref' in timer &&
-    typeof timer.unref === 'function'
-  ) {
-    timer.unref();
-  }
 }
 
 export * from './module-ddl.ts';

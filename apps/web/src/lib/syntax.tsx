@@ -1,13 +1,13 @@
 import type { ReactNode } from 'react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
+import { safeCopyText } from './copy-text.ts';
 import {
   highlightCodeLines,
   highlightCodeLinesAsync,
   normalizeLanguage,
   type HighlightLinesResult,
 } from './highlight.ts';
-import { safeCopyText } from './safe-browser.ts';
 
 const STREAMING_HIGHLIGHT_IDLE_MS = 120;
 

@@ -1,8 +1,8 @@
 /** `fs/read_text_file`: a file an agent has GoodVibes read instead of opening it itself. */
 import { closeSync, readSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { hasRoom, isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, Pace, roomForGrowing, sizeText, whenWhole, whyNotThere } from '@goodvibes/sandbox';
+import { hasRoom, isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, Pace, realPath, roomForGrowing, sizeText, whenWhole, whyNotThere } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
@@ -18,12 +18,18 @@ const PIECE_BYTES = 1024 * 1024;
  */
 async function leadsTo(path: string): Promise<{ readonly place: string; readonly isMissing: boolean } | undefined> {
   for (let part = path; ; part = dirname(part)) {
-    try {
-      return { place: await realpath(part), isMissing: part !== path };
-    } catch {
-      const isAbsent = await lstat(part).then(() => false, (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
-      if (!isAbsent || dirname(part) === part) return undefined;
-    }
+    const place = realPathIfThere(part);
+    if (place !== undefined) return { place, isMissing: part !== path };
+    const isAbsent = await lstat(part).then(() => false, (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
+    if (!isAbsent || dirname(part) === part) return undefined;
+  }
+}
+
+function realPathIfThere(path: string): string | undefined {
+  try {
+    return realPath(path);
+  } catch {
+    return undefined;
   }
 }
 
@@ -77,10 +83,8 @@ export async function readClientFile(
     throw new AcpRequestError(`${asked} ${why}.`, code);
   };
 
-  const [found, ...folders] = await Promise.all([
-    leadsTo(resolve(cwd, asked)),
-    ...roots.map((root) => realpath(root).catch(() => undefined)),
-  ]);
+  const found = await leadsTo(resolve(cwd, asked));
+  const folders = roots.map(realPathIfThere);
   for (const [i, folder] of folders.entries()) {
     const why = folder === undefined ? undefined : whyNotThere(roots[i]!, folder, true);
     if (why) throw new AcpRequestError(why.message, FAILED);

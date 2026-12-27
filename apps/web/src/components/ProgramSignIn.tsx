@@ -24,13 +24,13 @@ import {
   type SignInAnswer,
   type SignInField,
 } from '@goodvibes/contracts/programs';
+import { safeCopyText } from '../lib/copy-text.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { SecretInput } from './SecretInput.tsx';

@@ -1,7 +1,7 @@
 /**
  * What is written and not sent yet, as the browser keeps it: once for all windows, where the newest text stands, and once
  * for the window it was written in. A window opens with its own again, and takes away from the shared copy only what it
- * holds itself. So two windows on one chat or one form don't lose each other's words.
+ * holds itself. So two windows on one chat or one form don't lose each other's words. `keep-written.ts` writes into both.
  */
 import {
   alsoForgotten,
@@ -35,7 +35,7 @@ export const keptText = (key: string): string | null => ownCopy(key) ?? safeGetL
 
 /** What another window had written in the shared copy before this one wrote there. That window can be closed by now. */
 const ASIDE = 'gv_aside:';
-interface Aside {
+export interface Aside {
   readonly text: unknown;
   /** The field it stood in, for what has several. */
   readonly field?: string | undefined;
@@ -43,7 +43,7 @@ interface Aside {
   readonly service?: string | undefined;
 }
 
-function asideOf(key: string): readonly Aside[] {
+export function asideOf(key: string): readonly Aside[] {
   try {
     const aside: unknown = JSON.parse(safeGetLocalStorage(ASIDE + key) ?? '[]');
     return Array.isArray(aside) ? (aside as readonly Aside[]) : [];
@@ -52,51 +52,14 @@ function asideOf(key: string): readonly Aside[] {
   }
 }
 
-function setAside(key: string, aside: readonly Aside[]): void {
+export function setAside(key: string, aside: readonly Aside[]): void {
   if (aside.length === 0 || !safeSetLocalStorage(ASIDE + key, JSON.stringify(aside))) safeRemoveLocalStorage(ASIDE + key);
 }
 
-const serviceNote = (key: string): string | undefined => (OF_SESSION.test(key) ? key.replace(OF_SESSION, SERVICE_PREFIX) : undefined);
-const isEmpty = (value: unknown): boolean => value === undefined || value === '';
-const isSame = (some: unknown, other: unknown): boolean => some === other || (isEmpty(some) && isEmpty(other)) || JSON.stringify(some) === JSON.stringify(other);
-
-/** Takes the newest of what was put aside for a place that is free now. */
-function takeAside(key: string, aside: readonly Aside[], field?: string): { readonly text: unknown; readonly others: readonly Aside[] } {
-  const back = aside.findLast((one) => one.field === field);
-  const note = serviceNote(key);
-  if (back?.service !== undefined && note !== undefined) safeSetLocalStorage(note, back.service);
-  return { text: back?.text, others: aside.filter((one) => one !== back) };
-}
-
-/**
- * What stands in the shared copy once this window has written `now` in the place of its `was`. What another window has
- * written there since is put aside, and comes back when the place is free again.
- */
-function sharedAfter(key: string, shared: unknown, now: unknown, was: unknown, field?: string): unknown {
-  const before = asideOf(key);
-  let aside: readonly Aside[] = before.filter((one) => one.field !== field || !(isSame(one.text, was) || isSame(one.text, now) || isSame(one.text, shared)));
-  let text = now;
-  if (!isEmpty(now)) {
-    const isOfAnother = !isEmpty(shared) && !isSame(shared, was) && !isSame(shared, now);
-    const note = serviceNote(key);
-    // Nobody has typed anything yet into a message that is only open to be changed
-    if (isOfAnother && !(shared as { readonly isUntouched?: boolean }).isUntouched) {
-      aside = [...aside, { text: shared, field, service: (note && safeGetLocalStorage(note)) ?? undefined }];
-    }
-  } else if (isSame(shared, was)) ({ text, others: aside } = takeAside(key, aside, field));
-  else text = shared;
-  if (!isSame(aside, before)) setAside(key, aside);
-  return text;
-}
-
-/** @param was what this window held there until now */
-export function keepText(key: string, now: string, was: string): void {
-  setOwnCopy(key, now);
-  const text = sharedAfter(key, safeGetLocalStorage(key) ?? '', now, was);
-  if (typeof text === 'string' && text !== '' && safeSetLocalStorage(key, text)) return;
-  // Nothing is left of what was kept before when it can't be written
-  if (now === '' || safeGetLocalStorage(key) === was) safeRemoveLocalStorage(key);
-}
+export const serviceNote = (key: string): string | undefined => (OF_SESSION.test(key) ? key.replace(OF_SESSION, SERVICE_PREFIX) : undefined);
+export const isEmpty = (value: unknown): boolean => value === undefined || value === '';
+export const isSame = (some: unknown, other: unknown): boolean =>
+  some === other || (isEmpty(some) && isEmpty(other)) || JSON.stringify(some) === JSON.stringify(other);
 
 export function fieldsOf(stored: string | null): Fields {
   try {
@@ -107,26 +70,7 @@ export function fieldsOf(stored: string | null): Fields {
   }
 }
 
-const textOf = (fields: Fields): string => (Object.values(fields).every(isEmpty) ? '' : JSON.stringify(fields));
-
-/** As `keepText`, for several fields under one key. Those that this window doesn't change stay as another has written them. */
-export function keepFields(key: string, now: Fields, was: Fields): void {
-  setOwnCopy(key, textOf(now));
-  const shared: Record<string, unknown> = { ...fieldsOf(safeGetLocalStorage(key)) };
-  for (const name of new Set([...Object.keys(was), ...Object.keys(now)])) {
-    if (now[name] === was[name]) continue;
-    const text = sharedAfter(key, shared[name], now[name], was[name], name);
-    if (isEmpty(text)) delete shared[name];
-    else shared[name] = text;
-  }
-  const text = textOf(shared);
-  if (text === '' || !safeSetLocalStorage(key, text)) safeRemoveLocalStorage(key);
-}
-
-export function forgetText(key: string): void {
-  safeRemoveSessionStorage(OWN + key);
-  safeRemoveLocalStorage(key);
-}
+export const textOf = (fields: Fields): string => (Object.values(fields).every(isEmpty) ? '' : JSON.stringify(fields));
 
 /** Forgets what windows have put aside under `key`, of the services that `isIts` names. */
 export function forgetAside(key: string, isIts: (service: string | undefined) => boolean): void {

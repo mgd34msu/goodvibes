@@ -653,7 +653,7 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
-/** When a plugin wants a program, a request or a question of its own to be ended. A timer can't wait longer than 24 days. */
+/** When a plugin or the agent wants a program, a request, a question or a wait of its own to be ended. A timer can't wait longer than 24 days. */
 export function timeLimit(raw: unknown): { readonly timeoutMs?: number } {
   return typeof raw === 'number' && raw > 0 ? { timeoutMs: Math.min(2 ** 31 - 1, Math.ceil(raw)) } : {};
 }

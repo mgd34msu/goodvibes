@@ -43,5 +43,5 @@ export function withoutPacked(script: string, parse: (text: string) => ReturnTyp
   if (packed < 0) return script;
   const own = script.slice(0, script.lastIndexOf('\n', packed) + 1);
   const read = parse(own);
-  return read.ok && read.ast && upToEnd(read.ast, own) ? own : script;
+  return read.ok && !read.endsOtherwise && read.ast && upToEnd(read.ast, own) ? own : script;
 }

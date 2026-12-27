@@ -357,7 +357,7 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
 
 /** A host that was called after its relay so far is stored under the name of its computer once that has told it. */
 export function keepOwnName(dataDir: string, host: SavedHostProfile, { computerName }: Pick<ShellSnapshot, 'computerName'>): SavedHostProfile {
-  const named = withOwnName(host, computerName);
+  const named = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
   if (!named) return host;
   try {
     return upsertSavedHostProfile(dataDir, { ...named, updatedAt: Date.now() }).find(({ id }) => id === host.id) ?? named;

@@ -23,9 +23,13 @@ import {
   isValidConfigSnapshotChunk,
   mergeConfigReplica,
   openReplicatedSecretForMember,
+  SNAPSHOT_FIRST_CHUNKS,
   type ConfigReplicaState,
+  type ConfigSnapshotChunk,
   type SealedConfigSecretBundle,
+  type SnapshotReceiveResult,
 } from './config-replication.ts';
+import { isConfigSnapshotNext, type ConfigSnapshotNext } from './config-snapshots-out.ts';
 import {
   isSurfaceId,
   isValidElectionMessage,
@@ -465,6 +469,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         // isolate non-fatal fencing sync envelope errors
       }
     }
+    // Pieces that went over an earlier link may be lost.
+    this.snapshotsOut.forget(peerId);
     if (this.synced && Object.keys(this.configState.entries).length > 0) {
       this.sendConfigSnapshot(peerId);
     }
@@ -621,6 +627,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.pendingPeerChallenges.delete(peerId);
       this.pendingOutboundClientChallenges.delete(peerId);
       this.pendingConfigSnapshotPeers.delete(peerId);
+      this.snapshotsOut.forget(peerId);
       this.fencingSyncEligiblePeers.delete(peerId);
       this.transport?.revokePeerAuth?.(peerId);
     }
@@ -1155,6 +1162,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.pendingPeerChallenges.delete(peerId);
       this.pendingOutboundClientChallenges.delete(peerId);
       this.pendingConfigSnapshotPeers.delete(peerId);
+      this.snapshotsOut.forget(peerId);
       this.fencingSyncEligiblePeers.delete(peerId);
       this.transport?.revokePeerAuth?.(peerId);
     }
@@ -1308,9 +1316,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         if (delta.senderNodeId !== this.nodeId && this.findActiveMemberEntry(delta.senderNodeId)) {
           peersToResend.add(delta.senderNodeId);
         }
-        for (const peerId of peersToResend) {
-          this.sendConfigSnapshot(peerId);
-        }
+        this.resendConfigSnapshots(peersToResend);
       }
     }
 
@@ -1843,16 +1849,9 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
 
     const entryEpoch = this.groupSessionEpoch;
-    let validatedSnapshotResult:
-      | { readonly status: 'pending'; readonly received: number; readonly total: number }
-      | {
-          readonly status: 'complete';
-          readonly snapshot: ConfigReplicaState;
-          readonly epoch: number;
-          readonly commit?: (() => void) | undefined;
-          readonly abort?: (() => void) | undefined;
-        }
-      | undefined;
+    let validatedSnapshotResult: Exclude<SnapshotReceiveResult, { readonly status: 'rejected' }> | undefined;
+    /** What the settings are with those that came, and out of which it was made. */
+    let merged: { readonly base: ConfigReplicaState; readonly result: ReturnType<typeof mergeConfigReplica> } | undefined;
     let validatedSecret:
       | { readonly secretKey: string; readonly value: string; readonly revision: number; readonly origin: string }
       | null
@@ -1920,7 +1919,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
       case 'config.delta': {
         try {
-          mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
+          merged = { base: this.configState, result: mergeConfigReplica(this.configState, env.payload as ConfigReplicaState) };
           this.assertBoundedConfigReplicaJump(env.payload as ConfigReplicaState);
         } catch (err) {
           this.rejectedFrames += 1;
@@ -1944,33 +1943,39 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         if (env.payload.epoch > currentGen) {
           this.rejectedFrames += 1;
           this.lastRejectionReason = `Rejected config.snapshot.chunk with future epoch ${env.payload.epoch} > current generation ${currentGen}`;
+          this.answerSnapshotChunk(env.payload, { at: 0, isRefused: true });
           return;
         }
-        let result;
+        let result: SnapshotReceiveResult;
         try {
           result = this.snapshotTransfers.receiveChunk(env.payload, { deferCommit: true });
         } catch (err) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = err instanceof Error ? err.message : 'Snapshot chunk processing failed';
-          return;
+          result = { status: 'rejected', reason: err instanceof Error ? err.message : 'Snapshot chunk processing failed' };
+        }
+        if (result.status === 'complete') {
+          try {
+            merged = { base: this.configState, result: mergeConfigReplica(this.configState, result.snapshot) };
+            this.assertBoundedConfigReplicaJump(result.snapshot);
+          } catch (err) {
+            result.abort?.();
+            result = { status: 'rejected', reason: err instanceof Error ? err.message : String(err) };
+          }
         }
         if (result.status === 'rejected') {
           this.rejectedFrames += 1;
           this.lastRejectionReason = result.reason;
+          this.answerSnapshotChunk(env.payload, { at: 0, isRefused: true });
           return;
         }
-        if (result.status === 'complete') {
-          try {
-            mergeConfigReplica(this.configState, result.snapshot);
-            this.assertBoundedConfigReplicaJump(result.snapshot);
-          } catch (err) {
-            result.abort?.();
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = err instanceof Error ? err.message : String(err);
-            return;
-          }
-        }
         validatedSnapshotResult = result;
+        break;
+      }
+      case 'config.snapshot.next': {
+        if (!isConfigSnapshotNext(env.payload)) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Rejected malformed config.snapshot.next payload';
+          return;
+        }
         break;
       }
       case 'config.secret': {
@@ -2107,7 +2112,9 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
       case 'config.delta': {
         try {
-          const res = mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
+          const res = merged?.base === this.configState
+            ? merged.result
+            : mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
           if (res.changedPaths.length > 0) {
             this.persistStagedState({ configState: res.state });
             this.configState = res.state;
@@ -2123,10 +2130,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         if (validatedSnapshotResult?.status === 'complete') {
           let snapshotApplied = false;
           try {
-            const res = mergeConfigReplica(this.configState, validatedSnapshotResult.snapshot);
-            this.persistStagedState({ configState: res.state, synced: true });
+            const res = merged?.base === this.configState
+              ? merged.result
+              : mergeConfigReplica(this.configState, validatedSnapshotResult.snapshot);
+            const hasNews = res.changedPaths.length > 0 || !this.synced;
+            if (hasNews) this.persistStagedState({ configState: res.state, synced: true });
             validatedSnapshotResult.commit?.();
-            this.configState = res.state;
+            if (hasNews) this.configState = res.state;
             this.synced = true;
             snapshotApplied = true;
           } catch (err) {
@@ -2141,6 +2151,14 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
               // Isolate non-fatal held-edit flush errors after snapshot commit.
             }
           }
+        }
+        break;
+      }
+      case 'config.snapshot.next': {
+        try {
+          this.snapshotsOut.hear(env.senderId, env.payload as ConfigSnapshotNext);
+        } catch {
+          // The link was lost, and they go again when it is back.
         }
         break;
       }
@@ -2197,5 +2215,24 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
 
     this.acceptedFrames += 1;
+    if (validatedSnapshotResult) {
+      const chunk = env.payload as ConfigSnapshotChunk;
+      this.answerSnapshotChunk(chunk, { at: validatedSnapshotResult.status === 'pending' ? validatedSnapshotResult.next : chunk.totalChunks });
+    }
+    try {
+      this.snapshotsOut.repeat(env.senderId);
+    } catch {
+      // The link was lost, and they go again when it is back.
+    }
+  }
+
+  /** Tells the machine it came from how much of a long snapshot is here, so that the rest follows. */
+  private answerSnapshotChunk(chunk: ConfigSnapshotChunk, answer: Omit<ConfigSnapshotNext, 'transferId'>): void {
+    if (chunk.totalChunks <= SNAPSHOT_FIRST_CHUNKS) return;
+    try {
+      this.broadcastEnvelope('config.snapshot.next', { transferId: chunk.transferId, ...answer }, chunk.senderId);
+    } catch {
+      // The link was lost, and the other machine begins again when it is back.
+    }
   }
 }

@@ -1,6 +1,5 @@
 import type { ApprovalScope } from '@goodvibes/contracts';
-
-export const APPROVAL_HOTKEY_GRACE_MS = 600;
+import { APPROVAL_HOTKEY_GRACE_MS } from './one-press.ts';
 
 export type ApprovalHotkeyDecision =
   | { readonly action: 'approve'; readonly scope: 'once' | 'session' | 'workspace' }

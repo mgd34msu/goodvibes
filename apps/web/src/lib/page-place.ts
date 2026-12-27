@@ -3,7 +3,7 @@
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import { NOTICES_ID } from './modal-portal.ts';
+import { NOTICES_ID } from './modal-stack-state.ts';
 import { ownCopies, takeOwnCopies } from './own-copies.ts';
 import {
   safeGetLocalStorage,

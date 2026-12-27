@@ -1,6 +1,7 @@
 /** The replies and tool calls that were measured, with the time each of them took. */
 import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { DriverIdSchema, type SessionRecord } from '@goodvibes/contracts';
+import type { SessionRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS } from '@goodvibes/contracts/programs';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -18,8 +19,8 @@ interface Step {
 function nameOf({ name, kind, attributes }: Step): string {
   if (kind === 'tool') return `Tool ${String(attributes['tool.name'] ?? name)}`;
   if (kind !== 'turn') return name;
-  const program = DriverIdSchema.safeParse(attributes['driver.id']);
-  return `Reply${program.success ? ` with ${nameOfProgram(program.data)}` : ''}`;
+  const program = DRIVER_IDS.find((id) => id === attributes['driver.id']);
+  return `Reply${program ? ` with ${nameOfProgram(program)}` : ''}`;
 }
 
 const timeTaken = (ms: number): string => (ms < 1_000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1_000).toFixed(1)} s` : `${(ms / 60_000).toFixed(1)} min`);

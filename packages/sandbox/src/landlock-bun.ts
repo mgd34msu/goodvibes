@@ -52,7 +52,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, forBun] = [(1 << 13) - 1];
+let [every, shared, memoryFolder, names, takenAt, tmux, tmuxInUse, startsIn, cover, forBun] = [(1 << 13) - 1];
 const covered = new Set();
 const [rules, held, outer, pools] = [[], [], [], []];
 const OF_PROCESS = new RegExp(${JSON.stringify(SAID_OF_PROCESS)});
@@ -89,6 +89,7 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else if (kind === "covered") covered.add(value);
   else if (kind === "cwd") startsIn = value;
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
+  else if (kind === "in-use") tmuxInUse = value;
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
@@ -363,7 +364,29 @@ call("clock_gettime", 5, clock);
 const began = [clock[0], Number(clock[1])];
 for (const pool of pools) fill(pool);
 if (names !== undefined) { shortenNames(); readNames(); }
-if (tmux !== undefined && does("mkdir", tmux, 0o700)) claim(shared, tmux.slice(shared.path.length + 1), idOf(tmux)?.id);
+// The folder for the sockets of tmux is there as long as a command of the session runs, or something that it has started. Each
+// one keeps the same file locked until then, and the last one takes the folder away.
+const beginTmux = () => {
+  const lock = call("open", tmuxInUse, 0o2002101, 0o600);
+  if (lock < 0 || !does("flock", lock, 1)) return -1;
+  call("mkdir", tmux, 0o700);
+  const s = lstat(tmux);
+  // Anybody can make one in /tmp.
+  if (s?.isFolder && s.owner === process.geteuid()) shared.own.set(tmux.slice(shared.path.length + 1), idOf(tmux)?.id);
+  return lock;
+};
+const tmuxLock = tmux === undefined ? -1 : beginTmux();
+const endTmux = () => {
+  if (!does("flock", tmuxLock, 6) || does("rmdir", tmux)) return;
+  // A server of tmux goes on when all of GoodVibes was ended by force.
+  if ((readText("/proc/net/unix") ?? tmux + "/").includes(tmux + "/")) return;
+  // It leaves its socket behind, and nothing else is deleted before the session is.
+  for (const folder of namesIn(tmux).map((name) => tmux + "/" + name)) {
+    for (const path of namesIn(folder).map((name) => folder + "/" + name)) if (lstat(path)?.isSocket) call("unlink", path);
+    call("rmdir", folder);
+  }
+  call("rmdir", tmux);
+};
 {
   const stores = pools.map((pool) => [pool.path, namesOf(pool)]);
   const own = [shared, memoryFolder].flatMap((f) => (f ? [...f.own].map(([name, id]) => [f.path + "/" + name, id]) : []));
@@ -1292,6 +1315,7 @@ for (;;) {
   if (trees.length) finishTrees();
   for (const { aside } of pools) for (const path of aside.keys()) drop(path);
   for (const { path, above: folder, disk } of pools) if (folder && disk !== undefined) { empty(path); call("rmdir", folder); }
+  if (tmuxLock >= 0) endTmux();
   call("exit", 0);
 }
 `;

@@ -84,7 +84,8 @@ const BookmarkRow = memo(function BookmarkRow({ bookmark: b, onDelete }: {
   return (
     <div className="gv-row-between" data-row={b.id}>
       <button type="button" className="gv-nav-item" style={{ minWidth: 0 }} title={b.url} onClick={() => void openExternalUrl(b.url)}>
-        <span className="gv-truncate">{b.title}</span>
+        {/* However long the link is, it leaves the title its room */}
+        <span className="gv-truncate" style={{ flex: 'none', maxWidth: '65%' }}>{b.title}</span>
         <span className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{b.url}</span>
       </button>
       <button type="button" className="gv-icon-btn" title="Delete bookmark" aria-label={`Delete bookmark ${b.title}`} onClick={() => onDelete(b)}>

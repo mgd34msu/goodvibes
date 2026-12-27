@@ -5,7 +5,7 @@ import { installLoopbackOnlyNetworkGuard } from './support/network-guard.ts';
 async function ensureSidebarVisible(page: Page): Promise<void> {
   const sidebar = page.locator('aside.gv-sidebar');
   if (!(await sidebar.isVisible())) {
-    await page.locator('button[title="Toggle sidebar (Ctrl+B)"]').click();
+    await page.locator('button[title^="Toggle sidebar"]').click();
     await expect(sidebar).toBeVisible();
   }
 }

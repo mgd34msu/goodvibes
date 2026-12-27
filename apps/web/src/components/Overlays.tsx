@@ -3,7 +3,7 @@ import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Search, ShieldCheck, X
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { noteNewPlace } from '../lib/one-press.ts';
-import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
+import { MOD_KEY, SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
 import { LongText } from './LongText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
@@ -272,7 +272,7 @@ export function CommandPalette(props: {
         </div>
         <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
           <span>↑↓ choose · Enter open · Esc close</span>
-          <span>Ctrl+K / Ctrl+P</span>
+          <span>{MOD_KEY}+K / {MOD_KEY}+P</span>
         </div>
       </div>
     </div>

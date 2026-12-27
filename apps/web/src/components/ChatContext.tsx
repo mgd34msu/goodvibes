@@ -4,6 +4,7 @@ import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isInConversation } from '@goodvibes/contracts/message-files';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -91,8 +92,8 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
   const { id: sessionId, activeLeafId, status } = session;
   const [edits, setEdits] = useState<readonly Edit[]>([]);
   const [tree, setTree] = useState<ChatTree>();
-  const [chosen, setChosen] = useState('');
-  const [operation, setOperation] = useState<Edit['operation']>('omit');
+  const [chosen, setChosen] = usePlaceState(`typed.chat.leaveOut ${sessionId}`, '');
+  const [operation, setOperation] = usePlaceState<Edit['operation']>(`typed.chat.leaveOutHow ${sessionId}`, 'omit');
   const [replacement, setReplacement] = useState('');
   const [reason, setReason] = useState('');
   const [drawn, setDrawn] = useState(EDITS_AT_ONCE);

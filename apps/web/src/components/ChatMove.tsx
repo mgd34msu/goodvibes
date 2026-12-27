@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/client-runtime/chat-handover';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { saveChatFile, takeInChatFile, useChatFile } from '../lib/chat-files.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -57,11 +58,12 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
    * The linked computer the chat goes to; `null` for one that isn't linked. It begins with the first one, and is changed
    * by the person alone: when its link is ended meanwhile, neither another one nor the address takes its place.
    */
-  const [to, setTo] = useState<LinkedComputer | null>();
+  const [{ to }, setChosenTo] = usePlaceState<{ readonly to?: LinkedComputer | null | undefined }>(`typed.chat.moveTo ${sessionId}`, {});
+  const setTo = (next: (now: LinkedComputer | null | undefined) => LinkedComputer | null | undefined): void => setChosenTo((now) => ({ to: next(now.to) }));
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
-  const [withFiles, setWithFiles] = useState(true);
-  const [savesFiles, setSavesFiles] = useState(true);
+  const [withFiles, setWithFiles] = usePlaceState(`typed.chat.moveFiles ${sessionId}`, true);
+  const [savesFiles, setSavesFiles] = usePlaceState(`typed.chat.saveFiles ${sessionId}`, true);
   const [moveNow, setMoveNow] = useState<MoveNow>();
   const saved = useChatFile(client, sessionId);
   const takenIn = useChatFile(client);
@@ -70,7 +72,7 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
   const { run } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setLinks([]);
-    setTo(undefined);
+    setTo(() => undefined);
     setToken('');
     setMoveNow(undefined);
   });
@@ -132,7 +134,7 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
         )}
         {(links.length > 0 || ended) && (
           <Field label={WORDS.to}>
-            <select className="gv-select" value={(chosen ?? ended)?.id ?? BY_ADDRESS} onChange={(event) => setTo(links.find(({ id }) => id === event.target.value) ?? null)}>
+            <select className="gv-select" value={(chosen ?? ended)?.id ?? BY_ADDRESS} onChange={(event) => setTo(() => links.find(({ id }) => id === event.target.value) ?? null)}>
               {ended && <option value={ended.id}>{ended.label}</option>}
               {links.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
               <option value={BY_ADDRESS}>{WORDS.notLinked}</option>
@@ -148,7 +150,7 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
               value={address}
               onChange={(event) => {
                 setAddress(event.target.value);
-                setTo(null);
+                setTo(() => null);
               }}
             />
           </Field>

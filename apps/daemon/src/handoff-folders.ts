@@ -14,7 +14,6 @@ import {
   MissingCommitsError,
   removeManagedWorktree,
   removeWorktree,
-  resolveGitRepoRoot,
   sanitizeHandoffSlug,
   setCommitNames,
   type HandoffWorktreeSource,
@@ -153,11 +152,17 @@ interface FolderHere {
   readonly repoRoot: string | null;
   readonly inRepository: string;
   readonly remotes: readonly string[];
+  /** Why Git can't open the repository the folder lies in. */
+  readonly unusable?: string;
 }
 
 async function lookAt(folder: string, c: Containment): Promise<FolderHere> {
-  const repoRoot = await resolveGitRepoRoot(folder, c);
-  if (!repoRoot) return { repoRoot: null, inRepository: '', remotes: [] };
+  let unusable: string | undefined;
+  const repoRoot = await findGitRepoRoot(folder, c).catch((err: unknown) => {
+    unusable = err instanceof Error ? err.message : String(err);
+    return null;
+  });
+  if (!repoRoot) return { repoRoot: null, inRepository: '', remotes: [], ...(unusable ? { unusable } : {}) };
   const listed = await execHardenedGit(repoRoot, ['remote', '-v'], c);
   const remotes = new Map<string, string>();
   for (const line of listed.ok ? listed.stdout.split('\n') : []) {
@@ -172,8 +177,8 @@ async function lookAt(folder: string, c: Containment): Promise<FolderHere> {
   };
 }
 
-async function describeProject(folder: string, project: ProjectRecord | undefined, c: Containment): Promise<HandoffProject> {
-  const here = await lookAt(folder, c);
+async function describeProject(folder: string, project: ProjectRecord | undefined, c: Containment, looked?: FolderHere): Promise<HandoffProject> {
+  const here = looked ?? await lookAt(folder, c);
   const inHome = below(real(homedir()), real(folder));
   const about: HandoffProject = {
     ...(project ? { id: project.id } : {}),
@@ -187,17 +192,30 @@ async function describeProject(folder: string, project: ProjectRecord | undefine
   return { ...about, inRepository: here.inRepository, remotes: [...here.remotes], firstCommits };
 }
 
-export async function describeProjectHere(daemon: Pick<DaemonContext, 'policy'>, project: ProjectRecord): Promise<HandoffProject> {
-  return describeProject(project.path, project, containment(daemon));
+/** `unusable`: Git can't open the project's repository, so only its id tells whether one on another machine is the same. */
+export async function describeProjectHere(
+  daemon: Pick<DaemonContext, 'policy'>,
+  project: ProjectRecord,
+): Promise<{ readonly about: HandoffProject; readonly unusable?: string }> {
+  const c = containment(daemon);
+  const here = await lookAt(project.path, c);
+  const about = await describeProject(project.path, project, c, here);
+  if (!here.unusable) return { about };
+  return { about: { ...about, inRepository: '', remotes: [], firstCommits: [] }, unusable: cannotOpen(project, here.unusable) };
 }
+
+const cannotOpen = (project: ProjectRecord, why: string): string => `Git can't open the repository of "${project.name}" (${project.path}): ${why}`;
 
 /**
  * The same project on this computer: the same repository or, when neither has Git, the same place. One of which only
- * the name is the same may hold something else.
+ * the name is the same may hold something else. Throws when it was not found and Git can't open a repository here.
  */
 export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'policy'>, sent: HandoffProject): Promise<ProjectRecord | undefined> {
-  const found = await createFolderFinder(daemon, undefined)(sent, 'same-project');
-  return found?.inside === '' ? found.project : undefined;
+  const unusable: string[] = [];
+  const found = await createFolderFinder(daemon, undefined, (project, why) => unusable.push(cannotOpen(project, why)))(sent, 'same-project');
+  if (found?.inside === '') return found.project;
+  if (sent.inRepository !== undefined && unusable.length > 0) throw new Error(unusable.join('; '));
+  return undefined;
 }
 
 /** The session and every one below it, each after the one it belongs to. */
@@ -397,6 +415,7 @@ function isInProject(project: ProjectRecord | undefined, folder: string): boolea
 function createFolderFinder(
   daemon: Pick<DaemonContext, 'sink' | 'policy'>,
   caller: AuthPrincipal | undefined,
+  onUnusable?: (project: ProjectRecord, why: string) => void,
 ): (sent: HandoffProject, wanted: 'folder' | 'project' | 'same-project') => Promise<LocalFolder | undefined> {
   const c = containment(daemon);
   const isConfined = isConfinedToProjects(caller);
@@ -435,6 +454,7 @@ function createFolderFinder(
     const found: { readonly at: LocalFolder; readonly rank: number }[] = [];
     for (const project of projects) {
       const here = await look(project.path);
+      if (here.unusable) onUnusable?.(project, here.unusable);
       const same = await sameRepository(sent, here);
       if (same === false) continue;
       const sameName = project.name === sent.name;

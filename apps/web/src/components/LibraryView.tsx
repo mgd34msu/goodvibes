@@ -78,7 +78,7 @@ const WHEN_OFF: Record<LibraryTab, string> = {
 };
 
 /** Says that a list has nothing to show, or that a search found nothing. */
-function EmptyList({ list, isRead, of }: { readonly list: PagedList<{ readonly id: string }>; readonly isRead: boolean; readonly of: string }) {
+function EmptyList({ list, isRead, of }: { readonly list: Pick<PagedList<unknown>, 'items' | 'shownQuery'>; readonly isRead: boolean; readonly of: string }) {
   if (list.items.length > 0 || (!list.shownQuery && !isRead)) return null;
   return <div className="gv-muted" role="status">{list.shownQuery ? `No ${of} found for "${list.shownQuery}".` : `No ${of} saved yet.`}</div>;
 }

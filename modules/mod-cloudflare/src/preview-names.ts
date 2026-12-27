@@ -7,14 +7,17 @@
 import { untilNameIsKnown } from '@goodvibes/sandbox';
 import { type CloudflareApiClient, withCatchAllRule } from './client.ts';
 import { DNS_RECORD_COMMENT } from './constants.ts';
-import { normalizeHostname } from './hostnames.ts';
+import { normalizeHostname, shownHostname } from './hostnames.ts';
+import { makeOnce, mayBeDone, saidBy } from './make.ts';
 import { createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
 import { isOwnIngressRule } from './resources.ts';
 import { CloudflareControlPlaneError, type CloudflareDnsRecord, type CloudflareProvisionedResources } from './types.ts';
 
 /** The name servers of Cloudflare know a new name after some seconds. */
 const MOST_FOR_NEW_NAME_MS = 20_000;
-/** A part between two dots has at most 63 characters, and the number has to fit in too. */
+/** A part between two dots. */
+const MOST_OF_PART = 63;
+/** The number has to fit in too. */
 const MOST_OF_OWN_PART = 48;
 
 type Kept = NonNullable<CloudflareProvisionedResources['dns']>[number];
@@ -38,8 +41,15 @@ interface Place {
   readonly appId: string;
 }
 
-const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
 const notReady = (text: string): CloudflareControlPlaneError => new CloudflareControlPlaneError(text, 'CLOUDFLARE_NO_PREVIEW_NAME', 409);
+
+const leadsTo = (target: string) => ({ type, content }: CloudflareDnsRecord): boolean =>
+  type === 'CNAME' && normalizeHostname(content) === normalizeHostname(target);
+
+/** The number of the record of a name. A name that was only begun has none here, as it isn't known how far that came. */
+export async function previewRecordId(client: CloudflareApiClient, { id, zoneId, name, target }: Kept): Promise<string | undefined> {
+  return id ?? (await client.listDnsRecords(zoneId, { name })).find(leadsTo(target))?.id;
+}
 
 /** The name under which Cloudflare brings people to GoodVibes itself. */
 function hostnameOf({ state }: CloudflareManagerRuntimeContext): string {
@@ -56,7 +66,7 @@ export function previewNames(ctx: CloudflareManagerRuntimeContext): PreviewNames
   const hostname = hostnameOf(ctx);
   return {
     ...(hostname ? { hostname } : {}),
-    names: keptPreviewNames(ctx).flatMap(({ name, preview }) => (preview ? [{ name: normalizeHostname(name), port: preview.port }] : [])),
+    names: keptPreviewNames(ctx).flatMap(({ id, name, preview }) => (id && preview ? [{ name: normalizeHostname(name), port: preview.port }] : [])),
   };
 }
 
@@ -85,12 +95,13 @@ export async function removePreviewNames(
 ): Promise<readonly string[]> {
   const why: string[] = [];
   const leadsNowhere = new Set<string>();
-  for (const { id, zoneId, name } of names) {
+  for (const kept of names) {
     try {
-      if (id) await unlessMissing(client.deleteDnsRecord(zoneId, id));
-      leadsNowhere.add(normalizeHostname(name));
+      const id = await previewRecordId(client, kept);
+      if (id) await unlessMissing(client.deleteDnsRecord(kept.zoneId, id));
+      leadsNowhere.add(normalizeHostname(kept.name));
     } catch (err) {
-      why.push(`The name ${name} stays at Cloudflare: ${messageOf(err)}.`);
+      why.push(`The name ${shownHostname(kept.name)} stays at Cloudflare: ${saidBy(err)}.`);
     }
   }
   if (leadsNowhere.size === 0) return why;
@@ -99,7 +110,7 @@ export async function removePreviewNames(
     if (place.appId) for (const name of leadsNowhere) await unlessMissing(client.setAccessForName(place.accountId, place.appId, name, false));
     keep(ctx, place.accountId, (name) => leadsNowhere.has(name));
   } catch (err) {
-    why.push(`Something of ${[...leadsNowhere].join(', ')} stays at Cloudflare: ${messageOf(err)}.`);
+    why.push(`Something of ${[...leadsNowhere].map(shownHostname).join(', ')} stays at Cloudflare: ${saidBy(err)}.`);
   }
   return why;
 }
@@ -109,8 +120,20 @@ function* namesBeside(hostname: string, zoneName: string): Generator<string> {
   const [own = '', ...parent] = hostname.split('.');
   const isWholeDomain = hostname === normalizeHostname(zoneName);
   for (let nth = 1; ; nth += 1) {
-    yield isWholeDomain ? `preview-${nth}.${hostname}` : `${own.slice(0, MOST_OF_OWN_PART)}-preview-${nth}.${parent.join('.')}`;
+    yield isWholeDomain ? `preview-${nth}.${hostname}` : `${partBeside(own, nth)}.${parent.join('.')}`;
   }
+}
+
+/**
+ * `müller` becomes `müller-preview-1`, and only then what it is on the way: that stands for the part as a whole, and nothing
+ * can go behind it. Letters that are written from right to left can't have others beside them in one part.
+ */
+function partBeside(own: string, nth: number): string {
+  for (const letters = [...shownHostname(own)].slice(0, MOST_OF_OWN_PART); letters.length > 0; letters.pop()) {
+    const part = normalizeHostname(`${letters.join('')}-preview-${nth}`);
+    if (part.length <= MOST_OF_PART && /^[\x00-\x7f]*$/.test(part)) return part;
+  }
+  return `preview-${nth}`;
 }
 
 interface PreparedName {
@@ -123,8 +146,9 @@ interface PreparedName {
 export const untilPreviewNameIsKnown = ({ name, nameServers }: PreparedName): Promise<void> => untilNameIsKnown(name, nameServers, MOST_FOR_NEW_NAME_MS);
 
 /**
- * Has a name lead to `port` on this computer: `wanted`, when it is one of those there are, or else a new one. What of it
- * is there already stays. If a step fails, the ones before it are taken back.
+ * Has a name lead to `port` on this computer: `wanted`, when it is one of those there are, or else a new one. One that an
+ * earlier time began and did not finish goes first. What of it is there already stays. If a step fails, the ones before it
+ * are taken back.
  */
 export async function preparePreviewName(
   ctx: CloudflareManagerRuntimeContext, { port, name: wanted }: { readonly port: number; readonly name?: string | undefined },
@@ -134,7 +158,7 @@ export async function preparePreviewName(
   const hostname = hostnameOf(ctx);
   if (!accountId || !tunnel?.id || !zoneId || !hostname) throw notReady('GoodVibes itself has no name at Cloudflare that a preview could have one beside.');
   if (!access?.appId || normalizeHostname(access.hostname) !== hostname) {
-    throw notReady(`Cloudflare asks for no sign-in at ${hostname} that GoodVibes has set up, and without one a preview gets no name there.`);
+    throw notReady(`Cloudflare asks for no sign-in at ${shownHostname(hostname)} that GoodVibes has set up, and without one a preview gets no name there.`);
   }
   const place: Place = { accountId, tunnelId: tunnel.id, appId: access.appId };
   const target = `${tunnel.id}.cfargotunnel.com`;
@@ -142,12 +166,13 @@ export async function preparePreviewName(
   const { ingress } = await client.readTunnelConfiguration(accountId, tunnel.id);
   const own = ingress.find((rule) => isOwnIngressRule(rule, new Set([hostname])));
   if (!own || !URL.canParse(own.service) || !/^https?:$/.test(new URL(own.service).protocol)) {
-    throw notReady(`The tunnel doesn't lead ${hostname} to an address, so it isn't known where a preview could be reached.`);
+    throw notReady(`The tunnel doesn't lead ${shownHostname(hostname)} to an address, so it isn't known where a preview could be reached.`);
   }
   const service = `http://${new URL(own.service).hostname}:${port}`;
 
-  const isOurs = ({ type, content }: CloudflareDnsRecord): boolean => type === 'CNAME' && normalizeHostname(content) === target;
-  let before = keptPreviewNames(ctx).find(({ name }) => wanted !== undefined && normalizeHostname(name) === wanted);
+  const isOurs = leadsTo(target);
+  const all = keptPreviewNames(ctx);
+  let before = all.find(({ name }) => wanted !== undefined && normalizeHostname(name) === wanted) ?? all.find((one) => !one.id && one.zoneId === zoneId);
   let known: CloudflareDnsRecord | undefined;
   if (before) {
     const records = await client.listDnsRecords(before.zoneId, { name: before.name });
@@ -172,8 +197,16 @@ export async function preparePreviewName(
   if (name === undefined) throw notReady('No name is free for this preview.');
 
   const undo: (() => Promise<unknown>)[] = [];
+  const isBegunNow = before === undefined;
+  if (isBegunNow) keep(ctx, accountId, () => false, [{ zoneId, name, target, preview: { port } }]);
   try {
-    if (await client.setAccessForName(accountId, place.appId, name, true)) undo.unshift(() => client.setAccessForName(accountId, place.appId, name, false));
+    const askNoLonger = (): void => { undo.unshift(() => client.setAccessForName(accountId, place.appId, name, false)); };
+    const isAskedNow = await client.setAccessForName(accountId, place.appId, name, true).catch((err: unknown): never => {
+      // A name that leads here already keeps its sign-in.
+      if (!known && mayBeDone(err)) askNoLonger();
+      throw err;
+    });
+    if (isAskedNow) askNoLonger();
     const names = new Set([name]);
     if (!ingress.some((rule) => isOwnIngressRule(rule, names) && rule.service.replace(/\/$/, '') === service)) {
       undo.unshift(() => removeRules(client, place, names));
@@ -181,12 +214,19 @@ export async function preparePreviewName(
     }
     let id = known?.id;
     if (id === undefined) {
-      const made = await client.createDnsRecord({ zoneId, type: 'CNAME', name, content: target, proxied: true, ttl: 1, comment: DNS_RECORD_COMMENT });
-      undo.unshift(() => client.deleteDnsRecord(zoneId, made.id));
-      id = made.id;
+      const find = async (): Promise<CloudflareDnsRecord | undefined> => (await client.listDnsRecords(zoneId, { name })).find(isOurs);
+      undo.unshift(async () => {
+        const made = await find();
+        if (made) await client.deleteDnsRecord(zoneId, made.id);
+      });
+      ({ id } = await makeOnce({
+        what: `DNS record ${shownHostname(name)}`,
+        make: () => client.createDnsRecord({ zoneId, type: 'CNAME', name, content: target, proxied: true, ttl: 1, comment: DNS_RECORD_COMMENT }),
+        find,
+      }));
     }
     keep(ctx, accountId, (one) => one === name, [{ id, zoneId, name, target, preview: { port } }]);
-    return { name, isNew: before === undefined, nameServers: known || ctx.dnsLookupFn ? [] : zone.nameServers ?? [] };
+    return { name, isNew: !before?.id, nameServers: known || ctx.dnsLookupFn ? [] : zone.nameServers ?? [] };
   } catch (err) {
     let stays = '';
     // Where the name leads is still to be guarded when that couldn't be taken back.
@@ -194,10 +234,11 @@ export async function preparePreviewName(
       try {
         await step();
       } catch (failed) {
-        stays = ` What was made for it could not all be taken back: ${messageOf(failed)}.`;
+        stays = ` What was made for it could not all be taken back: ${saidBy(failed)}. The next preview goes on with it.`;
         break;
       }
     }
-    throw notReady(`${name} could not be set up at Cloudflare: ${messageOf(err)}.${stays || (undo.length > 0 ? ' What was made for it was taken back.' : '')}`);
+    if (isBegunNow && !stays) keep(ctx, accountId, (one) => one === name);
+    throw notReady(`${shownHostname(name)} could not be set up at Cloudflare: ${saidBy(err)}.${stays || (undo.length > 0 ? ' What was made for it was taken back.' : '')}`);
   }
 }

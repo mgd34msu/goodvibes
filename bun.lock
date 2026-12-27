@@ -758,6 +758,7 @@
       "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
       },
     },
     "packages/secrets": {

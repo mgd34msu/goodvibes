@@ -14,6 +14,7 @@ import {
   cleanString,
   normalizeHostname,
   normalizeProvisionHostnames,
+  shownHostname,
 } from './hostnames.ts';
 import {
   ACCOUNT_SCOPED_CONFIG_RESET,
@@ -45,6 +46,7 @@ import {
 } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  CloudflareUnansweredError,
   cloudflareIsOver,
   type CloudflareDnsRecord,
   type CloudflareProvisionInput,
@@ -148,14 +150,15 @@ export async function provisionOperation(
   });
 
   const normalizedDaemonHostname = normalizeHostname(daemonHostname);
-  const prevDaemonHostname = normalizeHostname(
+  const prevNormalizedHostname = normalizeHostname(
     sameAccountConfig?.daemonHostname || sameAccountProvisioned?.tunnel?.hostname || '',
   );
+  const prevDaemonHostname = shownHostname(prevNormalizedHostname);
   const prevAccessHostname = normalizeHostname(
     sameAccountProvisioned?.access?.hostname || sameAccountConfig?.daemonHostname || '',
   );
   const hostnameChanged = Boolean(
-    prevDaemonHostname && normalizedDaemonHostname && prevDaemonHostname !== normalizedDaemonHostname,
+    prevNormalizedHostname && normalizedDaemonHostname && prevNormalizedHostname !== normalizedDaemonHostname,
   );
   const reuseConfiguredAccessAppId = Boolean(
     sameAccountConfig?.accessAppId
@@ -218,7 +221,7 @@ export async function provisionOperation(
   ) {
     throw new CloudflareControlPlaneError(
       existingAccessAppId && existingAccessHostname && normalizedDaemonHostname && existingAccessHostname !== normalizedDaemonHostname
-        ? `Nothing was set up: Cloudflare asks for a sign-in at ${existingAccessHostname}, but not at ${normalizedDaemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
+        ? `Nothing was set up: Cloudflare asks for a sign-in at ${shownHostname(existingAccessHostname)}, but not at ${daemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
         : `Nothing was set up: a sign-in was wanted at Cloudflare before, and there is none at ${daemonHostname || 'the name that leads to GoodVibes'}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`,
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,
@@ -262,7 +265,7 @@ export async function provisionOperation(
   }
   const resolvedTunnelServiceUrl = validatedInputServiceUrl || validatedFallbackServiceUrl;
 
-  const rollbackTracker = createRollbackTracker();
+  const rollbackTracker = createRollbackTracker(persist ? ctx.state.begunIn(accountId) : undefined);
   const dnsRecords: CloudflareDnsRecord[] = [];
   const adoptedDnsHostnames = new Set<string>();
   let queuesOutcome:
@@ -472,7 +475,7 @@ export async function provisionOperation(
       const ingressOutcome = await configureTunnelIngress(client, {
         accountId,
         tunnelId: tunnelOutcome.id,
-        created: tunnelOutcome.created,
+        isNew: tunnelOutcome.isNew,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         serviceUrl: tunnelOutcome.serviceUrl || resolvedTunnelServiceUrl || undefined,
@@ -885,7 +888,7 @@ export async function provisionOperation(
         && prevAccessAppId !== effectiveAccessAppId,
     );
     const prevHostnameDnsRecords = (sameAccountProvisioned?.dns ?? []).filter(
-      (r) => normalizeHostname(r.name) === prevDaemonHostname,
+      (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
     const prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
@@ -1259,6 +1262,7 @@ export async function provisionOperation(
             updatedAt: ctx.nowFn(),
           });
         }
+        rollbackTracker.begun?.settle();
       });
       transactionCommitted = true;
 
@@ -1290,7 +1294,7 @@ export async function provisionOperation(
         });
       } else {
         for (const prevRec of sameAccountProvisioned.dns) {
-          if (normalizeHostname(prevRec.name) !== prevDaemonHostname) continue;
+          if (normalizeHostname(prevRec.name) !== prevNormalizedHostname) continue;
           const prevRecId = prevRec.id;
           if (!prevRecId) continue;
           if (prevRec.adopted) {
@@ -1516,6 +1520,7 @@ export async function provisionOperation(
     const secretsToRedact = currentDynamicSecrets();
     const rawMsg = err instanceof Error ? err.message : String(err);
     const safeMsg = redactLocalText(rawMsg, secretsToRedact);
+    const isUnclear = err instanceof CloudflareUnansweredError;
     if (!transactionCommitted && input.rollbackOnFailure !== false) {
       if (connectorStarted) {
         await ctx.connector.stop().catch(() => {});
@@ -1525,10 +1530,11 @@ export async function provisionOperation(
       const takenBack = stayed.length > 0
         ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
         : rollbackSteps.length > 0
-          ? 'What was made for it was taken back.'
-          : 'Nothing was made for it.';
+          ? `${isUnclear ? 'Everything else that' : 'What'} was made for it was taken back.`
+          : `Nothing ${isUnclear ? 'else ' : ''}was made for it.`;
+      const why = isUnclear && persist ? err.said : safeMsg;
       throw new CloudflareControlPlaneError(
-        redactLocalText(`This could not be set up: ${safeMsg.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
+        redactLocalText(`This could not be set up: ${why.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
         err instanceof CloudflareControlPlaneError ? err.code : 'CLOUDFLARE_PROVISION_FAILED',
         err instanceof CloudflareControlPlaneError ? err.status : 502,
       );

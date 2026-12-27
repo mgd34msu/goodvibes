@@ -745,7 +745,7 @@ const placeOfOpen = (open, isChanged) => {
   const f = folderAt.get(above) ?? adopt(above, isChanged && real);
   const name = real.slice(cut + 1);
   // Everything in some of them can be read anyway.
-  if (!f || f.never.has(name) || !isChanged && !f.isUnread && !f.own) return null;
+  if (!f || f.never.has(name) || !isChanged && !f.isUnread && !f.own || isChanged && isOnlyItsOwn(f, name)) return null;
   // A deleted one has another path than the one it had.
   const found = { f, name, dir: "/proc/self/fd/" + f.open };
   const id = idOf(open)?.id;
@@ -825,7 +825,7 @@ const createFile = (id, folder, at, flags, mode) => {
     const found = placeOf(folder, at);
     if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
     if (found.closed) return found.f.tree === undefined ? undefined : openInTree(id, found.f, found.name, flags);
-    if (found.f.trees !== undefined) return;
+    if (found.f.trees !== undefined || isOnlyItsOwn(found.f, found.name)) return;
     const path = found.dir + "/" + found.name;
     if (flags & 0o200 ? isThere(found) : lstat(path)) {
       if (flags & 0o200) return 17;

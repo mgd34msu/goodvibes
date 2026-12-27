@@ -1102,6 +1102,7 @@ sub make_file {
   my ($f, $name, $is_closed) = place_of($folder, $at) or return;
   return unless $f->{project} ? $may_make && !defined shown($f, $name) : $f->{git} && !defined $f->{trees};
   return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
+  return if is_only_its_own($f, $name);
   my $path = "$f->{real}/$name";
   my @s = lstat $path;
   return if @s && !-f _;
@@ -2376,6 +2377,7 @@ const createFile = (id, folder, at, flags, mode) => {
   const found = placeOf(folder, at);
   if (!found || !(found[0].isProject ? mayMake && shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;
   if (found[2]) return found[0].tree === undefined ? undefined : openInTree(id, found[0], found[1], flags);
+  if (isOnlyItsOwn(found[0], found[1])) return;
   const path = found[0].real + "/" + found[1];
   const s = lstat(path);
   if (s && !s.isFile) return;

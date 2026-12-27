@@ -885,7 +885,7 @@ sub place_of_open {
   my $f = $folder_at{$above} || adopt($above, $changes && $real) or return;
   my $name = substr $real, $cut + 1;
   # Everything in some of them can be read anyway.
-  return if $f->{never}{$name} || !$changes && !$f->{unread} && !$f->{own};
+  return if $f->{never}{$name} || !$changes && !$f->{unread} && !$f->{own} || $changes && is_only_its_own($f, $name);
   # A deleted one has another path than the one it had.
   my $dir = "/proc/self/fd/$f->{open}";
   my $is = id_of($open) // return;
@@ -980,7 +980,7 @@ sub make_file {
     my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
     last if $is_closed && $f->{copy} && $name eq 'config' && !($flags & 0200);
     return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
-    return if defined $f->{trees};
+    return if defined $f->{trees} || is_only_its_own($f, $name);
     my $path = "$dir/$name";
     if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
     my $was = umask umask_of();

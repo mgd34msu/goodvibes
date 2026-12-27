@@ -70,7 +70,7 @@ export function McpServerPages({ client, isConnected, sessionId, httpBaseUrl }: 
               onChange={(event) => setOpen(pages.find((page) => keyOf(page) === event.target.value))}
             >
               <option value="">Choose a page…</option>
-              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.uri} ({open.server}, not connected)</option>}
+              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.title ?? open.uri} ({open.server}, not connected)</option>}
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}

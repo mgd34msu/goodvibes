@@ -458,7 +458,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       toolName: z.string().min(1),
       action: z.enum(['allow', 'deny']),
       sessionId: z.string().optional(),
-      workspaceRoot: z.string().optional(),
+      workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path').optional(),
       commandPrefix: z.string().min(1).optional(),
       pathPrefix: z.string().min(1).optional(),
     }),

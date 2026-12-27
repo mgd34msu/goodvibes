@@ -39,11 +39,13 @@ export interface QuickJsIntrinsics {
 const INTRINSICS = `(() => {
   const { isArray } = Array;
   const { keys, defineProperty } = Object;
-  const { isPrototypeOf } = Object.prototype;
+  const { hasOwnProperty, isPrototypeOf } = Object.prototype;
   const anyError = Error.prototype;
+  const ofErrors = ['name', 'message', 'errors', 'cause'];
   const { parse, stringify } = JSON;
   const Big = BigInt;
   const { toString } = BigInt.prototype;
+  const { includes: isIn } = Array.prototype;
   const { includes, replace } = String.prototype;
   const call = Function.prototype.call.bind(Function.prototype.call);
   const odd = [undefined, NaN, Infinity, -Infinity];
@@ -58,9 +60,10 @@ const INTRINSICS = `(() => {
     if (isArray(value)) return value.length;
     const names = keys(value);
     if (!call(isPrototypeOf, anyError, value)) return names;
-    // An error keeps these two to itself.
+    // An error keeps these to itself. It doesn't always have the last two.
     const all = ['name', 'message'];
-    for (let i = 0; i < names.length; i += 1) if (names[i] !== 'name' && names[i] !== 'message') all[all.length] = names[i];
+    for (let i = 2; i < ofErrors.length; i += 1) if (call(hasOwnProperty, value, ofErrors[i])) all[all.length] = ofErrors[i];
+    for (let i = 0; i < names.length; i += 1) if (!call(isIn, ofErrors, names[i])) all[all.length] = names[i];
     return all;
   }, (text) => stringify(text), (text, places, ...texts) => {
     const value = parse(text);

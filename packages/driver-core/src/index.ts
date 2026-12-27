@@ -80,9 +80,12 @@ export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type At
 export {
   backgroundWorkLabel,
   bringsResult,
+  endedWithProgram,
+  LEFT_RUNNING,
   lostWorkNote,
   STOPPED_ON_FAILURE_NOTE,
   type DriverBackgroundWork,
+  type DriverCallOutcome,
 } from './background-work.ts';
 export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './own-turns.ts';
 export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
@@ -205,6 +208,8 @@ export interface DriverApprovalOutcome {
   readonly reason?: string | undefined;
   /** The user said no; it is missing when something else refused. */
   readonly deniedByUser?: true | undefined;
+  /** The user approved exactly this call; it is missing when something else let it run. */
+  readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
   readonly isolateNetwork?: boolean | undefined;
@@ -337,6 +342,13 @@ export interface DriverTurnCallbacks {
   readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
 }
 
+/** A call that goes on after its reply. */
+export interface DriverOpenCall {
+  readonly callId: string;
+  /** What the program calls the turn or the message it stands in, where its driver needs that to find it again. */
+  readonly nativeId?: string | undefined;
+}
+
 /** How a call has ended whose reply was over before. */
 export interface DriverCallResult {
   readonly callId: string;
@@ -411,8 +423,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
-  /** Calls of a reopened conversation that went on after their reply. `readAdded` says what became of them. */
-  readonly resumeOpenCalls?: readonly string[] | undefined;
+  /** Calls of a reopened conversation that went on after their reply. `onLateResult` or `readAdded` says what became of them. */
+  readonly resumeOpenCalls?: readonly DriverOpenCall[] | undefined;
   /** Told when `resumeState()` has changed during a turn: the program has another conversation, or got a message of GoodVibes. */
   readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` or `openCalls` has changed. */
@@ -565,7 +577,7 @@ export interface DriverResumeState {
   /** Passed back as `resumeStoppedOnFailure`. */
   readonly stoppedOnFailure?: boolean | undefined;
   /** Passed back as `resumeOpenCalls`: calls that go on after their reply, whose rows wait for a result. */
-  readonly openCalls?: readonly string[] | undefined;
+  readonly openCalls?: readonly DriverOpenCall[] | undefined;
 }
 
 /** Bytes and document pages; a request to a model carries those of the whole conversation. */

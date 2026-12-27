@@ -24,8 +24,10 @@ import {
   type AddedMessages,
   type AddedTurn,
   type DriverBackgroundWork,
+  type DriverCallResult,
   type DriverChoice,
   type DriverCommand,
+  type DriverOpenCall,
   type DriverResumeState,
   type DriverSession,
   type DriverSessionOptions,
@@ -38,7 +40,7 @@ import {
   type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
-import { hasGoneOn, readAddedTurns } from './added-turns.ts';
+import { hasGoneOn, readAddedTurns, resultsOfCalls } from './added-turns.ts';
 import {
   CodexAppServer,
   CodexRefusalError,
@@ -65,6 +67,7 @@ import { serverNeedingSignIn, ServerSignInEnds, signInToCodexServer } from './se
 import { canShortenInBackground, shorteningSettings } from './shortening.ts';
 import { CodexThreadHold, hasSessionHooks } from './thread-hold.ts';
 import { hasStoredValues, recordOf } from './thread-record.ts';
+import { ENDED_WITH_CODEX } from './tool-display.ts';
 import { CodexTurn, type CodexTurnEnd } from './turn.ts';
 import { CodexTurnUsage } from './turn-usage.ts';
 import { CodexAccountLimits } from './usage-limits.ts';
@@ -137,6 +140,8 @@ export class CodexConversation implements DriverSession {
   /** Which Codex turn answered which of our messages, oldest first; a rewind names a message. */
   private turnPoints: Array<DriverTurnPoint & { readonly completedBefore: number }> = [];
   private readonly knownTurns = new KnownTurns();
+  /** Commands the conversation was left with, until Codex says what became of them. */
+  private lostCalls: readonly DriverOpenCall[] = [];
   private completedTurns = 0;
   private turn: CodexTurn | undefined;
   /** Servers that need a sign-in, which the user was not told yet. */
@@ -181,13 +186,16 @@ export class CodexConversation implements DriverSession {
     });
     this.goal = new CodexGoal(this.server);
     this.endedWork = new CodexEndedWork(input.sessionOpts.onOwnTurn, () => !this.isAtTurnLimit());
-    this.work = new CodexRunningWork(
-      (params) => this.askAside('thread/backgroundTerminals/list', params),
-      () => { this.onWorkChanged(); },
-      (ended) => { this.endedWork.add(ended); },
-      () => this.turn !== undefined,
-      input.sessionOpts.onShellCommand,
-    );
+    this.work = new CodexRunningWork({
+      cwd: input.sessionOpts.cwd,
+      listTerminals: (params) => this.askAside('thread/backgroundTerminals/list', params),
+      onChange: () => { this.onWorkChanged(); },
+      onEnded: (ended) => { this.endedWork.add(ended); },
+      onLateResult: (result) => { this.tellLateResult(result); },
+      isReplying: () => this.turn !== undefined,
+      isEnding: () => this.isClosed,
+      onShellCommand: input.sessionOpts.onShellCommand,
+    });
   }
 
   // --- Start -------------------------------------------------------------------------------------
@@ -220,9 +228,34 @@ export class CodexConversation implements DriverSession {
     // A reopened thread has the history already.
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
     this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
+    this.lostCalls = sessionOpts.resumeOpenCalls ?? [];
     if (isReopened) {
       this.turnPoints.push(...(sessionOpts.resumeTurns ?? []).map((point) => ({ ...point, completedBefore: 0 })));
       this.knownTurns.reopened(sessionOpts.resumeKnown);
+      void this.endLostCalls();
+    } else {
+      this.tellLost(this.lostCalls.map(({ callId }) => ({ callId, ...ENDED_WITH_CODEX })));
+    }
+  }
+
+  /** Nobody waits for this; what Codex does not say now is asked for the next time. */
+  private async endLostCalls(): Promise<void> {
+    if (this.lostCalls.length === 0) return;
+    const ask = (method: string, params: Fields): Promise<unknown> => this.askAside(method, params);
+    const results = await resultsOfCalls(ask, this.threadId, this.lostCalls, this.input.sessionOpts.cwd).catch(() => undefined);
+    if (results) this.tellLost(results);
+  }
+
+  private tellLost(results: readonly DriverCallResult[]): void {
+    this.lostCalls = [];
+    for (const result of results) this.tellLateResult(result);
+  }
+
+  private tellLateResult(result: DriverCallResult): void {
+    try {
+      this.input.sessionOpts.onLateResult?.(result);
+    } catch {
+      // Its own affair.
     }
   }
 
@@ -318,7 +351,12 @@ export class CodexConversation implements DriverSession {
   }
 
   resumeState(): DriverResumeState {
-    return { sessionId: this.threadId, turns: this.turnPoints, known: this.knownTurns.position };
+    return {
+      sessionId: this.threadId,
+      turns: this.turnPoints,
+      known: this.knownTurns.position,
+      openCalls: [...this.lostCalls, ...this.work.openCalls()],
+    };
   }
 
   async readAdded(): Promise<AddedMessages | undefined> {
@@ -426,7 +464,9 @@ export class CodexConversation implements DriverSession {
 
   private endAsStored(turn: CodexTurn, stored: Fields | undefined): void {
     turn.catchUp(list(stored?.['items']).map(record).filter((item) => item !== undefined));
-    this.onTurnEnd(turn, { turn: stored ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
+    const ended = { turn: stored ?? { id: turn.id, status: turn.hasFailed ? 'failed' : 'completed' } };
+    this.work.note('turn/completed', ended, this.threadId, false);
+    this.onTurnEnd(turn, ended);
   }
 
   private async send(turn: CodexTurn, prompt: string, callbacks: DriverTurnCallbacks): Promise<void> {

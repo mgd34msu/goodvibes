@@ -828,6 +828,8 @@ export interface ModuleToolRegistration {
       readonly workspaceRoot: string;
       readonly sessionId: string;
       readonly signal?: AbortSignal | undefined;
+      /** The user approved exactly this call. It is missing when the autonomy level or a wider rule let it run. */
+      readonly confirmedByUser?: true | undefined;
       /** Shows at the call, in one line, how far the tool is, and since when, where the time matters. */
       readonly onProgress?: ((said: string, since?: number) => void) | undefined;
       /**

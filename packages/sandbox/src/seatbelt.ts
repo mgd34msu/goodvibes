@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
@@ -31,7 +31,6 @@ import {
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
 } from './paths.ts';
-import { runLaterPlaces } from './run-later.ts';
 import type { KnownWorktree } from './worktree-check.ts';
 import { closedNamesIn, type Submodule } from './worktree-git.ts';
 
@@ -326,17 +325,12 @@ export function buildSeatbeltRules(
     ...movedProfiles(realHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
   ].map((e) => e.path);
-  const runLater = runLaterPlaces(realHome, 'macos', extra?.extraRwBinds);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     // RubyGems puts everything into `~/.gem` as soon as that is there, and no longer where it has it so far. So that one can't
     // be made for the sake of the closed file in it.
     ...homeRoots.filter((h) => existsSync(join(h, '.local/share/gem')) && !existsSync(join(h, '.gem'))).map((h) => join(h, '.gem')),
     ...relocatedEnvTargets,
-  ];
-  const writeOnlyDeniedTargets = [
-    ...runLater.map(({ path }) => path),
-    ...(lexicalHome === realHome ? [] : runLater.flatMap(({ path }) => (isPathStrictlyInside(path, realHome) ? [join(lexicalHome, relative(realHome, path))] : []))),
   ];
   const deniedHomeTargets = [
     ...productHomeTargets,
@@ -396,9 +390,7 @@ export function buildSeatbeltRules(
       allowSystemRo
       && isV4GoodVibesWorktreePathImpl(abs, homeDir, process.env, true)
       && isV4GoodVibesWorktreePathImpl(real, homeDir, process.env, true);
-    const expandedDeniedTargets = expandSeatbeltTargets(
-      allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets],
-    );
+    const expandedDeniedTargets = expandSeatbeltTargets(deniedHomeTargets);
     const overlapsTarget = (cand: string, d: string): boolean => {
       if (
         isV4WorktreeRo
@@ -579,13 +571,6 @@ export function buildSeatbeltRules(
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}"))`);
   }
-  const emittedWriteOnlyTargets = new Set<string>();
-  for (const target of expandDenyTargets(writeOnlyDeniedTargets)) {
-    if (emittedProductTargets.has(target) || emittedOtherTargets.has(target) || emittedWriteOnlyTargets.has(target)) continue;
-    emittedWriteOnlyTargets.add(target);
-    const escaped = escapeSbplString(target);
-    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
-  }
 
   const readAllowExpr = [
     '(literal "/")',
@@ -663,11 +648,7 @@ export function buildSeatbeltRules(
     writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
   const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot), 'file-write*', knownOnDisk);
   productHomeDenyWriteRules.push(...inAnySpellingToo(emittedProductTargets));
-  otherDenyWriteRules.push(...inAnySpellingToo([...emittedOtherTargets, ...emittedWriteOnlyTargets]));
-  const closedOtherwise = [...emittedProductTargets, ...emittedOtherTargets, ...roWriteDenyTargets];
-  const openInClosed = runLater.flatMap(({ open }) => open).flatMap((path) => macPathVariants(realOf(path)))
-    .filter((path) => isStrictlyInsideWritableAllowRoot(path) && !closedOtherwise.some((place) => isPathAtOrInside(path, place, true) || isPathAtOrInside(place, path, true)))
-    .map(escapeSbplString);
+  otherDenyWriteRules.push(...inAnySpellingToo(emittedOtherTargets));
   const extraRoDenyWriteRules: string[] = [];
   for (const target of roWriteDenyTargets) {
     if (isProtectedCoverRoot(target, true)) continue;
@@ -690,7 +671,6 @@ export function buildSeatbeltRules(
   const allDeniedWriteTargets = [
     ...emittedProductTargets,
     ...emittedOtherTargets,
-    ...emittedWriteOnlyTargets,
     ...roWriteDenyTargets,
   ];
   for (const deniedTarget of allDeniedWriteTargets) {
@@ -808,7 +788,7 @@ export function buildSeatbeltRules(
       `(when (defined? 'file-write-acl) (deny file-write-acl ${places}))`,
     ]),
     ...otherDenyWriteRules,
-    ...[...openInClosed, ...profileWritable].flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...profileWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',
     '(allow system-socket (socket-domain AF_UNIX))',
@@ -816,11 +796,11 @@ export function buildSeatbeltRules(
     // Host names are looked up through the first one.
     ...(isolateNetwork ? [] : [`(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog") (regex #"^${DATABASE_SOCKETS}$"))`]),
     ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
-    ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets].map(escapeSbplString)),
+    ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets].map(escapeSbplString)),
     ...socketRules('allow', [...ownWritable, ...profileWritable]),
     ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
   ];
-  const closed = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
+  const closed = [...emittedProductTargets, ...emittedOtherTargets];
   return {
     rules: rules.join('\n'),
     missingAbove: [...emittedAncestorUnlinkTargets].filter((folder) => !pathEntryLstat(folder) && !closed.some((place) => isPathAtOrInside(folder, place, true))),

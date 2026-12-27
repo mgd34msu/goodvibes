@@ -5,11 +5,9 @@ import { reminderText } from '@goodvibes/client-runtime';
 import {
   BANK_ASKS_TITLE,
   defineModule,
-  noSuchChat,
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
-  whyNotIdle,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
@@ -46,6 +44,7 @@ import {
   removeManagedWorktree,
   resolveCheckpointFolders,
   resolveSessionGitFolders,
+  restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
   type RollbackSyncResult,
 } from '@goodvibes/vcs-git';
@@ -75,6 +74,7 @@ import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-with-chat.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
@@ -84,7 +84,6 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
-import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createRepositoryFinder, forgeAddresses, serverOfToken, serverOfTokenAsync } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
@@ -108,7 +107,6 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
-import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
@@ -719,12 +717,12 @@ export function populateOptInCatalog(deps: {
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;
-      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }, { adminOnly: true }); };
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
       eng.onRefused = ({ sessionId, note }) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
-    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }, { adminOnly: true }); },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
     onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
@@ -1218,7 +1216,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly preview: PreviewRegistry;
   readonly previewGates: PreviewGates;
   readonly fleet: FleetCoordinator;
-  readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionScopeLookup: SessionScopeLookup;
   readonly getLatestCalibrationEndpoint: () => string | undefined;
@@ -1245,7 +1242,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     preview,
     previewGates,
     fleet,
-    activeDriverSessions,
     sessionMutationLocks,
     sessionScopeLookup,
     getLatestCalibrationEndpoint,
@@ -1309,14 +1305,8 @@ export async function registerCoreAndBuiltinModules(deps: {
     },
     namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
   }));
-  const rollbackDriverForSession = async (sessionId: string, turns: number): Promise<boolean> => {
-    const ds = activeDriverSessions.get(sessionId);
-    if (!ds?.session.rollback) return false;
-    return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
-  };
   const rawVcsGitModule = createVcsGitModule({
     requireOsContainment: requireGitOsContainment,
-    rollbackDriverForSession,
     trustOf: (cwd) => {
       const folder = sink.getWorkspaceTrust(cwd) === 'unknown' ? projectFolderFor(sink, cwd) : cwd;
       return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
@@ -1366,10 +1356,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                   if (!sessionId || !checkpointId || !commitSha) {
                     throw new Error('git.checkpoint.restore requires valid checkpoint sessionId, id, and commitSha');
                   }
-                  return withKeyedLock(sessionMutationLocks, sessionId, async () => {
-                    const sess = sink.getSession(sessionId);
-                    if (!sess) throw noSuchChat();
-                    if (sess.status !== 'idle' || sess.activeTurnId) throw new Error(whyNotIdle(sess));
+                  const find = async (): Promise<WayBack<RollbackSyncResult>> => {
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
@@ -1377,11 +1364,11 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ...(expectedCwd ? [expectedCwd] : []),
                       ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
                     ]);
-                    const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
-                    if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
                     const trackedCp = sink.listCheckpoints(sessionId).find(
                       (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
                     );
+                    const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
+                    if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
                     if (!trackedCp) {
                       throw new Error('This chat has no such checkpoint.');
                     }
@@ -1395,36 +1382,13 @@ export async function registerCoreAndBuiltinModules(deps: {
                       (asked) => asked === dir || asked.startsWith(`${dir}/`) || dir.startsWith(`${asked}/`),
                     ));
                     if (restoreDirs.length === 0) throw notAllowed('This checkpoint is of another folder.');
-                    const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
-                    const explicitRollbackTurns =
-                      typeof rec?.['rollbackTurns'] === 'number'
-                      && Number.isInteger(rec['rollbackTurns'])
-                      && rec['rollbackTurns'] > 0
-                        ? rec['rollbackTurns']
-                        : undefined;
-                    const takenBack = forceFsOnly
-                      ? undefined
-                      : turnsToTakeBack(sink.listMessages(sessionId), explicitRollbackTurns === undefined ? trackedCp : { turns: explicitRollbackTurns });
-                    const foundTurns = takenBack?.turns ?? explicitRollbackTurns;
-                    // Undefined when only the files go back.
-                    const rollbackTurns = forceFsOnly || foundTurns === undefined ? undefined : Math.min(100, foundTurns);
-                    const forwardedInput = rec
-                      ? {
-                          ...rec,
-                          cwd: restoreDirs[0]!,
-                          ...(rollbackTurns === undefined ? { forceFilesystemOnly: true } : { rollbackTurns }),
-                        }
-                      : input;
-                    // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
-                    const restoreTogether = async (): Promise<RollbackSyncResult> => {
+                    const putBack = async (options: PutBackOptions): Promise<RollbackSyncResult> => {
+                      if (restoreDirs.length === 1) return restoreHiddenCheckpoint({ ...options, cwd: restoreDirs[0]!, checkpoint: trackedCp });
+                      // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
                       const group = await restoreMultiRepoCheckpointGroup({
-                        ...gitOptions,
+                        ...options,
                         groupId: trackedCp.groupId ?? trackedCp.id,
                         entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
-                        ...(rollbackTurns === undefined
-                          ? {}
-                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, rollbackTurns) }),
-                        keepSafetyCheckpoints: keepInSession({ sink, live }, sessionId),
                       });
                       const safetyCheckpoint = group.safetyCheckpoints[0];
                       return {
@@ -1438,36 +1402,14 @@ export async function registerCoreAndBuiltinModules(deps: {
                         unreadable: group.unreadable,
                       };
                     };
-                    const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;
-                    const res = restoreDirs.length > 1 ? await restoreTogether() : await innerHandler(forwardedInput);
-                    if (live.daemonStopped || sink.isClosed()) {
-                      throw new Error('Daemon is shutting down');
-                    }
-                    const liveSess = sink.getSession(sessionId);
-                    if (!liveSess) {
-                      throw new Error(`Session "${sessionId}" was deleted during checkpoint restore`);
-                    }
-                    if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
-                      throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
-                    }
-                    const shouldEvictDriverSession = rollbackTurns !== undefined && !res?.driverRolledBack;
-                    const liveDs = activeDriverSessions.get(sessionId);
-                    const closing = shouldEvictDriverSession
-                      ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
-                      : undefined;
-                    if (takenBack) {
-                      sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
-                      if (res?.driverRolledBack && liveDs) {
-                        liveDs.seenThrough = sink.lastMessage(sessionId)?.id;
-                        deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
-                      }
-                    }
-                    if (shouldEvictDriverSession) {
-                      await closing;
-                      await nativeDriver?.evictSession(sessionId).catch(() => {});
-                    }
-                    return sanitizeGitResult(res);
-                  });
+                    return { checkpoint: trackedCp, putBack };
+                  };
+                  const askedTurns = rec?.['rollbackTurns'];
+                  const asked = {
+                    forceFilesystemOnly: rec?.['forceFilesystemOnly'] === true,
+                    ...(typeof askedTurns === 'number' && Number.isInteger(askedTurns) && askedTurns > 0 ? { rollbackTurns: askedTurns } : {}),
+                  };
+                  return sanitizeGitResult(await withKeyedLock(sessionMutationLocks, sessionId, () => goBackInChat(daemonCtx, sessionId, asked, find)));
                 },
               });
             },

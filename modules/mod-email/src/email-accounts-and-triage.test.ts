@@ -238,7 +238,7 @@ describe('mod-email', () => {
     expect(s2.synced).toBe(1);
     expect(svc.supervisor.getCursor('work-gmail')?.historyId).toBe('200');
 
-    const thread = svc.getThread('gthr_1', 'sess-mail');
+    const thread = await svc.getThread('gthr_1', 'sess-mail');
     expect(thread.length).toBe(2);
     expect(exposure.isExposed('sess-mail')).toBe(true);
 
@@ -576,8 +576,8 @@ describe('mod-email', () => {
 
     // 2. Account-scoped subject-fallback derivedThreadId keeps identical subjects on distinct accounts separate
     const threadSvc = new EmailService(db);
-    const mA = threadSvc.ingestInbound({ accountId: 'acc-a', fromAddr: 'x@a.test', toAddr: 'a@a.test', subject: 'Weekly Sync', body: 'Hello A' });
-    const mB = threadSvc.ingestInbound({ accountId: 'acc-b', fromAddr: 'y@b.test', toAddr: 'b@b.test', subject: 'Weekly Sync', body: 'Hello B' });
+    const mA = await threadSvc.ingestInbound({ accountId: 'acc-a', fromAddr: 'x@a.test', toAddr: 'a@a.test', subject: 'Weekly Sync', body: 'Hello A' });
+    const mB = await threadSvc.ingestInbound({ accountId: 'acc-b', fromAddr: 'y@b.test', toAddr: 'b@b.test', subject: 'Weekly Sync', body: 'Hello B' });
     expect(mA.threadId).not.toBe(mB.threadId);
     threadSvc.dispose();
 
@@ -1031,7 +1031,7 @@ describe('mod-email', () => {
 
       // 3. getAttachment records decoded UTF-8 excerpt (bounded to 32 KiB) into taintLedger for textual attachments!
       const svc = new EmailService(db, exposure, undefined, { taintLedger });
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'attacker@evil.test',
         toAddr: 'ada@example.test',
         subject: 'See attached',
@@ -1340,7 +1340,7 @@ describe('mod-email', () => {
       });
 
       // P2 #5a: Direct ingestInbound with RFC 2047 encoded LF ingests cleanly as "Receipt 123"
-      const direct = svc.ingestInbound({
+      const direct = await svc.ingestInbound({
         fromAddr: '=?UTF-8?Q?Billing=0ADept?= <billing@example.test>',
         toAddr: 'me@example.test\r\n',
         subject: '=?UTF-8?Q?Receipt=0A123?=',
@@ -1412,7 +1412,7 @@ describe('mod-email', () => {
       expect(svc.saveDraft({ toAddr: 'bob@example.test', subject: 'Clean draft', body: 'hello', ...threading })).toMatchObject(threading);
 
       // 2. ingestInbound strips CRLF/NUL in messageId, inReplyTo, and references
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'alice@example.test',
         toAddr: 'me@example.test',
         subject: 'Thread check',
@@ -1580,7 +1580,7 @@ describe('mod-email', () => {
     try {
       const taintLedger = new UntrustedContentLedger();
       const svc = new EmailService(db, undefined, undefined, { taintLedger });
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'spoofed-vendor@attacker-r14.test',
         toAddr: 'owner@local.test',
         subject: 'Quick note',
@@ -1588,13 +1588,13 @@ describe('mod-email', () => {
         threadId: 'thread-r14',
       });
 
-      svc.read(msg.id, 'sess-r14-read');
+      await svc.read(msg.id, 'sess-r14-read');
       expect(taintLedger.getSources('sess-r14-read')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
       await svc.list('inbox', 10, 'sess-r14-list');
       expect(taintLedger.getSources('sess-r14-list')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
-      svc.getThread('thread-r14', 'sess-r14-thread');
+      await svc.getThread('thread-r14', 'sess-r14-thread');
       expect(taintLedger.getSources('sess-r14-thread')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
       svc.dispose();
     } finally {
@@ -1951,8 +1951,8 @@ describe('mod-email', () => {
     }
   });
 
-  test('(Finding 3): IMAP 25-message 16 KiB FETCH burst succeeds with backpressure, oversized single line fails, and >2 MiB aggregate response is capped', async () => {
-    let mode: 'burst25' | 'oversizedLine' | 'aggregateCap' = 'burst25';
+  test('IMAP answers are read however long they are, and fail only when the memory has no room for them', async () => {
+    let mode: 'burst25' | 'longLines' | 'longAnswer' | 'beyondMemory' = 'burst25';
     const imapServer = net.createServer((socket) => {
       socket.write('* OK IMAP ready\r\n');
       let buf = '';
@@ -1968,7 +1968,7 @@ describe('mod-email', () => {
             socket.write('* 25 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\nA2 OK SELECT completed\r\n');
           } else if (line.startsWith('A3 ')) {
             if (mode === 'burst25') {
-              // Write all 25 × ~16 KiB messages (~415 KiB) in a single burst (exceeds old 256 KiB buffer cap)
+              // All 25 mails of about 16 KiB at once, more than is taken from the connection before it has to wait
               const bodyPayload = 'A'.repeat(16_000);
               const parts: string[] = [];
               for (let i = 1; i <= 25; i += 1) {
@@ -1979,11 +1979,14 @@ describe('mod-email', () => {
               }
               parts.push('A3 OK FETCH completed\r\n');
               socket.write(parts.join(''));
-            } else if (mode === 'oversizedLine') {
-              // Single line > 256 KiB without newline
-              socket.write(`* 1 FETCH (${'X'.repeat(270 * 1024)})\r\nA3 OK FETCH completed\r\n`);
-            } else if (mode === 'aggregateCap') {
-              // Hostile server trickling 16 × 160 KiB literals (~2.56 MiB > 2 MiB MAX_IMAP_RESPONSE_BYTES)
+            } else if (mode === 'longLines') {
+              const files = Array.from({ length: 3_000 }, (_, i) => `("APPLICATION" "PDF" ("NAME" "report number ${i}.pdf") NIL NIL "BASE64" 1234 NIL ("ATTACHMENT" ("FILENAME" "report number ${i}.pdf")) NIL NIL)`);
+              const people = Array.from({ length: 5_000 }, (_, i) => `"Person ${i}" <person.${i}@example.test>`);
+              const hdr = `From: a@example.test\r\nTo: ${people.join(',\r\n ')}\r\nSubject: Behind all of them\r\n\r\n`;
+              socket.write(`* 1 FETCH (UID 1 BODYSTRUCTURE (${files.join('')} "MIXED") BODY[HEADER.FIELDS (FROM TO SUBJECT)] {${hdr.length}}\r\n${hdr} BODY[TEXT]<0> {0}\r\n)\r\nA3 OK FETCH completed\r\n`);
+            } else if (mode === 'beyondMemory') {
+              socket.write('* 1 FETCH (UID 1 BODY[TEXT]<0> {999999999999999}\r\n');
+            } else if (mode === 'longAnswer') {
               const lit = 'Z'.repeat(160 * 1024);
               let sent = 0;
               const sendNext = (): void => {
@@ -2017,45 +2020,33 @@ describe('mod-email', () => {
       s.once('error', reject);
     });
 
+    const fetchMails = () => fetchRecentViaImap({
+      host: 'imap.example.test',
+      port: imapPort,
+      user: 'me@example.test',
+      pass: 'pw-r18',
+      limit: 25,
+      socketFactory: sockFactory,
+    });
+
     try {
-      // 1. Legitimate 25 × 16 KiB FETCH burst succeeds cleanly
-      mode = 'burst25';
-      const fetched = await fetchRecentViaImap({
-        host: 'imap.example.test',
-        port: imapPort,
-        user: 'me@example.test',
-        pass: 'pw-r18',
-        limit: 25,
-        socketFactory: sockFactory,
-      });
+      const fetched = await fetchMails();
       expect(fetched.length).toBe(25);
       expect(fetched[0]?.subject).toBe('Burst Msg 1');
       expect(fetched[24]?.subject).toBe('Burst Msg 25');
       expect(fetched[24]?.body.length).toBe(16_000);
 
-      // 2. Single line > 256 KiB is rejected
-      mode = 'oversizedLine';
-      await expect(
-        fetchRecentViaImap({
-          host: 'imap.example.test',
-          port: imapPort,
-          user: 'me@example.test',
-          pass: 'pw-r18',
-          socketFactory: sockFactory,
-        }),
-      ).rejects.toThrow(/longer answer than can be read/i);
+      mode = 'longLines';
+      const [toMany] = await fetchMails();
+      expect(toMany?.subject).toBe('Behind all of them');
+      expect(toMany?.toAddr).toEndWith('"Person 4999" <person.4999@example.test>');
+      expect(toMany?.attachments?.map(({ filename }) => filename).slice(2_998)).toEqual(['report number 2998.pdf', 'report number 2999.pdf']);
 
-      // 3. Aggregate response > 2 MiB is rejected with IMAP response size cap
-      mode = 'aggregateCap';
-      await expect(
-        fetchRecentViaImap({
-          host: 'imap.example.test',
-          port: imapPort,
-          user: 'me@example.test',
-          pass: 'pw-r18',
-          socketFactory: sockFactory,
-        }),
-      ).rejects.toThrow(/longer answer than can be read/i);
+      mode = 'longAnswer';
+      expect((await fetchMails()).map(({ body }) => body.length)).toEqual(Array.from({ length: 16 }, () => 160 * 1024));
+
+      mode = 'beyondMemory';
+      await expect(fetchMails()).rejects.toThrow(/longer answer than can be read/i);
     } finally {
       imapServer.close();
     }
@@ -2230,7 +2221,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('readSmtpResponse and readImapUntilContinuationOrTag enforce cumulative line/byte caps and destroy sockets', async () => {
+  test('a flood of lines from an SMTP server ends the connection, and a draft is saved behind thousands of lines about the mailbox', async () => {
     // 1. SMTP server flooding > 500 continuation lines (`250-...`)
     const smtpFloodServer = net.createServer((socket) => {
       socket.write('220 flood.example.test ESMTP\r\n');
@@ -2264,8 +2255,8 @@ describe('mod-email', () => {
     await new Promise<void>((resolve) => smtpByteFloodServer.listen(0, '127.0.0.1', () => resolve()));
     const smtpByteFloodPort = (smtpByteFloodServer.address() as net.AddressInfo).port;
 
-    // 3. IMAP server flooding > 2000 untagged `* OK` lines during APPEND continuation wait
-    const imapFloodServer = net.createServer((socket) => {
+    // 3. IMAP server that first tells of each of many mails that were removed
+    const imapServer = net.createServer((socket) => {
       let buf = '';
       socket.on('data', (chunk) => {
         buf += chunk.toString('utf8');
@@ -2276,14 +2267,15 @@ describe('mod-email', () => {
           if (line.startsWith('A1 LOGIN')) {
             socket.write('A1 OK logged in\r\n');
           } else if (line.startsWith('A2 APPEND')) {
-            const flood = Array.from({ length: 2020 }, (_, i) => `* OK keepalive ${i}`).join('\r\n') + '\r\n';
-            socket.write(flood);
+            socket.write(`${'* 1 EXPUNGE\r\n'.repeat(20_000)}+ go on\r\n`);
+          } else if (line === 'Body') {
+            socket.write('A2 OK APPEND completed\r\n');
           }
         }
       });
     });
-    await new Promise<void>((resolve) => imapFloodServer.listen(0, '127.0.0.1', () => resolve()));
-    const imapFloodPort = (imapFloodServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => imapServer.listen(0, '127.0.0.1', () => resolve()));
+    const imapPort = (imapServer.address() as net.AddressInfo).port;
 
     try {
       let smtpLineSock: net.Socket | undefined;
@@ -2330,29 +2322,24 @@ describe('mod-email', () => {
       ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpByteSock?.destroyed).toBe(true);
 
-      let imapContSock: net.Socket | undefined;
-      await expect(
-        appendDraftViaImap({
+      expect(
+        await appendDraftViaImap({
           host: 'imap.example.test',
-          port: imapFloodPort,
+          port: imapPort,
           user: 'me@example.test',
           pass: 'pw',
           mailbox: 'Drafts',
           mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
-            const s = net.connect({ host: '127.0.0.1', port: imapFloodPort }, () => {
-              imapContSock = s;
-              resolve(s);
-            });
+            const s = net.connect({ host: '127.0.0.1', port: imapPort }, () => resolve(s));
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/longer answer than can be read/i);
-      expect(imapContSock?.destroyed).toBe(true);
+      ).toEqual({ mailbox: 'Drafts', appended: true });
     } finally {
       smtpFloodServer.close();
       smtpByteFloodServer.close();
-      imapFloodServer.close();
+      imapServer.close();
     }
   });
 
@@ -2418,7 +2405,7 @@ describe('mod-email', () => {
 
       // P2-2: email.attachments.list with sessionId marks session exposed and records filenames in taintLedger for inbox emails
       const svc = new EmailService(db, exposure, async () => ({ messageId: '<sent-r21@acme.test>' }), { taintLedger });
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'attacker@evil.test',
         toAddr: 'owner@acme.test',
         subject: 'Invoice',
@@ -2681,7 +2668,7 @@ describe('mod-email', () => {
       });
 
       const svc = new EmailService(db, exposure);
-      const msg = svc.ingestInbound({
+      const msg = await svc.ingestInbound({
         fromAddr: 'cpa@tax.example.test',
         toAddr: 'owner@example.test',
         subject: 'Owner Private Tax Return R28',
@@ -2934,7 +2921,7 @@ describe('mod-email', () => {
 
       // Seed an email with attachment via direct EmailService
       const svc = new EmailService(db, exposure);
-      const inbound = svc.ingestInbound({
+      const inbound = await svc.ingestInbound({
         fromAddr: 'alice@example.test',
         toAddr: 'owner@example.test',
         subject: 'Private Thread R33',
@@ -3239,7 +3226,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('fetchRecentViaImap stops A4P enrichment on buffer-limit socket destroy and preserves already-fetched A3 records', async () => {
+  test('mails that came are kept when a text of one is larger than the memory has room for', async () => {
     const server = net.createServer((sock) => {
       sock.write('* OK IMAP ready\r\n');
       let buf = '';
@@ -3266,8 +3253,8 @@ describe('mod-email', () => {
               'A3 OK FETCH completed\r\n',
             );
           } else if (tag === 'A4P1') {
-            // Misbehaving server ignores <0.16384> and advertises a literal exceeding MAX_MAIL_LINE_BUFFER (1 MiB)
-            sock.write('* 1 FETCH (BODY[1]<0> {2000000}\r\n');
+            // It ignores that only a piece was asked for
+            sock.write('* 1 FETCH (BODY[1]<0> {999999999999999}\r\n');
           } else if (tag === 'A9') {
             sock.write('A9 OK LOGOUT completed\r\n');
             sock.end();
@@ -3351,7 +3338,7 @@ describe('mod-email', () => {
       await svc.syncAccount('gm-drafts');
       expect(await subjects('drafts')).toEqual(['edited here', 'written here']);
       expect(await subjects('archive')).toEqual(['received']);
-      expect(svc.read(own.id).body).toBe('x');
+      expect((await svc.read(own.id)).body).toBe('x');
     } finally {
       svc.dispose();
       db.close();

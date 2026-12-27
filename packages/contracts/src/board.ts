@@ -27,6 +27,8 @@ export interface BoardCard {
   /** Its text did not pass the check. No agent gets the card. */
   readonly quarantined: boolean;
   readonly quarantineReason: string | null;
+  /** The decision model that is set did not check its text, because it failed. */
+  readonly unchecked: boolean;
 }
 
 /** Where a pull request or an issue on the board can come from. */
@@ -95,6 +97,9 @@ export function heldBackLine(reason: string | null): string {
   }
   return 'It is held back: its text could not be checked.';
 }
+
+/** Stands on a card that is `unchecked`. */
+export const TEXT_NOT_CHECKED = 'The decision model did not check its text.';
 
 /** What became of an item that was put on the board. `notChecked`: why the decision model that is set did not check its text. */
 export function incomingCardLine({ quarantined, quarantineReason, status }: BoardCard, notChecked?: string): string {

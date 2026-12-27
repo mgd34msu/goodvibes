@@ -24,14 +24,35 @@ export interface Connector {
   readonly detail: string;
 }
 
+/** `isMade` is false for what was there before. It stays when the rest is deleted. */
+export interface DeployedThing {
+  readonly kind: string;
+  readonly id: string;
+  readonly message: string;
+  readonly isMade?: boolean | undefined;
+}
+
 export interface CloudflareStatus {
   readonly enabled: boolean;
-  readonly configured: { readonly apiToken: boolean; readonly tunnel: boolean };
+  /** `operationalToken` is the key that GoodVibes has made for itself. */
+  readonly configured: { readonly apiToken: boolean; readonly operationalToken: boolean; readonly tunnel: boolean };
   readonly config: { readonly daemonHostname: string; readonly daemonBaseUrl: string; readonly tunnelName: string };
   readonly warnings: readonly string[];
-  readonly deployed: ReadonlyArray<{ readonly kind: string; readonly id: string; readonly message: string }>;
+  readonly deployed: readonly DeployedThing[];
   readonly tunnelConnector?: Connector | undefined;
 }
+
+const HOLDS_THINGS = new Set(['queue', 'dead-letter-queue', 'kv', 'kv-namespace', 'r2', 'r2-bucket', 'secrets-store']);
+
+/** What "Switch off and delete" takes away. */
+export const DELETE_EVERYTHING = {
+  deleteTunnel: true, deleteDns: true, deleteAccess: true, deleteQueues: true, deleteKv: true, deleteR2: true, deleteSecretsStore: true,
+};
+
+export const made = (things: readonly DeployedThing[]): readonly DeployedThing[] => things.filter(({ isMade }) => isMade !== false);
+
+/** Whether GoodVibes made queues or stores, which go with everything that is in them. */
+export const hasStores = (things: readonly DeployedThing[]): boolean => made(things).some(({ kind }) => HOLDS_THINGS.has(kind));
 
 interface Zone extends Named {
   readonly accountId?: string | undefined;

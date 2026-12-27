@@ -17,6 +17,9 @@ import { Tab } from './Tab.tsx';
 
 const TABS = [['tunnels', 'Tunnels'], ['names', 'Names (DNS)'], ['access', 'Who gets in'], ['workers', 'Workers']] as const;
 
+/** What is found and not known yet. */
+const moreOf = <T extends Named>(known: readonly T[], found: readonly T[]): readonly T[] => found.filter(({ id }) => !known.some((one) => one.id === id));
+
 /** An account or a zone is only asked for where there is more than one. */
 function Choice({ label, items, value, onChoose }: {
   readonly label: string;
@@ -40,12 +43,15 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   const [places, setPlaces] = useState<CloudflarePlaces>();
   const [chosen, setChosen] = usePlaceState<{ readonly accountId?: string; readonly zoneId?: string }>('cloudflare.chosen', {});
   const [tab, setTab] = usePlaceState<(typeof TABS)[number][0]>('cloudflare', 'tunnels');
+  /** The accounts that only a key works in that was typed and isn't saved. */
+  const [unsaved, setUnsaved] = useState<readonly string[]>([]);
   const [changes, setChanges] = useState(0);
   const { readings, read, note } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setStatus(undefined);
     setPlaces(undefined);
+    setUnsaved([]);
     setChosen({});
   });
 
@@ -56,8 +62,8 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   }, [client, isConnected]);
   const hasKey = status?.configured.apiToken === true;
   useEffect(() => {
-    if (isConnected && hasKey) void readPlaces();
-  }, [client, isConnected, hasKey, chosen]);
+    if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces();
+  }, [client, isConnected, hasKey, chosen, changes]);
   // Nobody says when the tunnel has opened or closed. After a failure it is opened again by itself.
   const tunnel = status?.tunnelConnector?.state;
   const readEveryMs = tunnel === 'starting' || tunnel === 'failed' ? 2_000 : tunnel === 'connected' ? 10_000 : undefined;
@@ -86,12 +92,19 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
           account={account}
           zone={zone}
           onPlaces={(found) => {
-            setPlaces(found);
+            if (hasKey && places) {
+              const accounts = moreOf(places.accounts, found.accounts);
+              setUnsaved((now) => [...now, ...accounts.map(({ id }) => id)]);
+              setPlaces({ ...places, accounts: [...places.accounts, ...accounts], zones: [...places.zones, ...moreOf(places.zones, found.zones)] });
+            } else setPlaces(found);
             note('places');
           }}
-          onDone={() => {
+          onDone={(keyFor) => {
+            if (keyFor) {
+              setUnsaved([]);
+              setChosen((now) => (now.accountId && now.accountId !== keyFor ? { accountId: keyFor } : now));
+            }
             void readStatus();
-            if (hasKey) void readPlaces();
             setChanges((now) => now + 1);
           }}
         >
@@ -110,7 +123,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
           {hasKey && <ReadingLine reading={readings['places']} what="Your accounts and domains" onLoad={() => void readPlaces({ isByPerson: true })} />}
         </CloudflareSetUp>
       )}
-      {hasKey && account && (
+      {hasKey && account && !unsaved.includes(account.id) && (
         <div className="gv-card gv-dest-stack" style={{ gap: 10 }}>
           <div className="gv-row-wrap" style={{ gap: 6 }} role="group" aria-label="What there is at Cloudflare">
             {TABS.map(([id, label]) => (

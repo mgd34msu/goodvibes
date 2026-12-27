@@ -4,11 +4,15 @@ import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
 import { showText, type PageView } from './page-view.ts';
-import {
-  validateExpectedSite,
-  type BrowserRefActionInput,
-  type BrowserTaintLedgerPort,
-} from './url-guard.ts';
+import { describeSaved } from './saved-texts.ts';
+import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
+
+const savedName = z.string().trim().min(1).describe('The name of a password or another text that the user has saved, in place of `text`');
+
+function given(text: string | undefined): string {
+  if (text === undefined) throw new Error('Nothing was typed: give the text, or as `saved` the name of a saved password.');
+  return text;
+}
 
 export function createBrowserModule(
   controllerOrFactory?: BrowserController | (() => BrowserController),
@@ -53,7 +57,6 @@ export function createBrowserModule(
         'browser.screenshot',
         'browser.evaluate',
         'browser.cookies',
-        'browser.secretFill',
         'browser.assessSafety',
         'browser.remediateFailure',
         'browser.history.profiles',
@@ -171,12 +174,13 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.actRef',
         riskClass: 'admin',
-        description: 'Execute a ref-addressed DOM action (click, type, select, press, scroll) with identity verification',
+        description: 'Execute a ref-addressed DOM action (click, type, paste, select, press, scroll) with identity verification',
         inputSchema: z.object({
           pageId: z.string().min(1),
           ref: z.string().min(1),
-          action: z.enum(['click', 'type', 'select', 'press', 'scroll']),
+          action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
+          saved: savedName.optional(),
           value: z.string().optional(),
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
@@ -187,7 +191,7 @@ export function createBrowserModule(
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.actRef(p.pageId, p);
+          return ctrl.actRef(p.pageId, { ...p, text: await ctrl.typed(p) });
         },
       });
       ctx.registerRpc({
@@ -214,42 +218,15 @@ export function createBrowserModule(
         inputSchema: z.object({
           pageId: z.string().min(1),
           selector: z.string().min(1),
-          text: z.string(),
+          text: z.string().optional(),
+          saved: savedName.optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.type(p.pageId, p.selector, p.text);
-        },
-      });
-      ctx.registerRpc({
-        method: 'browser.secretFill',
-        riskClass: 'admin',
-        description: 'Fill a verified password/credential DOM input with an allowed secret without exposing plaintext to the model',
-        inputSchema: z.object({
-          pageId: z.string().min(1),
-          selector: z.string().min(1),
-          secretKey: z.string().min(1),
-          expectedSite: z.string().trim().min(1).refine(
-            (val) => {
-              try {
-                validateExpectedSite(val);
-                return true;
-              } catch {
-                return false;
-              }
-            },
-            { message: 'expectedSite must be a canonical multi-label hostname' },
-          ),
-          sessionId: z.string().trim().min(1).optional(),
-        }),
-        handler: async (p) => {
-          const ctrl = assertActive();
-          const sid = chats.ofCall(p.sessionId);
-          if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.secretFill(p.pageId, p.selector, p.secretKey, { expectedSite: p.expectedSite });
+          return ctrl.type(p.pageId, p.selector, given(await ctrl.typed(p)));
         },
       });
       ctx.registerRpc({
@@ -416,32 +393,37 @@ export function createBrowserModule(
               detail: 'A box is open',
             };
           }
+          const asksForPassword = shown.snap.controls.some(({ inputType, sensitive }) => inputType === 'password' || sensitive);
           return {
-            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
+            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${asksForPassword ? describeSaved(ctrl.savedNames()) : ''}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
             detail: shown.detail,
           };
         },
       });
       ctx.registerTool?.({
         name: 'browser_act',
-        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, select, press, or scroll.',
+        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. Typing and pasting fill a field anew. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code; in rich text it goes in where the cursor is. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
         riskClass: 'write',
         inputSchema: z.object({
           pageId: z.string().min(1),
           ref: z.string().min(1),
-          action: z.enum(['click', 'type', 'select', 'press', 'scroll']),
+          action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
+          saved: savedName.optional(),
           value: z.string().optional(),
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
         }),
-        activityLabel: (i) => `Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`,
+        activityLabel: (i) => {
+          const { action = 'act', ref = '', saved } = i as { action?: string; ref?: string; saved?: string };
+          return `Browser ${action} on ${ref}${saved === undefined ? '' : `: the saved ${saved}`}`;
+        },
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
-          const p = input as { pageId: string } & BrowserRefActionInput;
+          const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.actRef(p.pageId, p);
+          const res = await resolved.ctrl.actRef(p.pageId, { ...p, text: await resolved.ctrl.typed(p) });
           return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
         },
       });
@@ -481,16 +463,19 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_type',
-        description: 'Type text into a DOM input on an open CDP browser page.',
+        description: 'Type text, or a saved password by its name, into a DOM input on an open CDP browser page.',
         riskClass: 'write',
-        inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string() }),
-        activityLabel: (input) => `Typing into ${(input as { selector?: string }).selector ?? ''}`,
+        inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string().optional(), saved: savedName.optional() }),
+        activityLabel: (input) => {
+          const { selector = '', saved } = input as { selector?: string; saved?: string };
+          return saved === undefined ? `Typing into ${selector}` : `Typing the saved ${saved} into ${selector}`;
+        },
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
-          const p = input as { pageId: string; selector: string; text: string };
+          const p = input as { pageId: string; selector: string; text?: string; saved?: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.type(p.pageId, p.selector, p.text);
+          const res = await resolved.ctrl.type(p.pageId, p.selector, given(await resolved.ctrl.typed(p)));
           return { output: `Typed into ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
         },
       });

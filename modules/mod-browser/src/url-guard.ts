@@ -1,9 +1,4 @@
-import { classifyCredentialScope } from '@goodvibes/policy';
-import {
-  isPublicSuffix,
-  isRestrictedHost,
-  registrableDomain,
-} from '@goodvibes/sandbox';
+import { isRestrictedHost } from '@goodvibes/sandbox';
 import { stripInvisibleFormatChars } from './order-submission.ts';
 
 export interface LiveNodeInspectInfo {
@@ -793,119 +788,6 @@ export function buildPageNetworkGuardScript(params: { readonly blockWebSockets: 
 }
 
 /**
- * Strict secret-key policy for generic `browser.secretFill`:
- * Blocks all internal vault namespaces (payment cards, email/calendar accounts, MCP tokens,
- * relay E2EE identity, OTEL auth headers, daemon-needed credentials, external `op://` refs,
- * and provider/cloud/bot API keys).
- */
-export function isAllowedBrowserSecretKey(rawKey: string): boolean {
-  let stripped = rawKey.trim();
-  const URI_PREFIXES = ['goodvibes://secrets/goodvibes/', 'goodvibes://secrets/', 'secret://'] as const;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const lower = stripped.toLowerCase();
-    for (const prefix of URI_PREFIXES) {
-      if (lower.startsWith(prefix)) {
-        stripped = stripped.slice(prefix.length).trim();
-        changed = true;
-        break;
-      }
-    }
-  }
-  if (!stripped) return false;
-  // Refuse external secret references (e.g. `op://Vault/Item/field`, `env:...`, `file:...`) or any remaining URI scheme
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped) || stripped.includes('://') || /^(?:env|file):/i.test(stripped)) return false;
-  const normalized = stripped.toLowerCase();
-  if (
-    classifyCredentialScope(stripped)?.scope === 'daemon-needed'
-    || classifyCredentialScope(stripped.toUpperCase())?.scope === 'daemon-needed'
-    || classifyCredentialScope(normalized)?.scope === 'daemon-needed'
-  ) {
-    return false;
-  }
-  const BLOCKED_PREFIXES = [
-    'payments.',
-    'email.',
-    'calendar.',
-    'channels.',
-    'hooks.',
-    'push.',
-    'mcp.',
-    'peer.',
-    'peers.',
-    'peer_link.',
-    'gitlab.',
-    'forgejo.',
-    'whatsapp.',
-    'slack.',
-    'discord.',
-    'telegram.',
-    'linear.',
-    'jira.',
-    'github.',
-    'homeassistant.',
-    'home_assistant.',
-    'ha.',
-    'stripe.',
-    'aws.',
-    'azure.',
-    'gcp.',
-    'google.',
-    'anthropic.',
-    'openai.',
-    'gemini.',
-    'elevenlabs.',
-    'deepgram.',
-    'cloudflare.',
-    'tailscale.',
-    'otel.',
-    'goodvibes.',
-    'goodvibes_',
-    'otel_',
-    'home_assistant_',
-    'homeassistant_',
-    'ha_',
-    'gh_',
-    'hf_',
-    'smtp_',
-    'imap_',
-    'caldav_',
-    'gmail_',
-    'ntfy_',
-    'copilot_',
-    'searxng_',
-    'aws_',
-    'azure_',
-    'gcp_',
-    'google_',
-    'anthropic_',
-    'openai_',
-    'gemini_',
-    'github_',
-    'gitlab_',
-    'forgejo_',
-    'linear_',
-    'jira_',
-    'op_',
-    'stripe_',
-    'slack_',
-    'discord_',
-    'telegram_',
-    'whatsapp_',
-    'elevenlabs_',
-    'deepgram_',
-    'cloudflare_',
-    'tailscale_',
-  ];
-  if (BLOCKED_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return false;
-  if (/(?:^|[^a-z0-9])(?:api[-_]?key|secret[-_]?key|access[-_]?key|session[-_]?token|bot[-_]?token|app[-_]?token|app[-_]?secret|client[-_]?secret|webhook[-_]?secret|verify[-_]?token|service[-_]?account[-_]?token|auth[-_]?header|signing[-_]?secret|private[-_]?key|relay[-_]?identity|oauth[-_]?token|refresh[-_]?token)(?:$|[^a-z0-9])/.test(normalized)) {
-    return false;
-  }
-  return true;
-}
-
-/**
  * Evaluate a CDP `Fetch.requestPaused` URL against the browser SSRF/metadata network guard.
  * Allows `about:blank`, `data:`, and `blob:` browser-internal loads; blocks all other non-HTTP(S)
  * schemes (`file:`, `ftp:`, etc.) and validates every HTTP(S)/WS(S) URL against `resolveUrl`.
@@ -964,9 +846,12 @@ export function isDestructiveSubmitLabel(label: string): boolean {
   return DESTRUCTIVE_SUBMIT_RE.test(stripInvisibleFormatChars(label.normalize('NFKC')));
 }
 
+export const BROWSER_REF_ACTIONS = ['click', 'type', 'paste', 'select', 'press', 'scroll'] as const;
+export type BrowserRefAction = (typeof BROWSER_REF_ACTIONS)[number];
+
 export interface BrowserRefActionInput {
   readonly ref: string;
-  readonly action: 'click' | 'type' | 'select' | 'press' | 'scroll';
+  readonly action: BrowserRefAction;
   readonly text?: string | undefined;
   readonly value?: string | undefined;
   readonly key?: string | undefined;
@@ -985,32 +870,4 @@ export const MAX_OPEN_PAGES = 50;
 
 export interface BrowserTaintLedgerPort {
   recordRead(sessionId: string, surface: string, origin: string, text: string): unknown;
-}
-
-export function validateExpectedSite(raw: string): string {
-  const rawSite = raw.trim().toLowerCase();
-  const parts = rawSite.split('.');
-  const tld = parts[parts.length - 1] ?? '';
-  const validSite = Boolean(
-    rawSite
-    && rawSite.length <= 253
-    && !/[\s/?#:@\\*]/.test(rawSite)
-    && !rawSite.startsWith('.')
-    && !rawSite.endsWith('.')
-    && !rawSite.includes('..')
-    && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rawSite)
-    && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(rawSite)
-    && (/[a-z]/.test(tld) || tld.startsWith('xn--')),
-  );
-  if (!validSite) {
-    throw new Error(
-      `Refused browser.secretFill: invalid expectedSite "${raw}" — expected a canonical multi-label hostname.`,
-    );
-  }
-  if (isPublicSuffix(rawSite) || registrableDomain(rawSite) === null) {
-    throw new Error(
-      `Refused browser.secretFill: invalid expectedSite "${raw}" — bare public suffixes and shared hosting domains are not allowed.`,
-    );
-  }
-  return rawSite;
 }

@@ -469,9 +469,9 @@ describe('mod-cloudflare', () => {
       );
       const disposePromise = mgr.dispose();
 
-      // Release provision — it sees disposed === true before starting connector, rolls back tun_disp, and throws CLOUDFLARE_MANAGER_DISPOSED
-      releaseMidProvision();
+      // The request under way never gets an answer, and nothing waits for one: the tunnel stays noted for the next time
       const [provErr, queuedErr] = await Promise.all([provOutcome, queuedStartOutcome, disposePromise]);
+      releaseMidProvision();
       expect(provErr).toBeInstanceOf(CloudflareControlPlaneError);
       expect(provErr).toMatchObject({
         code: 'CLOUDFLARE_MANAGER_DISPOSED',
@@ -482,7 +482,8 @@ describe('mod-cloudflare', () => {
         code: 'CLOUDFLARE_MANAGER_DISPOSED',
         status: 409,
       });
-      expect(deletedTunnels).toEqual(['tun_disp']);
+      expect(deletedTunnels).toEqual([]);
+      expect(mgr.state.readBegun().map(({ kind, name }) => `${kind} ${name}`)).toEqual(['tunnel goodvibes-daemon']);
       expect(mgr.connector.status().state).not.toBe('connected');
       expect(mgr.connector.status().state).not.toBe('starting');
 

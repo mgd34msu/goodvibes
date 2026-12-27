@@ -28,6 +28,7 @@ import {
   type OlderMails,
   type OpenedMail,
 } from './modals/mail.ts';
+import { keepRows } from './modals/long-rows.ts';
 import { saysAway } from './modals/notice.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen, saveToDownloads } from './received-files.ts';
@@ -117,6 +118,7 @@ async function readOpenedAgain(tui: TuiSessionState, actions: TuiSessionActions,
   // One that is not here any more stays open until it is left
   const mail = await tui.client.call<Mail>('email.read', { id: opened.mail.id }, { isShown: true }).catch(() => undefined);
   if (!mail || screen.opened?.mail.id !== mail.id) return;
+  if (mail.body === screen.opened.mail.body) keepRows(screen.opened.mail, mail);
   screen.opened.mail = mail;
   if (!tui.closed && tui.activeWorkspaceModal === screen) draw(actions, screen);
 }
@@ -143,6 +145,11 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
     kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
     folder: 'inbox', mails: mailsOf(tui, actions, 'inbox', '', () => screen), query: '', mailboxProblems: 0, opened: undefined, notice: undefined,
     hasUnsent: (mailId = NEW_MAIL) => unsentMail(tui, mailId) !== undefined,
+    drawAgain: (mailId) => {
+      const isOpen = !tui.closed && tui.activeWorkspaceModal === screen && screen.opened?.mail.id === mailId;
+      if (isOpen) draw(actions, screen);
+      return isOpen;
+    },
   };
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
@@ -339,7 +346,8 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
   else if (ev.name === 'pageup') opened.scroll = Math.max(0, from - 10);
   else if (ev.name === 'pagedown') opened.scroll = Math.min(maxScroll, from + 10);
   else if (ev.name === 'home') opened.scroll = 0;
-  else if (ev.name === 'end') opened.scroll = maxScroll;
+  // The end of a very long text comes a little later
+  else if (ev.name === 'end') opened.scroll = Infinity;
   else return;
   draw(actions, screen);
 }

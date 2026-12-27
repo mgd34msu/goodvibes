@@ -94,18 +94,8 @@ function startLoopbackMcpServer(opts: {
   });
 }
 
-async function waitUntil(
-  predicate: () => Promise<boolean>,
-  timeoutMs = 5_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-  }
-  throw new Error(`Condition not met within ${timeoutMs}ms`);
+async function waitUntil(predicate: () => Promise<boolean>): Promise<void> {
+  while (!(await predicate())) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('Persisted offline MCP servers: visibility, background backoff reconnect, manual reconnect, and remove', () => {

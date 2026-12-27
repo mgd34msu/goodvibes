@@ -208,7 +208,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
  * Daemon-internal vault key prefixes written via helper functions or consulted as
  * read-only fallback aliases (e.g. outbound peer daemon bearer tokens).
  * Always classified `daemon-needed` (case-insensitively) so they can never be
- * downgraded to `surface-local` or exposed to `browser.secretFill` / browser autofill.
+ * downgraded to `surface-local`.
  */
 export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDeclaration[] = [
   { key: 'peer.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens stored and resolved server-side by the daemon.' },

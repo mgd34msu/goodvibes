@@ -24,7 +24,15 @@ import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
 import { ProviderHttpError } from './retry.ts';
-import { fillerBefore, TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutFillers, withoutUserMessages } from './user-messages.ts';
+import {
+  fillerBefore,
+  isSummary,
+  shortened,
+  TRIMMED_HANDOFF_HEADER,
+  userMessagesSection,
+  withoutFillers,
+  withoutUserMessages,
+} from './user-messages.ts';
 
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
@@ -566,9 +574,11 @@ export function compactConversationHistory(
   const keepTail = nonSystem.slice(splitIdx);
   const dropped = withoutFillers(nonSystem.slice(0, splitIdx));
   if (dropped.length === 0) return messages;
-  const summaryLines = dropped
-    .slice(-12)
-    .map((m) => `[${m.role}] ${firstChars(withoutUserMessages(m).replace(/\s+/g, ' '), 160)}`);
+  const summaryLines = [
+    // What was said before an earlier summary stands only there.
+    ...dropped.filter(isSummary).map((m) => `[earlier summary] ${shortened(withoutUserMessages(m), Math.max(160, Math.floor(maxChars / 4)))}`),
+    ...dropped.filter((m) => !isSummary(m)).slice(-12).map((m) => `[${m.role}] ${firstChars(m.content.replace(/\s+/g, ' '), 160)}`),
+  ];
   const written = userMessagesSection(dropped, Math.floor(maxChars / 8));
   const summaryMessage: ConversationMessage = {
     role: 'user',

@@ -10,6 +10,7 @@ import {
   CLOUDFLARE_VAULT_SECRET_KEYS,
   CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY,
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
+  DEFAULT_CLOUDFLARE_CONFIG,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
@@ -25,14 +26,58 @@ import { isOwnIngressRule } from './resources.ts';
 import { collectExtraCloudflareSecrets, extractVaultSecretKey } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
+  type CloudflareControlPlaneConfig,
+  type CloudflareDeployedThing,
   type CloudflareDisableInput,
   type CloudflareDisableResult,
   type CloudflareProvisionStep,
+  type CloudflareProvisionedResources,
   type CloudflareTunnelIngressRule,
 } from './types.ts';
 
+/** Which kinds of things are to be deleted. */
+function askedFor(input: CloudflareDisableInput): ReadonlySet<string> {
+  const isKeyAsked = input.deleteTunnel || input.deleteAccess || input.revokeOperationalToken;
+  const kinds: readonly (readonly [boolean | undefined, readonly string[]])[] = [
+    [input.deleteDns, ['dns-record', 'preview-name']],
+    [input.deleteTunnel, ['tunnel']],
+    [input.deleteAccess, ['access-application', 'access-app', 'access-service-token', 'service-token']],
+    [input.deleteSecretsStore, ['secrets-store']],
+    [input.deleteR2, ['r2-bucket', 'r2']],
+    [input.deleteKv, ['kv-namespace', 'kv']],
+    [input.deleteQueues, ['queue', 'dead-letter-queue']],
+    [isKeyAsked, ['key']],
+  ];
+  return new Set(kinds.flatMap(([isAsked, names]) => (isAsked ? names : [])));
+}
+
+/** `unsure`: the key can't tell whether it works in the account, so "not found" there doesn't mean that something is gone. */
+type Reach = 'works' | 'unsure' | 'not there';
+
+/** What deletes something in one account. */
+interface DisableWork {
+  readonly ctx: CloudflareManagerRuntimeContext;
+  readonly input: CloudflareDisableInput;
+  readonly config: CloudflareControlPlaneConfig;
+  readonly clientIn: (accountId: string) => Promise<CloudflareApiClient>;
+  readonly formatDisableErr: (err: unknown) => Promise<string>;
+}
+
+async function deleteOrMiss(op: () => Promise<unknown>): Promise<'deleted' | 'already-missing'> {
+  try {
+    await op();
+    return 'deleted';
+  } catch (err) {
+    if (err instanceof CloudflareControlPlaneError && err.status === 404) {
+      return 'already-missing';
+    }
+    throw err;
+  }
+}
+
 /**
  * Clean deprovisioning & teardown: stops connector, optionally removes Access/DNS/Tunnel/Operational Token & vault secrets.
+ * Without an account it goes through all that GoodVibes has something in.
  */
 export async function disableOperation(
   ctx: CloudflareManagerRuntimeContext,
@@ -43,22 +88,19 @@ export async function disableOperation(
   steps.push({ name: 'tunnel-connector-stop', status: 'ok', message: 'Stopped cloudflared tunnel connector.' });
 
   const config = ctx.state.readConfig();
-  const provisioned = ctx.state.readProvisioned();
-  const accountId = cleanString(input.accountId) || provisioned?.accountId || config.accountId || ctx.state.readBegun()[0]?.accountId || '';
-  const sameAccountProvisioned = provisioned && provisioned.accountId === accountId ? provisioned : null;
-  const sameAccountConfig = config.accountId === accountId ? config : null;
+  const records = new Map(ctx.state.readAllProvisioned().map((record) => [record.accountId, record]));
+  const askedAccount = cleanString(input.accountId);
+  const withThings = [...new Set([...records.keys(), ...ctx.state.readBegun().map((thing) => thing.accountId)])];
+  const inUse = askedAccount || config.accountId || withThings[0] || '';
 
-  let client: CloudflareApiClient | undefined;
+  const clients = new Map<string, CloudflareApiClient>();
   let cachedDisableSecrets: readonly string[] | undefined;
-  const ensureClient = async (): Promise<CloudflareApiClient> => {
-    if (!client) {
-      const created = await createClientWithSecrets(ctx, {
-        ...input,
-        accountId: accountId || undefined,
-      });
-      client = created.client;
-      cachedDisableSecrets = created.baseSecrets;
-    }
+  const clientIn = async (accountId: string): Promise<CloudflareApiClient> => {
+    const known = clients.get(accountId);
+    if (known) return known;
+    const { client, baseSecrets } = await createClientWithSecrets(ctx, { ...input, accountId: accountId || undefined });
+    clients.set(accountId, client);
+    cachedDisableSecrets = [...cachedDisableSecrets ?? [], ...baseSecrets];
     return client;
   };
   const formatDisableErr = async (err: unknown): Promise<string> => {
@@ -81,19 +123,184 @@ export async function disableOperation(
     return redactLocalText(err instanceof Error ? err.message : String(err), extra);
   };
 
-  const ignoreNotFound = async (op: () => Promise<unknown>): Promise<'deleted' | 'already-missing'> => {
+  const reachOf = async (accountId: string): Promise<Reach> => {
+    const api = await clientIn(accountId).catch(() => undefined);
+    // In the account in use it is said of each thing why it stays.
+    if (!api) return accountId === inUse ? 'unsure' : 'not there';
+    const accounts = await api.listAccounts().catch(() => []);
+    ctx.state.noteAccounts(accounts);
+    if (accounts.some(({ id }) => id === accountId)) return 'works';
     try {
-      await op();
-      return 'deleted';
+      await api.listTunnels(accountId, { name: DEFAULT_CLOUDFLARE_CONFIG.tunnelName, isDeleted: false });
+      return 'works';
     } catch (err) {
-      if (err instanceof CloudflareControlPlaneError && err.status === 404) {
-        return 'already-missing';
-      }
-      throw err;
+      if (!(err instanceof CloudflareControlPlaneError) || ![400, 401, 403, 404].includes(err.status)) return 'unsure';
+      if (accountId !== inUse || accounts.length > 0) return 'not there';
+      // The key of the account in use may be allowed neither, and still do what it was made for.
+      return err.status === 404 ? 'unsure' : 'works';
     }
   };
 
-  let nextProvisioned = sameAccountProvisioned ? { ...sameAccountProvisioned } : provisioned;
+  const work: DisableWork = { ctx, input, config, clientIn, formatDisableErr };
+  const kinds = askedFor(input);
+  const thingsIn = (accountId: string): readonly CloudflareDeployedThing[] => describeDeployedResources(
+    records.get(accountId) ?? null,
+    ctx.state.readBegun().filter((thing) => thing.accountId === accountId),
+  ).filter(({ kind }) => kinds.has(kind));
+  const elsewhere = askedAccount ? [] : withThings.filter((id) => id !== inUse && thingsIn(id).length > 0);
+  for (const accountId of [inUse, ...elsewhere]) {
+    const things = thingsIn(accountId);
+    const reach = things.length > 0 ? await reachOf(accountId) : 'works';
+    const place = ctx.state.placeOf(accountId, accountId === inUse);
+    const inPlace = `${place.charAt(0).toUpperCase()}${place.slice(1)}`;
+    if (reach === 'not there') {
+      const names = things.map(({ message }) => `${message.charAt(0).toLowerCase()}${message.slice(1)}`).join('; ');
+      steps.push({
+        name: 'account-not-reached',
+        status: 'warning',
+        message: `${inPlace} these stay, because GoodVibes has no key that works there: ${names}. Make a key for that account, then switch off and delete once more.`,
+      });
+      continue;
+    }
+    const { provisioned, steps: done } = await disableInAccount(work, accountId, records.get(accountId) ?? null, reach === 'works');
+    if (provisioned) records.set(accountId, provisioned);
+    else records.delete(accountId);
+    steps.push(...done.map((step) => (accountId === inUse ? step : { ...step, message: `${inPlace}: ${step.message}` })));
+  }
+
+  let opTokenRevoked = false;
+  if (input.revokeOperationalToken) {
+    const opRecord = ctx.operationalTokens.readRecord();
+    if (opRecord && (!askedAccount || opRecord.accountId === askedAccount)) {
+      try {
+        const bootstrapToken = cleanString(input.bootstrapToken);
+        let revClient: CloudflareApiClient;
+        if (bootstrapToken) {
+          const rev = await createClientForToken(ctx, bootstrapToken);
+          revClient = rev.client;
+          cachedDisableSecrets = rev.baseSecrets;
+        } else {
+          revClient = await clientIn(opRecord.accountId);
+        }
+        const revRes = await deleteOrMiss(() => revClient.revokeUserToken(opRecord.tokenId));
+        ctx.operationalTokens.clearRecord();
+        await ctx.operationalTokens.deleteSecret(CLOUDFLARE_OPERATIONAL_TOKEN_KEY);
+        opTokenRevoked = true;
+        steps.push({
+          name: 'revoke-operational-token',
+          status: 'ok',
+          message:
+            revRes === 'deleted'
+              ? `Revoked operational token ${opRecord.tokenId}.`
+              : `Operational token ${opRecord.tokenId} was already revoked (404).`,
+          resourceId: opRecord.tokenId,
+        });
+      } catch (err) {
+        steps.push({
+          name: 'revoke-operational-token',
+          status: 'warning',
+          message: `GoodVibes' own key (${opRecord.tokenId}) could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
+          resourceId: opRecord.tokenId,
+        });
+      }
+    }
+  }
+
+  const clearedVaultKeys = new Set<string>();
+  if (input.clearVaultSecrets) {
+    if (!ctx.secretStore?.delete) {
+      steps.push({
+        name: 'clear-vault-secrets',
+        status: 'warning',
+        message: 'The saved keys for Cloudflare could not be deleted here.',
+      });
+    } else {
+      const keysToClear = new Set<string>(CLOUDFLARE_VAULT_SECRET_KEYS);
+      for (const ref of [
+        config.apiTokenRef,
+        config.tunnelTokenRef,
+        config.accessServiceTokenRef,
+        config.workerTokenRef,
+        config.workerClientTokenRef,
+      ]) {
+        const customKey = extractVaultSecretKey(ref);
+        if (customKey) keysToClear.add(customKey);
+      }
+      const failedKeys: string[] = [];
+      for (const key of keysToClear) {
+        try {
+          await ctx.secretStore.delete(key);
+          clearedVaultKeys.add(key);
+        } catch {
+          failedKeys.push(key);
+        }
+      }
+      const preserveOpRecordForRetry =
+        Boolean(input.revokeOperationalToken) && !opTokenRevoked && ctx.operationalTokens.readRecord() !== null;
+      if (clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) && !preserveOpRecordForRetry) {
+        ctx.operationalTokens.clearRecord();
+      }
+      steps.push({
+        name: 'clear-vault-secrets',
+        status: failedKeys.length === 0 ? 'ok' : 'warning',
+        message:
+          failedKeys.length === 0
+            ? 'Cleared Cloudflare secrets from vault.'
+            : `These saved keys for Cloudflare could not be deleted here: ${failedKeys.join(', ')}.`,
+      });
+    }
+  }
+
+  if (input.persistConfig !== false) {
+    const apiTokenVaultKey = extractVaultSecretKey(config.apiTokenRef);
+    const shouldClearRef = (ref: string, defaultKeys: readonly string[]): boolean => {
+      const refKey = extractVaultSecretKey(ref);
+      if (refKey) return clearedVaultKeys.has(refKey);
+      if (cleanString(ref).length > 0) return false;
+      return defaultKeys.every((k) => clearedVaultKeys.has(k));
+    };
+    const shouldClearApiTokenRef = shouldClearRef(config.apiTokenRef, [
+      CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
+      CLOUDFLARE_API_TOKEN_KEY,
+    ]);
+    const shouldClearTunnelTokenRef = shouldClearRef(config.tunnelTokenRef, [CLOUDFLARE_TUNNEL_TOKEN_KEY]);
+    const shouldClearAccessTokenRef = shouldClearRef(config.accessServiceTokenRef, [CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY]);
+    const shouldClearWorkerOpRef = shouldClearRef(config.workerTokenRef, [CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY]);
+    const shouldClearWorkerClientRef = shouldClearRef(config.workerClientTokenRef, [CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY]);
+    ctx.state.updateConfig({
+      enabled: false,
+      ...(opTokenRevoked && apiTokenVaultKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY ? { apiTokenRef: '' } : {}),
+      ...(input.clearVaultSecrets
+        ? {
+            ...(shouldClearApiTokenRef ? { apiTokenRef: '' } : {}),
+            ...(shouldClearTunnelTokenRef ? { tunnelTokenRef: '' } : {}),
+            ...(shouldClearAccessTokenRef ? { accessServiceTokenRef: '' } : {}),
+            ...(shouldClearWorkerOpRef ? { workerTokenRef: '' } : {}),
+            ...(shouldClearWorkerClientRef ? { workerClientTokenRef: '' } : {}),
+          }
+        : {}),
+    });
+  }
+
+  return { ok: true, steps, remainingDeployed: ctx.state.deployedThings(inUse, [...records.values()]) };
+}
+
+/** Deletes what is asked for in one account, and gives what stays in its record. */
+async function disableInAccount(
+  { ctx, input, config, clientIn, formatDisableErr }: DisableWork,
+  accountId: string,
+  sameAccountProvisioned: CloudflareProvisionedResources | null,
+  isGoneWhenMissing: boolean,
+): Promise<{ readonly provisioned: CloudflareProvisionedResources | null; readonly steps: readonly CloudflareProvisionStep[] }> {
+  const steps: CloudflareProvisionStep[] = [];
+  const sameAccountConfig = config.accountId === accountId ? config : null;
+  const ensureClient = (): Promise<CloudflareApiClient> => clientIn(accountId);
+  const ignoreNotFound = async (op: () => Promise<unknown>): Promise<'deleted' | 'already-missing'> => {
+    if (isGoneWhenMissing) return deleteOrMiss(op);
+    await op();
+    return 'deleted';
+  };
+  let nextProvisioned = sameAccountProvisioned;
 
   const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
   const tunnelAdopted = Boolean(
@@ -921,119 +1128,28 @@ export async function disableOperation(
   for (const [kind, isDeleted] of begunKinds) {
     if (!isDeleted) continue;
     const leadsHere = dnsStillPresent || tunnelIngressStillLive || begun.all('dns-record').length > 0 || begun.all('tunnel').length > 0;
-    if (kind === 'access-app' && leadsHere) continue;
     for (const thing of begun.all(kind)) {
       const what = describeBegun(thing);
+      if (kind === 'access-app' && leadsHere) {
+        steps.push({ name: 'delete-begun', status: 'warning', message: `${what} stays, so that GoodVibes is not open to everybody: its DNS record or the tunnel is still there.` });
+        continue;
+      }
       try {
-        await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
+        const wasThere = await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
         begun.drop(kind, thing.name);
-        steps.push({ name: 'delete-begun', status: 'ok', message: `${what} was not finished and is deleted.` });
+        const message = !wasThere
+          ? `${what} is not at Cloudflare.`
+          : thing.isUnclear
+            ? `${what} was made after all and is deleted.`
+            : `${what} was not finished and is deleted.`;
+        steps.push({ name: 'delete-begun', status: 'ok', message });
       } catch (err) {
         steps.push({ name: 'delete-begun', status: 'warning', message: `${what} could not be deleted: ${await formatDisableErr(err)}` });
       }
     }
   }
 
-  let opTokenRevoked = false;
-  if (input.revokeOperationalToken) {
-    const opRecord = ctx.operationalTokens.readRecord();
-    if (opRecord && (!accountId || opRecord.accountId === accountId)) {
-      try {
-        const bootstrapToken = cleanString(input.bootstrapToken);
-        let revClient: CloudflareApiClient;
-        if (bootstrapToken) {
-          const rev = await createClientForToken(ctx, bootstrapToken);
-          revClient = rev.client;
-          cachedDisableSecrets = rev.baseSecrets;
-        } else {
-          revClient = await ensureClient();
-        }
-        const revRes = await ignoreNotFound(() => revClient.revokeUserToken(opRecord.tokenId));
-        ctx.operationalTokens.clearRecord();
-        await ctx.operationalTokens.deleteSecret(CLOUDFLARE_OPERATIONAL_TOKEN_KEY);
-        opTokenRevoked = true;
-        steps.push({
-          name: 'revoke-operational-token',
-          status: 'ok',
-          message:
-            revRes === 'deleted'
-              ? `Revoked operational token ${opRecord.tokenId}.`
-              : `Operational token ${opRecord.tokenId} was already revoked (404).`,
-          resourceId: opRecord.tokenId,
-        });
-      } catch (err) {
-        steps.push({
-          name: 'revoke-operational-token',
-          status: 'warning',
-          message: `GoodVibes' own key (${opRecord.tokenId}) could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
-          resourceId: opRecord.tokenId,
-        });
-      }
-    }
-  }
-
-  const clearedVaultKeys = new Set<string>();
-  if (input.clearVaultSecrets) {
-    if (!ctx.secretStore?.delete) {
-      steps.push({
-        name: 'clear-vault-secrets',
-        status: 'warning',
-        message: 'The saved keys for Cloudflare could not be deleted here.',
-      });
-    } else {
-      const keysToClear = new Set<string>(CLOUDFLARE_VAULT_SECRET_KEYS);
-      for (const ref of [
-        config.apiTokenRef,
-        config.tunnelTokenRef,
-        config.accessServiceTokenRef,
-        config.workerTokenRef,
-        config.workerClientTokenRef,
-      ]) {
-        const customKey = extractVaultSecretKey(ref);
-        if (customKey) keysToClear.add(customKey);
-      }
-      const failedKeys: string[] = [];
-      for (const key of keysToClear) {
-        try {
-          await ctx.secretStore.delete(key);
-          clearedVaultKeys.add(key);
-        } catch {
-          failedKeys.push(key);
-        }
-      }
-      const preserveOpRecordForRetry =
-        Boolean(input.revokeOperationalToken) && !opTokenRevoked && ctx.operationalTokens.readRecord() !== null;
-      if (clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) && !preserveOpRecordForRetry) {
-        ctx.operationalTokens.clearRecord();
-      }
-      steps.push({
-        name: 'clear-vault-secrets',
-        status: failedKeys.length === 0 ? 'ok' : 'warning',
-        message:
-          failedKeys.length === 0
-            ? 'Cleared Cloudflare secrets from vault.'
-            : `These saved keys for Cloudflare could not be deleted here: ${failedKeys.join(', ')}.`,
-      });
-    }
-  }
-
   if (input.persistConfig !== false) {
-    const apiTokenVaultKey = extractVaultSecretKey(config.apiTokenRef);
-    const shouldClearRef = (ref: string, defaultKeys: readonly string[]): boolean => {
-      const refKey = extractVaultSecretKey(ref);
-      if (refKey) return clearedVaultKeys.has(refKey);
-      if (cleanString(ref).length > 0) return false;
-      return defaultKeys.every((k) => clearedVaultKeys.has(k));
-    };
-    const shouldClearApiTokenRef = shouldClearRef(config.apiTokenRef, [
-      CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
-      CLOUDFLARE_API_TOKEN_KEY,
-    ]);
-    const shouldClearTunnelTokenRef = shouldClearRef(config.tunnelTokenRef, [CLOUDFLARE_TUNNEL_TOKEN_KEY]);
-    const shouldClearAccessTokenRef = shouldClearRef(config.accessServiceTokenRef, [CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY]);
-    const shouldClearWorkerOpRef = shouldClearRef(config.workerTokenRef, [CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY]);
-    const shouldClearWorkerClientRef = shouldClearRef(config.workerClientTokenRef, [CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY]);
-
     const accessFullyCleared = Boolean(
       input.deleteAccess
         && (!accessAppId || accessAppDeleted)
@@ -1058,31 +1174,12 @@ export async function disableOperation(
         ...(sameAccountConfig && input.deleteAccess && accessAppDeleted ? { accessAppId: '', accessAppAud: '' } : {}),
         ...(sameAccountConfig && input.deleteAccess && accessServiceTokenDeleted ? { accessServiceTokenId: '', accessServiceTokenRef: '' } : {}),
         ...(sameAccountConfig && accessFullyCleared ? { accessTeamDomain: '' } : {}),
-        ...(sameAccountConfig
-        && input.revokeOperationalToken
-        && opTokenRevoked
-        && apiTokenVaultKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY
-          ? { apiTokenRef: '' }
-          : {}),
-        ...(input.clearVaultSecrets
-          ? {
-              ...(shouldClearApiTokenRef ? { apiTokenRef: '' } : {}),
-              ...(shouldClearTunnelTokenRef ? { tunnelTokenRef: '' } : {}),
-              ...(shouldClearAccessTokenRef ? { accessServiceTokenRef: '' } : {}),
-              ...(shouldClearWorkerOpRef ? { workerTokenRef: '' } : {}),
-              ...(shouldClearWorkerClientRef ? { workerClientTokenRef: '' } : {}),
-            }
-          : {}),
       });
       if (sameAccountProvisioned !== null) {
-        ctx.state.replaceProvisioned(nextProvisioned);
+        ctx.state.replaceProvisionedIn(accountId, nextProvisioned);
       }
     });
   }
 
-  return {
-    ok: true,
-    steps,
-    remainingDeployed: describeDeployedResources(nextProvisioned, ctx.state.readBegun()),
-  };
+  return { provisioned: nextProvisioned, steps };
 }

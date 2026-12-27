@@ -285,8 +285,8 @@ export class JobsElsewhere {
     const written = messages[at];
     const earlierReplies = messages.slice(0, Math.max(at, 0)).filter((message) => message.id.startsWith(FROM_AGENT));
     const earlier = earlierReplies.map(({ content }) => (content ? content + BETWEEN_REPLIES : '')).join('');
-    // Without a word of the agent yet there is only its task.
-    const isBeside = session.status !== 'idle' || messages.length > Math.max(at, 0) + 1;
+    // Without a word of the agent yet there is only its task. A chat that is just going back does not wait for the agent.
+    const isBeside = session.status !== 'idle' || daemon.engine.isHeld(session.id) || messages.length > Math.max(at, 0) + 1;
     const agent: AgentElsewhere = {
       jobId: lease.jobId,
       sessionId: session.id,

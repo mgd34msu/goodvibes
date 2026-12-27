@@ -85,7 +85,7 @@ import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
 import {
-  draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
+  draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
@@ -2728,6 +2728,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const prompt = picked && prompts[Number(picked.id)];
     if (prompt) {
       tui.composer.setEarlier(prompt);
+      if (tui.composer.namesLostFiles()) setTransientStatus(FILES_NOT_KEPT);
       renderNow();
     }
   };
@@ -2780,7 +2781,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       edited = openExternalEditor(tui.composer.getExpandedText());
     });
     if (edited.ok) {
-      tui.composer.setEarlier(edited.text);
+      tui.composer.setChanged(edited.text);
       setTransientStatus('Your text is back from the editor');
     } else if (edited.error) {
       setTransientStatus(edited.error);

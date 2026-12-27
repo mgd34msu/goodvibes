@@ -19,7 +19,7 @@ import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -1685,8 +1685,14 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'delete') { tui.composer.deleteForward(); actions.renderNow(); return; }
   if (ev.name === 'left') { tui.composer.moveLeft(); actions.renderNow(); return; }
   if (ev.name === 'right') { tui.composer.moveRight(); actions.renderNow(); return; }
-  if (ev.name === 'up') { tui.composer.moveUpOrHistory(); actions.renderNow(); return; }
-  if (ev.name === 'down') { tui.composer.moveDownOrHistory(); actions.renderNow(); return; }
+  if (ev.name === 'up' || ev.name === 'down') {
+    const before = tui.composer.getDisplayText();
+    if (ev.name === 'up') tui.composer.moveUpOrHistory();
+    else tui.composer.moveDownOrHistory();
+    if (tui.composer.getDisplayText() !== before && tui.composer.namesLostFiles()) actions.setTransientStatus(FILES_NOT_KEPT);
+    actions.renderNow();
+    return;
+  }
   if (ev.char && !ev.ctrl && !ev.alt) {
     tui.composer.insert(ev.char);
     actions.renderNow();

@@ -32,6 +32,10 @@
       "types": "./src/failed-modules.ts",
       "default": "./src/failed-modules.ts"
     },
+    "./file-head": {
+      "types": "./src/file-head.ts",
+      "default": "./src/file-head.ts"
+    },
     "./fleet-rows": {
       "types": "./src/fleet-rows.ts",
       "default": "./src/fleet-rows.ts"

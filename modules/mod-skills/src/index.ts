@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
+import { textsInHead } from '@goodvibes/contracts/file-head';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -923,10 +924,7 @@ function stripMatchedQuotes(val: string): string {
   return val;
 }
 
-/**
- * Two-tier lightweight YAML frontmatter parser supporting scalars, flow lists (`[a, b]`),
- * and multi-line `- item` YAML lists for progressive disclosure.
- */
+/** What the head of a skill says about it. A list stands in one line, `[a, b]`, or has a line `- a` for each item. */
 export function parseSkillFrontmatter(rawContent: string): {
   readonly name?: string | undefined;
   readonly description?: string | undefined;
@@ -939,8 +937,9 @@ export function parseSkillFrontmatter(rawContent: string): {
   const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content);
   if (!m) return { triggers: [], tags: [], requiresEnv: [], requiresCommands: [] };
 
-  let name: string | undefined;
-  let description: string | undefined;
+  const texts = textsInHead(m[1]!);
+  const name = texts.get('name');
+  const description = texts.get('description');
   const lists = new Map<string, string[]>([
     ['triggers', []],
     ['tags', []],
@@ -983,13 +982,7 @@ export function parseSkillFrontmatter(rawContent: string): {
       } else {
         targetList.push(stripMatchedQuotes(rawVal));
       }
-      continue;
     }
-
-    if (!rawVal || rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') continue;
-    const v = stripMatchedQuotes(rawVal);
-    if (key === 'name' && v) name = v;
-    if (key === 'description' && v) description = v;
   }
 
   return {

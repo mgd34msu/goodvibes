@@ -67,6 +67,16 @@ export interface ProgramRecords {
   readonly folders: readonly string[];
 }
 
+/** Where a folder with records really is. */
+function placeOf(path: string): string {
+  try {
+    return resolvePathThroughSymlinks(path);
+  } catch {
+    // A link that leads to itself.
+    return path;
+  }
+}
+
 export class DaemonUsageHistory {
   private readonly thread: UsageHistoryThread;
   private readonly ledger: UsageLedger;
@@ -122,8 +132,8 @@ export class DaemonUsageHistory {
 
   /** What is new in folders that will not be read again. */
   async readLast({ program, folders }: ProgramRecords): Promise<void> {
-    const known = new Set((this.folders.get(program) ?? []).map(({ path }) => resolvePathThroughSymlinks(path)));
-    const left = folders.filter((path) => !known.has(resolvePathThroughSymlinks(path)));
+    const known = new Set((this.folders.get(program) ?? []).map(({ path }) => placeOf(path)));
+    const left = folders.filter((path) => !known.has(placeOf(path)));
     if (left.length === 0 || !this.isCounted(program)) return;
     await this.thread.ask('readNow', { program, folders: left.map((path) => ({ path })) });
   }
@@ -283,12 +293,12 @@ export class DaemonUsageHistory {
     const folders = drivers.get(program)?.recordFolders?.();
     const found = new Map<string, ProgramFolders['folders'][number]>();
     if (folders) {
-      found.set(resolvePathThroughSymlinks(folders.account), { path: folders.account, isSubscription: harnessProviderService.isSubscription(program) });
+      found.set(placeOf(folders.account), { path: folders.account, isSubscription: harnessProviderService.isSubscription(program) });
     }
     const ofAgents = [...ALSO_RECORDED].flatMap(([acpAgentId, recorded]) =>
       recorded.program === program ? programAccounts.startNow({ driverId: 'acp', acpAgentId })?.variables[recorded.folder] ?? [] : []);
     for (const path of [...folders?.others ?? [], ...ofAgents]) {
-      const place = resolvePathThroughSymlinks(path);
+      const place = placeOf(path);
       if (!found.has(place)) found.set(place, { path });
     }
     return [...found.values()];

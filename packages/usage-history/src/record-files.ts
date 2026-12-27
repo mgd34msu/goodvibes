@@ -11,9 +11,10 @@ export interface RecordFile {
   readonly inode: number;
 }
 
+/** Also where a link leads nowhere, or to itself. */
 export function isMissing(err: unknown): boolean {
   const { code } = (err ?? {}) as { readonly code?: unknown };
-  return code === 'ENOENT' || code === 'ENOTDIR';
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
 export async function recordFile(path: string): Promise<RecordFile | undefined> {

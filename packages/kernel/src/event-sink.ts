@@ -2016,13 +2016,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.pageOfOutbox('unknown', limit).rows;
   }
 
-  /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. */
+  /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. One that failed for good can be abandoned, too. */
   resolveUnknownOutboxRow(id: number, resolution: 'requeue' | 'abandon'): boolean {
     if (this.closed) return false;
     if (resolution === 'abandon') {
-      const res = this.db.query(
-        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'You dropped it without knowing whether it went through.' WHERE id = ? AND status = 'unknown'",
-      ).run(id);
+      const res = this.db.query(`
+        UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = CASE status
+          WHEN 'unknown' THEN 'You dropped it without knowing whether it went through.' ELSE 'You dropped it after it failed at every try.' END
+        WHERE id = ? AND status IN ('unknown', 'dead_letter')
+      `).run(id);
       if (res.changes > 0) {
         this.db.query(
           "DELETE FROM outbox WHERE status = 'abandoned' AND id NOT IN (SELECT id FROM outbox WHERE status = 'abandoned' ORDER BY id DESC LIMIT 200)",

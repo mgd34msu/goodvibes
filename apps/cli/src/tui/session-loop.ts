@@ -84,7 +84,7 @@ import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
 import {
-  draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
+  draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
@@ -224,6 +224,7 @@ import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { openMeasurementScreen } from './measurement-screen.ts';
+import { openOutboxScreen } from './outbox-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
@@ -1071,6 +1072,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'chat-handover',
     'tailscale',
     'measurements',
+    'outbox',
     'speech',
     'work',
     'mail',
@@ -1284,6 +1286,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
+    if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
@@ -2437,13 +2440,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ...screenHooks,
       out: (s) => write(s, false),
       errOut: (s) => write(s, true),
-      messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      messageHooks: messageHooksFor(line),
+      sayingItself: async (change) => {
+        tui.sayingItself += 1;
+        try {
+          return await change();
+        } finally {
+          tui.sayingItself -= 1;
+        }
+      },
       holdMessage: (message) => {
         const draft = draftOfSent(message);
         // What is entered behind this line goes out after the message.
         const waiting = tui.entered.findIndex(({ isQueued }) => !isQueued);
         followMessage(line, draft, waiting < 0 ? tui.entered.length : waiting);
-        return { hooks: messageHooksFor(line, draft), letGo: () => endLine(line) };
+        return messageHooksFor(line, draft);
       },
       commandView: commandViewFor(line, hasBegun),
       getSessionId: () => line.sessionId,
@@ -2559,6 +2570,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+      { id: '__modal:outbox', label: 'Cut Off or Not Delivered', category: 'Screen', detail: 'Replies, messages and notifications that a restart cut off or that failed at every try' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
       ...tui.commands
@@ -2595,6 +2607,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
+    if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
@@ -2714,13 +2727,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
-      title: 'What You Wrote Before (Ctrl+R)',
+      title: 'What You Wrote Before',
       ...promptsToPick(prompts),
       placeholder: 'Search what you wrote',
     });
     const prompt = picked && prompts[Number(picked.id)];
     if (prompt) {
       tui.composer.setEarlier(prompt);
+      if (tui.composer.namesLostFiles()) setTransientStatus(FILES_NOT_KEPT);
       renderNow();
     }
   };
@@ -2773,7 +2787,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       edited = openExternalEditor(tui.composer.getExpandedText());
     });
     if (edited.ok) {
-      tui.composer.setEarlier(edited.text);
+      tui.composer.setChanged(edited.text);
       setTransientStatus('Your text is back from the editor');
     } else if (edited.error) {
       setTransientStatus(edited.error);
@@ -2817,6 +2831,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return tui.files.soFar();
       },
       onSent: () => noteEntered(tui, line, undefined),
+      onWaiting: () => {
+        // What stands above the box shows that it waits.
+        if (tui.closed || tui.client.getState().connection === 'connected' || tui.entered.some((message) => message.line === line)) return;
+        showNote(tui, 'There is no connection. The message goes out once it is back.', false, undefined, line.sessionId);
+        renderNow();
+      },
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
@@ -2979,7 +2999,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
-    const isSent = isMessage || command === 'steer';
+    // With no text of its own `/retry` has nothing that would have to be kept.
+    const isSent = isMessage || command === 'steer' || /^\/retry\s/i.test(trimmed);
     const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
@@ -3524,7 +3545,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
         void screenHooks.refreshTools();
       }),
-      howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
+      howToChoose: 'Choose it under Hosts in the menu.',
     });
   }).finally(async () => {
     tui.closed = true;

@@ -70,7 +70,7 @@ import {
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { withItNotice } from '../tui-helpers.ts';
-import type { HeldMessage, TakenBackMessage } from '../taken-back.ts';
+import type { TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
@@ -597,8 +597,10 @@ export interface FullScreenTuiDeps {
       /** The line goes out as a message, and then again with the id the message got. */
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly messageHooks: MessageHooks;
-      /** Keeps a message that is taken out of the chat of this line, to be sent again, until it has arrived. */
-      readonly holdMessage: (message: TakenBackMessage) => HeldMessage;
+      /** Keeps a message that was taken out of the chat of this line, to be sent again, until it has arrived. */
+      readonly holdMessage: (message: TakenBackMessage) => MessageHooks;
+      /** Runs what changes which messages the chat shows, when the line says so itself. */
+      readonly sayingItself: <T>(change: () => Promise<T>) => Promise<T>;
       readonly commandView: CommandView;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
@@ -853,6 +855,8 @@ export interface TuiSessionState extends KeptChats {
   dismissedSuggestion: string | undefined;
   /** The failed reply that is being tried again, until that has begun. */
   retriedReply: string | undefined;
+  /** So many lines are changing which messages the chat shows, and say it themselves. */
+  sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
@@ -1172,6 +1176,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
     retriedReply: undefined,
+    sayingItself: 0,
     usage: new UsageHistories(),
     conversationTotals: { askedFor: undefined, known: new Map() },
   };

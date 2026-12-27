@@ -52,6 +52,7 @@ import {
   folderOfSessionHere,
   inStartFolder,
   isOnThisComputer,
+  lastChat,
   placeOfSession,
   placeOnHost,
   projectToStartIn,
@@ -205,46 +206,40 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   });
   const switchInteractiveHost = async (
     target: string,
-    onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
+    onHostSwitched: (nextSid: string) => Promise<void> | void,
   ) => {
     if (parsed.sshTarget) {
       throw new Error(HOST_OVER_SSH);
     }
-    const switched = await hostController.switchHost(target);
-    let switchedSessionId: string | undefined;
-    const { sessions: peerSessions, projects } = switched.snapshot ?? activeClient.getState();
-    const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
-    let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
-    if (!stillExists) {
-      const { folder } = await placeOnHost(activeClient, { sessions: peerSessions, projects }, cwd);
-      const peerProj = await projectToStartIn(activeClient, folder).catch(() => null);
-      if (peerProj?.id) {
-        state.startedIn = peerProj;
-      }
-      const candidateSession = peerSessions[0]
-        ?? (await activeClient.call<SessionRecord>('session.create', {
-          ...inStartFolder(state.startedIn),
-          title: 'Terminal session',
-        }).catch(() => null));
-      if (candidateSession?.id) {
-        switchedSessionId = candidateSession.id;
-        nextSid = candidateSession.id;
-      }
-    } else {
-      const matchedPeerSession = peerSessions.find((s) => s.id === state.activeSessionId);
-      if (matchedPeerSession?.projectId && matchedPeerSession.projectId !== state.startedIn.id) {
-        state.startedIn = { id: matchedPeerSession.projectId, path: folderOfSession(activeClient, matchedPeerSession.id, cwd) };
-      }
-    }
-    if (nextSid) {
-      await activeClient.loadSessionDetail(nextSid).catch(() => {});
-    }
+    let startedThere: StartedIn | undefined;
+    let openThere: string | undefined;
+    const switched = await hostController.switchHost(target, {
+      getReady: async (client, there) => {
+        const same = there.sessions.find((s) => s.id === state.activeSessionId);
+        if (same) {
+          if (same.projectId !== state.startedIn.id) startedThere = { id: same.projectId, path: folderOfSession(client, same.id, cwd) };
+          return;
+        }
+        const last = lastChat(there.sessions);
+        try {
+          startedThere = await projectToStartIn(client, (await placeOnHost(client, there, cwd)).folder);
+        } catch (err) {
+          // It is only needed for a new chat.
+          if (!last) throw err;
+          startedThere = { id: last.projectId, path: folderOfSession(client, last.id, cwd) };
+        }
+        openThere = last?.id ?? (await client.call<SessionRecord>('session.create', { ...inStartFolder(startedThere), title: 'Terminal session' })).id;
+      },
+    });
+    state.startedIn = startedThere ?? state.startedIn;
+    const nextSid = openThere ?? state.activeSessionId;
+    await activeClient.loadSessionDetail(nextSid).catch(() => {});
     // Always reset host-bound prompt/command/session state on every host switch,
     // even when the peer happens to share the same session ID.
     await onHostSwitched(nextSid);
     return {
       ...switched,
-      ...(switchedSessionId ? { switchedSessionId } : {}),
+      ...(openThere ? { switchedSessionId: openThere } : {}),
     };
   };
   const savedThemeSetting = await activeClient.call<{ value: unknown }>('settings.get', { key: 'display.theme' }).catch(() => ({ value: null }));
@@ -547,7 +542,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           ? await activeClient.call<ProgramCommands>('session.commands', { sessionId: curSid }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Ctrl+K searches the screens and actions, and /help lists the commands.\n`);
+          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". /menu searches the screens and actions, and /help lists the commands.\n`);
           return;
         }
       } else {
@@ -688,6 +683,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               onModeChanged: (nextMode) => setLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
               onAutonomyChanged: setLevel,
               takenBack,
+              sayingItself: io.sayingItself,
               holdMessage: io.holdMessage,
               openPalette: io.openPalette,
               openWorkspaceModal: io.openWorkspaceModal,
@@ -701,10 +697,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 state.activeAutonomyLevel = undefined;
                 io.resetHostState?.();
                 io.setModeOverride(undefined);
-                if (nextSid) {
-                  state.activeSessionId = nextSid;
-                  io.setSessionId(nextSid);
-                }
+                state.activeSessionId = nextSid;
+                io.setSessionId(nextSid);
                 await io.refreshTools?.();
               }),
               refreshStatus: () => {},
@@ -743,9 +737,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
-        if (nextSid) {
-          state.activeSessionId = nextSid;
-        }
+        state.activeSessionId = nextSid;
       }),
       onRemovedByHost,
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),

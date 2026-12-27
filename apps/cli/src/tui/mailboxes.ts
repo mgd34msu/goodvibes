@@ -277,7 +277,7 @@ class MailboxesScreen extends PagesScreen<Page> {
               ),
             ]
           : tokenRows(this, draft.provider, draft.tokens, (tokens) => this.fill({ tokens }))),
-        { id: 'connect', label: again ? 'Sign in' : 'Connect', run: () => this.connect(again) },
+        { id: 'connect', label: again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
       ],
     };
   }

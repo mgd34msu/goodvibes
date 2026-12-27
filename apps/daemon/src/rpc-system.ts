@@ -701,7 +701,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'outbox.resolveUnknown',
     riskClass: 'admin',
-    description: 'Resolve an unknown outbox row by re-queuing or abandoning it',
+    description: 'Resolve an unknown outbox row by re-queuing or abandoning it, or abandon a dead-lettered one',
     inputSchema: z.object({
       id: z.number().int().positive(),
       resolution: z.enum(['requeue', 'abandon']),
@@ -772,7 +772,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const caller = requestPrincipalStorage.getStore();
       // A sign-in is no device, so it has none of its own to list.
       if (caller?.kind === 'user' && !isAdminPrincipal(caller)) return { devices: [] };
-      assertPhoneCommandCaller(caller, 'list the devices lent to the agent');
+      assertPhoneCommandCaller(caller);
       const devices = lentDevices.list();
       if (caller?.kind !== 'device') return { devices };
       const { deviceId } = caller;
@@ -814,7 +814,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }).optional(),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      assertPhoneCommandCaller(caller, 'list phone commands');
+      assertPhoneCommandCaller(caller);
       const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
       const commands = phoneCommandStore.list(
         {

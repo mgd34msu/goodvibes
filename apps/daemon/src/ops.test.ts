@@ -1271,7 +1271,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const rwBody = await rwRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
       expect(rwBody.ok).toBe(false);
       const rwErr = typeof rwBody.error === 'string' ? rwBody.error : (rwBody.error?.message ?? rwBody.message ?? '');
-      expect(rwErr).toMatch(/Cannot rewind session while status is "running"/i);
+      expect(rwErr).toContain('A reply is still running in this chat');
 
       // 15. G-R5 #5a: Origin allowlist rejects malformed / non-serialized Origins (paths, credentials, queries, trailing slash)
       const badOrigins = [

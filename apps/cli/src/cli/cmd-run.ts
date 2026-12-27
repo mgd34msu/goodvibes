@@ -20,7 +20,7 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
-import { folderOfSession, inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
+import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
@@ -153,7 +153,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     const wantsYolo = parsed.mode === 'yolo' || parsed.autonomy === 'yolo' || (parsed.configOverrides ?? []).some(setsYolo);
     if (wantsYolo && !parsed.trust && !parsed.sshTarget) {
       // Nobody is asked about the folder of a continued session, but what was said about it counts.
-      const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? snapshot.sessions[0]?.id : undefined);
+      const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot.sessions)?.id : undefined);
       isWithoutYolo = continuedId
         ? await isFolderRefused(activeClient, folderOfSession(activeClient, continuedId, cwd))
         : answer.isRefused;
@@ -244,7 +244,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   }
 
   if (parsed.trust && !parsed.sshTarget) {
-    const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? snapshot.sessions[0]?.id : undefined);
+    const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot.sessions)?.id : undefined);
     const continued = snapshot.sessions.find((s) => s.id === continuedId);
     await activeClient.call('workspace.trust.set', {
       path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? project.path,
@@ -290,17 +290,18 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         : target;
     }
   } else if (parsed.continueLast) {
-    if (!existingSessions[0]) {
+    const last = lastChat(existingSessions);
+    if (!last) {
       return {
         kind: 'exit',
         exitCode: emitUsageError(`There is no earlier chat to --continue${host ? ` on “${sanitizeDisplayText(host.label)}”` : ''}`, parsed.output, out, errOut),
       };
     }
-    if (parsed.sshTarget && existingSessions[0].driverId !== 'native') {
+    if (parsed.sshTarget && last.driverId !== 'native') {
       return {
         kind: 'exit',
         exitCode: emitUsageError(
-          onlyOwnAgent(existingSessions[0]),
+          onlyOwnAgent(last),
           parsed.output,
           out,
           errOut,
@@ -308,8 +309,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     session = parsed.forkSession
-      ? await activeClient.call<SessionRecord>('session.fork', { sessionId: existingSessions[0].id })
-      : existingSessions[0];
+      ? await activeClient.call<SessionRecord>('session.fork', { sessionId: last.id })
+      : last;
   } else {
     session = await activeClient.call<SessionRecord>('session.create', {
       ...inStartFolder(project),

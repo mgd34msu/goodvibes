@@ -406,11 +406,8 @@ describe('CLI & TUI surface hardening and isolation', () => {
 
     await slashMap.get('undo')!.run([], sshCtx);
     await slashMap.get('retry')!.run(['retry prompt'], sshCtx);
-    const rewinds = rpcCalls.filter((c) => c.method === 'session.rewind');
-    expect(rewinds.length).toBe(2);
-    for (const r of rewinds) {
-      expect(r.params['restoreWorkspace']).toBe(false);
-    }
+    const takenBack = rpcCalls.filter(({ method }) => method === 'session.rewind' || method === 'turn.resend');
+    expect(takenBack.map(({ method, params }) => [method, params['restoreWorkspace']])).toEqual([['session.rewind', false], ['turn.resend', false]]);
 
     // 3. Full-screen TUI refuses local workspace modals and skips local refreshGitDirty while sshActive
     const dir = makeTmp('gv-tui-ssh-');

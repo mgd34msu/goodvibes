@@ -16,6 +16,9 @@ type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions'>;
 const lastProject = ({ projects, sessions }: Worked): Worked['projects'][number] | undefined =>
   projects.find(({ id }) => id === sessions[0]?.projectId) ?? projects[0];
 
+/** The chat to go on with when none is named. An archived one was put away. */
+export const lastChat = (sessions: Worked['sessions']): Worked['sessions'][number] | undefined => sessions.find(({ archived }) => !archived);
+
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
 export async function projectToStartIn(client: Pick<GoodVibesClient, 'call' | 'getState'>, folder: string): Promise<StartedIn> {
   const state = client.getState();

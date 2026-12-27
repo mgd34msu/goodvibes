@@ -381,6 +381,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
             id: 'project',
             label: `Use it in ${project.name}`,
             right: isAccountOn(account, project.id) ? 'on' : 'off',
+            decides: true,
             run: (visit: AccountsVisit) => visit.change(account, { project: { id: project.id, isOn: isAccountOn(account, project.id) ? false : null } }),
           }]
         : []),
@@ -581,7 +582,7 @@ function variableView(account: ProgramAccountSettings, name: string): View {
         run: (visit) => visit.edit(valueEditor(account, name, isSecret, isForOther ? '' : value)),
       },
       ...(!isStored && value !== undefined
-        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
+        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', decides: true, run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
         : []),
       {
         id: 'remove',

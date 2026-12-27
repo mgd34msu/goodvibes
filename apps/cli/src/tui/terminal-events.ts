@@ -19,7 +19,7 @@ import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -59,6 +59,7 @@ import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
+import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { openChat } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
@@ -1279,7 +1280,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (tui.keybindings.isLeaderPending()) {
       tui.keybindings.cancelLeader();
-      actions.setTransientStatus('Left Ctrl+G');
+      actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}`);
       return;
     }
     if (tui.workTreeFocus.isFocused()) {
@@ -1327,12 +1328,12 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     tui.pendingYoloConfirmUntil = 0;
   }
   if (resolvedAction === 'leader') {
-    actions.setTransientStatus('Now press e: your editor · m: models · d: changes · c: what the model reads · b: bookmarks · p: MCP servers · s: setup');
+    actions.setTransientStatus(`Now press ${afterLeader(tui.keybindings)}`);
     return;
   }
   // If leader chord was active and the follow-up key was unbound, consume/cancel instead of leaking into composer!
   if (wasLeaderPending && resolvedAction === null) {
-    actions.setTransientStatus(`Nothing is on this key after Ctrl+G: ${ev.name}`);
+    actions.setTransientStatus(`Nothing is on this key after ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}: ${ev.name}`);
     return;
   }
   if (resolvedAction === 'palette.open') {
@@ -1386,7 +1387,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
+      actions.setTransientStatus(`Press ${keyOfAction(tui.keybindings, 'mode.cycle', 'Shift+Tab')} again within 5s to switch YOLO! on`, 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;
@@ -1693,8 +1694,14 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'delete') { tui.composer.deleteForward(); actions.renderNow(); return; }
   if (ev.name === 'left') { tui.composer.moveLeft(); actions.renderNow(); return; }
   if (ev.name === 'right') { tui.composer.moveRight(); actions.renderNow(); return; }
-  if (ev.name === 'up') { tui.composer.moveUpOrHistory(); actions.renderNow(); return; }
-  if (ev.name === 'down') { tui.composer.moveDownOrHistory(); actions.renderNow(); return; }
+  if (ev.name === 'up' || ev.name === 'down') {
+    const before = tui.composer.getDisplayText();
+    if (ev.name === 'up') tui.composer.moveUpOrHistory();
+    else tui.composer.moveDownOrHistory();
+    if (tui.composer.getDisplayText() !== before && tui.composer.namesLostFiles()) actions.setTransientStatus(FILES_NOT_KEPT);
+    actions.renderNow();
+    return;
+  }
   if (ev.char && !ev.ctrl && !ev.alt) {
     tui.composer.insert(ev.char);
     actions.renderNow();
@@ -1735,7 +1742,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession(tui.retriedReply ? undefined : 'This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -1743,7 +1750,7 @@ export function handleDaemonEvent(
   }
 
   if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
-    actions.resyncActiveSession(otherMessagesText(env.event.isShortened));
+    actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : otherMessagesText(env.event.isShortened));
   }
 
   if (env.event.type === 'session.deleted') {

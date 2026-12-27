@@ -395,6 +395,35 @@ function formatActionFirst(kb: KeybindingsManager, actionId: string, fallback: s
 export const keyOfAction = (kb: KeybindingsManager, actionId: string, fallback: string): string =>
   formatActionFirst(kb, actionId, fallback, getLeaderPrefixLabel(kb));
 
+/** The keys that the main screen names. One that was taken from its action is empty. */
+export interface MainKeys {
+  readonly menu: string;
+  readonly autonomy: string;
+  readonly fleet: string;
+}
+
+export const mainKeys = (kb: KeybindingsManager): MainKeys => ({
+  menu: keyOfAction(kb, 'palette.open', ''),
+  autonomy: keyOfAction(kb, 'mode.cycle', ''),
+  fleet: keyOfAction(kb, 'fleet.toggle', ''),
+});
+
+const AFTER_LEADER = [
+  ['editor.open', 'your editor'],
+  ['modal.models', 'models'],
+  ['modal.diff', 'changes'],
+  ['modal.context', 'what the model reads'],
+  ['modal.bookmarks', 'bookmarks'],
+  ['modal.mcp', 'MCP servers'],
+  ['modal.setup', 'setup'],
+] as const;
+
+/** What can follow the first key of two. */
+export const afterLeader = (kb: KeybindingsManager): string => AFTER_LEADER.flatMap(([id, name]) => {
+  const pressed = kb.getBindings(id).find((raw) => parseKeyText(raw)?.leader);
+  return pressed === undefined ? [] : [`${formatLeaderDisplay(pressed, '').trim()}: ${name}`];
+}).join(' · ');
+
 function extractLeaderSuffix(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
   const raw = kb.getBindings(actionId)[0];
   if (!raw) return fallback;

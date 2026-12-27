@@ -45,9 +45,10 @@ export class AccountCalendars {
   /**
    * Takes over the list of an account. `gone` are those it does not name any more. One that it never named was asked for by
    * its id, and stays. An account that was connected before there were lists goes on with what it had: the others begin switched off.
+   * With `canLackMain` the main calendar is only the address of the account, and there is none where the list does not name it.
    */
-  takeList(source: string, listed: readonly ListedCalendar[]): { readonly gone: readonly AccountCalendar[]; readonly isNew: boolean } {
-    const areNewOnesWanted = this.listReadAt(source) !== NOT_LISTED_YET;
+  takeList(source: string, listed: readonly ListedCalendar[], canLackMain: boolean): { readonly gone: readonly AccountCalendar[]; readonly isNew: boolean } {
+    const areNewOnesWanted = canLackMain || this.listReadAt(source) !== NOT_LISTED_YET;
     const before = new Map(this.of(source).map((calendar) => [syncKey(calendar), calendar]));
     let isNew = false;
     for (const { calendarId, address, name, isOnAtFirst } of listed) {
@@ -58,7 +59,9 @@ export class AccountCalendars {
       isNew = true;
       this.store({ source, calendarId, address, name, isOn: known?.isOn ?? (isOnAtFirst && areNewOnesWanted) });
     }
-    const gone = [...before.values()].filter(({ name, calendarId }) => name !== undefined || listed.some(({ ownId }) => ownId === calendarId));
+    const gone = [...before.values()].filter((calendar) => calendar.name !== undefined
+      || (canLackMain && isFirstCalendar(calendar))
+      || listed.some(({ ownId }) => ownId === calendar.calendarId));
     for (const calendar of gone) this.forget(calendar);
     this.db.query('INSERT INTO mod_calendar_lists (source, read_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET read_at = excluded.read_at')
       .run(source, Date.now());

@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
   type BigIntStats,
@@ -394,7 +395,7 @@ export class GitSettingsCopy {
     // Never through a link that the command has put there meanwhile.
     writeFileSync(this.copy, real.text, { mode: 0o600, flag: 'wx' });
     symlinkSync(`${SHOWN_AT}/${this.index}/${FILE_NAME}`, `${this.folder}.link`);
-    writeFileSync(`${this.folder}.before`, real.text, { mode: 0o600 });
+    this.noteBefore(real.text);
     writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
     this.known = undefined;
     this.last = undefined;
@@ -403,6 +404,13 @@ export class GitSettingsCopy {
     this.unseen = [];
     this.real = real;
     this.copyStamp = stampOf(this.copy);
+  }
+
+  /** What the copy began with, or has had saved since: the next start goes by it when this one doesn't come to its end. */
+  private noteBefore(text: Buffer): void {
+    const next = `${this.folder}.next`;
+    writeFileSync(next, text, { mode: 0o600 });
+    renameSync(next, `${this.folder}.before`);
   }
 
   /**
@@ -468,7 +476,7 @@ export class GitSettingsCopy {
       writeFileSync(`${this.folder}${ASIDE}`, text, { mode: 0o600 });
       return false;
     }
-    writeFileSync(`${this.folder}.before`, real.text);
+    this.noteBefore(real.text);
     this.beginWith(known);
     // What another program has kept from being saved is still to be.
     this.copyStamp = this.copyStamp === copy.stamp ? stamp : null;
@@ -646,7 +654,7 @@ export class GitSettingsCopy {
       const { before, now: after } = this.replace((real) => this.withValues(real, saved)) ?? {};
       for (const [key, values] of saved) put(known, key, values.length > 0 ? values : undefined);
       // After a crash, what is saved now isn't saved again.
-      writeFileSync(`${this.folder}.before`, now.text);
+      this.noteBefore(now.text);
       if (before === this.real?.stamp) {
         this.real = after;
         this.beginWith(known);
@@ -701,7 +709,7 @@ export class GitSettingsCopy {
     }
     if (stored === undefined) return false;
     this.real = stored.now;
-    writeFileSync(`${this.folder}.before`, text);
+    this.noteBefore(text);
     this.known = undefined;
     return true;
   }
@@ -777,7 +785,7 @@ export class GitSettingsCopy {
     const real = this.readReal();
     const fresh = this.putInCopy(real.text, this.copyStamp);
     if (fresh === null) return;
-    writeFileSync(`${this.folder}.before`, real.text);
+    this.noteBefore(real.text);
     this.known = undefined;
     this.last = undefined;
     this.givenAside = [];

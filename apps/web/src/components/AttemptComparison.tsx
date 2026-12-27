@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { AlertTriangle, Award, FileDiff, FileText, MessageSquare, Scale } from 'lucide-react';
 import {
   comparableText, comparedLine, computeLineDiff, judgedWork, judgeLine, nameOfProgram, takeAttempt, whyNotTaken,
@@ -9,7 +9,10 @@ import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { AttemptTotal } from './ConversationTotal.tsx';
+import { DiffLine, DiffRows } from './DiffRows.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ContractAttemptView {
@@ -30,24 +33,69 @@ export interface ContractAttemptView {
   readonly winner: boolean;
   readonly status?: 'running' | 'completed' | 'failed' | 'cancelled' | undefined;
   readonly failureReason?: string | undefined;
-  readonly diff?: string | undefined;
 }
 
-export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefined {
-  return att.unifiedDiff ?? att.diff;
-}
+/** The files an attempt changed. They are read and drawn again only when they are other ones, not with every other change on the page. */
+const AttemptChanges = memo(function AttemptChanges({ attemptId, changes, isOpen, onOpen }: {
+  readonly attemptId: string;
+  readonly changes: string;
+  readonly isOpen: boolean;
+  readonly onOpen: Dispatch<SetStateAction<string | null>>;
+}) {
+  const files = useMemo(() => parseUnifiedDiff(changes), [changes]);
+  const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
+  if (files.length === 0) return null;
+  return (
+    <div className="gv-dest-stack">
+      <button type="button" className="gv-btn" onClick={() => onOpen((prev) => (prev === attemptId ? null : attemptId))}>
+        <FileDiff size={12} /> {isOpen ? 'Hide' : 'Show'} Changes ({files.length} file{files.length === 1 ? '' : 's'})
+      </button>
+      {isOpen && (
+        <div className="gv-dest-stack">
+          {files.slice(0, drawnFiles).map((file) => (
+            <div key={file.path} className="gv-diff-file">
+              <div className="gv-diff-file-head">
+                <span className="gv-mono">{file.path}</span>
+                <span>
+                  <span className="gv-text-success">+{file.additions}</span>{' '}
+                  <span className="gv-text-danger">-{file.deletions}</span>
+                </span>
+              </div>
+              <DiffRows count={file.lines.length} maxHeight={180} row={(at) => <DiffLine key={at} {...file.lines[at]!} />} />
+            </div>
+          ))}
+          <ListEnd shown={drawnFiles} hasMore={drawnFiles < files.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
+        </div>
+      )}
+    </div>
+  );
+});
 
-const parsedDiffs = new WeakMap<ContractAttemptView, ReturnType<typeof parseUnifiedDiff>>();
+const ROW_KINDS = { same: ['', '  '], add: ['add', '+ '], del: ['del', '- '] } as const;
 
-/** The files an attempt changed. Read once for each attempt, since a contract can have hundreds of them. */
-function worktreeDiffOf(att: ContractAttemptView): ReturnType<typeof parseUnifiedDiff> {
-  const known = parsedDiffs.get(att);
-  if (known) return known;
-  const rawDiff = getAttemptUnifiedDiff(att);
-  const parsed = rawDiff ? parseUnifiedDiff(rawDiff) : [];
-  parsedDiffs.set(att, parsed);
-  return parsed;
-}
+/** Two attempts line by line. Both can have thousands of lines, so they are compared and drawn again only when one of them is another one. */
+const ComparedAttempts = memo(function ComparedAttempts({ left, right, leftLabel, rightLabel }: {
+  readonly left: string;
+  readonly right: string;
+  readonly leftLabel: string;
+  readonly rightLabel: string;
+}) {
+  const { rows, additions, deletions } = useMemo(() => computeLineDiff(left, right), [left, right]);
+  return (
+    <>
+      <div className="gv-muted" style={{ fontSize: 12 }}>{comparedLine(leftLabel, rightLabel, additions + deletions === 0)}</div>
+      <DiffRows
+        count={rows.length}
+        maxHeight={220}
+        row={(at) => {
+          const { kind, text } = rows[at]!;
+          const [color, sign] = ROW_KINDS[kind];
+          return <DiffLine key={at} kind={color} sign={sign} text={text} />;
+        }}
+      />
+    </>
+  );
+});
 
 export function getAttemptEffectiveStatus(
   att: ContractAttemptView,
@@ -137,13 +185,12 @@ export function AttemptComparison(props: {
   const effectiveLeft = attempts.find((a) => a.id === leftId) ?? attempts[0];
   const effectiveRight = attempts.find((a) => a.id === rightId) ?? attempts[1];
 
-  const diff = useMemo(() => {
-    if (!effectiveLeft || !effectiveRight || effectiveLeft.id === effectiveRight.id) return null;
-    const textOf = (att: ContractAttemptView): string => comparableText({ ...att, unifiedDiff: getAttemptUnifiedDiff(att) });
-    return computeLineDiff(textOf(effectiveLeft), textOf(effectiveRight));
-  }, [effectiveLeft, effectiveRight]);
-
   const chatIds = useMemo(() => new Set(chats.map(({ id }) => id)), [chats]);
+  /** The verdicts that still count. */
+  const shownVerdicts = useMemo(() => new Map(attempts.flatMap((att) => {
+    const given = verdicts[att.id];
+    return given && given.work === judgedWork(att, criteria) ? [[att.id, given] as const] : [];
+  })), [attempts, verdicts, criteria]);
 
   const askJudge = async (att: ContractAttemptView): Promise<void> => {
     const reqClient = client;
@@ -192,12 +239,10 @@ export function AttemptComparison(props: {
       <div className="gv-attempt-grid" role="radiogroup" aria-label="Attempts to choose from">
         {attempts.map((att) => {
           const isSelected = att.id === chosenAttempt.id;
-          const given = verdicts[att.id];
-          const verdict = given && given.work === judgedWork(att, criteria) ? given : undefined;
+          const verdict = shownVerdicts.get(att.id);
           const effectiveStatus = getAttemptEffectiveStatus(att);
           const isFailed = isAttemptFailed(att);
           const isPassed = isAttemptPassed(att);
-          const parsedWorktreeDiff = worktreeDiffOf(att);
           const chatId = att.sessionId !== undefined && chatIds.has(att.sessionId) ? att.sessionId : undefined;
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
@@ -247,36 +292,8 @@ export function AttemptComparison(props: {
                   <FileText size={12} /> {wholeId === att.id ? 'Show Less' : isFailed ? 'Show Whole Failure' : 'Show Whole Answer'}
                 </button>
               )}
-              {parsedWorktreeDiff.length > 0 && (
-                <div className="gv-dest-stack">
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => setExpandedDiffId((prev) => (prev === att.id ? null : att.id))}
-                  >
-                    <FileDiff size={12} /> {expandedDiffId === att.id ? 'Hide' : 'Show'} Changes ({parsedWorktreeDiff.length} file{parsedWorktreeDiff.length === 1 ? '' : 's'})
-                  </button>
-                  {expandedDiffId === att.id && (
-                    <div className="gv-dest-stack">
-                      {parsedWorktreeDiff.map((file) => (
-                        <div key={file.path} className="gv-diff-file">
-                          <div className="gv-diff-file-head">
-                            <span className="gv-mono">{file.path}</span>
-                            <span>
-                              <span className="gv-text-success">+{file.additions}</span>{' '}
-                              <span className="gv-text-danger">-{file.deletions}</span>
-                            </span>
-                          </div>
-                          <div className="gv-diff-body" style={{ maxHeight: 180 }}>
-                            {file.lines.map((line, i) => (
-                              <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+              {att.unifiedDiff && (
+                <AttemptChanges attemptId={att.id} changes={att.unifiedDiff} isOpen={expandedDiffId === att.id} onOpen={setExpandedDiffId} />
               )}
               <div className="gv-row-between">
                 <div className="gv-row-wrap">
@@ -337,20 +354,14 @@ export function AttemptComparison(props: {
               </select>
             </div>
           </div>
-          {diff ? (
-            <>
-              <div className="gv-muted" style={{ fontSize: 12 }}>
-                {comparedLine(effectiveLeft.label, effectiveRight.label, diff.additions + diff.deletions === 0)}
-              </div>
-              <div className="gv-diff-body" style={{ maxHeight: 220 }}>
-                {diff.rows.map((row, idx) => (
-                  <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
-                    {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
-                    {row.text || ' '}
-                  </div>
-                ))}
-              </div>
-            </>
+          {effectiveLeft.id !== effectiveRight.id ? (
+            <ComparedAttempts
+              key={`${effectiveLeft.id} ${effectiveRight.id}`}
+              left={comparableText(effectiveLeft)}
+              right={comparableText(effectiveRight)}
+              leftLabel={effectiveLeft.label}
+              rightLabel={effectiveRight.label}
+            />
           ) : (
             <div className="gv-muted" style={{ fontSize: 12 }}>Choose two different attempts.</div>
           )}

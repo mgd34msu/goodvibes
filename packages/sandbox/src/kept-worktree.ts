@@ -44,13 +44,23 @@ const stampOf = (path: string): string => {
 export const closedInWorktree = (folder: string): readonly string[] =>
   entriesOf(folder).flatMap((entry) => ((entry.isFile() || entry.isDirectory()) && !CHANGED.has(entry.name) && !isPassing(entry.name) ? [join(folder, entry.name)] : []));
 
+/** The folder with everything in it, but not what submodules have there, or just with what stays open. */
+export function placesInWorktree(folder: string, isAll: boolean): readonly string[] {
+  const inside = (at: string): readonly string[] => [at, ...entriesOf(at).flatMap((entry) => {
+    const path = join(at, entry.name);
+    if (at === folder && (isAll ? entry.name === REPOSITORIES : !CHANGED.has(entry.name))) return [];
+    return entry.isDirectory() ? inside(path) : entry.isFile() && !isPassing(entry.name) ? [path] : [];
+  })];
+  return inside(folder);
+}
+
 export class KeptWorktree {
   /** One for all commands that run. */
   private static readonly all = new Map<string, KeptWorktree>();
 
   private users = 0;
-  /** By the path in the folder. `is` tells a file from another one at the same place. */
-  private readonly files = new Map<string, { readonly fd: number; readonly is: string }>();
+  /** By the path in the folder, with the permissions it had. `is` tells a file from another one at the same place. */
+  private readonly files = new Map<string, { readonly fd: number; readonly is: string; readonly mode: number }>();
   /** The folder and those in it, each with its permissions, and what tells whether something in it was made, renamed or deleted. */
   private folders = new Map<string, { readonly mode: number; readonly stamp: string }>();
   /** `HEAD` can be written to where it is, so an open file is not enough. */
@@ -85,9 +95,9 @@ export class KeptWorktree {
       try {
         // Those with nothing in them as well.
         for (const path of this.folders.keys()) if (!lookAt(this.at(path))?.isDirectory()) this.inFolder(top, path, () => {});
-        for (const [path, { fd }] of this.files) {
+        for (const [path, file] of this.files) {
           if (!this.isGone(path)) continue;
-          this.inFolder(top, dirname(path), (folder) => this.make(folder, path, fd));
+          this.inFolder(top, dirname(path), (folder) => this.make(folder, path, file));
           isMade = true;
         }
       } finally {
@@ -133,7 +143,8 @@ export class KeptWorktree {
     const found = new Set<string>();
     const walk = (inside: string): void => {
       // First, so that what changes meanwhile is seen the next time.
-      folders.set(inside, { mode: (lookAt(this.at(inside))?.mode ?? 0o777) & 0o777, stamp: stampOf(this.at(inside)) });
+      const mode = this.folders.get(inside)?.mode ?? (lookAt(this.at(inside))?.mode ?? 0o777) & 0o777;
+      folders.set(inside, { mode, stamp: stampOf(this.at(inside)) });
       for (const entry of entriesOf(this.at(inside))) {
         const path = join(inside, entry.name);
         if (entry.isDirectory() && path !== REPOSITORIES) walk(path);
@@ -160,7 +171,7 @@ export class KeptWorktree {
       fd = openInPlace(this.at(path));
       const file = fstatSync(fd);
       if (!file.isFile()) throw new Error('it is no file');
-      this.files.set(path, { fd, is: `${file.dev}:${file.ino}` });
+      this.files.set(path, { fd, is: `${file.dev}:${file.ino}`, mode: file.mode & 0o777 });
       if (known) closeSync(known.fd);
       return true;
     } catch {
@@ -185,13 +196,13 @@ export class KeptWorktree {
     }
   }
 
-  private make(folder: HeldFolder, path: string, from: number): void {
+  private make(folder: HeldFolder, path: string, { fd: from, mode }: { readonly fd: number; readonly mode: number }): void {
     const name = basename(path);
     const next = `${name}.goodvibes`;
     folder.removeNow(next);
     const fd = folder.open(next, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     try {
-      const { mode, atime, mtime } = fstatSync(from);
+      const { atime, mtime } = fstatSync(from);
       if (path === 'HEAD' && this.head.text) writeAllSync(fd, Buffer.from(this.head.text, 'latin1'));
       else {
         const piece = Buffer.alloc(PIECE);
@@ -200,7 +211,8 @@ export class KeptWorktree {
           writeAllSync(fd, piece.subarray(0, length));
         }
       }
-      fchmodSync(fd, mode & 0o777);
+      // Not the ones it has now: the command can have changed those before it deleted the file.
+      fchmodSync(fd, mode);
       // Git compares the time of the index with those of the files.
       futimesSync(fd, atime, mtime);
     } finally {

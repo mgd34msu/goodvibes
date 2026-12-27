@@ -1,11 +1,11 @@
-import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { KeptWorktree } from './kept-worktree.ts';
-import { FolderRights, isRefused, openForOwner } from './rights.ts';
+import { FolderRights, giveBackMode, isRefused, openForOwner, setMode } from './rights.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -43,6 +43,12 @@ const bytesOf = (text: string): Buffer => Buffer.from(text, 'latin1');
 /** What else Git can't do without in the folder of a worktree. */
 const ALSO_NEEDED = ['HEAD', 'index'] as const;
 const READ_AND_WRITE = 0o600;
+
+/** Notes the permissions of the folder of a worktree and of what Git needs in there. */
+function noteWorktree(rights: FolderRights, folder: string): void {
+  rights.note(folder);
+  for (const name of [...NAMES, ...ALSO_NEEDED]) rights.noteFile(join(folder, name));
+}
 
 const COMMON = '../..\n';
 /** What Git writes there is a path, or settings it has from elsewhere. So a command makes nothing longer than those and this. */
@@ -142,6 +148,7 @@ const stampOf = (path: string): string => {
   const st = lookAtPlace(path);
   return st ? stampFrom(st) : '';
 };
+const stampsIn = (folder: string): string => NAMES.map((name) => stampOf(join(folder, name))).join();
 const changeOf = (path: string): number => orNull(() => lstatSync(path).ctimeMs) ?? 0;
 /** The same for the next start: the number of a disk can change with it. */
 const birthOf = (path: string): string => orNull(() => {
@@ -222,28 +229,30 @@ export function changeIn(path: string, change: (folder: HeldFolder) => void): vo
   }
 }
 
-function writeNew(folder: HeldFolder, name: string, text: string): void {
+function writeNew(folder: HeldFolder, name: string, text: string, mode: number | undefined): void {
   const fd = folder.open(name, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
   try {
     writeAllSync(fd, bytesOf(text));
+    if (mode !== undefined) fchmodSync(fd, mode);
   } finally {
     closeSync(fd);
   }
 }
 
-const put = (path: string, text: string | null): void => changeIn(dirname(path), (folder) => {
+/** Puts a file there with this text, and the permissions it had, if it isn't new. Without a text, there is none any more. */
+const put = (path: string, text: string | null, mode?: number): void => changeIn(dirname(path), (folder) => {
   const name = basename(path);
   const next = `${name}.goodvibes`;
   folder.removeNow(next);
   if (text === null) return folder.removeNow(name);
   try {
-    writeNew(folder, next, text);
+    writeNew(folder, next, text, mode);
   } catch (err) {
     // The disk is full, for example. What is wrong goes all the same, and perhaps there is room then.
     folder.removeNow(next);
     folder.removeNow(name);
     try {
-      writeNew(folder, name, text);
+      writeNew(folder, name, text, mode);
     } catch {
       folder.removeNow(name);
       throw err;
@@ -260,7 +269,8 @@ interface Noted {
   readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer'> & { readonly birth: string })[];
   /** Those of the repositories that had settings for their own files. */
   readonly shared: readonly (readonly [repository: string, text: Text])[];
-  readonly modes: readonly (readonly [folder: string, mode: number])[];
+  readonly modes: readonly (readonly [path: string, mode: number])[];
+  readonly since: number;
   /** Null as long as the command runs. */
   readonly leftWrong: readonly string[] | null;
 }
@@ -320,20 +330,21 @@ export class WorktreeCheck {
     const rights = new FolderRights(others.map((check) => check.worktrees.rights));
     const all = folders.flatMap((parent) => {
       rights.note(parent);
-      return (orNull(() => rights.use(parent, () => readdirSync(parent))) ?? []).flatMap((id): readonly KnownWorktree[] => {
+      return (orNull(() => rights.use(parent, () => readdirSync(parent), true)) ?? []).flatMap((id): readonly KnownWorktree[] => {
         const folder = join(parent, id);
         const number = orNull(() => numberOf(folder));
         if (!number) return [];
-        rights.note(folder);
+        noteWorktree(rights, folder);
         const isOwn = own.has(folder);
         const texts: Texts = { commondir: null, gitdir: null, 'config.worktree': null };
         try {
           rights.use(folder, () => {
+            // A command that still runs may just have closed or changed them.
+            if (others.length > 0) for (const name of NAMES) rights.giveBackFile(join(folder, name));
             const found = textsIn(folder, Infinity);
-            // A command that still runs may just have changed them.
             for (const check of others) for (const { name, text } of check.wrongIn(folder, found, true)) found[name] = text ?? undefined;
             for (const name of NAMES) texts[name] = found[name] ?? null;
-          });
+          }, true);
         } catch {
           return [{ folder, texts, pointer: null, isOwn, isOfAnother: false, number, closedSince: changeOf(folder) }];
         }
@@ -392,6 +403,8 @@ export class WorktreeCheck {
     // One that was there is closed. Git makes one for the files of the repository itself in the same way as for a worktree.
     const before = this.worktrees.shared.get(repository);
     if (!this.areSettingsOfCommand(repository) || typeof before === 'string') return;
+    // One that is new and that the command has closed. One that was closed before stays so.
+    if (before === null) this.worktrees.rights.giveBackFile(path);
     const text = textOf(path, this.longest);
     if (text !== undefined && this.isWrongForAll(repository, text)) {
       const kept = settingsToKeep(plain(text) ?? '', this.settings, false);
@@ -411,7 +424,8 @@ export class WorktreeCheck {
   /** Settings that may be the person's are taken out, but not lost. Git doesn't read a file of this name. */
   private keepBeside(path: string, text: Text | undefined, before: Text | null | undefined): string {
     if (!(this.isLate || isUnread(before)) || typeof text !== 'string') return '';
-    put(`${path}.before`, text);
+    const mode = this.worktrees.rights.before(path);
+    put(`${path}.before`, text, mode === undefined ? undefined : mode | READ_AND_WRITE);
     return ` What it held is in ${path}.before.`;
   }
 
@@ -457,35 +471,55 @@ export class WorktreeCheck {
     if (lookAtPlace(folder)?.isSymbolicLink()) return changeIn(dirname(folder), (parent) => parent.remove(basename(folder)));
     if (!numberOf(folder)) return;
     const known = this.known.get(folder);
+    const { rights } = this.worktrees;
     // One that was closed before, and that nobody has touched.
-    if (known?.closedSince !== undefined && known.closedSince === changeOf(folder)) return;
+    if (known?.closedSince !== undefined ? known.closedSince === changeOf(folder) : !known && rights.isStillClosed(folder)) return;
     if (isLast) {
-      this.worktrees.rights.giveBackOne(folder);
-      for (const name of [...NAMES, ...ALSO_NEEDED]) {
-        const before = name === 'HEAD' || name === 'index' ? undefined : known?.texts[name];
-        const path = join(folder, name);
-        if (!isUnread(before) || before.stamp !== stampOf(path)) openForOwner(path, READ_AND_WRITE);
-      }
+      rights.giveBackOne(folder);
+      for (const name of [...NAMES, ...ALSO_NEEDED]) rights.giveBackFile(join(folder, name));
     }
     if (known?.number === numberOf(folder) && this.kept.get(folder)?.look()) {
       this.notes.add(`${folder} was put back: it belongs to a worktree that this command can't change.`);
     }
     if (known && this.closed(known) === 'all') return;
-    const before = NAMES.map((name) => stampOf(join(folder, name))).join();
-    if (!isLast && this.seen.get(folder) === before) return;
-    const found = textsIn(folder, this.longest);
-    const wrong = this.wrongIn(folder, found, isLast);
-    for (const { name, text, isTold } of wrong) {
-      const path = join(folder, name);
-      const beside = isTold && name === 'config.worktree' ? this.keepBeside(path, found[name], known?.texts[name]) : '';
-      put(path, text);
-      if (isTold) this.notes.add(`${path} was put back: only what git worktree writes there is saved.${beside}`);
+    if (!isLast && this.seen.get(folder) === stampsIn(folder)) return;
+    const closedBefore = this.openFiles(folder, known);
+    let wrong: readonly Correction[] = [];
+    let before = '';
+    try {
+      before = stampsIn(folder);
+      const found = textsIn(folder, this.longest);
+      wrong = this.wrongIn(folder, found, isLast);
+      for (const { name, text, isTold } of wrong) {
+        const path = join(folder, name);
+        const mode = rights.before(path);
+        const beside = isTold && name === 'config.worktree' ? this.keepBeside(path, found[name], known?.texts[name]) : '';
+        put(path, text, mode);
+        if (isTold) this.notes.add(`${path} was put back: only what git worktree writes there is saved.${beside}`);
+      }
+    } finally {
+      for (const [path, mode] of closedBefore) if (lookAtPlace(path)?.isFile()) setMode(path, mode);
     }
     // Under the same name there can be another worktree now.
     if (isLast && known?.number === numberOf(folder)) {
       for (const name of ['gitdir', 'config.worktree'] as const) this.noteIfLost(join(folder, name), known.texts[name]);
     }
-    if (wrong.length === 0) this.seen.set(folder, before);
+    if (wrong.length === 0) this.seen.set(folder, closedBefore.length > 0 ? stampsIn(folder) : before);
+  }
+
+  /**
+   * Opens what the command has closed in there, or it couldn't be told whether it is right. A file that was closed before is
+   * only open for the look, if the command has changed anything about it: returns these with the permissions to give them again.
+   */
+  private openFiles(folder: string, known: KnownWorktree | undefined): readonly (readonly [path: string, mode: number])[] {
+    const { rights } = this.worktrees;
+    return NAMES.flatMap((name) => {
+      const path = join(folder, name);
+      const text = known?.texts[name];
+      if (rights.giveBackFile(path) || (isUnread(text) && text.stamp === stampOf(path))) return [];
+      const mode = rights.before(path);
+      return mode === undefined || openForOwner(path, READ_AND_WRITE, rights.since) === undefined ? [] : [[path, mode] as const];
+    });
   }
 
   private wrongIn(folder: string, found: Found, isLast: boolean): readonly Correction[] {
@@ -556,18 +590,24 @@ export class WorktreeCheck {
       worktrees: this.worktrees.all.filter(({ closedSince }) => closedSince === undefined).map(({ folder, texts, pointer }) => ({ folder, texts, pointer, birth: birthOf(folder) })),
       shared: [...this.worktrees.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
       modes: this.worktrees.rights.noted(),
+      since: this.worktrees.rights.since,
       leftWrong: this.leftWrong ? [...this.leftWrong] : null,
     };
     return JSON.stringify(noted);
+  }
+
+  /** Gives back what such a command has closed to its owner, before anything looks for what it has left in there. */
+  static openAbandoned(file: string): void {
+    // A folder comes before what is in it.
+    const modes = orNull(() => [...readNoted(readFileSync(file, 'utf8')).modes].sort(([a], [b]) => a.length - b.length)) ?? [];
+    for (const [path, mode] of modes) orNull(() => giveBackMode(path, mode));
   }
 
   /** What a command of a GoodVibes that is no longer running has left, if it was noted: `finish` puts it right. */
   static abandoned(file: string): WorktreeCheck | undefined {
     const noted = orNull(() => readNoted(readFileSync(file, 'utf8')));
     if (noted === null) return undefined;
-    const rights = FolderRights.from(noted.modes);
-    // So that it can be seen which of the worktrees are still the same.
-    for (const folder of noted.folders) orNull(() => rights.use(folder, () => readdirSync(folder)));
+    const rights = FolderRights.from(noted.modes, noted.since);
     const check = new WorktreeCheck({
       folders: noted.folders,
       all: noted.worktrees.map(({ folder, texts, pointer, birth }) => ({
@@ -624,6 +664,7 @@ function readNoted(text: string): Noted {
     }),
     shared: pairsIn('shared', isNoted),
     modes: pairsIn('modes', (value): value is number => typeof value === 'number'),
+    since: Number(valueIn(parsed, 'since') ?? 0),
     leftWrong: valueIn(parsed, 'leftWrong') === null ? null : listIn('leftWrong').filter(isText),
   };
 }
@@ -633,7 +674,7 @@ export function rightsOfWorktrees(folders: readonly string[]): FolderRights {
   const rights = new FolderRights();
   for (const parent of folders) {
     rights.note(parent);
-    for (const id of orNull(() => readdirSync(parent)) ?? []) rights.note(join(parent, id));
+    for (const id of orNull(() => readdirSync(parent)) ?? []) noteWorktree(rights, join(parent, id));
   }
   return rights;
 }
@@ -651,7 +692,7 @@ export function openWorktrees(folders: readonly string[], rights: FolderRights):
       // One that is just being deleted has no need of it.
       orNull(() => {
         rights.giveBackOne(folder);
-        if (!rights.isClosed(folder)) for (const name of [...NAMES, ...ALSO_NEEDED]) openForOwner(join(folder, name), READ_AND_WRITE, rights.since);
+        for (const name of [...NAMES, ...ALSO_NEEDED]) rights.giveBackFile(join(folder, name));
       });
     }
   }

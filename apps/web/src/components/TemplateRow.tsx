@@ -51,9 +51,9 @@ export const TemplateRow = memo(function TemplateRow(props: RowProps) {
         <span>{`"${name}" was deleted while you were changing it. If you save your changes, it is in the list again.`}</span>
       ) : (
         <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
-          <div className="gv-row" style={{ gap: 6, minWidth: 0, flex: '1 1 140px' }}>
+          <div className="gv-row-wrap" style={{ minWidth: 0, flex: '1 1 140px' }}>
             <strong className="gv-truncate">{name}</strong>
-            {template.projectId && <span className="gv-pill gv-truncate">{projectName === undefined ? 'Another project' : `Only ${projectName}`}</span>}
+            {template.projectId && <span className="gv-pill gv-truncate" style={{ display: 'block' }}>{projectName === undefined ? 'Another project' : `Only ${projectName}`}</span>}
           </div>
           <div className="gv-row">
             <button type="button" className="gv-btn" onClick={() => props.onSend(template)}>{variables.length > 0 ? 'Fill In and Send' : 'Send in Chat'}</button>

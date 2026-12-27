@@ -148,6 +148,10 @@
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"
     },
+    "./ssh-names": {
+      "types": "./src/ssh-names.ts",
+      "default": "./src/ssh-names.ts"
+    },
     "./ssh-runs": {
       "types": "./src/ssh-runs.ts",
       "default": "./src/ssh-runs.ts"

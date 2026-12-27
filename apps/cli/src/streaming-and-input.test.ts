@@ -191,9 +191,10 @@ describe('P0 Critical Fixes', () => {
       remoteCwd: '/a@b',
     });
     expect(() => parseSshTarget('ssh://user:secret@example.com/dir')).toThrow(/password/i);
-    expect(() => parseSshTarget('ssh://user@example.com/dir?foo=1')).toThrow(/query|fragment/i);
-    expect(() => parseSshTarget('ssh://user@example.com/dir#hash')).toThrow(/query|fragment/i);
-    expect(() => parseSshTarget('[::1]foo')).toThrow(/trailing/i);
+    expect(() => parseSshTarget('ssh://user@example.com/dir?foo=1')).toThrow('%3F');
+    expect(() => parseSshTarget('ssh://user@example.com/dir#hash')).toThrow('%23');
+    expect(() => parseSshTarget('[::1]foo')).toThrow('Behind the "]"');
+    expect(parseSshTarget('alice@corp.example@fe80::1%eth0')).toEqual({ user: 'alice@corp.example', host: 'fe80::1%eth0', destination: 'alice@corp.example@fe80::1%eth0' });
 
     // Live Python shim proof: exec output cap, timeout validation, streaming exec/chunk, and ToolRegistry override
     const remoteDir = makeTmp('gv-ssh-remote-');

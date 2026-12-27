@@ -489,7 +489,7 @@ export function drawKeycap(canvas: SurfaceCanvas, x: number, y: number, key: str
   return canvas.put(x, y, ` ${key} `, { fg: t.text, bg: t.border, bold: true });
 }
 
-function layoutHintRows(hints: readonly KitHint[], maxWidth: number): KitHint[][] {
+function layoutHintRows(hints: readonly KitHint[], maxWidth: number, most: number): KitHint[][] {
   const rows: KitHint[][] = [];
   let current: KitHint[] = [];
   let used = 0;
@@ -506,7 +506,7 @@ function layoutHintRows(hints: readonly KitHint[], maxWidth: number): KitHint[][
     }
   }
   if (current.length > 0) rows.push(current);
-  return rows.slice(0, 2);
+  return rows.slice(0, most);
 }
 
 function drawHintRow(canvas: SurfaceCanvas, x: number, y: number, row: readonly KitHint[]): number {
@@ -549,7 +549,7 @@ export function computeModalFrameLayout(
   const hints = options.hints ?? [];
   const innerW = Math.max(0, r - l + 1);
   const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget)) : [];
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), h >= 14 ? 3 : 2) : [];
   const lastHintRow = h - 1;
   const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
   const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
@@ -912,7 +912,9 @@ export function drawList(canvas: SurfaceCanvas, opts: KitList): KitListResult {
 
 /** The list of a narrow window, and below it what the row of the selected one has no room for. */
 export function drawNarrowList(frame: ModalFrame, rows: readonly KitRow[], top: number, about?: InsetLine | undefined): void {
-  const most = Math.floor((frame.bottom - top + 1) / 3);
+  const room = frame.bottom - top + 1;
+  // A third, and what a short list leaves
+  const most = Math.max(Math.floor(room / 3), room - rows.length - 1);
   const lines = about?.text ? firstLines(about.text, Math.max(1, frame.r - frame.l + 1), most) : [];
   // Two rows also for a short text, so that the list doesn't change its height with every row that is chosen.
   const bottom = lines.length > 0 ? frame.bottom - Math.max(lines.length, Math.min(2, most)) - 1 : frame.bottom;
@@ -921,21 +923,70 @@ export function drawNarrowList(frame: ModalFrame, rows: readonly KitRow[], top: 
   frame.hintRight = scrollCountText(above, below);
 }
 
-/** Paint horizontal tab pills (active tab carries the `brand -> brandEnd` gradient). */
-export function drawTabs(
-  canvas: SurfaceCanvas,
-  x: number,
-  y: number,
-  tabs: readonly { readonly id: string; readonly label: string; readonly active: boolean }[],
-  maxX: number,
-): number {
+interface KitTab {
+  readonly id: string;
+  readonly label: string;
+  readonly active: boolean;
+}
+
+/** Groups of pills. One that has no room begins a new row. Gives the row below them. */
+export function drawPills(canvas: SurfaceCanvas, y: number, l: number, r: number, groups: ReadonlyArray<readonly KitTab[]>): number {
+  let x = l;
+  let row = y;
+  for (const group of groups) {
+    if (x > l) x += 2;
+    for (const pill of group) {
+      if (x > l && x + getDisplayWidth(pill.label) + 2 > r + 1) {
+        x = l;
+        row += 1;
+      }
+      x = drawTabs(canvas, x, row, [pill], r);
+    }
+  }
+  return row + 1;
+}
+
+/**
+ * Paint horizontal tab pills (active tab carries the `brand -> brandEnd` gradient). When not all have room, the open one is
+ * among those that are shown, and `‹` and `›` lead to the others.
+ */
+export function drawTabs(canvas: SurfaceCanvas, x: number, y: number, all: readonly KitTab[], maxX: number): number {
   if (y < 1 || y >= canvas.height - 1) return x;
   const t = canvas.tokens;
+  // Two columns around the text, and two for each of the signs
+  const mostOfOne = Math.max(1, maxX - x + 1 - 2 - (all.length > 1 ? 4 : 0));
+  const tabs = all.map((tab) => ({ ...tab, label: clipText(tab.label, mostOfOne) }));
+  const widths = tabs.map(({ label }) => getDisplayWidth(label) + 2);
+  /** Behind the last tab that has room when `from` is the first one. */
+  const endFrom = (from: number): number => {
+    let at = x + (from > 0 ? 2 : 0);
+    let end = from;
+    // Where another one follows, its sign needs room too
+    while (end < tabs.length && at + widths[end]! + (end < tabs.length - 1 ? 2 : 0) <= maxX + 1) {
+      at += widths[end]! + 1;
+      end += 1;
+    }
+    return end;
+  };
+  const active = tabs.findIndex((tab) => tab.active);
+  let first = 0;
+  let end = endFrom(0);
+  while (active >= end && first < active) {
+    first += 1;
+    end = endFrom(first);
+  }
+  const lead = (at: number, sign: string, id: string): void => {
+    canvas.put(at, y, sign, { fg: t.text });
+    canvas.hitTargets.push({ id: `tab:${id}`, x: at, y, width: 1, height: 1 });
+  };
   let cx = x;
-  for (const tab of tabs) {
+  if (first > 0) {
+    lead(cx, '‹', tabs[first - 1]!.id);
+    cx += 2;
+  }
+  for (const tab of tabs.slice(first, end)) {
     const pill = ` ${tab.label} `;
     const w = getDisplayWidth(pill);
-    if (cx + w > maxX + 1) break;
     if (tab.active) {
       canvas.grad(cx, y, w, t.brand, t.brandEnd);
       canvas.put(cx, y, pill, { fg: t.selectedListItemText, bold: true });
@@ -945,6 +996,10 @@ export function drawTabs(
     }
     canvas.hitTargets.push({ id: `tab:${tab.id}`, x: cx, y, width: w, height: 1 });
     cx += w + 1;
+  }
+  if (end < tabs.length && cx <= maxX) {
+    lead(cx, '›', tabs[end]!.id);
+    cx += 2;
   }
   return cx;
 }

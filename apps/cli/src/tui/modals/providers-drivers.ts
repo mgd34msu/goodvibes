@@ -5,6 +5,7 @@ import {
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
   connectionStateLine,
+  getAutonomyLevelSpec,
   isMcpServerConnected,
   isMcpServerLeaving,
   isSigningIn,
@@ -29,6 +30,7 @@ import {
   providerSettingLine,
   toolCountText,
   updateForTerminal,
+  type AutonomyLevel,
   type Connection,
   type KeyHold,
   type KeyPlace,
@@ -54,6 +56,7 @@ import {
   clipText,
   drawList,
   drawNarrowList,
+  drawPills,
   drawTabs,
   finishModal,
   firstLines,
@@ -713,23 +716,13 @@ export function buildProvidersModal(input: {
   });
 
   searchRow(frame, frame.top, input.query, 'Search providers', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
-  if (frame.top + 2 <= frame.bottom) {
-    drawTabs(
-      frame.canvas,
-      frame.l,
-      frame.top + 2,
-      [
-        { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
-        { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
-        { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-        { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
-        { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
-      ],
-      frame.r,
-    );
-  }
-
-  const bodyTop = frame.top + 4;
+  const bodyTop = 1 + drawPills(frame.canvas, frame.top + 2, frame.l, frame.r, [[
+    { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
+    { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
+    { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
+    { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
+    { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
+  ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
@@ -1084,6 +1077,9 @@ export interface NeverRunEntry {
   readonly label?: string | undefined;
 }
 
+/** The name it was given. Without one the service makes one of the pattern, which stands beside it already. */
+const nameOfNeverRun = ({ pattern, label }: NeverRunEntry): string | undefined => (label?.includes(`"${pattern}"`) ? undefined : label);
+
 export interface ExposureEntry {
   readonly surface: string;
   readonly origin: string;
@@ -1092,7 +1088,7 @@ export interface ExposureEntry {
 
 export function buildPermissionsModal(input: {
   readonly tab: PermissionsTab;
-  readonly permissionMode: string;
+  readonly level: AutonomyLevel;
   readonly rules: readonly PermissionRuleEntry[];
   readonly neverRun: readonly NeverRunEntry[];
   readonly exposures: readonly ExposureEntry[];
@@ -1140,7 +1136,7 @@ export function buildPermissionsModal(input: {
             mark: '✕',
             markFg: tokens.error,
             label: n.pattern,
-            desc: n.label,
+            desc: nameOfNeverRun(n),
             right: 'never runs',
             rightFg: tokens.error,
             selected: idx === clamped,
@@ -1180,7 +1176,7 @@ export function buildPermissionsModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Permissions',
-    sub: `mode: ${input.permissionMode}`,
+    sub: `autonomy: ${getAutonomyLevelSpec(input.level).label}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
@@ -1232,9 +1228,10 @@ export function buildPermissionsModal(input: {
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];
       if (n) {
+        const name = nameOfNeverRun(n);
         lines.push(
           { text: n.pattern, style: { fg: tokens.error, bold: true } },
-          ...(n.label ? [{ text: n.label, style: { fg: tokens.textMuted } }] : []),
+          ...(name ? [{ text: name, style: { fg: tokens.textMuted } }] : []),
           { text: '' },
           { text: 'Press a to add another one, or d to remove it.', style: { fg: tokens.textFaint } },
         );
@@ -1281,7 +1278,7 @@ export function buildPermissionsModal(input: {
       const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
       drawNarrowList(frame, rows, curTop, {
         text: rule ? `${rule.toolName}: ${ruleLine(rule)}`
-          : never ? [never.pattern, never.label].filter(Boolean).join(' · ')
+          : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
           : read ? `${read.origin} · ${read.surface}` : '',
         style: { fg: tokens.textMuted },
       });

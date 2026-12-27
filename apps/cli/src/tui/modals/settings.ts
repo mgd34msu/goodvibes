@@ -24,7 +24,6 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from '../themes.ts';
-import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
 import { noticeLine } from './notice.ts';
 
@@ -387,7 +386,7 @@ export function buildSettingsModal(input: {
   const countLabel = searching
     ? `${filtered.length} result${filtered.length === 1 ? '' : 's'}`
     : `${input.entries.length} settings`;
-  searchRow(frame, frame.top, input.query, 'Search settings by name, key or what they do', countLabel);
+  searchRow(frame, frame.top, input.query, 'Search by name, key or what it does', countLabel);
 
   const live = input.liveContext;
   const showSidebar = !searching && !frame.canvas.compact && topics.length > 1 && (frame.r - frame.l + 1) >= 72;
@@ -575,29 +574,7 @@ export function buildSettingsModal(input: {
   } else {
     let listTop = bodyTop;
     if (!searching && topics.length > 1 && bodyTop <= frame.bottom) {
-      const availW = Math.max(10, frame.r - frame.l + 1);
-      // Compute a sliding tab window that ALWAYS includes `safeTopicIdx` within the compact width
-      let startIdx = 0;
-      const tabWidth = (label: string): number => getDisplayWidth(` ${label} `) + 1;
-      let spanToActive = 0;
-      for (let i = safeTopicIdx; i >= 0; i -= 1) {
-        const w = tabWidth(topics[i]!);
-        if (i < safeTopicIdx && spanToActive + w > availW) {
-          startIdx = i + 1;
-          break;
-        }
-        spanToActive += w;
-        startIdx = i;
-      }
-      const visibleTabs = topics.slice(startIdx).map((t, offset) => {
-        const idx = startIdx + offset;
-        return {
-          id: `topic:${idx}`,
-          label: t,
-          active: idx === safeTopicIdx,
-        };
-      });
-      drawTabs(frame.canvas, frame.l, bodyTop, visibleTabs, frame.r);
+      drawTabs(frame.canvas, frame.l, bodyTop, topics.map((label, idx) => ({ id: `topic:${idx}`, label, active: idx === safeTopicIdx })), frame.r);
       listTop = Math.min(frame.bottom, bodyTop + 2);
     }
     const about: readonly InsetLine[] = [
@@ -606,7 +583,9 @@ export function buildSettingsModal(input: {
     ];
     const aboutW = Math.max(1, frame.r - frame.l + 1 - 2 * INSET_PAD_X);
     const needed = about.reduce((count, { text }) => count + wrapLines(text, aboutW).length, 0) + 2;
-    const docH = about.length > 0 ? Math.max(4, Math.min(needed, Math.floor((frame.bottom - listTop + 1) / 2))) : 0;
+    const room = frame.bottom - listTop + 1;
+    // Half of it, and what a short list leaves
+    const docH = about.length > 0 ? Math.max(4, Math.min(needed, Math.max(Math.floor(room / 2), room - rowItems.length - 1))) : 0;
     const listBottom = Math.max(listTop, frame.bottom - (docH > 0 ? docH + 1 : 0));
     const res = drawList(frame.canvas, { rows: rowItems, top: listTop, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
@@ -648,7 +627,7 @@ export function buildAutonomyModal(input: {
       ? [['⏎', 'confirm YOLO!'], ['esc', 'cancel']]
       : [['←→/↑↓', 'slide'], ['⏎', 'apply'], ['esc', 'close']],
     width: Math.min(90, Math.max(46, input.cols - 4)),
-    height: fitModalPresetHeight(input.rows, 'standard'),
+    height: fitModalPresetHeight(input.rows, input.rows < 30 ? 'workspace' : 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -697,14 +676,18 @@ export function buildAutonomyModal(input: {
       { text: focused.description, style: { fg: tokens.textMuted } },
       ...(modelLine ? [{ text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
-    // Below the levels, and at least as many rows as there are texts, however low the window is.
-    let left = Math.max(2, frame.bottom - bodyTop - rows.length);
+    // The bar shows every level, so in a low window the list gives way to the texts.
+    const room = Math.max(2, frame.bottom - bodyTop - 2);
+    let left = room;
     const lines = texts.flatMap(({ text, style }, at): InsetLine[] => {
       const shown = firstLines(text, innerW, left - (texts.length - 1 - at));
       left -= shown.length;
       return shown.map((line) => ({ text: line, style }));
     });
-    const textTop = Math.max(bodyTop + 1, frame.bottom - lines.length + 1);
+    // As many rows for every level, so that the list stays where it is
+    const most = Math.max(...AUTONOMY_LEVEL_SPECS.map(({ description }) => wrapLines(description, innerW).length))
+      + (modelLine ? wrapLines(modelLine.text, innerW).length : 0);
+    const textTop = Math.max(bodyTop + 1, frame.bottom - Math.max(lines.length, Math.min(most, room)) + 1);
     drawList(frame.canvas, { rows, top: bodyTop, bottom: textTop - 1, x0: frame.l, x1: frame.r });
     lines.forEach(({ text, style }, at) => { if (textTop + at <= frame.bottom) frame.canvas.put(frame.l, textTop + at, text, style); });
   }

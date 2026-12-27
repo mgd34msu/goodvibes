@@ -293,7 +293,7 @@ export function buildHostsModal(input: {
   } else {
     const listTop = question && bodyTop < frame.bottom ? putNarrowNotice(frame, bodyTop, question) : bodyTop;
     drawNarrowList(frame, rows, listTop, focused && {
-      text: [`${sanitizeModalInput(focused.url)}, ${stateOf(focused)}.`, focused.saved ? pairingLine(focused) : ''].join(' '),
+      text: [`${sanitizeModalInput(focused.label)}: ${sanitizeModalInput(focused.url)}, ${stateOf(focused)}.`, focused.saved ? pairingLine(focused) : ''].join(' '),
       style: { fg: tokens.textMuted },
     });
   }

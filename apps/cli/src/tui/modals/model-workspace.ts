@@ -5,7 +5,7 @@ import {
   drawList,
   drawMeter,
   drawNarrowList,
-  drawTabs,
+  drawPills,
   finishModal,
   fitModalPresetHeight,
   inset,
@@ -642,27 +642,17 @@ export function buildModelWorkspaceModal(input: {
 
   const searchPlaceholder = input.selectedProvider
     ? `Search ${activeProviderDisplay} models`
-    : 'Search providers or models by name';
+    : 'Search by name';
   searchRow(frame, frame.top, input.query, searchPlaceholder, countBadge);
 
   const cats: readonly ModelCategoryFilter[] = ['all', 'free', 'paid', 'subscription'];
-  if (frame.top + 2 <= frame.bottom) {
-    drawTabs(
-      frame.canvas,
-      frame.l,
-      frame.top + 2,
-      [
-        ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
-        ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
-        { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
-        { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
-        ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
-      ],
-      frame.r,
-    );
-  }
-
-  const bodyTop = frame.top + 4;
+  const bodyTop = 1 + drawPills(frame.canvas, frame.top + 2, frame.l, frame.r, [[
+    ...(input.selectedProvider ? [{ id: 'back', label: '‹ providers', active: false }] : []),
+    ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
+    { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
+    { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
+    ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
+  ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= frame.bottom && twoCol) {
     const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);

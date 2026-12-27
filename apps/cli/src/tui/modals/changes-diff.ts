@@ -3,6 +3,7 @@ import type { CommitRun, CommitState, LimitedRights } from '@goodvibes/contracts
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
+import { collapseHome } from '../splash.ts';
 import {
   beginModal,
   clipText,
@@ -447,14 +448,14 @@ export function buildBookmarksModal(input: {
       ? [
           { text: focused.label, style: { fg: tokens.text, bold: true } },
           { text: '' },
-          ...(focused.savedPath ? [{ text: `Saved file: ${focused.savedPath}`, style: { fg: tokens.textMuted } }] : []),
+          ...(focused.savedPath ? [{ text: `Saved file: ${collapseHome(focused.savedPath)}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Saved: ${new Date(focused.createdAt).toLocaleString()}`, style: { fg: tokens.textFaint } },
         ]
       : [{ text: 'What a bookmark is about stands here.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     drawNarrowList(frame, rows, bodyTop, focused && {
-      text: focused.savedPath ? `Saved file: ${focused.savedPath}` : focused.label,
+      text: focused.savedPath ? `${focused.label} · Saved file: ${collapseHome(focused.savedPath)}` : focused.label,
       style: { fg: tokens.textMuted },
     });
   }

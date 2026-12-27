@@ -1028,7 +1028,8 @@ export function createPaymentsModule(
       });
       const addressSchema = z.object({
         label: z.string().min(1), recipient: z.string().min(1), street: z.string().min(1),
-        city: z.string().min(1), region: z.string().min(1), postalCode: z.string().min(1), country: z.string().min(1),
+        // Many countries have none
+        city: z.string().min(1), region: z.string(), postalCode: z.string().min(1), country: z.string().min(1),
       });
       ctx.registerRpc({
         method: 'payments.addresses.add',

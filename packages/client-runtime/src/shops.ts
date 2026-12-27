@@ -20,12 +20,17 @@ export type AddressDraft = Omit<ShippingAddress, 'id'>;
 
 export const NEW_ADDRESS: AddressDraft = { label: '', recipient: '', street: '', city: '', region: '', postalCode: '', country: 'US' };
 
-export const ADDRESS_FIELDS: ReadonlyArray<{ readonly name: keyof AddressDraft; readonly label: string; readonly example?: string | undefined }> = [
+export const ADDRESS_FIELDS: ReadonlyArray<{
+  readonly name: keyof AddressDraft;
+  readonly label: string;
+  readonly example?: string | undefined;
+  readonly isOptional?: boolean | undefined;
+}> = [
   { name: 'label', label: 'Name', example: 'Such as Home' },
   { name: 'recipient', label: 'Who receives it' },
   { name: 'street', label: 'Street' },
   { name: 'city', label: 'City' },
-  { name: 'region', label: 'State or region' },
+  { name: 'region', label: 'State or region', isOptional: true },
   { name: 'postalCode', label: 'Postal code' },
   { name: 'country', label: 'Country' },
 ];
@@ -34,13 +39,15 @@ export const addressDraft = ({ id: _, ...draft }: ShippingAddress): AddressDraft
 
 /** What is still missing. */
 export function addressProblem(draft: AddressDraft): string | undefined {
-  const missing = ADDRESS_FIELDS.find(({ name }) => !draft[name].trim());
+  const missing = ADDRESS_FIELDS.find(({ name, isOptional }) => !isOptional && !draft[name].trim());
   return missing && `"${missing.label}" is still empty`;
 }
 
+/** The city with its region and postal code. */
+export const townText = ({ city, region, postalCode }: AddressDraft): string => [city, region, postalCode].filter(Boolean).join(' ');
+
 /** The address in one line, without its name. */
-export const addressText = ({ recipient, street, city, region, postalCode, country }: AddressDraft): string =>
-  `${recipient}, ${street}, ${city} ${region} ${postalCode} ${country}`;
+export const addressText = (address: AddressDraft): string => `${address.recipient}, ${address.street}, ${townText(address)} ${address.country}`;
 
 /** Without an id it is a new one. */
 export function saveAddress(from: Caller, draft: AddressDraft, id?: string): Promise<ShippingAddress> {

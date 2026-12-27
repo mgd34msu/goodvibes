@@ -64,8 +64,8 @@ function EntryRow({ id, name, form, isProblem, onEdit, onSave, onDelete, childre
 function AddressFields({ draft, onChange }: { readonly draft: AddressDraft; readonly onChange: (draft: AddressDraft) => void }) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
-      {ADDRESS_FIELDS.map(({ name, label, example }) => (
-        <Field key={name} label={label}>
+      {ADDRESS_FIELDS.map(({ name, label, example, isOptional }) => (
+        <Field key={name} label={`${label}${isOptional ? ' (optional)' : ''}`}>
           <input className="gv-input" placeholder={example} value={draft[name]} onChange={(e) => onChange({ ...draft, [name]: e.target.value })} />
         </Field>
       ))}

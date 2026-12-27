@@ -22,6 +22,7 @@ import {
   purchaseStateText,
   saveAddress,
   saveLimit,
+  townText,
   waitsForUser,
   whyNotDone,
   whyNotLoaded,
@@ -281,10 +282,10 @@ class PurchaseScreen extends PagesScreen<Page> {
   }
 
   private addressView(address: ShippingAddress): View {
-    const { id, label, recipient, street, city, region, postalCode, country } = address;
+    const { id, label, recipient, street, country } = address;
     return {
       title: label,
-      lines: [{ text: recipient }, { text: street }, { text: `${city} ${region} ${postalCode}` }, { text: country }],
+      lines: [recipient, street, townText(address), country].map((text) => ({ text })),
       rows: [
         {
           id: 'change',
@@ -305,7 +306,9 @@ class PurchaseScreen extends PagesScreen<Page> {
       title: id === undefined ? 'New address' : 'Change the address',
       lines: [],
       rows: [
-        ...ADDRESS_FIELDS.map(({ name, label, example }) => this.field({ id: name, label, value: draft[name], help: example && `${example}.` }, (text) => {
+        ...ADDRESS_FIELDS.map(({ name, label, example, isOptional }) => this.field({
+          id: name, label, value: draft[name], help: example && `${example}.`, whenEmpty: isOptional ? 'if there is one' : undefined,
+        }, (text) => {
           this.address = { id, draft: { ...this.address.draft, [name]: text } };
         })),
         {

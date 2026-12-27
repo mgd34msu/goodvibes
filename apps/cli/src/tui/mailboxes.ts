@@ -16,6 +16,7 @@ import {
   mailAccountAgain,
   mailAccountProblem,
   NEW_AWAITED_MAIL,
+  REMOVING_MAILBOX,
   SMTP_SERVER_HELP,
   waitForMail,
   type AwaitedMail,
@@ -32,7 +33,7 @@ import type { TuiSessionState } from './tui-state.ts';
 type Page =
   | { readonly at: 'list' | 'settings' | 'kind' | 'wait-form' }
   | { readonly at: 'awaited'; readonly mail: AwaitedMail }
-  | { readonly at: 'account'; readonly account: MailAccount }
+  | { readonly at: 'account' | 'remove'; readonly account: MailAccount }
   /** With an account it is signed in to again. */
   | { readonly at: 'form'; readonly again?: MailAccount | undefined };
 type Row = PagesRow<unknown>;
@@ -108,12 +109,12 @@ class MailboxesScreen extends PagesScreen<Page> {
     });
   }
 
-  private disconnect({ id, label }: MailAccount): void {
-    this.work('Disconnecting', async () => {
+  private remove({ id, label }: MailAccount): void {
+    this.work('Removing', async () => {
       await this.call('email.accounts.remove', { id });
       await this.load();
-      if (this.page.at === 'account') this.back();
-      return `Disconnected ${label}`;
+      if (this.page.at === 'remove') this.back(2);
+      return `Removed ${label}`;
     });
   }
 
@@ -149,6 +150,7 @@ class MailboxesScreen extends PagesScreen<Page> {
       case 'awaited': return this.awaitedView(this.awaited.find(({ id }) => id === page.mail.id) ?? page.mail);
       case 'settings': return this.settingsView();
       case 'account': return this.accountView(this.mailboxes?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
+      case 'remove': return this.removeView(page.account);
       case 'form': return this.formView(page.again);
       case 'kind': return this.kindView();
     }
@@ -232,14 +234,18 @@ class MailboxesScreen extends PagesScreen<Page> {
       ],
       rows: [
         { id: 'again', label: 'Sign in again', run: () => this.openForm(account) },
-        {
-          id: 'disconnect',
-          label: 'Disconnect',
-          detail: 'the mails that came from it stay here',
-          isDanger: true,
-          decides: true,
-          run: () => this.disconnect(account),
-        },
+        { id: 'remove', label: 'Remove it…', isDanger: true, run: () => this.open({ at: 'remove', account }) },
+      ],
+    };
+  }
+
+  private removeView(account: MailAccount): View {
+    return {
+      title: `Remove "${account.label}"?`,
+      lines: [{ text: REMOVING_MAILBOX }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
+        { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: () => this.remove(account) },
       ],
     };
   }

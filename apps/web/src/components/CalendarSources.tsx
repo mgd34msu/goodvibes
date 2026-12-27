@@ -3,7 +3,7 @@ import { Fragment, useRef, useState, type ReactNode, type RefObject } from 'reac
 import { Trash2 } from 'lucide-react';
 import {
   CALENDAR_PROVIDERS, calendarAccountAgain, calendarAccountProblem, calendarSyncText, connectCalendar, EMPTY_CALENDAR_ACCOUNT, importIcs,
-  oneCalendarText, syncCalendar, syncedText, syncFeed, turnCalendar, type AccountCalendar, type CalendarAccount, type CalendarAccountDraft,
+  oneCalendarText, REMOVING_CALENDAR, syncCalendar, syncedText, syncFeed, turnCalendar, type AccountCalendar, type CalendarAccount, type CalendarAccountDraft,
   type CalendarFeed, type Calendars, type CalendarSyncState, type CalendarWithoutAccount, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -74,6 +74,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
 }) {
   const [typed, setTypedState] = useState(unsaved.current ?? NOTHING_TYPED);
   const [toRemove, setToRemove] = useState<CalendarFeed>();
+  const [toDisconnect, setToDisconnect] = useState<CalendarAccount>();
   const [isAddingFeed, setIsAddingFeed] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLDivElement>(null);
@@ -86,6 +87,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
   const { run } = useClientCalls(client, onNotify, () => {
     setTyped(NOTHING_TYPED);
     setToRemove(undefined);
+    setToDisconnect(undefined);
   });
   const { account, feed, file, calendarId } = typed;
   const setAccount = (next: CalendarAccountDraft): void => setTyped({ account: next });
@@ -111,9 +113,6 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
       setTyped({ file: emptied(text)(now.file), calendarId: emptied(calendarId)(now.calendarId) });
       done(syncedText('the file', events));
     });
-  };
-  const disconnect = ({ id, label }: CalendarAccount): void => {
-    void run((c) => c.call('calendar.accounts.remove', { id }), () => done(`Disconnected ${label}`));
   };
 
   return (
@@ -196,7 +195,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
               Sign In Again
             </button>
             <button type="button" className="gv-btn" aria-label={`Sync ${acc.label}`} onClick={() => sync(acc)}>Sync</button>
-            <button type="button" className="gv-icon-btn" title="Disconnect" aria-label={`Disconnect ${acc.label}`} onClick={() => disconnect(acc)}>
+            <button type="button" className="gv-icon-btn" title="Remove" aria-label={`Remove ${acc.label}`} onClick={() => setToDisconnect(acc)}>
               <Trash2 size={12} />
             </button>
           </ConnectedRow>
@@ -293,6 +292,19 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
       </Field>
       <button type="button" className="gv-btn" disabled={!file.trim()} onClick={() => importFile(file)}>Import Text</button>
 
+      <ConfirmDialog
+        open={toDisconnect !== undefined}
+        title={`Remove "${toDisconnect?.label ?? ''}"?`}
+        message={REMOVING_CALENDAR}
+        confirmLabel="Remove"
+        danger
+        onCancel={() => setToDisconnect(undefined)}
+        onConfirm={() => {
+          if (!toDisconnect) return;
+          setToDisconnect(undefined);
+          void run((c) => c.call('calendar.accounts.remove', { id: toDisconnect.id }), () => done(`Removed ${toDisconnect.label}`));
+        }}
+      />
       <ConfirmDialog
         open={toRemove !== undefined}
         title="Stop Following?"

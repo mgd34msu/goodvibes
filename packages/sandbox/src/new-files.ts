@@ -1055,8 +1055,8 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
       }
       unlinkSync(note);
     } catch {

@@ -1618,11 +1618,14 @@ sub between {
   # What the command has made itself is in its own folder, with a second name in the real one.
   uncarry($f, $from) if $is_own && !$is_link;
   my $error = !$is_link ? rename_with($source, $target, $flags) : syscall($n{linkat}, -100, $source, -100, $target, 0) == 0 ? 0 : $! + 0;
+  # The command's own folder can be on another disk than the real one, which the program has nothing to do with.
+  $error = replace($f, $source, $target) ? 0 : $! + 0 if $error == 18 && $is_own && !$is_link && !$flags && is_one_disk($f->{real}, cut($target));
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
   return 0;
 }
+sub is_one_disk { my ($one) = stat $_[0]; my ($other) = stat $_[1]; return defined $one && defined $other && $one == $other }
 # The path of a file or folder, or of a file that may be made or replaced, if the command may change it, and whether it is
 # one that the command has made itself in its own folder.
 sub entry_in {
@@ -3261,12 +3264,15 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   const isOwn = found && source !== found[0].real + "/" + found[1];
   const isOverOwn = foundTo && shown(foundTo[0], foundTo[1]) === false;
   if (isOwn && !isLink) uncarry(...found);
-  const result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
+  let result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
+  // The command's own folder can be on another disk than the real one, which the program has nothing to do with.
+  if (result === 18 && isOwn && !isLink && !flags && isOneDisk(found[0].real, cut(target)[0])) result = replace(found[0], source, target);
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
   return 0;
 };
+const isOneDisk = (one, other) => { const [s, t] = [stat(one), stat(other)]; return Boolean(s && t && s.disk === t.disk); };
 // The path of a file or folder, or of a file that may be made or replaced, if the command may change it. One that the
 // command has made itself is in its own folder.
 const entryIn = ([f, name], isNew) => {

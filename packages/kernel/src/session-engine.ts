@@ -308,6 +308,8 @@ interface PendingApproval extends PendingApprovalFields {
 export const UNNAMED_SESSION = 'New chat';
 
 const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
+/** The same for the agent. */
+const OVER_BEFORE_ANSWER = 'It was over before the user answered.';
 
 export class SessionEngine {
   readonly sink: EventSink;
@@ -1819,6 +1821,8 @@ export class SessionEngine {
     /** No card can be shown for this call. The level judges it the same; what would be a card is not run. */
     readonly autonomous?: boolean | undefined;
     readonly interactiveOwnerPresent?: boolean | undefined;
+    /** The user asked for it and not the agent: it goes on when the turn is over. */
+    readonly outlivesTurn?: boolean | undefined;
     readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
     readonly exactMatchFields?: readonly string[] | undefined;
     readonly replyToEnvelopeSenders?: readonly string[] | undefined;
@@ -1852,6 +1856,8 @@ export class SessionEngine {
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
     }
+    const running = this.activeAbortControllers.get(input.sessionId);
+    const turn = running?.turnId === input.turnId ? running.controller.signal : undefined;
     let hookRequestedAsk = false;
     let hookAskReason: string | undefined;
     let effectiveRawInput = input.rawInput;
@@ -2067,6 +2073,11 @@ export class SessionEngine {
       };
     }
 
+    // The end of a turn closes its cards. One made after that would stay open.
+    if (turn?.aborted && !input.outlivesTurn) {
+      return { allowed: false, scope: 'once', reason: OVER_BEFORE_ANSWER, ...hookExtras };
+    }
+
     // On another machine there is no network that could be closed.
     const needsNetworkReview =
       !keepsNetwork
@@ -2104,6 +2115,7 @@ export class SessionEngine {
       decisionId: decision.decisionId,
       ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
       ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
+      outlivesTurn: input.outlivesTurn,
     };
     const approval: ApprovalRecord = {
       id: randomUUID(),
@@ -2143,7 +2155,7 @@ export class SessionEngine {
       scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
-        : outcome.answered ? 'The user denied this.' : 'It was over before the user answered.',
+        : outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER,
       ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
       // The card names what was asked for, not what a hook made of it.
       ...(outcome.approved && !outcome.inAdvance && isDeepStrictEqual(effectiveRawInput, input.rawInput) ? { confirmedByUser: true } : {}),

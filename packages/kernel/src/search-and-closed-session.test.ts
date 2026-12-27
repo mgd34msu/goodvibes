@@ -229,9 +229,11 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       // 4. Closing a session while an approval is pending: resolveApproval(true, always) denies, remembers nothing, and leaves session closed
       const sessPending = engine.createSession({ projectId: proj.id, title: 'Pending Close' });
       let pendingApprovalId: string | undefined;
+      const cardShown = Promise.withResolvers<void>();
       const unsubPending = sink.subscribe((env) => {
         if (env.event.type === 'approval.requested' && env.sessionId === sessPending.id) {
           pendingApprovalId = env.event.approval.id;
+          cardShown.resolve();
         }
       });
       const gatePromise = engine.gateToolAction({
@@ -244,9 +246,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
         summary: 'Run echo ok',
         command: 'echo ok',
       });
-      // Wait one microtask turn for policy.evaluate() to emit approval.requested
-      await Promise.resolve();
-      await Promise.resolve();
+      await Promise.race([cardShown.promise, gatePromise]);
       unsubPending();
       expect(pendingApprovalId).toBeDefined();
 
@@ -266,9 +266,11 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       const sessAbort = engine.createSession({ projectId: proj.id, title: 'Abort Close' });
       const abortCtrl = new AbortController();
       let abortApprovalSeen = false;
+      const abortCardShown = Promise.withResolvers<void>();
       const unsubAbort = sink.subscribe((env) => {
         if (env.event.type === 'approval.requested' && env.sessionId === sessAbort.id) {
           abortApprovalSeen = true;
+          abortCardShown.resolve();
         }
       });
       const abortGatePromise = engine.gateToolAction({
@@ -281,8 +283,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
         summary: 'Aborted on closed session',
         signal: abortCtrl.signal,
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await Promise.race([abortCardShown.promise, abortGatePromise]);
       unsubAbort();
       expect(abortApprovalSeen).toBe(true);
 
@@ -571,10 +572,12 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       let pendingApprovalId: string | undefined;
       let releaseTurn!: () => void;
       const turnDone = new Promise<void>((r) => { releaseTurn = r; });
+      const cardShown = Promise.withResolvers<void>();
 
       sink.subscribe((env) => {
         if (env.event.type === 'approval.requested') {
           pendingApprovalId = env.event.approval.id;
+          cardShown.resolve();
         }
       });
 
@@ -591,8 +594,8 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
           summary: 'Dangling approval',
           command: 'git status',
         });
-        await Promise.resolve();
-        // Return cleanly without awaiting danglingGatePromise -> runEffectRow settles the turn
+        await Promise.race([cardShown.promise, danglingGatePromise]);
+        // Return cleanly while the card is open -> runEffectRow settles the turn
         releaseTurn();
       });
 

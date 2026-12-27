@@ -1000,9 +1000,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       });
       expect(logout2.status).toBe(200);
       expect(logout2.headers.get('cache-control')).toBe('no-store');
-      // After logout, the open SSE stream MUST close promptly
-      const closedChunk = await sseReader.read();
-      expect(closedChunk.done).toBe(true);
+      // After logout, the open SSE stream MUST close promptly. What was written before still comes.
+      while (!(await sseReader.read()).done);
       sseController.abort();
 
       // 9. DaemonAutoUpdater passes stopStarted=false when no requestRestart is configured,

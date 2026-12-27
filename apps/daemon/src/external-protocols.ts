@@ -30,7 +30,9 @@ import { BodyTooLargeError, readRequestText, type HttpRequestHelpers } from './h
 import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
-import { a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, removeFiles, type ReadyMessage, type SentMessage } from './program-messages.ts';
+import {
+  a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, refuseForcedTool, removeFiles, type ReadyMessage, type SentMessage,
+} from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
 // ---------------------------------------------------------------------------
@@ -1080,7 +1082,10 @@ export class ExternalProtocolsHandler {
         Response.json({ error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' } }, { status: 400 }),
       );
     }
-    const taken = await this.takeMessage(req, helpers, parsed.authRes ?? auth.authRes, () => openAiMessages(rawMessages));
+    const taken = await this.takeMessage(req, helpers, parsed.authRes ?? auth.authRes, () => {
+      refuseForcedTool(body['tool_choice']);
+      return openAiMessages(rawMessages);
+    });
     if (!taken.ok) {
       return 'response' in taken ? taken.response : helpers.withCors(
         Response.json({ error: { message: taken.refusal, type: 'invalid_request_error' } }, { status: 400 }),

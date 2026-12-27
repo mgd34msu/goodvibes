@@ -1256,7 +1256,8 @@ export async function registerCoreAndBuiltinModules(deps: {
       policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
       nativeDriver?.providerHealth.clearAll();
       refreshEmbeddingProviders();
-      void secrets.warmExternalRefsAsync(undefined, process.env, { bypassCache: true })
+      // What it leads to can be another one by now. The others stay as they are.
+      void secrets.warmExternalRefsAsync([changedKey], process.env, { bypassCache: true })
         .then(async () => {
           await refreshJudgmentAndCalibration();
           await refreshEmbeddingProvidersAsync();

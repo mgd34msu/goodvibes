@@ -158,7 +158,7 @@ export const RoomMessageSchema = z.object({
   senderKind: RoomParticipantKindSchema,
   senderDisplayName: z.string().min(1).max(256),
   content: z.string(),
-  mentions: z.array(z.string().min(1).max(256)).max(32).optional(),
+  mentions: z.array(z.string().min(1).max(256)).optional(),
   replyToMessageId: z.string().min(1).max(256).optional(),
   attachments: z.array(AttachmentRecordSchema).max(32).optional(),
   createdAt: z.number().int(),

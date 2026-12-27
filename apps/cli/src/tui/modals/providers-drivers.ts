@@ -12,6 +12,7 @@ import {
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  keyHoldReason,
   keyInEnvironmentNote,
   keyPlaceLine,
   mcpLeftOutToolsLine,
@@ -543,6 +544,12 @@ function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): 
   };
 }
 
+function holdReasonLines(entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
+  const hold = holdOf(entry);
+  const reason = hold && keyHoldReason(hold);
+  return reason ? [{ text: sanitizeDisplayText(reason), style: { fg: tokens.textMuted } }] : [];
+}
+
 function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
   if (connection === 'new') {
     return [
@@ -799,6 +806,7 @@ export function buildProvidersModal(input: {
         { text: focused.id, style: { fg: tokens.brand } },
         { text: '' },
         providerStatusLine(focused, tokens),
+        ...holdReasonLines(focused, tokens),
       );
       if (focused.subscriptionProvider) {
         lines.push({

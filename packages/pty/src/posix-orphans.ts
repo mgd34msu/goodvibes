@@ -1,9 +1,12 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { sessionOnMac } from '@goodvibes/sandbox';
+import { basename } from 'node:path';
+import { saysItHelps, sessionOnMac } from '@goodvibes/sandbox';
 
 export interface LinuxProcStatInfo {
   readonly pgrp?: number | undefined;
   readonly sid?: number | undefined;
+  /** The process group in front in its terminal: what Ctrl+C there goes to. */
+  readonly inFront?: number | undefined;
   readonly startTime?: string | undefined;
 }
 
@@ -67,17 +70,46 @@ export function readLinuxProcStat(pid: number): LinuxProcStatInfo | undefined {
     const closeIdx = stat.lastIndexOf(')');
     if (closeIdx < 0) return undefined;
     const fields = stat.slice(closeIdx + 1).trim().split(/\s+/);
-    // Field 3 (state) is fields[0]; field 5 (pgrp) is fields[2]; field 6 (session) is fields[3]; field 22 (starttime) is fields[19].
+    // Field 3 (state) is fields[0]; field 5 (pgrp) is fields[2]; field 6 (session) is fields[3]; field 8 (tpgid) is fields[5]; field 22 (starttime) is fields[19].
     const pgrp = Number.parseInt(fields[2] ?? '', 10);
     const sid = Number.parseInt(fields[3] ?? '', 10);
+    const inFront = Number.parseInt(fields[5] ?? '', 10);
     const startTime = fields[19] || undefined;
     return {
       ...(Number.isInteger(pgrp) && pgrp > 0 ? { pgrp } : {}),
       ...(Number.isInteger(sid) && sid > 0 ? { sid } : {}),
+      ...(Number.isInteger(inFront) && inFront > 0 ? { inFront } : {}),
       ...(startTime !== undefined ? { startTime } : {}),
     };
   } catch {
     return undefined;
+  }
+}
+
+/** Ctrl+C, Ctrl+\ and Ctrl+Z, each with its signal as a bit, as Linux has them in `/proc`. */
+export const SIGNAL_KEYS: Readonly<Record<string, number>> = { '\u0003': 1 << 1, '\u001c': 1 << 2, '\u001a': 1 << 19 };
+export const ALL_SIGNAL_KEYS = Object.values(SIGNAL_KEYS).reduce((all, one) => all | one, 0);
+
+const isHelper = (pid: string): boolean => saysItHelps(readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'));
+
+/**
+ * Which of these keys do no harm on Linux when `front` is in front in a terminal that was started with `root`: while it is still
+ * becoming the shell, those that end it aren't among them.
+ */
+export function keysTaken(root: number, front: number, shell: string): number {
+  try {
+    const status = readFileSync(`/proc/${front}/status`, 'utf8');
+    const about = (name: string): string => new RegExp(`^${name}:\\s*(\\S+)`, 'm').exec(status)?.[1] ?? '';
+    // The shell has started something, so it is up.
+    if (front !== root && !isHelper(about('PPid'))) return ALL_SIGNAL_KEYS;
+    if (isHelper(String(front))) return 0;
+    // Another program that was started in place of the shell.
+    if (!['sh', basename(shell)].includes(about('Name'))) return ALL_SIGNAL_KEYS;
+    const bits = (name: string): number => Number.parseInt(about(name).slice(-8), 16);
+    return (bits('SigCgt') | bits('SigIgn')) & ALL_SIGNAL_KEYS;
+  } catch {
+    // It has just ended.
+    return 0;
   }
 }
 

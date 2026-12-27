@@ -2542,6 +2542,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               };
               engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
             },
+            onWaiting: (what) => {
+              if (!isCurrentTurnActive()) return;
+              endRetry('done');
+              if (what === undefined) return;
+              retryRow = { callId: `waiting-${ctx.turnId}-${++retryRows}`, toolName: 'waiting', label: what, status: 'running', startedAt: Date.now() };
+              engine.emitToolCall(ctx.session.id, ctx.turnId, retryRow);
+            },
             onModelSwitched: (model) => {
               if (live.daemonStopped || sink.isClosed()) return;
               const session = sink.getSession(ctx.session.id);

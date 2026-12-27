@@ -87,7 +87,8 @@ export function validateOpSecretRef(raw: string): string {
 /** Why the program of 1Password failed, in its own words. */
 function said({ exitCode, stdout, stderr, timedOut }: OpAnswer, secrets: readonly string[]): string {
   if (timedOut) return '1Password did not answer for two minutes. Unlock it if it is locked, and try again.';
-  const words = redactLocalText(stderr || stdout, secrets).trim();
+  // Its lines begin as in a log, with the kind and the time.
+  const words = redactLocalText((stderr || stdout).replace(/^\[ERROR\] [\d/]+ [\d:]+ /gm, ''), secrets).trim();
   return words ? `1Password says: ${words}` : `The program of 1Password ended with ${exitCode} and said nothing.`;
 }
 

@@ -30,8 +30,10 @@ export interface ProviderStanding {
   readonly hold?: KeyHold | undefined;
 }
 
-export const providerStandingLine = ({ keyPlace, hold }: ProviderStanding): string =>
-  [keyPlace && keyPlaceLine(keyPlace), hold && keyHoldLine(hold)].filter(Boolean).join(', ');
+export const providerStandingLine = ({ keyPlace, hold }: ProviderStanding): string => {
+  const held = hold && (hold.why === 'not-given' ? `${keyHoldLine(hold)}: ${hold.problem}` : keyHoldLine(hold));
+  return [keyPlace && keyPlaceLine(keyPlace), held].filter(Boolean).join(', ');
+};
 
 /** What to say beside the field for its key, which is stored under `name`. */
 export function providerKeyLine({ access, keyPlace }: {

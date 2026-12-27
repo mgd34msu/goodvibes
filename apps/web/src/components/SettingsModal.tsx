@@ -26,13 +26,14 @@ import {
   type ReasoningEffort,
 } from '@goodvibes/contracts';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
-import { keyHoldLine } from '@goodvibes/contracts/key-hold';
+import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { keyPlaceLine, onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
@@ -459,6 +460,12 @@ export function SettingsModal(props: {
     };
   }, [open, client, state.connection, isEverythingHere]);
 
+  // The lists of the models change with the keys, and a password manager can have given one by now.
+  useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' && isEverythingHere }, async () => {
+    if (readings['voiceProviders']?.isOff !== true) readVoiceProviders();
+    await refreshProviders();
+  });
+
   // Again when one does not start, or was switched off or repaired somewhere else.
   useEffect(() => {
     if (open && client && state.connection === 'connected' && isEverythingHere) readModules();
@@ -865,6 +872,7 @@ export function SettingsModal(props: {
                         <div>
                           <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
                           {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.keyPlace ? keyPlaceLine(p.keyPlace) : p.apiKeyEnv}</div>}
+                          {p.hold && keyHoldReason(p.hold) && <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{keyHoldReason(p.hold)}</div>}
                         </div>
                         <div className="gv-row">
                           {p.hold

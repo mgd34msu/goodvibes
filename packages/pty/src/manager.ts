@@ -996,7 +996,7 @@ export class PtyManager {
     return entry;
   }
 
-  write(ptyId: string, data: string, accessContext?: PtyAccessContext): void {
+  write(ptyId: string, data: string, accessContext?: PtyAccessContext): PtySessionInfo {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
     if (!entry) throw new Error(HAS_ENDED);
@@ -1020,6 +1020,7 @@ export class PtyManager {
     } else {
       throw new Error(HAS_ENDED);
     }
+    return entry.info;
   }
 
   resize(ptyId: string, cols: number, rows: number, accessContext?: PtyAccessContext): PtySessionInfo {

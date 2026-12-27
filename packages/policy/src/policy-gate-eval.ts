@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
+import { Aside, Kept, WasStopped } from './aside.ts';
 import { isTooBig, whyUnread } from './command-reasons.ts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
@@ -18,9 +19,11 @@ import {
 import { shellQuoteArgv } from './product-reach-paths.ts';
 import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { LongWalk } from './shell-ast/command-walk.ts';
+import { foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, foundOnDisk, isStillOnDisk, readScriptAsRun, type OnDisk } from './shell-ast/walk-paths.ts';
+import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
 import { writtenOut, type CarriedOut } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
@@ -33,10 +36,10 @@ import {
   type PolicyDecision,
   type PolicyRequest,
   type RememberedRule,
+  type RuleWarning,
 } from './policy-types.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
-import { checkInThread } from './never-run-thread.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './plain-command.ts';
 import {
   detectUnrecoverableDeletion,
@@ -101,6 +104,7 @@ export interface PolicyGateEvalContext {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ) => CompiledPolicyPackRule | undefined;
+  readonly policyPackWarnings: (req: PolicyRequest) => readonly RuleWarning[];
 }
 
 /** Check whether a shell command violates built-in or owner never-run safety rails. Everything else stands still until that is done. */
@@ -109,10 +113,24 @@ export function checkNeverRunWithPatterns(...given: Parameters<typeof checkAsWri
   return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
 }
 
+const WAS_STOPPED = 'It was stopped before it was checked for what is never run.';
+
 /** The same, but everything else goes on while a long command or script is read. `stop` ends that at once, and then the command isn't run. */
 export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given: Parameters<typeof checkAsWritten>): Promise<string | undefined> {
-  const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
-  return builtIn ?? await checkWithValuesAside(withValues, stop) ?? checkOwn();
+  const aside = new Aside(stop);
+  try {
+    return await checkNeverRun(aside, ...given);
+  } catch (err) {
+    if (err instanceof WasStopped) return WAS_STOPPED;
+    throw err;
+  } finally {
+    aside.end();
+  }
+}
+
+async function checkNeverRun(aside: Aside, ...given: Parameters<typeof checkAsWritten>): Promise<string | undefined> {
+  const { builtIn, withValues, checkOwn } = await aside.run(() => checkAsWritten(...given));
+  return builtIn ?? await checkWithValuesAside(withValues, aside) ?? await aside.run(checkOwn);
 }
 
 /** What can be said of a command as it is written, and the two checks that come after that. */
@@ -628,11 +646,9 @@ const CHARS_CHECKED_A_STEP = 1;
 
 class TakesLong extends Error {}
 
-/** What long commands and scripts came to, the last one that was read at the end. */
-const readings = new Map<string, Reading>();
-const MOST_READINGS = 50;
+const readings = new Kept<Reading>();
 
-async function checkWithValuesAside(command: WithValues, stop: AbortSignal | undefined): Promise<string | undefined> {
+async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<string | undefined> {
   const { knownFolders, ...others } = command;
   const key = JSON.stringify(others);
   const last = readings.get(key);
@@ -642,23 +658,22 @@ async function checkWithValuesAside(command: WithValues, stop: AbortSignal | und
     left -= steps;
     if (left < 0) throw new TakesLong();
   };
-  try {
-    return checkFound(command, before ?? readWithValues(command, onWork), onWork);
-  } catch (err) {
-    if (!(err instanceof TakesLong)) throw err;
+  // Where its programs took long already, so will this.
+  if (before || !aside.isLong) {
+    try {
+      return aside.hurry(() => checkFound(command, before ?? readWithValues(command, onWork), onWork));
+    } catch (err) {
+      if (!(err instanceof TakesLong || err instanceof LongWalk)) throw err;
+    }
   }
-  const answer = await checkInThread({ command: others, folders: knownFolders && [knownFolders()], before }, stop);
-  if (!answer) return 'It was stopped before it was checked for what is never run.';
-  readings.delete(key);
-  readings.set(key, answer.reading);
-  if (readings.size > MOST_READINGS) readings.delete(readings.keys().next().value ?? '');
-  return answer.reason;
+  const { reason, reading } = await aside.ask('values', { command: others, folders: knownFolders && [knownFolders()], before });
+  readings.set(key, reading);
+  return reason;
 }
 
 /** What the thread does. */
-export function readToItsEnd({ command: others, folders, before }: LongCheck): LongCheckAnswer {
+export function readToItsEnd({ command: others, folders, before }: LongCheck, memory: Memory): LongCheckAnswer {
   const command: WithValues = { ...others, knownFolders: folders && (() => folders[0]) };
-  const memory: Memory = new Map();
   return remembering(() => {
     const seen = { variables: new Map<string, string | undefined>(), scripts: new Map<string, string | undefined>() };
     const reading = before ?? { ...readWithValues(command, undefined, seen), ...seen, onDisk: foundOnDisk(memory) };
@@ -715,13 +730,24 @@ function asOtherName(others: ReadonlyMap<string, readonly string[]> | undefined,
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
 
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
-  const memory: Memory = new Map();
-  const deletions = remembering(() => findRequestedDeletions(rawReq), memory);
-  const decision = await remembering(() => decide(ctx, rawReq, deletions, memory), memory);
-  // A path worked out on this machine would be wrong for another one.
-  return decision.action !== 'deny' && deletions.paths.length > 0 && !runsOnAnotherMachine(rawReq.toolName)
-    ? { ...decision, deletes: deletions.paths }
-    : decision;
+  const aside = new Aside(rawReq.signal);
+  try {
+    const deletions = await aside.run(() => findRequestedDeletions(rawReq));
+    const decision = await aside.run(() => decide(ctx, rawReq, deletions, aside));
+    if (decision.action === 'deny') return decision;
+    const warnings = await aside.run(() => ctx.policyPackWarnings(rawReq));
+    return {
+      ...decision,
+      // A path worked out on this machine would be wrong for another one.
+      ...(deletions.paths.length > 0 && !runsOnAnotherMachine(rawReq.toolName) ? { deletes: deletions.paths } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  } catch (err) {
+    if (err instanceof WasStopped) return { action: 'deny', reason: WAS_STOPPED, decidedBy: 'rule' };
+    throw err;
+  } finally {
+    aside.end();
+  }
 }
 
 function findRequestedDeletions(req: PolicyRequest): Deletions {
@@ -736,7 +762,7 @@ function findRequestedDeletions(req: PolicyRequest): Deletions {
   });
 }
 
-async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletions: Deletions, memory: Memory): Promise<PolicyDecision> {
+async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletions: Deletions, aside: Aside): Promise<PolicyDecision> {
   // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
   const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
   const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
@@ -834,11 +860,10 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   const plainOnly = theOneCommand(allRawCommands) === undefined
     ? undefined
     : inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0];
-  // A pause can come with each check, and what is remembered is only at hand until there is one.
-  const neverRunReasonOf = (command: string, plain?: string, folders?: KnownFolders, isElsewhere?: boolean): Promise<string | undefined> => remembering(() =>
-    checkNeverRunAside(req.signal, ctx.customNeverRun, ctx.policyPackNeverRun, command, req.workspaceRoot, req.rawInput, plain, folders, isElsewhere), memory);
-  const noteCandidates = (command: string): void => {
-    for (const expanded of remembering(() => expandShellCommandCandidates(command, req.workspaceRoot, req.rawInput), memory)) {
+  const neverRunReasonOf = (command: string, plain?: string, folders?: KnownFolders, isElsewhere?: boolean): Promise<string | undefined> =>
+    checkNeverRun(aside, ctx.customNeverRun, ctx.policyPackNeverRun, command, req.workspaceRoot, req.rawInput, plain, folders, isElsewhere);
+  const noteCandidates = async (command: string): Promise<void> => {
+    for (const expanded of await aside.run(() => expandShellCommandCandidates(command, req.workspaceRoot, req.rawInput))) {
       if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
     }
   };
@@ -847,7 +872,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
     }
-    noteCandidates(rawCmd);
+    await noteCandidates(rawCmd);
   }
 
   if (inlineCodeInspections.length > 0) {
@@ -864,7 +889,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         if (neverRunReason) {
           return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
         }
-        noteCandidates(extractedCmd);
+        await noteCandidates(extractedCmd);
       }
       if (activeCustomNeverRun.length > 0) {
         const customHit = checkInlineCodeAgainstCustomNeverRun(code, activeCustomNeverRun);
@@ -884,7 +909,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
 
   if (unnamedDeletion) return unnamedDeletion;
   const request = { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders };
-  return remembering(() => decideByRules(ctx, request, memory), memory);
+  return aside.run(() => decideByRules(ctx, request, aside));
 }
 
 /** What `decide` found out about a request that isn't on the never-run list. */
@@ -905,7 +930,7 @@ interface ReadRequest {
 async function decideByRules(
   ctx: PolicyGateEvalContext,
   request: ReadRequest,
-  memory: Memory,
+  aside: Aside,
   otherNames?: ReadonlyMap<string, readonly string[]>,
 ): Promise<PolicyDecision> {
   const { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders } = request;
@@ -1037,7 +1062,7 @@ async function decideByRules(
   const usedPaths = [...expandedTargetPaths, ...expandedCmdPaths];
   if (!otherNames && !runsOnAnotherMachine(req.toolName) && usedPaths.some(hasSeveralNames)) {
     const found = await otherNamesIn([req.workspaceRoot, ...(req.additionalWorkspaceRoots ?? [])], usedPaths);
-    return remembering(() => decideByRules(ctx, request, memory, found), memory);
+    return aside.run(() => decideByRules(ctx, request, aside, found));
   }
   const isSensitiveByItself =
     usedPaths.some((p) => pathMatchesSensitivePattern(p))
@@ -1259,7 +1284,8 @@ async function decideByRules(
     return { action: 'allow', reason: 'It only reads.', decidedBy: 'rule' };
   }
 
-  if (ctx.jev) {
+  const { jev } = ctx;
+  if (jev) {
     const normalizedCommand = allRawCommands.length > 0
       ? [...new Set(allRawCommands.map((c) => c.trim()))].join(' ; ')
       : req.command;
@@ -1307,12 +1333,13 @@ async function decideByRules(
       return { action: 'ask', reason, decidedBy: 'jev', hardBoundary: true, modelUnavailableReason };
     };
     try {
-      const res = await ctx.jev.evaluate({
+      const concern = noticed?.concern;
+      const res = await aside.unhurried(() => jev.evaluate({
         ...req,
         riskClass: effectiveRiskClass,
         ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
-        ...(noticed ? { ruleConcern: noticed.concern } : {}),
-      });
+        ...(concern !== undefined ? { ruleConcern: concern } : {}),
+      }));
       if (
         !res
         || typeof res !== 'object'

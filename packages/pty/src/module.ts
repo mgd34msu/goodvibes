@@ -40,11 +40,11 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
       ctx.registerRpc({
         method: 'pty.write',
         riskClass: 'exec',
-        description: 'Write input to an interactive terminal',
+        description: 'Write input to an interactive terminal. Answers with the size it has, which another window can have changed',
         inputSchema: z.object({ ptyId: z.string().min(1), data: z.string() }),
         handler: async (p) => {
-          manager.write(p.ptyId, p.data, caller());
-          return { ok: true };
+          const { cols, rows } = manager.write(p.ptyId, p.data, caller());
+          return { ok: true, cols, rows };
         },
       });
       ctx.registerRpc({

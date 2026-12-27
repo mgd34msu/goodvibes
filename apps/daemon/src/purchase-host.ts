@@ -23,7 +23,7 @@ export function createPurchaseHost(deps: {
   readonly live: DaemonLiveServices;
   readonly channelReplies: ChannelReplies;
   readonly cutOffWork: Pick<CutOffWork, 'addResult' | 'sayFirst'>;
-  readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly isUnattended: (sessionId: string) => boolean;
   readonly worksByItself: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
@@ -111,10 +111,9 @@ export function createPurchaseHost(deps: {
     },
     goOn: (sessionId, text) => {
       if (isStopped() || !sink.getSession(sessionId)) return;
-      const isUsersOwn = !deps.isTriggerOrigin(sessionId) || engine.isSessionInteractiveOwner(sessionId);
       try {
         deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, {
-          explicitOwnerTurn: isUsersOwn,
+          explicitOwnerTurn: !deps.isUnattended(sessionId),
           beganByItself: deps.worksByItself(sessionId),
         }));
       } catch {

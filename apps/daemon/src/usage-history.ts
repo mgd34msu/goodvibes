@@ -115,6 +115,11 @@ export class DaemonUsageHistory {
     (this.host.live.observeService ?? this.ledger).recordCost(id, costUsd);
   }
 
+  /** Those of these chats in which a reply was given here, also when they have been deleted since. */
+  withReplies(sessionIds: readonly string[]): readonly string[] {
+    return this.ledger.withReplies(sessionIds);
+  }
+
   /** What a program said it cost, and the rest at the prices of its models. */
   costOf({ costUsd, costIs, withoutCost = [] }: Pick<DriverTurnUsage, 'costUsd' | 'costIs' | 'withoutCost'>): Cost {
     if (withoutCost.length === 0) return addCosts({ costUsd, costIs });

@@ -109,6 +109,7 @@ import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
+import { goneChats } from './gone-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -944,9 +945,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.gone',
     riskClass: 'read',
-    description: 'Say which of these sessions were deleted here',
+    description: 'Say which of these sessions were deleted here, and which this service does not know',
     inputSchema: z.object({ sessionIds: z.array(z.string().min(1)).max(500) }),
-    handler: async ({ sessionIds }) => ({ deleted: sink.deletedSessions(sessionIds) }),
+    handler: async ({ sessionIds }) => goneChats(daemon, sessionIds),
   });
 
   ctx.registerRpc({

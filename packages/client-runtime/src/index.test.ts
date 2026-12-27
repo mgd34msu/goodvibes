@@ -2098,17 +2098,22 @@ describe('client-runtime state reducer', () => {
 });
 
 describe('what an app keeps of chats', () => {
-  test('goes only when the service it was written for says that the chat is deleted', async () => {
-    const call = async <T>() => ({ deleted: ['gone', 'copied'] }) as T;
+  test('goes only when the service it was written for says that the chat is gone', async () => {
+    const saidBy = (serviceId: string) => async <T>() => ({ serviceId, deleted: ['gone', 'copied'], unknown: ['never heard of'] }) as T;
+    const call = saidBy('here');
     const service = { getState: () => ({ ...createInitialClientState(), serviceId: 'here' }), call };
     const kept = [
       { sessionId: 'gone', service: 'here' },
       { sessionId: 'only not loaded', service: 'here' },
       { sessionId: 'copied', service: 'the other computer' },
       { sessionId: 'gone' },
+      { sessionId: 'never heard of', service: 'here' },
+      { sessionId: 'never heard of' },
     ];
-    expect(await keptOfDeleted(service, kept, true)).toEqual([kept[0]!]);
-    expect(await keptOfDeleted(service, kept, false)).toEqual([kept[0]!, kept[3]!]);
+    expect(await keptOfDeleted(service, kept, true)).toEqual([kept[0]!, kept[4]!]);
+    expect(await keptOfDeleted(service, kept, false)).toEqual([kept[0]!, kept[3]!, kept[4]!]);
+    // Another service answers at the same address
+    expect(await keptOfDeleted({ ...service, call: saidBy('the other computer') }, kept, false)).toEqual([]);
     // One up to 4.4.0 doesn't say who it is
     expect(await keptOfDeleted({ getState: createInitialClientState, call }, kept, false)).toEqual([]);
   });

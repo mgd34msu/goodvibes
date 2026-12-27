@@ -11,6 +11,16 @@ export interface OpenedPreview {
   readonly computer: string;
   /** The address is a name at Cloudflare, which asks for its sign-in there first. `new` was added for this preview. */
   readonly atCloudflare?: 'new' | 'known' | undefined;
+  /** Where the app carries the connections to that come to its own port. */
+  readonly pipe?: string | undefined;
+}
+
+/** The way there. */
+export interface PreviewWay {
+  /** Where the app reaches GoodVibes, or its own port on this computer. */
+  readonly at: string;
+  /** For a port of the app: takes what comes there to `pipe`. */
+  readonly carry?: ((pipe: string) => void) | undefined;
 }
 
 /** Without a firewall in between an answer comes at once. One that drops the question never says so. */
@@ -23,9 +33,9 @@ const HERE_PATH = '/.goodvibes/here';
 export const nameOf = ({ address }: Pick<OpenedPreview, 'address'>): string => new URL(address).hostname;
 
 export class PreviewNotReachedError extends Error {
-  constructor(readonly opened: OpenedPreview, message = opened.atCloudflare
-    ? `Nothing answers at ${nameOf(opened)}.`
-    : `Port ${opened.port} of ${opened.computer} can't be reached from here.`) {
+  constructor(readonly opened: OpenedPreview, message = opened.atCloudflare ? `Nothing answers at ${nameOf(opened)}.`
+    : opened.pipe !== undefined ? `${opened.computer} doesn't answer.`
+      : `Port ${opened.port} of ${opened.computer} can't be reached from here.`) {
     super(message);
   }
 }
@@ -102,16 +112,20 @@ async function isLetIn(opened: OpenedPreview, isAsking: boolean, signal: AbortSi
  * for another attempt and still nothing answers at a name, GoodVibes looks what became of it.
  */
 export async function letIn(
-  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, at: string,
+  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, { at, carry }: PreviewWay,
   failed: PreviewNotReachedError | undefined, isPressed: boolean, signal: AbortSignal,
 ): Promise<OpenedPreview> {
   const all = known.get(client) ?? new Map<string, OpenedPreview>();
   known.set(client, all);
   const name = `${at} ${server}`;
   const before = all.get(name);
+  const isAt = async (opened: OpenedPreview): Promise<boolean> => {
+    if (opened.pipe !== undefined) carry?.(opened.pipe);
+    return await isLetIn(opened, isAsking, signal);
+  };
   let isAsking = failed instanceof CloudflareAsksError && !isPressed;
   // After GoodVibes was started again nothing listens there before it is asked.
-  const isStillIn = before && await isLetIn(before, isAsking, signal).catch((err: unknown) => {
+  const isStillIn = before && await isAt(before).catch((err: unknown) => {
     signal.throwIfAborted();
     isAsking = err instanceof CloudflareAsksError;
   });
@@ -121,17 +135,18 @@ export async function letIn(
     return opened;
   };
   let isLost = false;
-  if (failed) {
+  // The app may have had to take another port since.
+  if (failed && (!carry || failed.opened.address === at)) {
     try {
-      if (await isLetIn(failed.opened, isAsking, signal)) return isIn(failed.opened);
+      if (await isAt(failed.opened)) return isIn(failed.opened);
     } catch (err) {
       isLost = isPressed && failed.opened.atCloudflare !== undefined && !(err instanceof CloudflareAsksError);
       if (!isLost || signal.aborted) throw err;
     }
   }
-  const opened = await from.call<OpenedPreview>('preview.open', { server, at, ...(isLost ? { isLost } : {}) });
+  const opened = await from.call<OpenedPreview>('preview.open', { server, at, ...(isLost ? { isLost } : {}), ...(carry ? { isCarried: true } : {}) });
   signal.throwIfAborted();
-  if (!await isLetIn(opened, isAsking, signal)) throw new PreviewNotReachedError(opened);
+  if (!await isAt(opened)) throw new PreviewNotReachedError(opened);
   return isIn(opened);
 }
 

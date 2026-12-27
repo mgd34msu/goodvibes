@@ -482,16 +482,20 @@ export interface OpenedPreview {
    * has the key in its address, and a service worker of its own can't answer in place of this.
    */
   readonly openPath: string;
-  /** Where GoodVibes listens for it. */
+  /** Where GoodVibes listens for it, or the app. */
   readonly port: number;
   readonly computer: string;
   /** The address is a name at Cloudflare, which asks for its sign-in there before anything else. `new` was added for this. */
   readonly atCloudflare?: 'new' | 'known' | undefined;
+  /** What the app opens a connection to (`Pipes`) for each one that comes to its own port. */
+  readonly pipe?: string | undefined;
 }
 
 export function createPreviewModule(
   registry: PreviewRegistry,
-  open: (asked: { readonly server: string; readonly at: string; readonly isLost?: boolean | undefined }) => Promise<OpenedPreview>,
+  open: (asked: {
+    readonly server: string; readonly at: string; readonly isLost?: boolean | undefined; readonly isCarried?: boolean | undefined;
+  }) => Promise<OpenedPreview>,
 ): GoodVibesModule {
   return defineModule({
     manifest: {
@@ -518,6 +522,7 @@ export function createPreviewModule(
           server: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('The dev server as this computer names it, such as http://localhost:5173'),
           at: z.string().trim().max(MAX_PREVIEW_URL_LENGTH).url().describe('Where the app reaches GoodVibes'),
           isLost: z.boolean().optional().describe('The app has got an address before, and nothing answers there'),
+          isCarried: z.boolean().optional().describe('The address is a port that the app has opened on its own computer, from which it carries the connections here'),
         }),
         handler: open,
       });

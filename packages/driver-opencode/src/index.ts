@@ -36,6 +36,7 @@ import {
   isCompactCommand,
   backgroundWorkLabel,
   doneOrAborted,
+  lastWordsRead,
   orAborted,
   watchReply,
   withAdded,
@@ -81,7 +82,7 @@ import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programEnded, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -417,8 +418,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let proc: ContainedProcessHandle | null = null;
     /** GoodVibes has ended the server, or is about to. */
     let closed = false;
-    let childExitedCode: number | null = null;
+    let hasExited = false;
+    /** The server is gone, and what it said last has been read. */
     const childExitAbort = new AbortController();
+    /** Only for a server that has ended. */
+    const saidAll = (): Promise<void> => doneOrAborted(new Promise(() => {}), childExitAbort.signal);
     const procStreamAbort = new AbortController();
     const stderrRing = createStderrRingBuffer();
     let baseUrl = given ? givenServerBase(given.address)
@@ -434,10 +438,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     };
 
     const assertChildAlive = (): void => {
-      if (proc && childExitedCode !== null && !closed) {
-        const tail = stderrRing.tail();
-        throw new Error(`OpenCode server exited prematurely (code ${childExitedCode})${tail ? `: ${tail}` : ''}`);
-      }
+      if (proc && hasExited && !closed) throw new Error(programEnded('OpenCode', stderrRing.tail()));
     };
     /** Ends the server with all it runs and waits until it is gone. A forced call shortens one that waits. */
     const endServer = async (isForced = false): Promise<void> => {
@@ -487,18 +488,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         });
-        void proc.exited.then(
-          (code) => {
-            childExitedCode = code;
-            childExitAbort.abort();
-          },
-          () => {
-            childExitedCode = -1;
-            childExitAbort.abort();
-          },
-        );
-        void drainStream(proc.stdout, stderrRing, procStreamAbort.signal);
-        void drainStream(proc.stderr, stderrRing, procStreamAbort.signal);
+        // That it listens is no reason for its end.
+        const outRing = { tail: stderrRing.tail, append: (text: string) => stderrRing.append(text.replace(/^opencode server listening on .*\n?/m, '')) };
+        const outputRead = Promise.all([
+          drainStream(proc.stdout, outRing, procStreamAbort.signal),
+          drainStream(proc.stderr, stderrRing, procStreamAbort.signal),
+        ]);
+        void proc.exited.catch(() => {}).then(async () => {
+          hasExited = true;
+          await lastWordsRead(outputRead);
+          childExitAbort.abort();
+        });
       }
 
       baseClean = given ? baseUrl : assertLoopbackBaseUrl(baseUrl);
@@ -619,11 +619,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
       serversTaken = inGiven ? await inGiven.open(() => remoteSessionId, startSignal) : await addingServers;
     } catch (err) {
       void inGiven?.leave();
+      const endedByItself = proc !== null && hasExited;
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
         proc = null;
       }
+      if (endedByItself) await saidAll();
       procStreamAbort.abort();
+      if (endedByItself && !sessionOpts.startSignal?.aborted) throw new Error(programEnded('OpenCode', stderrRing.tail()), { cause: err });
       // NEVER swallow ContainmentUnavailableError or fail open past requireOsContainment!
       if (err instanceof ContainmentUnavailableError) {
         throw err;
@@ -1556,6 +1559,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         choices,
         commands: () => commands,
         loadCommands,
+        hasServerExited: () => hasExited,
         serverExited: childExitAbort.signal,
         assertServerAlive: assertChildAlive,
         stopServer: endServer,
@@ -1666,7 +1670,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const session: DriverSession = {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
-      isAlive: () => !closed && !childExitAbort.signal.aborted,
+      isAlive: () => !closed && !hasExited,
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known }),
       readAdded: async (signal) => {
@@ -1925,6 +1929,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         /** A server that ends loses its connections first; that it has ended follows a moment later. */
         const noticeExit = async (): Promise<void> => {
           if (proc && !turnOverAbort.signal.aborted) await doneOrAborted(pause(EXIT_NOTICE_MS), combinedSignal);
+          if (hasExited) await saidAll();
         };
         /** Ends the reply with its last message; `messages` are the last ones, or those that were not told of in full. */
         const endWith = async (answer: Record<string, unknown>, messages?: readonly OpenCodeMessage[]): Promise<DriverTurnResult> => {
@@ -2216,9 +2221,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
       },
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
-        if (closed || childExitAbort.signal.aborted) {
-          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
-        }
+        assertChildAlive();
+        if (closed) throw new Error(`OpenCode session "${sessionOpts.sessionId}" is closed`);
         const idle = `Cannot steer OpenCode session "${sessionOpts.sessionId}": no active turn in flight`;
         // A turn that has its state and is being stopped takes nothing more.
         if (!turnInFlight || (pendingStop && turnState)) throw new SteerNotPossibleError(idle);

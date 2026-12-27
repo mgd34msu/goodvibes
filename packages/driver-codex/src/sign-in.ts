@@ -145,7 +145,7 @@ export async function withOwnServer(
   const server = new CodexAppServer(program, {
     onNotice,
     onRequest: (id, name) => server.answer(id, name, undefined),
-    onEnd: () => gone.reject(server.endedError('Codex ended before the sign-in was finished')),
+    onEnd: () => gone.reject(server.endedInSignIn()),
   });
   try {
     await Promise.race([orAborted(server.initialize(), signal).then(() => work(server)), gone.promise]);

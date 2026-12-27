@@ -6,8 +6,9 @@
  */
 import { join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
-import { HEAR, NOT_HANDED_DOWN, quote } from './git-relay.ts';
+import { HEAR, NOT_HANDED_DOWN } from './git-relay.ts';
 import { temporaryPath } from './session-folder.ts';
+import { quote } from './shell.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 /** The commands of Git that join two versions of a file. */

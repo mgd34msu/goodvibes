@@ -4,6 +4,9 @@ export interface ResolveShellCommandOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
+/** A value as one word for the shell. */
+export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
 /**
  * Resolve a shell command string into a POSIX executable argv tuple (`['sh', '-c', command]`).
  * GoodVibes supports Linux, macOS, and Windows via WSL2 (POSIX shell environment).

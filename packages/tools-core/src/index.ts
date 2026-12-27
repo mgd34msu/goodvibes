@@ -28,6 +28,7 @@ import {
   resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  sshAgentFor,
   startExpendable,
   startIn,
   startMarked,
@@ -1466,7 +1467,7 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+        const commandEnv = buildSanitizedEnv(env, { ...sshAgentFor(wrapped.containmentStatus, env), TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);

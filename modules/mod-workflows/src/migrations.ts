@@ -88,6 +88,25 @@ const MOD_WORKFLOWS_V4_AWAITED_SQL = `
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_awaited ON mod_workflow_runs(caller_session_id) WHERE awaited = 1;
 `;
 
+/** The tool `channel_send` takes the channel as `channel` since version 4.5.0, and an ID there still names it. */
+function withChannelNamed(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withChannelNamed);
+  if (typeof value !== 'object' || value === null) return value;
+  const own = Object.fromEntries(Object.entries(value).map(([key, each]) => [key, withChannelNamed(each)]));
+  const input = own['toolInput'];
+  if (own['toolName'] !== 'channel_send' || typeof input !== 'object' || input === null || !('channelId' in input)) return own;
+  const { channelId, ...rest } = input as Record<string, unknown>;
+  return { ...own, toolInput: { channel: channelId, ...rest } };
+}
+
+const STEPS_WITH_CHANNEL = [
+  { read: "SELECT id, steps_json AS json FROM mod_workflows WHERE steps_json LIKE '%channel_send%'", write: 'UPDATE mod_workflows SET steps_json = ? WHERE id = ?' },
+  {
+    read: "SELECT run_id AS id, definition_json AS json FROM mod_workflow_runs WHERE definition_json LIKE '%channel_send%' AND status NOT IN ('completed', 'failed', 'cancelled')",
+    write: 'UPDATE mod_workflow_runs SET definition_json = ? WHERE run_id = ?',
+  },
+] as const;
+
 export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -144,6 +163,24 @@ export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_WORKFLOWS_V4_AWAITED_SQL,
     up(db: Database): void {
       runStatements(db, MOD_WORKFLOWS_V4_AWAITED_SQL);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_workflows_v5_channel_named',
+    checksumSource: `${JSON.stringify(STEPS_WITH_CHANNEL)}\n-- channel_send: toolInput.channelId is toolInput.channel`,
+    up(db: Database): void {
+      for (const { read, write } of STEPS_WITH_CHANNEL) {
+        for (const { id, json } of db.query<{ id: string; json: string }, []>(read).all()) {
+          let steps: unknown;
+          try {
+            steps = JSON.parse(json);
+          } catch {
+            continue; // It can't be read as it is, and stays so.
+          }
+          db.query(write).run(JSON.stringify(withChannelNamed(steps)), id);
+        }
+      }
     },
   },
 ];

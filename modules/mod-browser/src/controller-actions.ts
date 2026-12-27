@@ -8,7 +8,7 @@ import {
   pageSummaryBattery,
 } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
-import { readOtherFrames, readPageScript } from './frames.ts';
+import { isCardFrame, readOtherFrames, readPageScript } from './frames.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   isPaymentCheckoutAction,
@@ -23,6 +23,7 @@ import {
   keyPressEvent,
   leftOutOf,
   NAME_NOW_HELPER,
+  SEEN_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
   type CollectedPage,
@@ -58,7 +59,10 @@ function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonl
   let last = before?.last ?? 0;
   const isInFrame = (key: string): boolean => !key.startsWith('[null');
   const refs = new Map<string, string>(withFrames ? [] : [...before?.refs ?? []].filter(([key]) => isInFrame(key)));
-  const names = new Map<string, KnownName>();
+  const names = new Map<string, KnownName>([...refs.values()].flatMap((ref) => {
+    const known = before?.names.get(ref);
+    return known ? [[ref, known]] : [];
+  }));
   const given = controls.map(({ control, frame }) => {
     const key = JSON.stringify([frame?.address, control.selector, control.tag, control.inputType, control.name]);
     const ref = (refs.has(key) ? undefined : before?.refs.get(key)) ?? `e${last += 1}`;
@@ -68,6 +72,14 @@ function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonl
   });
   host.controlRefs.set(pageId, { last, refs, names });
   return given;
+}
+
+/** The press on the button that sends an order. */
+export interface OrderPress {
+  /** Set for a button in a frame: its address when it was looked at, and the mark it has if the card was typed into it. */
+  readonly frame?: { readonly url: string; readonly mark?: string | undefined } | undefined;
+  /** It isn't known whether the button was pressed: the page was told to and has not answered. */
+  mayBePressed: boolean;
 }
 
 /** Without what a stylesheet changes when a control comes into view. */
@@ -143,8 +155,9 @@ export async function snapshotControlsInternalImpl(
     const rawStr = ((res['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
     const parsed = JSON.parse(rawStr) as CollectedPage;
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
-    // What a purchase is checked against is the shop's own page, never a frame in it. On a page that holds a card the frames
-    // are read for their fields, so that the CVV can still go into one of them: what is typed into them and their text stay hidden.
+    // A purchase reads the page here and the frames in it by themselves (checkout-frames.ts), so that it knows what comes from
+    // whom. On a page that holds a card the frames are read for their fields, so that the CVV can still go into one of them:
+    // what is typed into them and their text stay hidden.
     const readFrames = !allowInternalContainedText;
     const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, script, stop) : { frames: [], missing: [] };
     stop?.throwIfAborted();
@@ -230,8 +243,16 @@ export async function snapshotControlsInternalImpl(
     });
     // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so
     // CardFieldGuard CVV redaction on public snapshot selectors never breaks submitApprovedCheckoutRef.
-    host.internalControlSelectors.set(pageId, new Map(found.map(({ control }, i) => [refs[i]!, control.selector])));
-    host.controlFrames.set(pageId, new Map(found.flatMap(({ frame }, i) => (frame ? [[refs[i]!, frame]] : []))));
+    const frameControls = new Map<string, PlacedFrame>(readFrames
+      ? found.flatMap(({ frame }, i) => (frame ? [[refs[i]!, frame] as const] : []))
+      : host.controlFrames.get(pageId)); // The frames were not read this time, and what is known of their controls stays.
+    const isKept = (ref: string): boolean => !readFrames && frameControls.has(ref);
+    host.internalControlSelectors.set(pageId, new Map([
+      ...[...host.internalControlSelectors.get(pageId) ?? []].filter(([ref]) => isKept(ref)),
+      ...found.map(({ control }, i) => [refs[i]!, control.selector] as const),
+    ]));
+    host.controlFrames.set(pageId, frameControls);
+    const keptControls = (host.controlSnapshots.get(pageId)?.controls ?? []).filter(({ ref }) => isKept(ref));
     const redactedSnap: BrowserPageControlSnapshot = postContained
       ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
       : rawSnap;
@@ -267,8 +288,9 @@ export async function snapshotControlsInternalImpl(
         host.pages.set(pageId, { ...livePage, url: storedPageUrl, updatedAt: Date.now() });
       }
     }
-    host.controlSnapshots.set(pageId, { ...redactedSnap, textExcerpt: '' });
-    return postContained && !allowInternalContainedText ? redactedSnap : rawSnap;
+    host.controlSnapshots.set(pageId, { ...redactedSnap, controls: [...redactedSnap.controls, ...keptControls], textExcerpt: '' });
+    if (allowInternalContainedText) return { ...rawSnap, frameTexts: (parsed.frameTexts ?? []).map((text) => host.scrubForPage(text, pageId, livePage.sessionId)) };
+    return postContained ? redactedSnap : rawSnap;
   }
 
 export function assertNotBlockedOrderOrContainedSubmitImpl(
@@ -406,6 +428,7 @@ export async function actRefInternalImpl(
     input: BrowserRefActionInput,
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
+    press?: OrderPress | undefined,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
     let pinnedOrigin: string | undefined;
     if (expectedOrigin !== undefined) {
@@ -658,6 +681,7 @@ export async function actRefInternalImpl(
           skipSafetyCheck: liveGated,
           paymentActionToken,
           ...(pinnedOrigin !== undefined ? { expectedOrigin: pinnedOrigin } : {}),
+          press,
           ...(expectedActivationState ? { expectedState: expectedActivationState } : {}),
           displaySelector: ctrl!.selector,
           frame,
@@ -853,6 +877,7 @@ export async function clickInternalImpl(
       readonly skipSafetyCheck?: boolean | undefined;
       readonly paymentActionToken?: object | undefined;
       readonly expectedOrigin?: string | undefined;
+      readonly press?: OrderPress | undefined;
       readonly displaySelector?: string | undefined;
       readonly frame?: FrameAddress | undefined;
       readonly expectedState?: {
@@ -996,6 +1021,13 @@ export async function clickInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedState.targetSignature ?? '')}) return 'toctou_targets_changed';`
       : '';
+    const button = options?.press?.frame;
+    const inFrameGuard = button
+      ? `
+          if (String(location.href).split('#')[0] !== ${JSON.stringify(button.url)}${button.mark === undefined ? '' : ` || !${isCardFrame(button.mark)}`}) return 'frame_changed';
+          ${SEEN_HELPER}
+          if (!isSeen(el)) return 'unseen';`
+      : '';
     const expr = pinnedOrigin !== undefined
       ? `(() => {
           ${FIND_ELEMENT_DEEP_HELPER}
@@ -1006,11 +1038,12 @@ export async function clickInternalImpl(
           if (!el) return 'missing';
           if (!el.ownerDocument || !el.ownerDocument.location) return 'doc_origin_mismatch';
           if (el.ownerDocument.location.origin !== ${JSON.stringify(pinnedOrigin)}) return 'doc_origin_mismatch';
-          if (el.ownerDocument.location.href && !(() => { try { const u = new URL(el.ownerDocument.location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return 'origin_userinfo';${toctouClickGuard}
+          if (el.ownerDocument.location.href && !(() => { try { const u = new URL(el.ownerDocument.location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return 'origin_userinfo';${inFrameGuard}${toctouClickGuard}
           el.click();
           return 'ok';
         })()`
       : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard} el.click(); return 'ok'; })()`;
+    if (options?.press) options.press.mayBePressed = true;
     const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, {
       ...options?.frame,
       action: true,
@@ -1018,6 +1051,9 @@ export async function clickInternalImpl(
     if (res['exceptionDetails']) {
       throw new Error(`Refused browser click on "${publicSelector}": click evaluation failed.`);
     }
+    const rawVal = (res['result'] as { value?: unknown } | undefined)?.value;
+    // It has answered: whatever else it says than "ok" comes from before the press.
+    if (options?.press) options.press.mayBePressed = rawVal === 'ok' || rawVal === true;
     if (pinnedOrigin !== undefined && authoritativeClickUrl !== undefined) {
       const authOrigin = parsePinnedHttpsOrigin(authoritativeClickUrl);
       if (!authOrigin) {
@@ -1027,7 +1063,6 @@ export async function clickInternalImpl(
         throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
       }
     }
-    const rawVal = (res['result'] as { value?: unknown } | undefined)?.value;
     if (typeof rawVal === 'string' && rawVal.startsWith('toctou_')) {
       throw new Error(`Refused browser click on "${publicSelector}": target control mutated between safety verification and click (TOCTOU guard); refresh snapshot and retry.`);
     }
@@ -1037,6 +1072,12 @@ export async function clickInternalImpl(
       }
       if (rawVal === 'origin_mismatch' || rawVal === 'doc_origin_mismatch') {
         throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
+      }
+      if (rawVal === 'frame_changed') {
+        throw new Error('Refused checkout submit: the frame with the button shows another page by now than the one that was looked at. Nothing was pressed. Look at the page again with browser_snapshot.');
+      }
+      if (rawVal === 'unseen') {
+        throw new Error('Refused checkout submit: the button can\'t be seen on the page, so it was not pressed. Look at the page again with browser_snapshot.');
       }
       if (rawVal === 'missing' || rawVal === false || rawVal === null || rawVal === undefined) {
         throw new Error(`Element not found for selector "${publicSelector}"`);

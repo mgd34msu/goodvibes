@@ -1,7 +1,7 @@
 import { registrableDomain as pslRegistrableDomain } from '@goodvibes/policy';
 import type { CardMaterialStore } from './card-material.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
-import { isOtherService, receiverOf, type CardReceiver, type FrameOnPage, type NoReceiver } from './payment-services.ts';
+import { isOtherService, receiverOf, receiverOfPage, sayPageRefused, type CardReceiver, type FrameOnPage, type NoReceiver, type NotOnPage } from './payment-services.ts';
 
 export interface SecretFillTargetSpec {
   readonly fieldName: string;
@@ -19,6 +19,25 @@ export interface SecretFillExecutionResult {
   readonly typedAny?: boolean | undefined;
   /** Of a field in a frame: the frame shows another page by now, or nobody can see the field. */
   readonly problem?: 'moved' | 'unseen' | undefined;
+}
+
+/** A frame of a page as an order is sent from it and answered in it. */
+export interface CheckoutFrame extends FrameOnPage {
+  /** Stays the same while the frame is on the page. */
+  readonly id: string;
+  readonly text: string;
+  /** A person can see the place where it sits in the page. */
+  readonly isSeen: boolean;
+  /** The card was filled into it, and nothing was loaded into it since. */
+  readonly holdsCard: boolean;
+  /** Its controls, by the refs they had when the page was looked at last. */
+  readonly refs: readonly string[];
+}
+
+export interface CheckoutFrames {
+  readonly frames: readonly CheckoutFrame[];
+  /** The card was filled into a frame, and that one is gone or was loaded anew. */
+  readonly isCardGone: boolean;
 }
 
 /**
@@ -60,10 +79,17 @@ export interface CheckoutBrowserEngine {
   }>;
   /** The pages that are open in a chat, each with when it was last looked at. */
   list?(sessionId: string): ReadonlyArray<{ readonly pageId: string; readonly url: string; readonly updatedAt: number }>;
+  /**
+   * From where a page was reached: the sites its tab has shown, the present one first, then those of the page that opened
+   * the tab, and that page itself.
+   */
+  originOfPage?(pageId: string, sessionId: string): { readonly sites: readonly string[]; readonly openedBy?: string | undefined };
   /** Where the frame is that a control of the last snapshot lies in. */
   frameOfControl?(pageId: string, ref: string): FrameOnPage | undefined;
   /** The frames of a page that have a field for a card in them. */
   framesWithCardFields?(pageId: string, sessionId: string): Promise<readonly FrameOnPage[]>;
+  /** The frames of a page with their texts, as an order is sent from them and answered in them. */
+  checkoutFrames?(pageId: string, sessionId: string): Promise<CheckoutFrames>;
   /**
    * Non-RPC in-process capability for `BrowserCheckoutDriver`: enforces session ownership
    * and returns scrubbed checkout text on secret-contained pages strictly for internal verification.
@@ -72,6 +98,8 @@ export interface CheckoutBrowserEngine {
     readonly url: string;
     readonly title: string;
     readonly textExcerpt: string;
+    /** The texts of the frames that the page itself fills. Those of others come with `checkoutFrames`. */
+    readonly frameTexts?: readonly string[] | undefined;
     readonly controls: ReadonlyArray<{
       readonly ref: string;
       readonly tag: string;
@@ -103,12 +131,18 @@ export interface CheckoutBrowserEngine {
   } | undefined;
   /** Answers it as part of the approved purchase. */
   answerCheckoutBox?(pageId: string, sessionId: string, accept: boolean): Promise<void>;
-  /** Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token. */
+  /**
+   * Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token.
+   * `frame` is set for a button in a frame, and `expectedOrigin` is that of the frame then.
+   */
   submitApprovedCheckoutRef?(
     pageId: string,
     ref: string,
     sessionId?: string,
-    options?: { readonly expectedOrigin?: string | undefined },
+    options?: {
+      readonly expectedOrigin?: string | undefined;
+      readonly frame?: Pick<CheckoutFrame, 'url' | 'holdsCard'> | undefined;
+    },
   ): Promise<{
     readonly ok: boolean;
     readonly url?: string | undefined;
@@ -126,9 +160,13 @@ export interface ApprovedCheckoutDecision {
   readonly currency: string;
   readonly expiresAt: number;
   readonly active: boolean;
-  /** Who gets the card, when the question before the purchase named somebody other than the shop's own address. */
-  readonly cardGoesTo?: string | undefined;
+  /** Who may get the card, when the question before the purchase named somebody other than the shop's own address. */
+  readonly cardGoesTo?: readonly string[] | undefined;
 }
+
+/** Whose page a payment is made on: the shop's, or one of a payment service that the shop led to. */
+export const receiverAt = (engine: CheckoutBrowserEngine, pageId: string, sessionId: string, url: string, shopDomain: string): CardReceiver | NotOnPage =>
+  receiverOfPage(url, engine.originOfPage?.(pageId, sessionId).sites ?? [], shopDomain);
 
 export interface CardFieldSelectors {
   readonly number: string;
@@ -148,7 +186,7 @@ export interface FillCardResult {
   /** What still stands in the way of the order although the card was filled in. */
   readonly note?: string | undefined;
   readonly mayHaveTyped?: boolean | undefined;
-  /** Who got the card, when it went into a frame and not into the shop's page itself. */
+  /** Who got the card, when it didn't go into the shop's page itself. */
   readonly wentTo?: string | undefined;
   /** Who would get it on this page, when that is another service than the user was asked with. */
   readonly wouldGoTo?: string | undefined;
@@ -385,7 +423,7 @@ function sayNotFilled(field: string | undefined, problem: SecretFillExecutionRes
  * Isolated payment card autofill.
  * Enforces ALL FOUR hard refusals before touching a single DOM input:
  * 1. An active, unexpired, owner-approved checkout decision must exist for `(sessionId, profileId)`.
- * 2. Current browser page registrable domain MUST match `decision.approvedDomain`.
+ * 2. The page MUST be the one of `decision.approvedDomain`, or of a known payment service that it led to.
  * 3. `engine.cardFieldGuard() === redactor` object-identity check MUST pass (prevents spoofed/unwired guards).
  * 4. Complete card material must exist in the encrypted `CardMaterialStore` (and security code if `selectors.securityCode` is requested).
  *
@@ -431,7 +469,7 @@ export async function fillCard(params: {
     }
   }
 
-  // Hard Refusal 2: Live page domain must match approved checkout registrable domain
+  // Hard Refusal 2: The live page must be the shop's, or one of a payment service that the shop led to
   const currentUrl = engine.getLivePageUrl
     ? await engine.getLivePageUrl(pageId)
     : engine.getPageUrl(pageId);
@@ -449,15 +487,9 @@ export async function fillCard(params: {
       reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
     };
   }
-  const currentReg = registrableDomain(currentUrl);
-  const approvedReg = registrableDomain(decision.approvedDomain);
-  if (!currentReg || !approvedReg || currentReg !== approvedReg) {
-    return {
-      ok: false,
-      filled: [],
-      reason: `Refused card fill: page domain "${currentReg || 'unknown'}" does not match approved checkout domain "${approvedReg || 'unknown'}".`,
-    };
-  }
+  const { approvedDomain } = decision;
+  const onPage = receiverAt(engine, pageId, sessionId, currentUrl, approvedDomain);
+  if ('refused' in onPage) return { ok: false, filled: [], reason: `Refused card fill: ${sayPageRefused(onPage, approvedDomain)}` };
 
   // Hard Refusal 3: Shared CardFieldGuard object-identity check
   if (engine.cardFieldGuard() !== redactor) {
@@ -529,8 +561,8 @@ export async function fillCard(params: {
   let pinnedUrl = currentUrl;
   let note: string | undefined;
   let fields: CardFields | undefined;
-  /** Who gets the card, when its fields are in a frame. */
-  let receiver: CardReceiver | undefined;
+  /** Who gets the card, when that isn't the shop's page itself. */
+  let receiver: CardReceiver | undefined = onPage.isShop ? undefined : onPage;
   let resolvedEntries: Array<{ readonly entry: SecretFillTargetSpec; readonly isMonthInput: boolean }> = entries.map((entry) => ({
     entry,
     isMonthInput: false,
@@ -544,16 +576,11 @@ export async function fillCard(params: {
         reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
       };
     }
-    const snapReg = registrableDomain(snap.url);
-    if (!snapReg || snapReg !== approvedReg) {
-      return {
-        ok: false,
-        filled: [],
-        reason: `Refused card fill: live snapshot domain "${snapReg || 'unknown'}" drifted from approved checkout domain "${approvedReg}".`,
-      };
-    }
+    const inSnapshot = receiverAt(engine, pageId, sessionId, snap.url, approvedDomain);
+    if ('refused' in inSnapshot) return { ok: false, filled: [], reason: `Refused card fill: ${sayPageRefused(inSnapshot, approvedDomain)}` };
+    receiver = inSnapshot.isShop ? undefined : inSnapshot;
     pinnedUrl = snap.url;
-    fields = new CardFields(snap.controls, (ref) => engine.frameOfControl?.(pageId, ref), approvedReg);
+    fields = new CardFields(snap.controls, (ref) => engine.frameOfControl?.(pageId, ref), approvedDomain);
     if (!selectors.securityCode && fields.hasCvvField()) {
       note = material.securityCode
         ? 'This page has a field for the CVV (security code), which was left empty. The CVV is stored with the card: name that field in selectors.securityCode and fill the card in again.'
@@ -611,14 +638,14 @@ export async function fillCard(params: {
         });
       }
     }
-    if (isOtherService(decision.cardGoesTo, receiver)) {
-      return {
-        ok: false,
-        filled: [],
-        wouldGoTo: receiver!.to,
-        reason: `Refused card fill: the user was asked with ${decision.cardGoesTo} as the one that gets the card, and on this page it is ${receiver!.to}. Nothing was filled in. Open the purchase again with payments_window_open and replacesWindowId "${decision.decisionId}", so that the user is asked with the right one.`,
-      };
-    }
+  }
+  if (receiver && isOtherService(decision.cardGoesTo, receiver)) {
+    return {
+      ok: false,
+      filled: [],
+      wouldGoTo: receiver.to,
+      reason: `Refused card fill: the user was asked with ${decision.cardGoesTo?.join(' or ')} as the one that gets the card, and on this page it is ${receiver.to}. Nothing was filled in. Open the purchase again with payments_window_open and replacesWindowId "${decision.decisionId}", so that the user is asked with the right one.`,
+    };
   }
 
   const pinnedParsed = parseHttpsUrlWithoutUserinfo(pinnedUrl);

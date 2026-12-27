@@ -27,7 +27,7 @@ import {
 } from './checkout-flow.ts';
 import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
-import { extractCanonicalHostname, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
+import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
 import {
   convertMinorUnitsToUsd,
   formatMinorUnits,
@@ -1148,22 +1148,24 @@ export function createPaymentsModule(
         throw new Error(`Nobody confirmed this purchase, and the autonomy level is lower now. Open it again with payments_window_open and replacesWindowId "${win.id}", so the user is asked.`);
       };
 
-      /** Who gets the card, as the shop's page that was looked at last shows it, of those with a frame that takes a card. */
-      const receiverOnPages = async (sessionId: string, shopDomain: string): Promise<CardReceiver | undefined> => {
+      /**
+       * Who may get the card, by the page of the purchase that was looked at last of those that show it: a page of the shop
+       * with frames that take a card, or a page of a payment service that the shop led to.
+       */
+      const receiversOnPages = async (sessionId: string, shopDomain: string): Promise<readonly CardReceiver[]> => {
         const engine = options?.browserEngine?.();
-        if (!engine?.list || !engine.framesWithCardFields) return undefined;
-        const pages = engine.list(sessionId)
-          .filter(({ url }) => registrableDomain(url) === registrableDomain(shopDomain))
-          .sort((a, b) => b.updatedAt - a.updatedAt);
-        for (const { pageId } of pages) {
-          const receivers = new Map<string, CardReceiver>();
+        if (!engine?.list || !engine.framesWithCardFields) return [];
+        for (const { pageId, url } of [...engine.list(sessionId)].sort((a, b) => b.updatedAt - a.updatedAt)) {
+          const page = receiverAt(engine, pageId, sessionId, url, shopDomain);
+          if ('refused' in page) continue;
+          const receivers = new Map<string, CardReceiver>(page.isShop ? [] : [[page.to, page]]);
           for (const frame of await engine.framesWithCardFields(pageId, sessionId).catch(() => [])) {
             const receiver = receiverOf(frame, shopDomain);
             if ('to' in receiver && receiver.to !== shopDomain) receivers.set(receiver.to, receiver);
           }
-          if (receivers.size > 0) return receivers.size === 1 ? [...receivers.values()][0] : undefined;
+          if (receivers.size > 0) return [...receivers.values()];
         }
-        return undefined;
+        return [];
       };
       /** By purchase, the service that would have got the card when it was not the one the user was asked with. */
       const otherServices = new Map<string, string>();
@@ -1215,9 +1217,9 @@ export function createPaymentsModule(
           throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
         }
         const otherService = p.replacesWindowId ? otherServices.get(p.replacesWindowId) : undefined;
-        const receiver = otherService !== undefined
-          ? { to: otherService, isShop: false }
-          : await receiverOnPages(sessionId, normalizedMerchantDomain);
+        const receivers = otherService !== undefined
+          ? [{ to: otherService, isShop: false }]
+          : await receiversOnPages(sessionId, normalizedMerchantDomain);
 
         const open = agent &&getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
         if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
@@ -1225,8 +1227,7 @@ export function createPaymentsModule(
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);
         if (level === 'off') throw new Error('Not bought. Autonomy is Off, so the agent buys nothing.');
-        const goesElsewhere = isOtherService(replaced?.cardGoesTo, receiver);
-        const cardGoesTo = receiver?.to ?? replaced?.cardGoesTo;
+        const goesElsewhere = receivers.some((receiver) => isOtherService(replaced?.cardGoesTo, receiver));
         // The same purchase for the same or a lower total was decided on already.
         const decided = agent
           && replaced
@@ -1241,6 +1242,8 @@ export function createPaymentsModule(
           && registrableDomain(replaced.merchantDomain) === registrableDomain(normalizedMerchantDomain)
           ? replaced
           : undefined;
+        // Those the user was asked with count for as long as nobody is asked again.
+        const cardGoesTo = decided?.cardGoesTo ?? (receivers.length > 0 ? receivers.map(({ to }) => to) : replaced?.cardGoesTo);
 
         if (agent && waits && !replaced) {
           const same = waits.findSame({
@@ -1263,7 +1266,7 @@ export function createPaymentsModule(
         const buysAt = decided ? decided.buysAt : host && Date.now() + host.waitMs();
         const win = db.transaction(() => {
           if (replaced && !isTerminalWindowState(replaced.state)) {
-            getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo}.` : 'Opened again with the shop\'s new total.');
+            getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo?.join(' or ')}.` : 'Opened again with the shop\'s new total.');
           }
           const opened = getWindows().openWindow({
             sessionId,
@@ -1540,7 +1543,7 @@ export function createPaymentsModule(
           } else {
             clearPartialFillLocksOnCleanFill(p.windowId, pageKey);
             getWindows().noteCardWentTo(p.windowId, res.wentTo);
-            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}${res.wentTo === undefined ? '' : `, in a frame of ${res.wentTo}`}`);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}${res.wentTo === undefined ? '' : `, at ${res.wentTo}`}`);
             try {
               getWindows().claimTransition(p.windowId, ['filling'], 'filled', 'The card is filled in. The order was not sent yet.');
             } catch {
@@ -1623,10 +1626,12 @@ export function createPaymentsModule(
         inFlightSubmitPages.add(pageKey);
         try {
           const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort, options?.orderAnswerTiming);
-          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
+          const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision, submitRef: p.submitRef });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
-            const reason = methodName === 'payments_window_submit_order' ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
+            if (preTerms.isCardGone) redactor.clearFilledCardBinding(p.sessionId, p.pageId);
+            const isAboutTotal = methodName === 'payments_window_submit_order' && preTerms.isAboutTotal;
+            const reason = isAboutTotal ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
           if (inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey)) {
@@ -2037,7 +2042,7 @@ export function createPaymentsModule(
       const toolFillCardSchema = checkoutFillCardSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_fill_card',
-        description: 'Fill the card of an approved purchase into the shop\'s payment page. In selectors, name each field by its ref from browser_snapshot, also the one for the CVV if the page has it. Fields in a frame of the shop or of a known payment service such as Stripe are filled in as well. The card goes nowhere else, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
+        description: 'Fill the card of an approved purchase into the shop\'s payment page. In selectors, name each field by its ref from browser_snapshot, also the one for the CVV if the page has it. Fields of a known payment service such as Stripe are filled in as well, in its frame on the shop\'s page or on a page or in a window of it that the shop led to. The card goes nowhere else, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
         riskClass: 'admin',
         inputSchema: toolFillCardSchema,
         activityLabel: () => 'Filling in the card',
@@ -2056,7 +2061,7 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button. The page has to show the shop and the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
+        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button, or the one in the frame that the card was filled into. The page or that frame has to show the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
         activityLabel: () => 'Sending the order',

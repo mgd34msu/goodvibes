@@ -22,7 +22,10 @@ export class CdpSessionClient {
     reject: (e: Error) => void;
     /** Set for a call that the page has to answer. */
     readonly onPage?: string | undefined;
+    readonly sessionId?: string | undefined;
   }>();
+  /** For each frame, tab or worker that has a session of its own, the session it lies in. */
+  private readonly around = new Map<string, string | undefined>();
   private box?: PageBox | undefined;
   private readonly eventListeners = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
 
@@ -61,6 +64,24 @@ export class CdpSessionClient {
       if (call.onPage === undefined) continue;
       this.pending.delete(id);
       call.reject(new PageBoxOpenError(call.onPage));
+    }
+  }
+
+  /** What was asked of a frame or tab that is gone by now, or of one in it, is never answered. */
+  private endCallsToGone(method: string, params: Record<string, unknown>, from: string | undefined): void {
+    const sessionId = params['sessionId'];
+    if (typeof sessionId !== 'string') return;
+    if (method === 'Target.attachedToTarget') this.around.set(sessionId, from);
+    if (method !== 'Target.detachedFromTarget') return;
+    const gone = new Set([sessionId]);
+    for (const outer of gone) {
+      for (const [inner, around] of this.around) if (around === outer) gone.add(inner);
+      this.around.delete(outer);
+    }
+    for (const [id, call] of [...this.pending]) {
+      if (call.sessionId === undefined || !gone.has(call.sessionId)) continue;
+      this.pending.delete(id);
+      call.reject(new Error('This frame or tab is gone.'));
     }
   }
 
@@ -196,6 +217,7 @@ export class CdpSessionClient {
             const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
             const sid = typeof msg.sessionId === 'string' ? msg.sessionId : undefined;
             if (sid === this.defaultSessionId) this.trackBox(msg.method, params);
+            this.endCallsToGone(msg.method, params, sid);
             if (handlers) {
               for (const h of [...handlers]) {
                 try { h(params, sid); } catch { /* ignore listener errors */ }
@@ -267,7 +289,8 @@ export class CdpSessionClient {
       this.pending.set(id, {
         resolve: (v) => { end(); resolve((v && typeof v === 'object' ? v : {}) as Record<string, unknown>); },
         reject: (e) => { end(); reject(e); },
-        ...(onPage !== undefined ? { onPage } : {}),
+        onPage,
+        sessionId,
       });
       try {
         ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));

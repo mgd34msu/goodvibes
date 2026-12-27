@@ -24,11 +24,14 @@ import {
   remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
+  type OrderPress,
 } from './controller-actions.ts';
+import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
+import type { PageOrigin, PageTrail } from './page-trail.ts';
 import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
 import {
   clearPagesImpl,
@@ -83,6 +86,8 @@ export class BrowserController {
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
+  private readonly cardMarks = new Map<string, string>();
+  private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -654,6 +659,8 @@ export class BrowserController {
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
       controlRefs: this.controlRefs,
+      cardMarks: this.cardMarks,
+      pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
@@ -802,6 +809,12 @@ export class BrowserController {
     return placed && BrowserController.addressesOf(placed);
   }
 
+  /** For `mod-payments` only: from where a page was reached. */
+  originOfPage(pageId: string, sessionId: string): PageOrigin {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return this.pageTrails.get(pageId)?.origin() ?? { sites: [] };
+  }
+
   /** For `mod-payments` only: the frames of a page with a field for a card in them that can be seen. */
   async framesWithCardFields(pageId: string, sessionId: string): Promise<readonly { readonly url: string; readonly around?: readonly string[] | undefined }[]> {
     this.assertPageOwnedBySession(pageId, sessionId);
@@ -820,11 +833,22 @@ export class BrowserController {
     return snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, allowInternalContainedText);
   }
 
+  /** For `mod-payments` only: the frames of a page with their texts, and the one that the card was typed into. */
+  async checkoutFrames(pageId: string, sessionId: string): Promise<CheckoutFrames> {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return readCheckoutFrames(this.getHost(), pageId, sessionId);
+  }
+
+  /** An error that begins with "Refused checkout submit:" says that nothing was pressed. With any other one that isn't known. */
   async submitApprovedCheckoutRef(
     pageId: string,
     ref: string,
     sessionId?: string,
-    options?: { readonly expectedOrigin?: string | undefined },
+    options?: {
+      readonly expectedOrigin?: string | undefined;
+      /** Set for a button in a frame, as `checkoutFrames` gives that. The origin is the one of the frame then. */
+      readonly frame?: { readonly url: string; readonly holdsCard: boolean } | undefined;
+    },
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
     if (sessionId !== undefined) {
       this.assertPageOwnedBySession(pageId, sessionId);
@@ -838,7 +862,20 @@ export class BrowserController {
     }
     const paymentActionToken = {};
     markPaymentCheckoutAction(paymentActionToken);
-    return this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin);
+    const frame = options?.frame;
+    const mark = frame?.holdsCard ? this.cardMarks.get(pageId) : undefined;
+    if (frame && (this.controlFrames.get(pageId)?.get(ref)?.url !== frame.url || (frame.holdsCard && mark === undefined))) {
+      throw new Error('Refused checkout submit: the frame with the button shows another page by now than the one that was looked at. Nothing was pressed. Look at the page again with browser_snapshot.');
+    }
+    const press: OrderPress = { frame: frame && { url: frame.url, mark }, mayBePressed: false };
+    try {
+      return await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press);
+    } catch (err) {
+      // The press itself can take the frame away, and with it the answer to the press.
+      if (press.mayBePressed && frame) return { ok: true, ref, action: 'click' };
+      const why = err instanceof Error ? err.message : String(err);
+      throw press.mayBePressed || pinnedOrigin === undefined || /^Refused checkout submit:/i.test(why) ? err : new Error(`Refused checkout submit: ${why}`);
+    }
   }
 
   /**
@@ -896,8 +933,9 @@ export class BrowserController {
     input: BrowserRefActionInput,
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
+    press?: OrderPress | undefined,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
-    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin);
+    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin, press);
   }
 
   async remediateFailure(

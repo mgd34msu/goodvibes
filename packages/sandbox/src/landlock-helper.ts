@@ -1507,10 +1507,11 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
  * that can be connected to all the same, also when they come later. `covered`: a closed file with the person's settings for
  * Git. A program that reads it gets `cover` instead. `session`: what the ids of its session's commands begin with (see
- * "started-program.ts"). `launcher`: what is started takes away the rights itself.
+ * "started-program.ts"). `shared`: `/tmp`, where a command has only what its session made. `memory`: the same for the folder
+ * of shared memory. `launcher`: what is started takes away the rights itself.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git' | 'session' | 'launcher',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux' | 'git' | 'session' | 'memory' | 'launcher',
   value: string,
 ];
 

@@ -180,7 +180,7 @@ function scriptOf(words: readonly ShellWord[]): ShellWord | undefined {
 }
 
 /** One piece of a word: plain characters, an escaped one, a `$'…'` text, one of the variables, or a single character. */
-const PIECE_RE = new RegExp(`[^\\\\'"$]+|\\\\[\\s\\S]|\\$'(?:\\\\[\\s\\S]|[^'\\\\])*'|\\$\\$|\\$(?:${NAMES})(?!\\w)|[\\s\\S]`, 'y');
+const PIECE_RE = new RegExp(`[^\\\\'"$]+|\\\\[\\s\\S]|\\$'[^'\\\\]*(?:\\\\[\\s\\S][^'\\\\]*)*'|\\$\\$|\\$(?:${NAMES})(?!\\w)|[\\s\\S]`, 'y');
 const BRACED_RE = new RegExp(`^\\$\\{(${NAMES})(?!\\w)([\\s\\S]*)\\}$`);
 
 /** A word with the folders in it written out. What a word in backticks looks like inside isn't told apart here. */

@@ -15,6 +15,7 @@ import {
   reachesProductPastGate,
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
+import { isAboutTooManyValues, namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
@@ -136,8 +137,9 @@ function checkAsWritten(
   const checkOwn = (): string | undefined => {
     const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
     if (own.length === 0) return undefined;
-    const isAsWritten = plain === command && !knownFolders;
-    return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
+    const { names } = namesFor(command, own.map(({ pattern }) => pattern));
+    const isAsWritten = plain === command && !knownFolders && !names;
+    return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), workspaceRoot);
   };
   return { builtIn: checkBuiltInNeverRun(read), withValues, checkOwn };
 }
@@ -151,12 +153,15 @@ function readForNeverRun(
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
   knownFolders?: KnownFolders,
+  names?: readonly string[],
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
   const codeSnippets: string[] = [];
   const allPrograms: WalkedProgram[] = [];
   let astUnread: string | undefined;
+  /** Of a very long list only those are there that say what all the others do as well. */
+  let leftOut: string | undefined;
   const walkedByCwd: Array<{ readonly cwd: string; readonly programs: readonly WalkedProgram[]; readonly assignments: readonly string[] }> = [];
 
   for (const cwd of candidateCwds) {
@@ -166,6 +171,7 @@ function readForNeverRun(
         cwd,
         readScripts,
         knownFolders,
+        names,
       },
       {
         onCode: (info) => {
@@ -173,6 +179,9 @@ function readForNeverRun(
         },
         onUnread: (reason) => {
           astUnread ??= reason;
+        },
+        onLeftOut: (reason) => {
+          leftOut ??= reason;
         },
         onScriptTooLarge: (scriptPath) => {
           astUnread ??= `script too large to inspect: ${scriptPath}`;
@@ -187,7 +196,7 @@ function readForNeverRun(
   }
 
   const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
-  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, readScripts };
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts };
 }
 
 function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
@@ -431,7 +440,7 @@ function checkOwnNeverRun(
   read: NeverRunReading,
   workspaceRoot: string | undefined,
 ): string | undefined {
-  const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets } = read;
+  const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut } = read;
   let { astUnread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { re, pattern, label } of own) {
@@ -491,6 +500,10 @@ function checkOwnNeverRun(
     const homeDir = process.env['HOME']?.trim() || homedir();
     astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
   }
+  // An entry without a number in it applies to all of the names in a long list or to none.
+  const couldBeLeftOut = own.some(({ pattern }) => /\d/.test(pattern));
+  const tooMany = [couldBeLeftOut ? leftOut : undefined, astUnread].find((reason) => reason !== undefined && isAboutTooManyValues(reason));
+  if (tooMany !== undefined) return `${tooMany} against your never-run rules.`;
   if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
     return `Part of this command is only known when it runs${astUnread ? ` (${astUnread})` : ''}, so it can't be checked against your never-run rules.`;
   }
@@ -983,16 +996,16 @@ async function decideByRules(
   if (productReach.reachesProduct) {
     const isNonOwner = req.turnInputParty?.party === 'other';
     const mustDeny = req.mode === 'plan' || isNonOwner;
+    const why = productReach.reason ? ` ${productReach.reason}` : '';
+    const what = isNonOwner ? "It may reach GoodVibes' own files, and this work was not started by you." : "It may reach GoodVibes' own files.";
     const rule: PolicyDecision = {
       action: mustDeny ? 'deny' : 'ask',
-      reason: isNonOwner
-        ? `It may reach GoodVibes' own files, and this work was not started by you.${productReach.reason ? ` ${productReach.reason}` : ''}`
-        : `It may reach GoodVibes' own files.${productReach.reason ? ` ${productReach.reason}` : ''}`,
+      reason: productReach.isTooMuch ? `${why.trim()}${isNonOwner ? ' This work was not started by you.' : ''}` : `${what}${why}`,
       decidedBy: 'rule',
       reachesProduct: true,
       ...(!mustDeny ? { hardBoundary: true } : {}),
     };
-    const answer = held(rule, `it may reach GoodVibes' own files (${productReach.reason ?? 'not known how'})`);
+    const answer = held(rule, productReach.isTooMuch ? why.trim() : `it may reach GoodVibes' own files (${productReach.reason ?? 'not known how'})`);
     if (answer) return answer;
   }
 

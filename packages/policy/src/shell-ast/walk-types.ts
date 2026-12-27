@@ -7,6 +7,7 @@ export const MAX_SCRIPT_BYTES = 256 * 1024;
 export const MAX_PARALLEL_COMBINATIONS = 64;
 export const MAX_WALK_STEPS = 4_096;
 export const MAX_WALK_PROGRAMS = 1_024;
+export const MAX_BRACE_EXPANDED_WORDS = 16_384;
 export const MAX_FUNCTION_INVOCATIONS = 128;
 export const MAX_PARALLEL_JOBS_TOTAL = 128;
 export const MAX_TRACKED_VARS = 256;
@@ -76,6 +77,8 @@ export interface CommandWalkVisitor {
   /** Code an interpreter or a shell gets from a here-document or a pipe, where the command shows it. */
   onStdinCode?(info: { readonly language: string; readonly code: string }): void;
   onUnread?(reason: string): void;
+  /** Words that are like others for everything but a rule that names one of them. */
+  onLeftOut?(reason: string): void;
   onScriptTooLarge?(path: string, bytes: number): void;
   onTooDeep?(reason: string): void;
 }
@@ -93,6 +96,8 @@ export interface CommandWalkOptions {
    * before that. For what has to be known of all of it. The answer to the others stays the one they get for a shorter command.
    */
   readonly isToItsEnd?: boolean | undefined;
+  /** Paths that matter beside the home folder: the number in a very long range that makes one of them is among its words. */
+  readonly names?: readonly string[] | undefined;
 }
 
 export interface CommandWalkSummary {

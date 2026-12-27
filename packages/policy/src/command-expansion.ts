@@ -35,6 +35,7 @@ import {
   GIT_READONLY_SAFE_BOOL_LONG_FLAGS,
   GIT_READONLY_SAFE_BOOL_SHORT_CHARS,
 } from './shell-ast/option-flag-specs.ts';
+import { braceValues, hasBraces, namesFor } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
@@ -639,22 +640,21 @@ function namesFoundBrowser(text: string): boolean {
   });
 }
 
+/** Whose numbers count in a very long range. */
+const sensitiveNames = (): string[] => [...SENSITIVE_KEY_EXTENSIONS.map((kind) => `.${kind}`), ...knownBrowserFolders()];
+
+/** What the `{…}` in a path or a command come to. Of many, those of each word for themselves. */
+function withBracesWrittenOut(text: string): readonly string[] {
+  if (!hasBraces(text)) return [text];
+  const { values, truncated } = expandShellBraces(text, 64);
+  return truncated ? text.split(/\s+/).flatMap((word) => (hasBraces(word) ? braceValues(word, { names: sensitiveNames() }).values : [word])) : values;
+}
+
 export function pathMatchesSensitivePattern(asWritten: string): boolean {
   const rawPath = inPlainLetters(asWritten);
   const isSensitive = (path: string): boolean => SENSITIVE_PATH_RE.test(path) || (path.includes('\\') && SENSITIVE_PATH_RE.test(path.replaceAll('\\', '/')));
   if (isSensitive(rawPath) || namesFoundBrowser(rawPath)) return true;
-  const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
-  if (braceRes.truncated) {
-    // Truncated brace expansion touching dotfiles, extensions, wildcards, or brace-led path segments: fail closed.
-    if (
-      rawPath.includes('.')
-      || /[*?[]/.test(rawPath)
-      || /(?:^|[\s/\\"'=<>(`;|&:])\{/.test(rawPath)
-    ) {
-      return true;
-    }
-  }
-  for (const variant of braceRes.values) {
+  for (const variant of withBracesWrittenOut(rawPath)) {
     if (variant !== rawPath && isSensitive(variant)) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
       const segs = variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.');
@@ -720,6 +720,8 @@ export function expandCommandPathsForSensitiveCheck(
   workspaceRoot: string,
   rawInput?: Readonly<Record<string, unknown>>,
   knownFolders?: KnownFolders,
+  /** Paths of rules, which are looked for. */
+  ofRules: readonly string[] = [],
 ): string[] {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const rawExtracted = extractRawInputPaths(rawInput);
@@ -729,16 +731,13 @@ export function expandCommandPathsForSensitiveCheck(
     if (normWd) baseDirs.add(normWd);
   }
   const out = new Set<string>();
+  const names = [...sensitiveNames(), ...ofRules];
   const addPath = (raw: string, cwd: string, assignedMap: ReadonlyMap<string, readonly string[]>): void => {
     const varExp = expandShellAssignedVars(raw, assignedMap, homeDir, cwd);
     const expandedInputs = [...new Set([raw, ...varExp.values])];
     for (const candidateInput of expandedInputs) {
       if (!candidateInput) continue;
-      const braceRes = expandShellBraces(candidateInput, 64);
-      if (braceRes.truncated) {
-        out.add(candidateInput);
-      }
-      for (const variant of braceRes.values) {
+      for (const variant of braceValues(candidateInput, { cwd, names }).values) {
         const norm = normalizeCandidatePath(variant, cwd, homeDir);
         if (!norm) continue;
         out.add(norm);
@@ -756,7 +755,7 @@ export function expandCommandPathsForSensitiveCheck(
   };
   for (const cmd of commands) {
     for (const startBase of baseDirs) {
-      const walked = walkShellCommand(cmd, { cwd: startBase, readScripts: true, knownFolders });
+      const walked = walkShellCommand(cmd, { cwd: startBase, readScripts: true, knownFolders, ...namesFor(cmd, names) });
       const assignedMap = buildShellAssignedVarMap(
         collectCombinedShellAssignments(walked.assignments, walked.programs),
         process.env,

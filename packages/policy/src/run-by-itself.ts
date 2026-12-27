@@ -1,9 +1,10 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { foldCase, START_FILES, START_FOLDERS } from '@goodvibes/sandbox';
+import { braceValues } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { remembered } from './shell-ast/remembered.ts';
-import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
+import { shellGlobMatches } from './shell-ast/tokenizer.ts';
 import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
@@ -304,9 +305,7 @@ export function writesRunByItself(
   for (const rawInputPath of paths) {
     const raw = rawInputPath.trim().replace(/^["']|["']$/g, '');
     if (!raw) continue;
-    const braceRes = expandShellBraces(raw, 64);
-    if (braceRes.truncated) return raw;
-    for (const rawVariant of braceRes.values) {
+    for (const rawVariant of braceValues(raw, { cwd: directory ?? process.cwd(), names: folders }).values) {
       let variant = rawVariant;
       if (/^file:\//i.test(variant)) {
         try {

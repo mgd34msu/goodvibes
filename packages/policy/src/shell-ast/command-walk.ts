@@ -8,9 +8,9 @@ import {
   type ShellNode,
   type ShellRedirect,
 } from './parser.ts';
+import { braceValues, tooManyValues } from './brace-values.ts';
 import { printedText } from './stdin-text.ts';
 import {
-  expandShellBraces,
   extractArithmeticExprsFromWord,
   extractCompoundArraySubscripts,
   extractEmbeddedSubstitutions,
@@ -40,6 +40,7 @@ import {
   limitsToItsEnd,
   markDynamicVarMutation,
   markOpaqueControlFlow,
+  MAX_BRACE_EXPANDED_WORDS,
   MAX_SCRIPT_BYTES,
   MAX_TRACKED_VAR_VALUE_CHARS,
   MAX_TRACKED_VARS,
@@ -107,9 +108,9 @@ export function walkShellCommand(
   options: CommandWalkOptions,
   visitor?: CommandWalkVisitor,
 ): CommandWalkSummary {
-  const { cwd, env, maxDepth, isToItsEnd } = options;
+  const { cwd, env, maxDepth, isToItsEnd, names } = options;
   // The same command is asked about again and again while it is judged.
-  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth, isToItsEnd]);
+  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names]);
   const walks = remembered<Walk[]>(question, command, () => []);
   let walk = walks.find(({ isAboutScripts, options: { readScripts, knownFolders, maxScriptBytes } }) => !isAboutScripts
     || (readScripts === options.readScripts && knownFolders === options.knownFolders && maxScriptBytes === options.maxScriptBytes));
@@ -136,6 +137,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     onCode: (info) => { told.push((to) => to.onCode?.(info)); },
     onStdinCode: (info) => { told.push((to) => to.onStdinCode?.(info)); },
     onUnread: (reason) => { told.push((to) => to.onUnread?.(reason)); },
+    onLeftOut: (reason) => { told.push((to) => to.onLeftOut?.(reason)); },
     onScriptTooLarge: (path, bytes) => { told.push((to) => to.onScriptTooLarge?.(path, bytes)); },
     onTooDeep: (reason) => { told.push((to) => to.onTooDeep?.(reason)); },
   };
@@ -1169,9 +1171,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
     let effectiveWords = words;
     if (words.some((w) => w.hasUnquotedBrace)) {
-      const MAX_BRACE_EXPANDED_WORDS = 128;
       const expandedWords: ShellWord[] = [];
-      let braceTruncated = false;
       for (const w of words) {
         if (!w.hasUnquotedBrace) {
           expandedWords.push(w);
@@ -1180,23 +1180,20 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         if (w.built) {
           noteUnread(`Brace-expanded dynamic word "${w.value}"`);
         }
-        const remainingBudget = Math.max(1, MAX_BRACE_EXPANDED_WORDS - expandedWords.length);
-        const expanded = expandShellBraces(w.raw, Math.min(64, remainingBudget), { quoteAware: true });
-        const isAsWritten = expanded.values.length === 1 && expanded.values[0] === w.raw;
-        if (!isAsWritten) {
-          for (const rawCand of expanded.values) {
+        const { values, isShortened, isUnclear } = braceValues(w.raw, { quoteAware: true, cwd: state.cwd, names: options.names });
+        if (values.length === 1 && values[0] === w.raw) {
+          expandedWords.push({ ...w, hasUnquotedBrace: false, ...(isUnclear ? { hasMoreWords: true } : {}) });
+        } else {
+          for (const rawCand of values) {
             if (rawCand.length === 0) continue;
             const parsed = parseShellWord(rawCand);
             expandedWords.push({ ...parsed, hasUnquotedBrace: false, fromBraceExpansion: true });
           }
         }
-        if (isAsWritten || expanded.truncated) {
-          expandedWords.push({ ...w, hasUnquotedBrace: false, ...(expanded.truncated ? { hasMoreWords: true } : {}) });
-        }
-        braceTruncated ||= expanded.truncated;
-      }
-      if (braceTruncated) {
-        noteUnread(`Brace-expanded command "${firstChars(words.map((w) => w.raw).join(' '), 80)}" exceeded expansion cap`);
+        const isTooMany = isUnclear || expandedWords.length > MAX_BRACE_EXPANDED_WORDS;
+        if (isTooMany) noteUnread(tooManyValues(w.raw));
+        else if (isShortened) visitor.onLeftOut(tooManyValues(w.raw));
+        if (expandedWords.length > MAX_BRACE_EXPANDED_WORDS) break;
       }
       if (expandedWords.length > 0) {
         effectiveWords = expandedWords;

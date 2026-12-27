@@ -23,6 +23,7 @@ import {
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
 import { parseSearchPath, writesRunByItself } from './run-by-itself.ts';
 import { extractArchiveDirTreeWriteTargets } from './run-by-itself-archive-writers.ts';
+import { namesFor } from './shell-ast/brace-values.ts';
 import { CONTAINER_BUILD_RUNTIMES, extractContainerBuildWriteTargets } from './shell-ast/container-build-flags.ts';
 import { extractNetworkExecWriteTargets } from './shell-ast/walk-network-exec.ts';
 import {
@@ -177,7 +178,7 @@ export function detectRunByItselfMutation(
   if (cmdsToInspect.length > 0) {
     for (const rawCmd of cmdsToInspect) {
       for (const startCwd of candidateCwds) {
-        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true, knownFolders });
+        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true, knownFolders, ...namesFor(rawCmd, searchPath) });
         const assignedMap = buildShellAssignedVarMap(
           collectCombinedShellAssignments(walked.assignments, walked.programs),
           process.env,

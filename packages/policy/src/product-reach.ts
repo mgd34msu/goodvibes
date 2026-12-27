@@ -122,6 +122,8 @@ import {
   isLiteralShellTestCommand,
 } from './product-reach-interpreters.ts';
 
+import { isAboutTooManyValues, namesFor } from './shell-ast/brace-values.ts';
+
 export {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -1388,7 +1390,12 @@ export function reachesProductPastGate(
   expandedCommands?: readonly string[],
 ): ProductReachResult {
   const unclear = new Set<string>();
-  const result = findReach(asWritten, expandedCommands, unclear);
+  const tooMany = new Map<string, string>();
+  const result = findReach(asWritten, expandedCommands, { unclear, tooMany });
+  // One in the command itself counts when nothing else in it leads there.
+  const word = result.reachesProduct ? [...tooMany.keys()].find((one) => one !== '' && result.reason?.includes(`"${one}"`)) : '';
+  const isTooMuch = word === undefined ? undefined : tooMany.get(word);
+  if (isTooMuch !== undefined) return { reachesProduct: true, isTooMuch: true, reason: `${isTooMuch}.` };
   const path = [...unclear].find((one) => result.reason?.includes(`"${one}"`));
   return path === undefined ? result : { ...result, reason: `Nobody can tell where "${path}" leads.` };
 }
@@ -1396,7 +1403,7 @@ export function reachesProductPastGate(
 function findReach(
   asWritten: ProductReachInput,
   expandedCommands: readonly string[] | undefined,
-  unclear: Set<string>,
+  collected: { readonly unclear: Set<string>; readonly tooMany: Map<string, string> },
 ): ProductReachResult {
   const input = {
     ...asWritten,
@@ -1430,7 +1437,7 @@ function findReach(
     homeDir,
     input.sessionId,
   );
-  const gvHomes: StateHomes = Object.assign(homes, { unclear });
+  const gvHomes: StateHomes = Object.assign(homes, collected);
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
   const baseToolName = normalizedToolName.includes(':')
@@ -1488,7 +1495,7 @@ function findReach(
       if (substitutedBase === null) {
         return { reachesProduct: true, reason: `Base directory "${trimmedBase}" cannot be verified clear of GoodVibes state directory.` };
       }
-      const baseVariants = expandHarnessBraces(substitutedBase);
+      const baseVariants = expandHarnessBraces(substitutedBase, input.workspaceRoot, gvHomes, trimmedBase);
       if (baseVariants === null) {
         return { reachesProduct: true, reason: `Base directory "${trimmedBase}" has unexpandable brace syntax.` };
       }
@@ -1620,7 +1627,7 @@ function findReach(
       let reachingScriptPath: string | undefined;
       const walked = walkShellCommand(
         trimmed,
-        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders },
+        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders, ...namesFor(trimmed, gvHomes) },
         {
           onCode: (info) => {
             if (!info.code.trim()) return;
@@ -1632,12 +1639,15 @@ function findReach(
           },
         },
       );
-      if (walked.tooDeep || walked.scriptTooLarge || walked.unreadReasons.length > 0) {
+      const tooManyValues = walked.unreadReasons.find(isAboutTooManyValues);
+      if (tooManyValues !== undefined) collected.tooMany.set('', tooManyValues);
+      const unread = walked.unreadReasons.find((reason) => !isAboutTooManyValues(reason));
+      if (walked.tooDeep || walked.scriptTooLarge || unread !== undefined) {
         const detail = walked.tooDeep
           ? 'command nested too deeply to inspect'
           : walked.scriptTooLarge
             ? 'referenced script exceeds inspection size limit'
-            : walked.unreadReasons[0]!;
+            : unread!;
         return {
           reachesProduct: true,
           reason: `Uninspectable command may reach GoodVibes state (${detail}).`,

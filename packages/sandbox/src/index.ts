@@ -270,6 +270,7 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  inputOf,
   keepLauncher,
   launchDetachedCommand,
   readPieces,

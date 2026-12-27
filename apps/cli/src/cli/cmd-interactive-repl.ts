@@ -460,7 +460,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
     const now = Date.now();
-    for (const a of pending) {
+    // The first of them is answered first, so it comes last, right above the prompt.
+    for (const a of pending.toReversed()) {
       if (!approvalShownAtById.has(a.id)) {
         approvalShownAtById.set(a.id, now);
       }

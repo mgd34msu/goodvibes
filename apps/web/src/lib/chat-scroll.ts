@@ -189,7 +189,8 @@ export function useChatScroll(params: {
       const above = wanted.top ?? (wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0);
       box.scrollTop += place.top - view.top - above;
     }
-    if (standsRef.current === 'away' && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
+    // On the way to a row that is not drawn yet the box still stands where it was.
+    if (standsRef.current === 'away' && !wantedRef.current && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
     leaveToBrowser(box, standsRef.current !== 'end');
     seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
   }, [look, rowsRef]);

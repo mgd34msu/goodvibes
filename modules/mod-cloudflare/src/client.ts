@@ -28,10 +28,11 @@ import {
   shownAddress,
   shownHostname,
 } from './hostnames.ts';
-import { requestPublic } from './request.ts';
+import { RequestCutError, requestPublic } from './request.ts';
 import {
   CloudflareControlPlaneError,
   CloudflareUnansweredError,
+  cloudflareIsOver,
   type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
@@ -494,6 +495,7 @@ export class CloudflareApiClient {
   private readonly fetchImpl: CloudflareFetchLike;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly getExtraSecrets: (() => readonly string[]) | undefined;
+  private readonly stop: AbortSignal | undefined;
 
   constructor(
     private readonly token: string,
@@ -508,6 +510,7 @@ export class CloudflareApiClient {
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.dnsLookupFn = options?.dnsLookupFn;
     this.getExtraSecrets = options?.getExtraSecrets;
+    this.stop = options?.stop;
   }
 
   private secretList(extra: readonly string[] = []): readonly string[] {
@@ -568,8 +571,8 @@ export class CloudflareApiClient {
 
     let resp: Response | undefined;
     try {
-      const { fetchImpl, dnsLookupFn } = this;
-      resp = await requestPublic('Cloudflare', verifiedUrl, { method, headers, body: serializedBody }, { fetchImpl, dnsLookupFn });
+      const { fetchImpl, dnsLookupFn, stop } = this;
+      resp = await requestPublic('Cloudflare', verifiedUrl, { method, headers, body: serializedBody }, { fetchImpl, dnsLookupFn, stop });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new CloudflareControlPlaneError(
@@ -619,6 +622,10 @@ export class CloudflareApiClient {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), secrets);
       if (err instanceof CloudflareControlPlaneError) {
         throw new CloudflareControlPlaneError(safeMsg, err.code, err.status);
+      }
+      if (err instanceof RequestCutError) {
+        if (method === 'GET') throw cloudflareIsOver();
+        throw new CloudflareUnansweredError(`${safeMsg}. It may have been done there all the same: look before you try again.`, safeMsg);
       }
       if (method !== 'GET' && (resp?.ok || mayHaveArrived(err))) {
         throw new CloudflareUnansweredError(redactLocalText(whyServiceFailed(err, true), secrets), safeMsg);

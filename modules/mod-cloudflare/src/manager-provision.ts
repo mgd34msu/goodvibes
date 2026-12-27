@@ -1527,6 +1527,11 @@ export async function provisionOperation(
       }
       const rollbackSteps = await rollbackProvisionedResources(client, rollbackTracker, ctx.secretStore);
       const stayed = rollbackSteps.filter(({ status }) => status !== 'ok').map(({ name, message }) => message ?? name);
+      if (ctx.isDisposed()) {
+        const { message, code, status } = cloudflareIsOver();
+        const left = isUnclear || stayed.length > 0 ? ' What was made for it by then stays at Cloudflare. GoodVibes finds it the next time.' : '';
+        throw new CloudflareControlPlaneError(`${message}${persist ? left : ''}`, code, status);
+      }
       const takenBack = stayed.length > 0
         ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
         : rollbackSteps.length > 0

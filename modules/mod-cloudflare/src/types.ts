@@ -647,4 +647,6 @@ export interface CloudflareClientOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly baseUrl?: string | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** Ends every request, also those under way. */
+  readonly stop?: AbortSignal | undefined;
 }

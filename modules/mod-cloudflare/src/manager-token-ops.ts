@@ -75,6 +75,8 @@ export interface CloudflareManagerRuntimeContext {
   readonly getExtraSecrets: (() => readonly string[]) | undefined;
   readonly nowFn: () => number;
   readonly isDisposed: () => boolean;
+  /** Ends the requests under way when Cloudflare is switched off in GoodVibes, or GoodVibes stops. */
+  readonly stop: AbortSignal;
 }
 
 export function buildTokenResolverContext(ctx: CloudflareManagerRuntimeContext): CloudflareTokenResolverContext {
@@ -102,6 +104,7 @@ export async function createClientForToken(
     fetchImpl: ctx.fetchImpl,
     dnsLookupFn: ctx.dnsLookupFn,
     baseUrl: ctx.baseUrl,
+    stop: ctx.stop,
     getExtraSecrets: () => [
       token,
       ...baseSecrets,

@@ -5,7 +5,9 @@ import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/polic
 import {
   carryOverNewFiles,
   ContainmentUnavailableError,
+  freeMemory,
   IncomingMessage,
+  memoryBelow,
   readPieces,
   sessionFolder,
   spawnContainedProcess,
@@ -15,6 +17,7 @@ import {
   type TooLargeMessage,
 } from '@goodvibes/sandbox';
 import { parseJsonExactly } from '@goodvibes/redaction';
+import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
 import {
   MAX_EXEC_OUTPUT_BYTES,
@@ -32,18 +35,17 @@ import { parseToolInput } from '../tool-input.ts';
 import {
   applyPythonPtcUpdatedInput,
   resolveDesiredPythonPtcPosture,
-  shouldRespawnForPosture,
+  whyNewProgram,
   type PythonPtcSecurityPosture,
 } from './python-kernel-helpers.ts';
 import { PTC_FRAME_PREFIX, PYTHON_PTC_KERNEL_BOOTSTRAP } from './python-kernel-script.ts';
+import { PythonVariables, type PythonProgram, type WhyGone } from './python-variables.ts';
 
 // ---------------------------------------------------------------------------
 // Persistent Python PTC Kernel
 // ---------------------------------------------------------------------------
 
 export { PTC_FRAME_PREFIX };
-export const DEFAULT_PTC_MAX_SESSIONS = 16;
-export const DEFAULT_PTC_IDLE_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_PTC_EVAL_TIMEOUT_MS = 60_000;
 export const DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL = 64;
 export const DEFAULT_PTC_MAX_CONCURRENT_TOOL_CALLS = 1;
@@ -56,6 +58,8 @@ const LEFT_RUNNING_MS = 250;
 /** For what a script holds back itself. The rest is in the pipe. In the middle of something that Python doesn't interrupt it never comes. */
 const PASSES_ON_WITHIN_MS = 250;
 const ABORTED = 'Python PTC execution aborted.';
+/** While no script runs, other programs of the computer can need the memory. */
+const LOOKS_AT_MEMORY_MS = 60_000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -90,8 +94,11 @@ export interface PythonPtcKernelManagerOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly permissionMode?: PermissionMode | ((sessionId: string) => PermissionMode) | undefined;
   readonly onPolicyAsk?: PythonPtcPolicyAskHandler | undefined;
-  readonly maxSessions?: number | undefined;
-  readonly idleTimeoutMs?: number | undefined;
+  /** Knows which programs of which chats have variables, also after a restart. */
+  readonly memory?: ChatMemory | undefined;
+  /** Default to what the system says. */
+  readonly freeMemory?: (() => number) | undefined;
+  readonly memoryBelow?: ((pid: number) => Promise<number>) | undefined;
   readonly defaultEvalTimeoutMs?: number | undefined;
   readonly maxToolCallsPerEval?: number | undefined;
   readonly pythonBin?: string | undefined;
@@ -163,6 +170,8 @@ interface PendingEvalWaiter {
 
 interface LocalKernelSession {
   readonly kind: 'local-contained';
+  readonly key: string;
+  readonly program: PythonProgram;
   readonly sessionId: string;
   readonly workspaceRoot: string;
   readonly posture: PythonPtcSecurityPosture;
@@ -175,9 +184,15 @@ interface LocalKernelSession {
   toolCallCount: number;
   alive: boolean;
   nextReqId: number;
-  idleTimer?: ReturnType<typeof setTimeout> | undefined;
+  /** A script has begun in it. */
+  hasVariables: boolean;
+  /** Which of all scripts was the last one in it. */
+  lastScript: number;
+  /** The scripts that run in it or wait for it. */
+  users: number;
+  /** The memory it took up after its last script. */
+  heldBytes: number;
   activeEval?: PendingEvalWaiter | undefined;
-  readonly queue: Promise<void>;
   tail: Promise<void>;
   readonly readyPromise: Promise<void>;
   resolveReady: () => void;
@@ -199,14 +214,38 @@ interface LocalKernelSession {
 
 type KernelSession = LocalKernelSession;
 
+/** What is said when a program is ended. */
+interface HowEnded {
+  /** For the next script. */
+  readonly why?: WhyGone | undefined;
+  /** For the script that runs in it. */
+  readonly error?: string | undefined;
+}
+
+const PROGRAMS: readonly PythonProgram[] = ['online', 'offline'];
+const keyOf = (sessionId: string, program: PythonProgram): string => `${program}:${sessionId}`;
+
+const OTHER_PROGRAM: Readonly<Record<PythonProgram, string>> = {
+  online: '[This script may use the network, unlike the one before it. Scripts that may and scripts that may not have variables of their own.]',
+  offline: '[This script has no access to the network, unlike the one before it. Scripts with and without it have variables of their own.]',
+};
+
 // ---------------------------------------------------------------------------
 // Manager Implementation
 // ---------------------------------------------------------------------------
 
+/**
+ * The Python programs that run the scripts of the chats. One stays as long as its chat, so that a script finds the variables
+ * of the ones before it, unless the memory of the computer runs out. When they are gone, the next script is told.
+ */
 export class PythonPtcKernelManager {
+  /** The one that was used last is at the end. */
   private readonly sessions = new Map<string, KernelSession>();
-  private readonly maxSessions: number;
-  private readonly idleTimeoutMs: number;
+  private readonly variables: PythonVariables;
+  private readonly freeMemory: () => number;
+  private readonly memoryBelow: (pid: number) => Promise<number>;
+  private looking: ReturnType<typeof setInterval> | undefined;
+  private scripts = 0;
   private readonly defaultEvalTimeoutMs: number;
   private readonly maxToolCallsPerEval: number;
   private readonly pythonBin: string;
@@ -215,8 +254,9 @@ export class PythonPtcKernelManager {
   private readonly clock: () => number;
 
   constructor(private readonly options: PythonPtcKernelManagerOptions) {
-    this.maxSessions = Math.max(1, Math.min(128, Math.floor(options.maxSessions ?? DEFAULT_PTC_MAX_SESSIONS)));
-    this.idleTimeoutMs = Math.max(1_000, Math.floor(options.idleTimeoutMs ?? DEFAULT_PTC_IDLE_TIMEOUT_MS));
+    this.variables = new PythonVariables(options.memory ?? new ChatMemoryHere());
+    this.freeMemory = options.freeMemory ?? freeMemory;
+    this.memoryBelow = options.memoryBelow ?? memoryBelow;
     this.defaultEvalTimeoutMs = Math.max(100, Math.floor(options.defaultEvalTimeoutMs ?? DEFAULT_PTC_EVAL_TIMEOUT_MS));
     this.maxToolCallsPerEval = Math.max(1, Math.min(256, Math.floor(options.maxToolCallsPerEval ?? DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL)));
     this.pythonBin = options.pythonBin?.trim() || 'python3';
@@ -225,9 +265,13 @@ export class PythonPtcKernelManager {
     this.clock = options.clock ?? (() => Date.now());
   }
 
+  /** The programs of a chat that run. */
+  private programsOf(sessionId: string): KernelSession[] {
+    return PROGRAMS.flatMap((program) => this.sessions.get(keyOf(sessionId, program)) ?? []);
+  }
+
   hasSession(sessionId: string): boolean {
-    const s = this.sessions.get(sessionId);
-    return Boolean(s && s.alive);
+    return this.programsOf(sessionId).length > 0;
   }
 
   listSessions(): readonly PythonPtcSessionInfo[] {
@@ -243,36 +287,34 @@ export class PythonPtcKernelManager {
     }));
   }
 
-  async evictIdleSessions(): Promise<string[]> {
-    const now = this.clock();
-    const evicted: string[] = [];
-    for (const [sid, session] of [...this.sessions.entries()]) {
-      if (now - session.lastUsedAt >= this.idleTimeoutMs && !session.activeEval) {
-        await this.teardownSession(sid);
-        evicted.push(sid);
-      }
-    }
-    return evicted;
+  /** Ends the Python programs of a chat, so that its next script begins without variables. */
+  async teardownSession(sessionId: string, how: HowEnded = {}): Promise<boolean> {
+    const programs = this.programsOf(sessionId);
+    await Promise.all(programs.map((session) => this.endProgram(session, how)));
+    return programs.length > 0;
   }
 
-  /**
-   * Cleanly tear down a session's persistent Python kernel (for `session.delete` and `session.rewind`).
-   */
-  async teardownSession(sessionId: string, reason?: string): Promise<boolean> {
-    const session = this.sessions.get(sessionId);
-    if (!session) return false;
-    this.sessions.delete(sessionId);
+  /** Forgets a program that has ended or is about to. False when that was done before. */
+  private leave(session: KernelSession): boolean {
     session.alive = false;
-    if (session.idleTimer !== undefined) {
-      clearTimeout(session.idleTimer);
-      session.idleTimer = undefined;
+    if (this.sessions.get(session.key) !== session) return false;
+    this.sessions.delete(session.key);
+    if (this.sessions.size === 0) {
+      clearInterval(this.looking);
+      this.looking = undefined;
     }
+    return true;
+  }
+
+  private async endProgram(session: KernelSession, { why, error }: HowEnded = {}): Promise<void> {
+    if (!this.leave(session)) return session.stopping;
+    if (why && session.hasVariables) this.variables.gone(session.sessionId, session.program, why);
 
     if (session.activeEval) {
       const active = session.activeEval;
       session.activeEval = undefined;
       active.cleanup();
-      active.reject(new Error(reason ?? `Python PTC kernel for session "${sessionId}" was torn down.`));
+      active.reject(new Error(error ?? `Python PTC kernel for session "${session.sessionId}" was torn down.`));
     }
 
     const { allPrinted } = session;
@@ -288,12 +330,31 @@ export class PythonPtcKernelManager {
       forcedExitMs: 1_500,
     });
     await session.stopping;
-    return true;
   }
 
   async teardownAll(): Promise<void> {
-    const ids = [...this.sessions.keys()];
-    await Promise.all(ids.map((id) => this.teardownSession(id)));
+    await Promise.all([...this.sessions.values()].map((session) => this.endProgram(session)));
+  }
+
+  private async noteMemory(session: KernelSession): Promise<void> {
+    session.heldBytes = await this.memoryBelow(session.handle.pid).catch(() => session.heldBytes);
+    this.makeRoom();
+  }
+
+  /**
+   * The programs that wait for a next script take up no more memory between them than there is still free. The one that has
+   * waited longest ends first, and the one that was used last stays.
+   */
+  private makeRoom(): void {
+    const waiting = [...this.sessions.values()].filter(({ users }) => users === 0);
+    let held = waiting.reduce((sum, { heldBytes }) => sum + heldBytes, 0);
+    let free = waiting.length > 1 ? this.freeMemory() : Infinity;
+    for (const session of waiting.slice(0, -1)) {
+      if (held <= free) return;
+      held -= session.heldBytes;
+      free += session.heldBytes;
+      void this.endProgram(session, { why: 'memory' });
+    }
   }
 
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
@@ -305,12 +366,10 @@ export class PythonPtcKernelManager {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (ctx.signal.aborted) return notRun(ABORTED, true);
 
-      await this.evictIdleSessions();
       const session = await this.getOrCreateSession(ctx, input);
       if (!session.ok) return notRun(session.error);
 
       const kernel = session.session;
-      this.touchSession(kernel);
 
       // Serialize evaluations per session so persistent Python state never races
       let releaseQueue!: () => void;
@@ -320,72 +379,46 @@ export class PythonPtcKernelManager {
       });
 
       await prev;
-      let shouldReacquire = false;
       try {
         if (ctx.signal.aborted) return notRun(ABORTED, true);
 
-        const postQueue = resolveDesiredPythonPtcPosture(
+        const { containment, desiredPosture } = resolveDesiredPythonPtcPosture(
           this.withLiveContainment(ctx),
           input,
         );
-        if (postQueue.containment.blockedError) {
-          if (this.sessions.get(ctx.sessionId) === kernel) {
-            await this.teardownSession(ctx.sessionId, postQueue.containment.blockedError);
-          }
-          return notRun(postQueue.containment.blockedError);
-        }
-        if (shouldRespawnForPosture(kernel.posture, postQueue.desiredPosture)) {
-          if (this.sessions.get(ctx.sessionId) === kernel) {
-            await this.teardownSession(ctx.sessionId);
-          }
-          shouldReacquire = true;
-        } else {
-          if (!kernel.alive) return notRun(`Python PTC kernel for session "${ctx.sessionId}" is no longer running.`);
+        if (containment.blockedError) return await this.refuse(ctx, containment.blockedError);
+        const why = whyNewProgram(kernel.posture, desiredPosture);
+        if (why) {
+          await this.endProgram(kernel, { why });
+        } else if (kernel.posture.isolateNetwork === desiredPosture.isolateNetwork) {
+          if (!kernel.alive) return notRun('This script was not run: the Python program it waited for has ended, and the variables in it are gone.');
           return await this.evalInLocalKernel(kernel, input, ctx);
         }
       } finally {
-        if (kernel.alive && this.sessions.get(ctx.sessionId) === kernel) {
+        kernel.users -= 1;
+        if (kernel.alive) {
           this.touchSession(kernel);
+          if (kernel.users === 0) void this.noteMemory(kernel);
         }
         releaseQueue();
       }
-      if (!shouldReacquire) break;
     }
 
     return notRun('Python PTC kernel security posture changed repeatedly before evaluation could start.');
   }
 
-  private touchSession(session: KernelSession): void {
-    session.lastUsedAt = this.clock();
-    if (this.sessions.get(session.sessionId) === session) {
-      // Refresh LRU insertion order
-      this.sessions.delete(session.sessionId);
-      this.sessions.set(session.sessionId, session);
+  /** The script can't run with what it or the chat asks for. When it is the chat, its programs don't stay either. */
+  private async refuse(ctx: ToolExecutionContext, error: string): Promise<PythonPtcEvalResult> {
+    if (resolveToolContainment(this.withLiveContainment(ctx)).blockedError) {
+      await this.teardownSession(ctx.sessionId, { why: 'rights', error });
     }
-    if (session.idleTimer !== undefined) {
-      clearTimeout(session.idleTimer);
-    }
-    session.idleTimer = setTimeout(() => {
-      // A script can take longer than that.
-      if (session.activeEval) this.touchSession(session);
-      else void this.teardownSession(session.sessionId);
-    }, this.idleTimeoutMs);
-    unrefTimer(session.idleTimer);
+    return notRun(error);
   }
 
-  private async evictLruIfFull(excludingSessionId: string): Promise<void> {
-    while (this.sessions.size >= this.maxSessions) {
-      let oldestId: string | undefined;
-      for (const [sid, session] of this.sessions) {
-        // One with a script that runs stays, even when there are more than wanted then.
-        if (sid !== excludingSessionId && !session.activeEval) {
-          oldestId = sid;
-          break;
-        }
-      }
-      if (!oldestId) break;
-      await this.teardownSession(oldestId);
-    }
+  private touchSession(session: KernelSession): void {
+    session.lastUsedAt = this.clock();
+    this.sessions.delete(session.key);
+    this.sessions.set(session.key, session);
   }
 
   private isOsContainmentRequired(): boolean {
@@ -399,29 +432,34 @@ export class PythonPtcKernelManager {
       : ctx;
   }
 
+  /** Counts the script among the users of the program. */
   private async getOrCreateSession(
     ctx: ToolExecutionContext,
     input: PythonPtcEvalInput,
   ): Promise<{ readonly ok: true; readonly session: KernelSession } | { readonly ok: false; readonly error: string }> {
-    const { safeWorkspace, containment, binds, desiredPosture } = resolveDesiredPythonPtcPosture(
-      this.withLiveContainment(ctx),
-      input,
-    );
-    if (containment.blockedError) {
-      await this.teardownSession(ctx.sessionId);
-      return { ok: false, error: containment.blockedError };
+    let resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
+    for (;;) {
+      const { containment: { blockedError }, desiredPosture: wanted } = resolved;
+      if (blockedError) {
+        await this.refuse(ctx, blockedError);
+        return { ok: false, error: blockedError };
+      }
+      const existing = this.sessions.get(keyOf(ctx.sessionId, wanted.isolateNetwork ? 'offline' : 'online'));
+      if (!existing) break;
+      const why = whyNewProgram(existing.posture, wanted);
+      // While other scripts use it, this one waits for its turn and then looks again.
+      if (!why || existing.users > 0) {
+        existing.users += 1;
+        this.touchSession(existing);
+        return { ok: true, session: existing };
+      }
+      await this.endProgram(existing, { why });
+      resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
     }
 
-    const existing = this.sessions.get(ctx.sessionId);
-    if (existing && existing.alive && !shouldRespawnForPosture(existing.posture, desiredPosture)) {
-      return { ok: true, session: existing };
-    }
-    if (existing) {
-      await this.teardownSession(ctx.sessionId);
-    }
-
-    await this.evictLruIfFull(ctx.sessionId);
-
+    // From here on until the program is among the others, nothing else runs, so that two scripts don't start two of them.
+    const { safeWorkspace, containment, binds, desiredPosture } = resolved;
+    const program: PythonProgram = desiredPosture.isolateNetwork ? 'offline' : 'online';
     const evalFramePrefix = `${PTC_FRAME_PREFIX}E:${randomBytes(16).toString('hex')}:`;
     const toolFramePrefix = `${PTC_FRAME_PREFIX}T:${randomBytes(16).toString('hex')}:`;
 
@@ -449,12 +487,6 @@ export class PythonPtcKernelManager {
 
     // Unlike what people print, it begins with a sign that no text has.
     const printedMark = `\x1e${randomBytes(16).toString('hex')}\n`;
-    try {
-      await handle.stdin?.write(`${JSON.stringify({ evalPrefix: evalFramePrefix, toolPrefix: toolFramePrefix, printedMark })}\n`);
-    } catch (err) {
-      await stopChildGracefully(handle, { graceMs: 100, forcedExitMs: 1_000 });
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
 
     let resolveReady!: () => void;
     let rejectReady!: (err: Error) => void;
@@ -462,10 +494,14 @@ export class PythonPtcKernelManager {
       resolveReady = resolve;
       rejectReady = reject;
     });
+    // It can end while no script waits for it.
+    readyPromise.catch(() => {});
 
     const now = this.clock();
     const session: LocalKernelSession = {
       kind: 'local-contained',
+      key: keyOf(ctx.sessionId, program),
+      program,
       sessionId: ctx.sessionId,
       workspaceRoot: safeWorkspace,
       posture: desiredPosture,
@@ -478,7 +514,10 @@ export class PythonPtcKernelManager {
       toolCallCount: 0,
       alive: true,
       nextReqId: 1,
-      queue: Promise.resolve(),
+      hasVariables: false,
+      lastScript: 0,
+      users: 1,
+      heldBytes: 0,
       tail: Promise.resolve(),
       readyPromise,
       resolveReady,
@@ -489,9 +528,20 @@ export class PythonPtcKernelManager {
       printingEnded: Promise.resolve(),
     };
 
-    this.sessions.set(ctx.sessionId, session);
-    this.touchSession(session);
+    this.sessions.set(session.key, session);
+    if (this.looking === undefined) {
+      this.looking = setInterval(() => this.makeRoom(), LOOKS_AT_MEMORY_MS);
+      unrefTimer(this.looking);
+    }
     this.attachLocalStreams(session);
+    this.makeRoom();
+    // Nobody waits for it here: a script that comes now would else be in front of this one.
+    try {
+      const written = handle.stdin?.write(`${JSON.stringify({ evalPrefix: evalFramePrefix, toolPrefix: toolFramePrefix, printedMark })}\n`);
+      void Promise.resolve(written).catch(rejectReady);
+    } catch (err) {
+      rejectReady(err instanceof Error ? err : new Error(String(err)));
+    }
     return { ok: true, session };
   }
 
@@ -515,13 +565,9 @@ export class PythonPtcKernelManager {
     }
 
     void session.handle.exited.catch(() => undefined).then((code) => {
-      session.alive = false;
-      if (this.sessions.get(session.sessionId) === session) {
-        this.sessions.delete(session.sessionId);
-      }
-      if (session.idleTimer !== undefined) {
-        clearTimeout(session.idleTimer);
-        session.idleTimer = undefined;
+      if (this.leave(session) && session.hasVariables) {
+        if (session.activeEval) this.variables.goneAsSaid(session.sessionId, session.program);
+        else this.variables.gone(session.sessionId, session.program, 'ended');
       }
       const how = `Python PTC kernel exited unexpectedly${code === undefined ? '' : ` with code ${code}`}`;
       session.rejectReady(new Error(`${how}.`));
@@ -641,11 +687,11 @@ export class PythonPtcKernelManager {
         || (preContainment.isolateNetwork && !session.posture.isolateNetwork)
         || (preContainment.requireBoundary && !session.posture.requireBoundary)
       ) {
-        void this.teardownSession(
-          session.sessionId,
-          preContainment.blockedError
+        void this.endProgram(session, {
+          why: 'rights',
+          error: preContainment.blockedError
             ?? 'Session security posture tightened while Python PTC kernel lacked required containment/network isolation; kernel torn down fail-closed.',
-        );
+        });
         return;
       }
       const name = typeof (params as Record<string, unknown>)['name'] === 'string'
@@ -674,11 +720,11 @@ export class PythonPtcKernelManager {
             || (postContainment.isolateNetwork && !session.posture.isolateNetwork)
             || (postContainment.requireBoundary && !session.posture.requireBoundary)
           ) {
-            void this.teardownSession(
-              session.sessionId,
-              postContainment.blockedError
+            void this.endProgram(session, {
+              why: 'rights',
+              error: postContainment.blockedError
                 ?? 'Session security posture tightened during tool call while Python PTC kernel lacked required containment/network isolation; kernel torn down fail-closed.',
-            );
+            });
             return;
           }
           if (res.ok) {
@@ -700,11 +746,11 @@ export class PythonPtcKernelManager {
             || (postContainment.isolateNetwork && !session.posture.isolateNetwork)
             || (postContainment.requireBoundary && !session.posture.requireBoundary)
           ) {
-            void this.teardownSession(
-              session.sessionId,
-              postContainment.blockedError
+            void this.endProgram(session, {
+              why: 'rights',
+              error: postContainment.blockedError
                 ?? 'Session security posture tightened during tool call while Python PTC kernel lacked required containment/network isolation; kernel torn down fail-closed.',
-            );
+            });
             return;
           }
           this.writeLocalFrame(session, {
@@ -764,7 +810,7 @@ export class PythonPtcKernelManager {
       if (ctx.signal.aborted) stopWaiting();
       await session.readyPromise;
     } catch (err) {
-      await this.teardownSession(session.sessionId);
+      await this.endProgram(session);
       await this.printedByStopped(session);
       return {
         ...notRun(err instanceof Error ? err.message : String(err), ctx.signal.aborted),
@@ -778,13 +824,26 @@ export class PythonPtcKernelManager {
       session.onAllPrinted = resolve;
     });
     session.allPrinted = allPrinted;
+    const notes = this.scriptBegins(session);
     const end = await this.runScript(session, input, ctx);
     if (session.alive) await Promise.race([allPrinted, session.handle.exited]);
     if (!session.alive) await this.printedByStopped(session);
     if (end.result !== undefined) {
       void printed.addBelow(typeof end.result === 'string' ? end.result : JSON.stringify(end.result, null, 2));
     }
-    return { ...end, output: await printed.finish(), backend: 'local-contained' };
+    return { ...end, output: [...notes, await printed.finish()].join('\n'), backend: 'local-contained' };
+  }
+
+  /** What is said to a script that does not find the variables of the ones before it. */
+  private scriptBegins(session: LocalKernelSession): string[] {
+    const { sessionId, program } = session;
+    const others = this.programsOf(sessionId).filter(({ hasVariables }) => hasVariables);
+    const notes = this.variables.scriptBegins(sessionId, program, new Set(others.map((one) => one.program)));
+    if (others.some((one) => one.lastScript > session.lastScript)) notes.push(OTHER_PROGRAM[program]);
+    this.scripts += 1;
+    session.lastScript = this.scripts;
+    session.hasVariables = true;
+    return notes;
   }
 
   /** Waits until all is stored that was printed before the kernel ended. */
@@ -830,7 +889,8 @@ export class PythonPtcKernelManager {
         stopped.abort(new Error(error));
         const toolCalls = session.activeEval?.id === reqId ? session.activeEval.hostToolCalls : 0;
         finish({ ok: false, error, toolCalls, ...why });
-        void this.teardownSession(session.sessionId);
+        if ('timedOut' in why) this.variables.goneAsSaid(session.sessionId, session.program);
+        void this.endProgram(session, 'timedOut' in why ? {} : { why: 'stopped' });
       };
 
       const onAbort = (): void => stop(ABORTED, { aborted: true });
@@ -1001,13 +1061,13 @@ export function createPythonPtcTool(
     name: 'python_ptc',
     riskClass: 'exec',
     description:
-      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`).',
+      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`). When variables of earlier scripts are gone, the output says so.',
     inputSchema: z.object({
       code: z.string().min(1).describe('Python 3 source code to run in the persistent session kernel'),
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),
       timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms, not counting the time while a tool it called works or waits for approval'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
-      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox. Scripts with and without network access have variables of their own'),
     }),
     describeActivity(input) {
       const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);

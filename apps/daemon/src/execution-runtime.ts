@@ -245,6 +245,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
+    memory: daemon.sink.toolMemory,
     folderOf: (sessionId) => sessionFolder(sessionId, daemon.dataDir),
     permissionMode: (sessionId) => {
       reclampSessionCeilingForLiveGlobal(
@@ -672,7 +673,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
   const onSessionRewind: DaemonExecutionRuntime['onSessionRewind'] = async (sessionId) => {
     mcpGateway.revokeBySession(sessionId);
-    await pythonPtc.teardownSession(sessionId).catch(() => {});
+    await pythonPtc.teardownSession(sessionId, { why: 'rewound' }).catch(() => {});
   };
 
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {

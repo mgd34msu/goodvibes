@@ -255,7 +255,6 @@ const MAX_DIFF_BYTES = 16 * 1024 * 1024;
 const FILES_IN_SUMMARY = 1_000;
 const DEFAULT_ORPHAN_WORKTREE_MIN_AGE_MS = 5 * 60 * 1000;
 const MANAGED_ORPHAN_BRANCH_RE = /^gv\/(?:subagent|contract|handoff)-/;
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
 
@@ -988,6 +987,10 @@ const without = (name: string): Buffer => Buffer.from(`:(top,exclude,literal)${n
  */
 const withoutSubmodule = (name: string): Buffer => Buffer.from(`:(top,exclude,glob)${name.replace(/^[^]|[*?[\]\\]/g, '\\$&')}`, 'latin1');
 
+/** What to compare with where there is no commit: a state without files. Its name is another one in a repository with SHA-256. */
+const nameNoFiles = async (cwd: string, c: VcsContainmentOptions): Promise<string> =>
+  (await readGit(cwd, ['hash-object', '-t', 'tree', '/dev/null'], c)).toString().trim();
+
 /** The changes in `cwd` as `getGitDiff` gives them, and also the contents of new files that Git was not told of. */
 export async function getGitChanges(
   cwd: string,
@@ -999,7 +1002,7 @@ export async function getGitChanges(
   const c = pickContainment(containment);
   const where = wherePaths(safeCwd, file);
   const isFirst = mode === 'head' && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok;
-  const against = isFirst ? [(await git(safeCwd, ['hash-object', '-t', 'tree', '/dev/null'], c)).stdout.trim()] : DIFF_MODE_ARGS[mode];
+  const against = isFirst ? [await nameNoFiles(safeCwd, c)] : DIFF_MODE_ARGS[mode];
   if (mode === 'staged') return readChanges(safeCwd, [...against, ...where], c);
   let anyNew = false;
   /** Folders with a repository of their own, which end with a slash. Git would take in the repository itself. */
@@ -1298,15 +1301,16 @@ export async function diffWorktree(
     git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
   ]);
 
-  let baseRef = EMPTY_TREE_SHA;
+  let baseRef = '';
   if (repoHeadRes.ok && wtHeadRes.ok) {
-    const repoHead = repoHeadRes.stdout.trim();
-    const wtHead = wtHeadRes.stdout.trim();
-    const mbRes = await git(safeWorktreePath, ['merge-base', repoHead, wtHead], c);
-    baseRef = mbRes.ok && mbRes.stdout.trim() ? mbRes.stdout.trim() : wtHead;
-  } else if (wtHeadRes.ok) {
-    baseRef = wtHeadRes.stdout.trim();
+    const shared = await git(safeWorktreePath, ['merge-base', repoHeadRes.stdout.trim(), wtHeadRes.stdout.trim()], c);
+    // When there is none, Git ends with 1 and says nothing. The sandbox ends with 1 as well when it fails.
+    const problem = shared.ok ? '' : shared.stderr.trim();
+    if (problem || shared.exitCode > 1) throw new Error(problem || `git ended with ${shared.exitCode}`);
+    baseRef = shared.stdout.trim();
   }
+  // Without a commit that both have, everything in the worktree is new.
+  baseRef ||= await nameNoFiles(safeWorktreePath, c);
 
   // Of a submodule, the diff shows that it is at another commit. That is all a merge takes along.
   const diff = ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short'];

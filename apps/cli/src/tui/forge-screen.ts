@@ -20,14 +20,13 @@ import {
   type ProgramRpcCall,
   type Verdict,
 } from '@goodvibes/client-runtime';
-import { firstChars, typedSecret, type ProjectRemotes, type RefusalCode, type RemoteRepository } from '@goodvibes/contracts';
-import { eachListPage } from '@goodvibes/contracts/paged-list';
-import { openWithDesktop } from './full-table.ts';
+import { firstChars, typedSecret, type ProjectRemotes, type RemoteRepository } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
-import { doneNotice, failedNotice } from './modals/notice.ts';
-import { copyText, headed } from './page-parts.ts';
+import { failedNotice } from './modals/notice.ts';
+import { copyText, headed, openInBrowser } from './page-parts.ts';
 import { READ_AHEAD } from './paged-rows.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
 import { sessionFolder, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 type Page =
@@ -39,77 +38,11 @@ type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
-interface Failure {
-  readonly problem: string;
-  readonly code: RefusalCode | undefined;
-}
+type Rows = ServiceList<ForgeItem>;
 
 const ROW_CHARS = 200;
 
-const failureOf = (err: unknown): Failure => ({ problem: whyNotLoaded(err), code: refusalOf(err) });
 const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
-const warned = (text: string | undefined): View['lines'] => (text === undefined ? [] : [{ text, isWarning: true }]);
-
-/** A list of a forge, which hands it out page by page without saying how many there are. */
-class Rows {
-  items: readonly ForgeItem[] = [];
-  /** What is missing after the last one: a page that is on its way, the next one, one that did not come, or none. */
-  rest: 'loading' | 'more' | 'failed' | 'none' = 'loading';
-  failure: Failure | undefined;
-  private tryAgain: (() => void) | undefined;
-  private readonly pages = eachListPage(async (cursor) => {
-    for (;;) {
-      try {
-        return await this.readPage(cursor);
-      } catch (err) {
-        await new Promise<void>((resolve) => {
-          this.tryAgain = resolve;
-          this.change(() => {
-            this.rest = 'failed';
-            this.failure = failureOf(err);
-          });
-        });
-      }
-    }
-  }, ({ id }: ForgeItem) => id);
-
-  constructor(
-    readonly label: string,
-    private readonly readPage: (cursor: string) => ReturnType<ForgeList['readPage']>,
-    /** Changes what is shown and draws it. */
-    private readonly change: (change: () => void) => void,
-  ) {
-    void this.readNext();
-  }
-
-  /** Reads the next page, or the one that did not come. */
-  goOn(): void {
-    if (this.rest !== 'more' && this.rest !== 'failed') return;
-    const hasFailed = this.rest === 'failed';
-    this.change(() => {
-      this.rest = 'loading';
-      this.failure = undefined;
-    });
-    if (hasFailed) this.tryAgain?.();
-    else void this.readNext();
-  }
-
-  private async readNext(): Promise<void> {
-    const page = await this.pages.next();
-    this.change(() => {
-      if (!page.done) this.items = [...this.items, ...page.value.items];
-      this.rest = page.done || page.value.nextCursor === undefined ? 'none' : 'more';
-    });
-    if (this.items.length === 0) this.goOn();
-  }
-
-  /** How many there are, as far as that is known. */
-  get count(): string {
-    if (this.failure && this.items.length === 0) return 'not loaded';
-    if (this.items.length === 0) return this.rest === 'none' ? 'none' : '…';
-    return this.rest === 'none' ? String(this.items.length) : `more than ${this.items.length}`;
-  }
-}
 
 /** A repository that is looked at, with what was read of it and what is typed for it. */
 class Repository {
@@ -217,7 +150,7 @@ class ForgeScreen extends PagesScreen<Page> {
 
   private readList(shown: Repository, { label, readPage }: ForgeList): Rows {
     const call = this.callFor(shown.forge);
-    return new Rows(label, (cursor) => readPage(call, shown.name, cursor), (change) => this.keepingRows(change));
+    return new ServiceList(label,(cursor) => readPage(call, shown.name, cursor), (change) => this.keepingRows(change));
   }
 
   private read(shown: Repository): void {
@@ -347,26 +280,16 @@ class ForgeScreen extends PagesScreen<Page> {
   }
 
   private listView(shown: Repository, list: Rows): View {
-    const { items, rest, failure } = list;
     const canBeReviewed = shown.forge.sendReview !== undefined && list === shown.lists[0];
     return {
       title: `${list.label} of ${shown.name}`,
-      lines: [
-        ...(failure ? warned(whyNotDone(`${items.length > 0 ? 'The rest' : 'This'} could not be loaded`, failure.problem)) : []),
-        ...(items.length > 0 || failure ? [] : [{ text: rest === 'none' ? `There are no ${lower(list.label)}.` : 'Loading…' }]),
-      ],
-      rows: [
-        ...items.map((item): Row => ({
-          id: `item:${item.id}`,
-          label: `${item.name} ${firstChars(item.title, ROW_CHARS)}`,
-          right: item.state,
-          run: () => this.open({ at: 'item', shown, item, canBeReviewed }),
-        })),
-        ...(failure ? [{ id: 'again', label: 'Try again', run: () => list.goOn() }] : []),
-        ...(!failure && items.length > 0 && rest !== 'none' ? [{
-          id: 'more', label: rest === 'loading' ? 'More are loading…' : 'Show more', isMuted: rest === 'loading', run: () => list.goOn(),
-        }] : []),
-      ],
+      lines: list.lines(`There are no ${lower(list.label)}.`),
+      rows: list.rows((item) => ({
+        id: `item:${item.id}`,
+        label: `${item.name} ${firstChars(item.title, ROW_CHARS)}`,
+        right: item.state,
+        run: () => this.open({ at: 'item', shown, item, canBeReviewed }),
+      })),
     };
   }
 
@@ -543,8 +466,7 @@ class ForgeScreen extends PagesScreen<Page> {
   }
 
   private browse(url: string): void {
-    const isOpen = /^https?:\/\//i.test(url) && (this.tui.deps.openFile?.(url) ?? openWithDesktop(url, this.tui.cwd));
-    this.say(isOpen ? doneNotice('It opens in the browser') : failedNotice(`No browser could be opened. The address is ${url}`));
+    openInBrowser(this.tui, url, (notice) => this.say(notice));
   }
 }
 

@@ -1,5 +1,5 @@
 /** The agent's tools for finding files by their names, and lines by what is in them. */
-import { closeSync, lstatSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, type Stats } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import {
   assertWithinAnyWorkspace,
@@ -23,7 +23,7 @@ import { Ignored, ignoresPlacesEverywhere, repositoryAbove } from './ignored-fil
 import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from './index.ts';
 import { paceProgress } from './mcp/progress.ts';
 import { resolveWorkspaceRoots, type ResolvedWorkspaceRoots } from './multi-workspace.ts';
-import { isSensitiveWorkspaceFilePath, SENSITIVE_RIPGREP_EXCLUDE_GLOBS } from './sensitive-files.ts';
+import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath, SENSITIVE_RIPGREP_EXCLUDE_GLOBS } from './sensitive-files.ts';
 import { searchFile, searchPace, wantedPattern, wantedText, type SearchPace, type Wanted } from './search-in-file.ts';
 import { Found, MOST_FOUND_BYTES, OLD_BYTES, RipgrepReader, type SearchedFile, type SearchResult } from './text-search.ts';
 
@@ -170,7 +170,7 @@ export interface SearchedFolder {
   readonly file?: string | undefined;
   /** What stands before the paths in it, so that `read` finds them: nothing in the first folder of the workspace. */
   readonly shownAs: string;
-  /** The places in it that commands can't read. */
+  /** The places in the workspace that commands can't read, without those that it lies in itself. */
   readonly closed: ReadonlySet<string>;
   /** It is one itself, or lies in one, and was asked for by its name, which the person has allowed. */
   readonly isClosed: boolean;
@@ -193,7 +193,7 @@ export function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined
       dir: at,
       file,
       shownAs: below && !below.endsWith('/') ? `${below}/` : below,
-      closed: new Set(inWorkspace.filter((place) => place !== asked && isPathAtOrInside(place, asked))),
+      closed: new Set(inWorkspace.filter((place) => !isPathAtOrInside(asked, place))),
       isClosed: inWorkspace.some((place) => isPathAtOrInside(asked, place)),
     };
   };
@@ -302,6 +302,7 @@ const NO_ASCII = /[^\x00-\x7f]/;
 
 /** What a search through all its folders gathers. */
 interface Search {
+  readonly began: number;
   readonly found: Found;
   readonly folders: readonly SearchedFolder[];
   readonly unreadable: string[];
@@ -315,6 +316,10 @@ export function isSensitiveIn(folder: SearchedFolder, path: string): boolean {
   const real = join(folder.dir, path);
   return isSensitiveWorkspaceFilePath(relative(folder.root, real).replaceAll('\\', '/')) || (folder.closed.size > 0 && isInOneOf(real, folder.closed));
 }
+
+/** Whether it is one by another name that it has in the workspace. `file` is what is there, and `began` when the search began. */
+export const isSensitiveByLink = (folder: SearchedFolder, path: string, file: Stats, began: number): Promise<boolean> =>
+  isSensitiveByOtherName(folder.root, join(folder.dir, path), file, began, (name) => isSensitiveIn({ ...folder, dir: folder.root }, name));
 
 /** Whether what is asked for may be read at all. */
 export const mayBeSearched = (folder: SearchedFolder): boolean => (!folder.file && folder.dir === folder.root) || !isSensitiveIn(folder, folder.file ?? '_');
@@ -332,6 +337,7 @@ async function searchIn(folder: SearchedFolder, file: SearchedFile, open: () => 
     return;
   }
   try {
+    if (await isSensitiveByLink(folder, file.path, fstatSync(fd), search.began)) return;
     await searchFile(fd, wanted, {
       add: () => {
         found.add(file, 1);
@@ -346,7 +352,8 @@ async function searchIn(folder: SearchedFolder, file: SearchedFile, open: () => 
 
 /**
  * Whether ripgrep has searched all of it. It goes by names, and a command could put a link in the place of a folder, a file
- * or a `.gitignore` at any time, so it runs in the sandbox with nothing of the person's in it but the workspace.
+ * or a `.gitignore` at any time, so it runs in the sandbox with nothing of the person's in it but the workspace. `secret`:
+ * files that are another name of one with passwords. It doesn't leave them out by itself; those it finds something in are added.
  */
 async function searchWithRipgrep(
   program: string,
@@ -356,6 +363,7 @@ async function searchWithRipgrep(
   search: Search,
   ctx: ToolExecutionContext,
   roots: ResolvedWorkspaceRoots,
+  secret: Set<string>,
 ): Promise<boolean> {
   // Older files have other bytes for the letters that are not in ASCII, so those with any that a pattern can find are
   // looked for in the same go.
@@ -405,7 +413,8 @@ async function searchWithRipgrep(
       return true;
     };
 
-    const reader = new RipgrepReader(search.found, number, (one) => isSensitiveIn(folder, one));
+    const isSecret = (one: string): boolean => isSensitiveIn(folder, one) || secret.has(join(folder.dir, one));
+    const reader = new RipgrepReader(search.found, number, isSecret);
     const inOldFiles: Uint8Array[] = [];
     const areDone = await Promise.all([
       run(['--heading', '-o', '-n', '--column', '-b', '-M', String(MOST_FOUND_BYTES)], (piece) => {
@@ -418,11 +427,17 @@ async function searchWithRipgrep(
     ]);
     if (areDone.includes(false)) return false;
     for (const file of reader.partlySearched) if (!reader.old.has(file)) search.partlySearched.push(shownIn(folder, file.path));
-    if (!wanted) continue;
     const known = search.found.pathsIn(number);
-    const old = Buffer.concat(inOldFiles).toString().split('\0').map((one) => one.replace(/^\.\//, ''))
-      .filter((one) => one !== '' && !known.has(one) && !isSensitiveIn(folder, one));
     const pace = searchPace(ctx.signal);
+    for (const one of known) {
+      const real = join(folder.dir, one);
+      const file = lstatSync(real, { throwIfNoEntry: false });
+      if (file && await isSensitiveByLink(folder, one, file, search.began)) secret.add(real);
+      if (pace.isDue()) await pace.rest();
+    }
+    if (!wanted) continue;
+    const old = Buffer.concat(inOldFiles).toString().split('\0').map((one) => one.replace(/^\.\//, ''))
+      .filter((one) => one !== '' && !known.has(one) && !isSecret(one));
     for (const file of [...reader.old, ...old.map((one) => search.found.file(number, one))]) {
       await searchIn(folder, file, openIn(folder, file.path), wanted, search, pace);
     }
@@ -503,6 +518,7 @@ async function searchHere(program: string | null, input: GrepInput, named: strin
   const newSearch = (): Search => {
     const found = new Found({ offset, maxResults: maxMatches });
     return {
+      began: performance.now(),
       found,
       folders: folders.filter(mayBeSearched),
       unreadable: [...unreached],
@@ -518,7 +534,16 @@ async function searchHere(program: string | null, input: GrepInput, named: strin
     // For ripgrep, `?` and `[a-z]` stand for a byte of a name, and most letters have more than one outside ASCII.
     const isForRipgrep = program !== null && !/(?:^|[^\\])[?[]/.test(files.glob ?? '') && !await ignoresPlacesEverywhere(searchPace(ctx.signal));
     // The sandbox, for one, doesn't take a workspace that lies in a protected place.
-    const isDone = isForRipgrep && await searchWithRipgrep(program, input, wanted, files, search, ctx, roots).catch(() => false);
+    const secret = new Set<string>();
+    let isDone = false;
+    for (let known = -1; isForRipgrep && known < secret.size;) {
+      // It gives what is in a file before anybody can see what else that is called, so then all is searched without it.
+      if (known >= 0) search = newSearch();
+      known = secret.size;
+      isDone = await searchWithRipgrep(program, input, wanted, files, search, ctx, roots, secret).catch(() => false);
+      ctx.signal.throwIfAborted();
+      if (!isDone) break;
+    }
     ctx.signal.throwIfAborted();
     if (!isDone) {
       if (!wanted) return fault;

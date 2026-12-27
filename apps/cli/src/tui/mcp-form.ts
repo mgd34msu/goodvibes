@@ -7,7 +7,6 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts';
-import { deleteLastCodePoint } from './width.ts';
 
 export interface McpForm {
   readonly name: string;
@@ -79,10 +78,6 @@ export function changeMcpField(form: McpForm, field: McpFormField | undefined, c
     : { ...draft, name: change(draft.name) }));
 }
 
-export function eraseInMcpField(form: McpForm, field: McpFormField | undefined): McpForm {
-  return changeMcpField(form, field, deleteLastCodePoint);
-}
-
 /** Makes a variable a secret, or one that is shown. */
 export function switchMcpSecret(form: McpForm, field: number): McpForm {
   return withVariable(form, field, (draft) => ({ ...draft, isSecret: !draft.isSecret }));
@@ -109,9 +104,18 @@ export function removeMcpField(form: McpForm, field: McpFormField | undefined): 
   return { ...form, variables: rows.filter((one) => one !== draft) };
 }
 
-const mask = (text: string): string => '•'.repeat(Math.min(28, text.length));
+const mask = (text: string): string => '•'.repeat(text.length);
 
-/** What a field shows, without what isn't to be seen; empty when nothing is in it. */
+/** What stands in a field, also when it isn't to be seen. */
+export function mcpFieldTyped(form: McpForm, field: McpFormField | undefined): string {
+  if (field === 'name' || field === 'target') return form[field];
+  if (field === 'key') return form.key?.value ?? '';
+  if (field === 'key-header') return form.key?.header ?? '';
+  const draft = typeof field === 'number' ? variableRows(form)[field] : undefined;
+  return (draft?.saved ? draft.value : draft?.name) ?? '';
+}
+
+/** What a field shows, with a dot for each letter that isn't to be seen; empty when nothing is in it. */
 export function mcpFieldText(form: McpForm, field: McpFormField): { readonly label: string; readonly text: string; readonly whenEmpty: string } {
   const key = form.key ?? NO_KEY;
   if (field === 'name') return { label: 'Name', text: form.name, whenEmpty: '(required)' };

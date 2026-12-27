@@ -1710,7 +1710,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       });
       const projected = resolvedEdits.length > 0
         ? applyContextEdits(sourceMsgs, resolvedEdits)
-        : sourceMsgs;
+        : [...sourceMsgs];
       const focusText = p.focus?.trim() || undefined;
       const focusNote = focusText ? `[Compaction Focus]: ${focusText}` : undefined;
       let compacted: CompactableMessage[] = projected;

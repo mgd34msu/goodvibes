@@ -28,12 +28,16 @@ let begunAt: string | null = safeGetSessionStorage(BEGUN_KEY);
 /** Clients of hosts the page shows no more. */
 const left = new WeakSet<GoodVibesClient>();
 
-function addressOf(host: GoodVibesClient): string {
-  return host.getActiveRoute()?.url ?? '';
+interface Host {
+  readonly getActiveRoute?: GoodVibesClient['getActiveRoute'] | undefined;
+}
+
+function addressOf(host: Host): string {
+  return host.getActiveRoute?.()?.url ?? '';
 }
 
 /** Whether an update of this host was begun here and has not ended yet, as far as the page knows. */
-export function isUpdating(host: GoodVibesClient | null | undefined): boolean {
+export function isUpdating(host: Host | null | undefined): boolean {
   return begunAt !== null && (!host || ['', begunAt].includes(addressOf(host)));
 }
 

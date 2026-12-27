@@ -1688,7 +1688,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         capturedOnData = listener;
         return { dispose: () => { capturedOnData = null; } };
       },
-      extractRecentText: () => '',
+      extractRecentText: () => ({ text: '', linesBefore: 0 }),
       dispose: () => {},
     };
     const fakeCreateBackend = async (): Promise<TerminalBackendSelection> => ({ backend: fakeBackend });

@@ -131,7 +131,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
       };
       const { assertContainedInRegisteredProject } = createWorkspaceContainmentTools(sink);
       const nameless = (): ExportRedactionContext => ({ userName: 'alice', homeDirectory: join(base, 'alice') });
-      const signIn: AuthPrincipal = { kind: 'user', userId: 'u1', role: 'editor', workspaceIds: [project.id] };
+      const signIn: AuthPrincipal = { kind: 'user', userId: 'u1', role: 'editor', workspaceIds: [project.id], authSource: 'oidc' };
       const phone: AuthPrincipal = { kind: 'device', deviceId: 'dev_phone', scopes: ['session:read', 'session:write'] };
       for (const principal of [signIn, phone]) {
         registerPrincipalRedactionProvider(principal, nameless);

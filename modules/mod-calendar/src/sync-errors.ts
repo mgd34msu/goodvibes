@@ -12,6 +12,9 @@ export class CalendarSyncError extends Error {
   }
 }
 
+/** A sync ended because its calendar is not wanted here any more. Nothing is wrong with it. */
+export class NotWantedError extends Error {}
+
 function isUnreachable(err: unknown): boolean {
   // `fetch` tells every trouble with the connection as a TypeError.
   return err instanceof NoAnswerError || err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError');

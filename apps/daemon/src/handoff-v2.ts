@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { notAllowed, type ModuleContext } from '@goodvibes/contracts';
+import { notAllowed, unrefTimer, type ModuleContext } from '@goodvibes/contracts';
 import { redactExportText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
@@ -33,6 +33,7 @@ import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 const HashSchema = z.string().trim().toLowerCase().pipe(Sha256Schema);
 /** So that ones that never end don't fill the memory. */
 const MAX_TRANSFERS = 1_000;
+const DAY_MS = 24 * 60 * 60_000;
 
 /** A chat that comes in the numbered pieces of an older GoodVibes. */
 interface Transfer {
@@ -348,5 +349,15 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     }
   };
 
-  return { moves: createChatMoves(daemon), registerRpcs, handleHandoffUpload };
+  const moves = createChatMoves(daemon);
+  /** What moves have left here and on the way that nobody goes on with. */
+  const removeGivenUp = (): void => {
+    void Promise.all([arrivals.removeGivenUp(), moves.removeGivenUp()]).catch(() => {});
+  };
+  removeGivenUp();
+  const daily = setInterval(removeGivenUp, DAY_MS);
+  unrefTimer(daily);
+  daemon.daemonShutdownAbort.signal.addEventListener('abort', () => clearInterval(daily), { once: true });
+
+  return { moves, registerRpcs, handleHandoffUpload };
 }

@@ -54,6 +54,7 @@ import {
   chmodPrivateFile,
   createContainedKeychainRunner,
   ensurePrivateDir,
+  finishChanges,
   hasOsContainmentBackend,
   isDiskFull,
   isSandboxBeingTried,
@@ -315,6 +316,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         clearBackupLeftovers(dataDir);
         // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
         removeUnfinishedFiles(dataDir);
+        void finishChanges();
         clearWaiting(dataDir);
         rmSync(discoveryPath, { force: true });
         cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);

@@ -22,6 +22,7 @@ import {
 import { parseLongJson } from '@goodvibes/driver-core';
 import { hasRoomForText, LONGEST_TEXT, shareSessionFolder } from '@goodvibes/sandbox';
 import { setCommitNames } from '@goodvibes/vcs-git';
+import { removeGivenUpFiles } from './arriving-files.ts';
 import { copyForCommands, copyNameOf, removeAttachmentFiles } from './attachment-files.ts';
 import { deleteSessionCeiling, shouldStripHostPathsForPrincipal, type AuthPrincipal } from './auth-principals.ts';
 import { isChatFile, isGone, readChat, type ChatEntry, type ChatToRead } from './chat-file.ts';
@@ -29,9 +30,10 @@ import { addOnTheWay, dropOnTheWay, giveToSession, pathOnTheWay, removeGivenUpCh
 import type { DaemonContext } from './daemon-context.ts';
 import { arriveHandoffFolders, containment, dropCutOffArrivals, type ArrivedHandoffFolders, type ArrivedPlace } from './handoff-folders.ts';
 import { chatFromOlder } from './handoff-older.ts';
-import { applyArrivedSecurity, fromHandoffContextEdits } from './handoff-security.ts';
+import { applyArrivedSecurity, choose, fromHandoffContextEdits } from './handoff-security.ts';
 import { isPageRecord } from './mcp-pages.ts';
-import { filesOfPart, keepMovedPart } from './model-conversation.ts';
+import { filesOfPart, keepMovedPart, type MovedPart } from './model-conversation.ts';
+import { ArrivingSummary } from './moved-summaries.ts';
 import { moveCopyPaths, removeWorkingCopies } from './working-copies.ts';
 
 /** Sessions that arrived, by the hand-over that brought them, so that one sent twice is there once. */
@@ -73,6 +75,8 @@ export interface ChatArrivals {
   readonly takeInFile: (sha256: string, opts: ArrivalOptions) => Promise<HandoffCommitResult>;
   /** The same for a chat from GoodVibes 4.4.0 or older, or one that was exported as JSON. */
   readonly takeInOlder: (sent: unknown, opts: ArrivalOptions) => Promise<HandoffCommitResult>;
+  /** Removes what came of chats and files whose rest has not come for long. */
+  readonly removeGivenUp: () => Promise<void>;
 }
 
 /** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
@@ -95,7 +99,7 @@ const callKey = (turnId: string, callId: string): string => `${turnId}\0${callId
 
 /** One of the sessions of a chat that arrives. */
 class ArrivingSession {
-  readonly id = randomUUID();
+  readonly id: string = randomUUID();
   /** By the ids they had. */
   readonly messageIds = new Map<string, string>();
   /** What came of the tools whose message is still to come. */
@@ -107,6 +111,8 @@ class ArrivingSession {
   /** Those whose copies the model was told of. */
   readonly copies = new Set<string>();
   readonly queued: SessionEvent[] = [];
+  /** Oldest first. */
+  readonly summaries: ArrivingSummary[] = [];
 
   constructor(
     readonly sent: ChatToRead['head']['sessions'][number],
@@ -119,6 +125,12 @@ class ArrivingSession {
   /** The same whenever it is asked for. */
   messageId(sentId: string): string {
     return `ho3_${createHash('sha256').update(`${this.id}\n${sentId}`).digest('hex').slice(0, 26)}`;
+  }
+
+  /** What the model has from a summary names it. */
+  withSummaryHere(part: MovedPart): MovedPart {
+    const { summaryId } = part;
+    return summaryId === undefined ? part : { ...part, summaryId: this.summaries.find(({ sent }) => sent.id === summaryId)?.id ?? summaryId };
   }
 
   message(sent: MessageRecord, sessionIds: ReadonlyMap<string, string>, now: number): MessageRecord {
@@ -197,7 +209,6 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
   void dropCutOffArrivals(daemon);
   // What can't be cleared now is tried again at the next start.
   void clear(sink.getSetting<readonly string[]>(STORING_KEY, []).filter((id) => !sink.getSession(id))).catch(() => {});
-  void removeGivenUpChats(dataDir).catch(() => {});
 
   /** What a chat became here before, unless it was deleted since. */
   const arrivedBefore = (is: (arrived: Arrived) => boolean): HandoffCommitResult | undefined => {
@@ -371,6 +382,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         const before = sink.getSetting<readonly Arrived[]>(ARRIVED_KEY, []);
         sink.setSetting(ARRIVED_KEY, [...before.slice(1 - MAX_ARRIVED), { ...result, ...(file ? { file } : {}) }]);
         setStoring((all) => all.filter((id) => !ids.includes(id)));
+        for (const { summaries } of sessions) for (const summary of summaries) summary.store(sink);
       });
       for (const session of sessions) settle(session, caller);
       for (const tell of tellHookWarnings) tell();
@@ -427,12 +439,14 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
     let outputs: { readonly turnId: string; readonly callId: string; readonly text: string }[] = [];
     let writes: (() => void)[] = [];
     const flush = async (): Promise<void> => {
-      const ready = { id: sessions[of]!.id, messages, outputs, writes };
+      const { id, summaries } = sessions[of]!;
+      const ready = { id, messages, outputs, writes };
       chars = 0;
       messages = [];
       outputs = [];
       writes = [];
       goOn();
+      await summaries.at(-1)?.pack();
       if (ready.messages.length + ready.outputs.length > 0) {
         const bodies = await Promise.all(ready.outputs.map(async ({ text, ...call }) => ({ ...call, body: await Bun.zstdCompress(text) })));
         await sink.storeAhead(ready.id, ready.messages, bodies);
@@ -452,32 +466,54 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       of = entry.of;
       const session = sessions[of]!;
       const { id: sessionId } = session;
+      /** What it left the chat for, when it is not in it any more. */
+      const summary = 'isLeft' in entry && entry.isLeft ? session.summaries.at(-1) : undefined;
+      if ('isLeft' in entry && entry.isLeft && !summary) throw new Error('The chat is damaged: nothing says which summary some messages left it for.');
       switch (entry.kind) {
+        case 'summary':
+          await flush();
+          session.summaries.push(new ArrivingSummary(entry.summary, sessionId, (sentId) => session.messageId(sentId)));
+          break;
         case 'output': {
           const { turnId, callId } = entry;
           // Without its middle, what is kept for a page could not be read any more.
           const text = isPageRecord(callId) ? entry.text : boundToolOutput({ kind: 'text', text: entry.text }).text;
           session.outputs.add(callKey(turnId, callId));
-          outputs.push({ turnId, callId, text });
+          if (summary) await summary.addOutput(turnId, callId, text);
+          else outputs.push({ turnId, callId, text });
           chars += text.length;
           break;
         }
-        case 'message':
-          messages.push(session.message(entry.message, sessionIds, now));
+        case 'message': {
+          const message = session.message(entry.message, sessionIds, now);
           chars += sizeOf(entry);
-          count += 1;
+          if (summary) {
+            summary.addMessage(message);
+          } else {
+            messages.push(message);
+            count += 1;
+          }
           break;
+        }
         case 'branch': {
-          const { id: _there, branchId, summary, createdAt } = entry;
+          const { branchId, summary: text, createdAt } = entry;
+          if (summary) {
+            summary.addBranch({ branchId, leafMessageId: entry.leafMessageId, summary: text, createdAt });
+            break;
+          }
           const leafMessageId = session.messageIds.get(entry.leafMessageId);
-          if (leafMessageId !== undefined) writes.push(() => { sink.saveBranchSummary({ sessionId, branchId, leafMessageId, summary, createdAt }); });
+          if (leafMessageId !== undefined) writes.push(() => { sink.saveBranchSummary({ sessionId, branchId, leafMessageId, summary: text, createdAt }); });
           break;
         }
         case 'note': {
           const { afterMessageId: sentAfter, ...note } = entry.note;
+          const text = firstChars(note.text, MAX_SESSION_NOTE_CHARS);
+          if (summary) {
+            summary.addNote({ ...entry.note, text });
+            break;
+          }
           const afterMessageId = sentAfter === undefined ? undefined : session.messageIds.get(sentAfter);
           if (sentAfter !== undefined && afterMessageId === undefined) break;
-          const text = firstChars(note.text, MAX_SESSION_NOTE_CHARS);
           writes.push(() => sink.storeNote({ ...note, sessionId, text, ...(afterMessageId ? { afterMessageId } : {}) }));
           break;
         }
@@ -488,9 +524,10 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
           break;
         }
         case 'model': {
-          const { part } = entry;
+          const part = session.withSummaryHere(entry.part);
           for (const hash of filesOfPart(part)) if (!session.files.has(hash)) session.files.set(hash, undefined);
-          writes.push(() => keepMovedPart(sink, sessionId, part, session.messageIds));
+          if (summary) await summary.addModelMessages(part, entry.seq ?? 0);
+          else writes.push(() => keepMovedPart(sink, sessionId, part, session.messageIds));
           chars += part.messages.reduce((sum, { content = '', written = '' }) => sum + content.length + written.length, 0);
           break;
         }
@@ -502,14 +539,23 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
   };
 
   /** Gives a session its files, and makes the copies its model was told of. Says which attached ones did not come. */
-  const giveFiles = async ({ id, files, attached, copies }: ArrivingSession): Promise<Pick<AttachmentRecord, 'name' | 'sizeBytes'>[]> => {
+  const giveFiles = async ({ id, files, attached, copies, summaries }: ArrivingSession): Promise<Pick<AttachmentRecord, 'name' | 'sizeBytes'>[]> => {
     const gone: Pick<AttachmentRecord, 'name' | 'sizeBytes'>[] = [];
     for (const [sha256, file] of files) {
       if (!await giveToSession(dataDir, id, sha256) && file) gone.push(file);
     }
+    const attachment = async (messageId: string, hash: string): Promise<AttachmentRecord | undefined> => {
+      const message = sink.getMessage(messageId);
+      if (message) return message.attachments?.find((file) => copyNameOf(file)?.hash === hash);
+      for (const summary of summaries) {
+        const file = await summary.attachment(messageId, hash);
+        if (file) return file;
+      }
+      return undefined;
+    };
     for (const hash of copies) {
       const message = attached.get(hash)?.messageId;
-      const file = message === undefined ? undefined : sink.getMessage(message)?.attachments?.find((one) => copyNameOf(one)?.hash === hash);
+      const file = message === undefined ? undefined : await attachment(message, hash);
       if (file) await copyForCommands(dataDir, id, file);
     }
     return gone;
@@ -519,6 +565,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
   const settle = ({ id, depth, parentId, messageIds, sent }: ArrivingSession, caller: AuthPrincipal | undefined): void => {
     const { session: { title, driverId }, isAgent, security, contextEdits } = sent;
     applyArrivedSecurity(daemon, id, security, caller, parentId);
+    choose(daemon, id, sent);
     if (depth > 0) {
       if (isAgent) shareSessionFolder(parentId!, id, dataDir);
       // How deep it is counts for the agents it starts; it does not work, so it takes no place among those that do.
@@ -580,6 +627,11 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       return once(chat, sha256, opts);
     },
     takeInOlder: async (sent, opts) => once(await chatFromOlder(dataDir, sent), undefined, opts),
+    removeGivenUp: async () => {
+      // One that is being taken in needs files that can have come long ago.
+      if (arriving.size === 0) await removeGivenUpChats(dataDir);
+      await removeGivenUpFiles(dataDir);
+    },
   };
 }
 

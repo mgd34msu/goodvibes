@@ -17,13 +17,14 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  typedText,
   type InsetLine,
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
-import { noticeLine } from './notice.ts';
+import { isFailure, noticeLine } from './notice.ts';
 import { drawLogEnd, type PluginLogView } from './plugin-log.ts';
 
 // ---------------------------------------------------------------------------
@@ -194,9 +195,9 @@ export function buildPluginsManagerModal(input: {
   const rows: KitRow[] = [];
   if (filtered.length === 0) {
     rows.push({
-      label: input.plugins.length === 0 && input.bundles.length === 0
-        ? 'There are no plugins yet. `goodvibes plugin init` makes one.'
-        : 'No plugin like that.',
+      label: input.plugins.length > 0 || input.bundles.length > 0
+        ? 'No plugin like that.'
+        : isFailure(input.statusNotice) ? 'No plugins to show.' : 'There are no plugins yet. `goodvibes plugin init` makes one.',
       muted: true,
     });
   } else {
@@ -474,6 +475,9 @@ function fittingWidths(needs: readonly number[], room: number): readonly number[
   return widths;
 }
 
+/** Where the cursor stands in the text that is being typed. */
+type CursorOf = (text: string) => number;
+
 function buildRenderedPanelContentLines(input: {
   readonly rendered: RenderedPluginPanelData | null;
   readonly loading?: boolean | undefined;
@@ -483,9 +487,11 @@ function buildRenderedPanelContentLines(input: {
   readonly activeTabId?: string | undefined;
   readonly formEditing: boolean;
   readonly formValues: Readonly<Record<string, string | boolean>>;
+  readonly cursorOf?: CursorOf | undefined;
   readonly tokens: TuiThemeTokens;
 }): PanelLine[] {
   const { rendered, loading, error, maxWidth, selectedActionIndex, activeTabId, formEditing, formValues, tokens } = input;
+  const { cursorOf = (text) => text.length } = input;
   const w = Math.max(6, maxWidth);
   const lines: PanelLine[] = [];
 
@@ -675,13 +681,11 @@ function buildRenderedPanelContentLines(input: {
         const chosen = typeof rawVal === 'string' && rawVal ? rawVal : (field.options?.[0] ?? '');
         valDisplay = `‹ ${sanitizeDisplayText(chosen)} ›`;
       } else {
-        const textVal = typeof rawVal === 'string' ? sanitizeDisplayText(rawVal) : '';
+        const typed = typeof rawVal === 'string' ? rawVal : '';
         const placeholder = field.placeholder ? sanitizeDisplayText(field.placeholder) : 'enter text';
-        valDisplay = textVal
-          ? `${textVal}${isFocused && formEditing ? '▏' : ''}`
-          : isFocused && formEditing
-            ? '▏'
-            : `(${placeholder})`;
+        valDisplay = isFocused && formEditing
+          ? typedText(typed, Math.max(8, w - getDisplayWidth(label) - 4), cursorOf(typed), '▏')
+          : sanitizeDisplayText(typed) || `(${placeholder})`;
       }
       lines.push({
         text: clipText(`${prefix}${label}: ${valDisplay}`, w),
@@ -754,6 +758,7 @@ export function buildPanelsModal(input: {
   readonly activeTabId?: string | undefined;
   readonly formEditing?: boolean | undefined;
   readonly formValues?: Readonly<Record<string, string | boolean>> | undefined;
+  readonly cursorOf?: CursorOf | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -792,8 +797,14 @@ export function buildPanelsModal(input: {
   const innerW = Math.max(1, frame.r - frame.l + 1);
   const twoCol = !frame.canvas.compact && innerW >= 72;
 
+  const noneText = isFailure(input.statusNotice) ? 'No pages to show.' : 'No plugin has a page.';
+  const noticeLines = (width: number): PanelLine[] => {
+    if (!input.statusNotice) return [];
+    const { text, style } = noticeLine(input.statusNotice, tokens);
+    return wrapSanitizedText(text, width).map((line) => ({ text: line, style }));
+  };
   const panelRows: KitRow[] = input.panels.length === 0
-    ? [{ label: 'No plugin has a page.', muted: true }]
+    ? [{ label: noneText, muted: true }]
     : input.panels.map((panel, idx) => ({
         mark: panel.hasActions ? '⚡' : '◈',
         markFg: panel.hasActions ? tokens.brand : tokens.info,
@@ -814,10 +825,10 @@ export function buildPanelsModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
     const contentW = Math.max(6, p.r - p.l + 1);
-    const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
     const allLines: PanelLine[] = [
-      ...(notice ? [{ ...notice, text: clipText(notice.text, contentW) }, { text: '' }] : []),
-      ...buildRenderedPanelContentLines({
+      ...noticeLines(contentW),
+      ...(input.statusNotice ? [{ text: '' }] : []),
+      ...input.panels.length === 0 ? [] : buildRenderedPanelContentLines({
         rendered: input.renderedPanel,
         loading: input.loading,
         error: input.error,
@@ -826,6 +837,7 @@ export function buildPanelsModal(input: {
         activeTabId: input.activeTabId,
         formEditing,
         formValues: input.formValues ?? {},
+        cursorOf: input.cursorOf,
         tokens,
       }),
     ];
@@ -841,13 +853,13 @@ export function buildPanelsModal(input: {
       frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
       curTop += 1;
     }
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
+    for (const { text, style } of noticeLines(innerW)) {
+      if (curTop > frame.bottom) break;
+      frame.canvas.put(frame.l, curTop, text, style);
       curTop += 1;
     }
     const allLines = input.panels.length === 0
-      ? [{ text: 'No plugin has a page.', style: { fg: tokens.textMuted } }]
+      ? [{ text: noneText, style: { fg: tokens.textMuted } }]
       : buildRenderedPanelContentLines({
           rendered: input.renderedPanel,
           loading: input.loading,
@@ -857,6 +869,7 @@ export function buildPanelsModal(input: {
           activeTabId: input.activeTabId,
           formEditing,
           formValues: input.formValues ?? {},
+          cursorOf: input.cursorOf,
           tokens,
         });
     const { shown, countText, reach } = shownPart(allLines, Math.max(1, frame.bottom - curTop + 1), input.scrollOffset);

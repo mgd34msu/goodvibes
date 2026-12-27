@@ -148,7 +148,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
       'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
-      'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
+      'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.setCalendar', 'calendar.accounts.remove',
       'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',
       'calendar.subscriptions.remove', 'calendar.delete',
     ],

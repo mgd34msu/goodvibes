@@ -26,6 +26,8 @@ describe('a deletion names the actual path', () => {
       `python3 -c "from pathlib import Path; (Path('a') / b).unlink()"`, `python3 -c "import os; os.system('rm -rf ' + d)"`,
       `node -e "require('fs').rmSync(process.env.D, { recursive: true })"`, `bun -e 'await Bun.file("a" + b).delete()'`,
       "perl -e 'unlink glob(\"*.log\")'", "ruby -e 'Dir[\"*.log\"].each { |f| File.delete(f) }'", "bash <<'EOF'\nrm *.log\nEOF",
+      // A shell carries out the lines before a quote that is never closed, and all of a long command.
+      'rm -rf *\necho "it is', `${'echo a\n'.repeat(5_000)}rm -rf *`, `python3 -c "import os\n${'os.remove(\'a\')\n'.repeat(1_200)}os.remove(x)"`,
     ]) {
       for (const mode of ['ask', 'jev-decides', 'just-vibes', 'yolo'] as const) {
         const decision = await judge(gate, command, mode);
@@ -37,6 +39,7 @@ describe('a deletion names the actual path', () => {
 
   test('runs and shows the full path when it does', async () => {
     const gate = new PolicyGate();
+    const many = Array.from({ length: 1_000 }, (_, i) => `${i}.log`);
     for (const [command, paths] of [
       ['rm -rf dist', [join(project, 'dist')]],
       ['rm -rf ~/x', [join(realpathSync(homedir()), 'x')]],
@@ -49,6 +52,7 @@ describe('a deletion names the actual path', () => {
       ['git worktree remove app', [join(project, 'app')]],
       [`cd app && python3 - <<'EOF'\nimport os\nos.remove('a.log')  # not os.remove(x)\nEOF`, [join(project, 'app/a.log')]],
       [`node -e "const { rmSync } = require('fs'); rmSync('a'); new Map().delete(k)"`, [join(project, 'a')]],
+      [many.map((name) => `rm ${name}`).join('\n'), many.map((name) => join(project, name))],
     ] as const) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision, command).toMatchObject({ action: 'allow', deletes: paths });

@@ -1,0 +1,78 @@
+/** Which calendars each connected account has, and which of them are taken over and kept up to date here. */
+import type { Database } from 'bun:sqlite';
+import { isFirstCalendar, syncKey, type SyncedCalendar } from './sync-marks.ts';
+
+/** A calendar as the list of its account gives it. */
+export interface ListedCalendar extends Omit<SyncedCalendar, 'source'> {
+  readonly name: string;
+  /** Of the main calendar: the id it has there. It can have been asked for by that as well. */
+  readonly ownId?: string | undefined;
+  /** Whether it is taken over when it is new here. */
+  readonly isOnAtFirst: boolean;
+}
+
+export interface AccountCalendar extends SyncedCalendar {
+  /** Missing for as long as the list of the account does not name it. */
+  readonly name?: string | undefined;
+  readonly isOn: boolean;
+}
+
+/** For an account that was connected before its calendars were listed. */
+const NOT_LISTED_YET = 0;
+
+export class AccountCalendars {
+  constructor(private readonly db: Database) {}
+
+  /** The main calendar comes first, the others by their names. */
+  of(source: string): AccountCalendar[] {
+    return this.db.query<{ calendarId: string; address: string; name: string | null; isOn: number }, [string]>(
+      `SELECT calendar_id AS calendarId, address, name, is_on AS isOn FROM mod_calendar_calendars
+        WHERE source = ? ORDER BY name COLLATE NOCASE, calendar_id, address`,
+    ).all(source)
+      .map(({ name, isOn, ...calendar }) => ({ source, ...calendar, ...(name === null ? {} : { name }), isOn: isOn === 1 }))
+      .sort((a, b) => Number(isFirstCalendar(b)) - Number(isFirstCalendar(a)));
+  }
+
+  get(calendar: SyncedCalendar): AccountCalendar | undefined {
+    return this.of(calendar.source).find((known) => syncKey(known) === syncKey(calendar));
+  }
+
+  /** When the list of an account was read. Nothing for one that is new; 0 for one that was connected before there were lists. */
+  listReadAt(source: string): number | undefined {
+    return this.db.query<{ at: number }, [string]>('SELECT read_at AS at FROM mod_calendar_lists WHERE source = ?').get(source)?.at;
+  }
+
+  /**
+   * Takes over the list of an account. `gone` are those it does not name any more. One that it never named was asked for by
+   * its id, and stays. An account that was connected before there were lists goes on with what it had: the others begin switched off.
+   */
+  takeList(source: string, listed: readonly ListedCalendar[]): { readonly gone: readonly AccountCalendar[]; readonly isNew: boolean } {
+    const areNewOnesWanted = this.listReadAt(source) !== NOT_LISTED_YET;
+    const before = new Map(this.of(source).map((calendar) => [syncKey(calendar), calendar]));
+    let isNew = false;
+    for (const { calendarId, address, name, isOnAtFirst } of listed) {
+      const key = syncKey({ source, calendarId, address });
+      const known = before.get(key);
+      before.delete(key);
+      if (known?.name === name) continue;
+      isNew = true;
+      this.store({ source, calendarId, address, name, isOn: known?.isOn ?? (isOnAtFirst && areNewOnesWanted) });
+    }
+    const gone = [...before.values()].filter(({ name, calendarId }) => name !== undefined || listed.some(({ ownId }) => ownId === calendarId));
+    for (const calendar of gone) this.forget(calendar);
+    this.db.query('INSERT INTO mod_calendar_lists (source, read_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET read_at = excluded.read_at')
+      .run(source, Date.now());
+    return { gone, isNew: isNew || gone.length > 0 };
+  }
+
+  store({ source, calendarId, address, name, isOn }: AccountCalendar): void {
+    this.db.query(
+      `INSERT INTO mod_calendar_calendars (source, calendar_id, address, name, is_on) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (source, calendar_id, address) DO UPDATE SET name = excluded.name, is_on = excluded.is_on`,
+    ).run(source, calendarId, address, name ?? null, isOn ? 1 : 0);
+  }
+
+  private forget({ source, calendarId, address }: SyncedCalendar): void {
+    this.db.query('DELETE FROM mod_calendar_calendars WHERE source = ? AND calendar_id = ? AND address = ?').run(source, calendarId, address);
+  }
+}

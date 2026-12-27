@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { firstChars, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, RefusedError, unrefTimer, type HandoffContextEdit } from '@goodvibes/contracts';
 import { redactExportInSteps, redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 import { doInSteps, removeTree } from '@goodvibes/sandbox';
 import { packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
@@ -40,17 +40,19 @@ export interface ChatSaves {
 function wordsWithoutOwner(ctx: ExportRedactionContext): WordsOfChat {
   const short = (text: string): string => redactExportText(text, ctx);
   const long = (text: string): Promise<string> => doInSteps(redactExportInSteps(text, ctx));
+  const edits = (contextEdits: readonly HandoffContextEdit[]): HandoffContextEdit[] => contextEdits.map(({ replacementContent, reason, ...edit }) => ({
+    ...edit,
+    ...(replacementContent === undefined ? {} : { replacementContent: short(replacementContent) }),
+    ...(reason === undefined ? {} : { reason: short(reason) }),
+  }));
   return {
     head: ({ sessions, folders, ...rest }) => ({
       ...rest,
-      sessions: sessions.map(({ session, contextEdits, security, ...one }) => ({
+      sessions: sessions.map(({ session, contextEdits, security, instructions, ...one }) => ({
         ...one,
+        ...(instructions === undefined ? {} : { instructions: short(instructions) }),
         session: cleanValue(session, ctx),
-        contextEdits: contextEdits.map(({ replacementContent, reason, ...edit }) => ({
-          ...edit,
-          ...(replacementContent === undefined ? {} : { replacementContent: short(replacementContent) }),
-          ...(reason === undefined ? {} : { reason: short(reason) }),
-        })),
+        contextEdits: edits(contextEdits),
         security: cleanValue(security, ctx),
       })),
       // What finds the folders again stays as it is.
@@ -64,6 +66,17 @@ function wordsWithoutOwner(ctx: ExportRedactionContext): WordsOfChat {
     }),
     entry: async (entry) => {
       switch (entry.kind) {
+        case 'summary': {
+          const { lineage, left, ...summary } = entry.summary;
+          return {
+            ...entry,
+            summary: {
+              ...summary,
+              ...(lineage ? { lineage: cleanValue(lineage, ctx) } : {}),
+              ...(left ? { left: { ...left, contextEdits: edits(left.contextEdits) } } : {}),
+            },
+          };
+        }
         case 'output': return { ...entry, text: await long(entry.text) };
         case 'message': return { ...entry, message: await doInSteps(cleanMessageInSteps(entry.message, ctx)) };
         case 'branch': return { ...entry, summary: await long(entry.summary) };
@@ -99,7 +112,7 @@ function fileNameOf(title: string): string {
 export function createChatSaves(daemon: DaemonContext): ChatSaves {
   const { sink } = daemon;
   const savesDir = join(daemon.dataDir, 'saved-chats');
-  const saves = new Map<string, { readonly sessionId: string; readonly path: string; givenUp: ReturnType<typeof setTimeout> }>();
+  const saves = new Map<string, { readonly path: string; givenUp: ReturnType<typeof setTimeout> }>();
   // Nobody comes back for what was saved before the start.
   const isCleared = removeTree(savesDir).catch(() => {});
 
@@ -120,7 +133,6 @@ export function createChatSaves(daemon: DaemonContext): ChatSaves {
       const [root] = sessions;
       if (!root) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
       await isCleared;
-      for (const [file, saved] of saves) if (saved.sessionId === sessionId) await drop(file);
 
       const file = randomUUID();
       const folder = join(savesDir, file);
@@ -143,7 +155,7 @@ export function createChatSaves(daemon: DaemonContext): ChatSaves {
         // The lines hold them now.
         for (const bundle of toWrite.bundles) await rm(bundle.path);
         signal?.throwIfAborted();
-        saves.set(file, { sessionId, path, givenUp: giveUpLater(file) });
+        saves.set(file, { path, givenUp: giveUpLater(file) });
         return { file, name: fileNameOf(redactExportText(root.title, ctx)), sizeBytes, warnings: [...new Set(warnings)] };
       } catch (err) {
         await removeTree(folder).catch(() => {});

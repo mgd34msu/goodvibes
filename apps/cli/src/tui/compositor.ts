@@ -1013,6 +1013,8 @@ export interface CompositorSearchState {
 export interface SecretPromptRow {
   readonly title: string;
   readonly text: string;
+  /** Where the cursor stands in `text`, when that is what is typed. */
+  readonly cursor?: number | undefined;
   readonly controls: ReadonlyArray<{ readonly id: string; readonly key: string; readonly label: string }>;
   /** Whether the person types into it at the moment. */
   readonly inField: boolean;
@@ -1625,7 +1627,7 @@ export function buildScreenFrame(
     readonly cursorCol: number;
   } | undefined;
   if (state.secretPrompt) {
-    const { title, text, inField } = state.secretPrompt;
+    const { title, text, inField, cursor } = state.secretPrompt;
     const drawn = state.secretPrompt.controls.map((c) => {
       const row = `${renderKeycapPill(c.key, tokens, colorOn)} ${fg(tokens.textMuted)}${c.label}${rst}`;
       return { id: c.id, row, width: getDisplayWidth(stripAnsi(row)) };
@@ -1634,7 +1636,10 @@ export function buildScreenFrame(
     while (drawn.length > 1 && drawnWidth() > cols - 30) drawn.pop();
     const room = Math.max(8, cols - Math.max(0, drawnWidth()) - 9);
     const head = truncateDisplay(`▸ ${singleLine(title)}:`, Math.max(6, room - (inField ? 12 : 0)));
-    const rest = truncateDisplay(singleLine(text), Math.max(0, room - getDisplayWidth(head) - 1));
+    const restRoom = Math.max(0, room - getDisplayWidth(head) - 1);
+    // Of a long secret as many dots as there is room for, on both sides of the cursor.
+    const behind = cursor === undefined ? 0 : Math.min(text.length - cursor, Math.floor(restRoom / 3));
+    const rest = cursor === undefined ? truncateDisplay(singleLine(text), restRoom) : text.slice(0, Math.min(cursor, restRoom - behind) + behind);
     const leftWidth = 4 + getDisplayWidth(head) + getDisplayWidth(rest);
     let x = Math.max(leftWidth + 2, cols - drawnWidth() - 3);
     footerPreRows.push(fitDisplayWidth(
@@ -1646,7 +1651,7 @@ export function buildScreenFrame(
       x += c.width + 2;
       return { id: c.id, x: at, width: c.width };
     });
-    secretRow = { offset: footerPreRows.length - 1, controls, cursorCol: leftWidth + 1 };
+    secretRow = { offset: footerPreRows.length - 1, controls, cursorCol: leftWidth + 1 - behind };
   }
 
   // 3. Borderless Tinted Surface Composer (matches main-tui-cockpit.png & main:composer.ts)

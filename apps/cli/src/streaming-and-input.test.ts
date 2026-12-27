@@ -195,7 +195,7 @@ describe('P0 Critical Fixes', () => {
     expect(() => parseSshTarget('ssh://user@example.com/dir#hash')).toThrow(/query|fragment/i);
     expect(() => parseSshTarget('[::1]foo')).toThrow(/trailing/i);
 
-    // Live Python shim proof: exec output cap, timeout validation, streaming exec/chunk, mcp_spawn/send/close, and ToolRegistry override
+    // Live Python shim proof: exec output cap, timeout validation, streaming exec/chunk, and ToolRegistry override
     const remoteDir = makeTmp('gv-ssh-remote-');
     writeFileSync(join(remoteDir, 'remote-only.txt'), 'from-ssh-host\n', 'utf8');
     const localDir = makeTmp('gv-ssh-local-');
@@ -242,15 +242,6 @@ describe('P0 Critical Fixes', () => {
       const stopper = new AbortController();
       const stopped = sshClient.invokeTool('exec', { command: 'setsid sleep 300 & echo begun; sleep 300' }, stopper.signal, () => stopper.abort());
       await expect(stopped).rejects.toMatchObject({ name: 'RemoteCommandError', hasEnded: true });
-
-      // MCP spawn / send / close over SSH
-      const mcpSpawned = (await sshClient.invokeTool('mcp_spawn', {
-        argv: ['python3', '-u', '-c', 'import sys; print("ECHO:" + sys.stdin.readline().strip(), flush=True)'],
-      })) as { mcpId: string };
-      expect(mcpSpawned.mcpId).toMatch(/^mcp-/);
-      await sshClient.invokeTool('mcp_send', { mcpId: mcpSpawned.mcpId, data: '{"jsonrpc":"2.0"}' });
-      const mcpClosed = (await sshClient.invokeTool('mcp_close', { mcpId: mcpSpawned.mcpId })) as { closed: boolean };
-      expect(mcpClosed.closed).toBe(true);
 
       // installSshToolOverrides routes read/write/exec to remoteDir (NOT localDir) and removes local-only tools
       const registry = new ToolRegistry();

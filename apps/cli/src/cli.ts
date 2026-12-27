@@ -54,7 +54,6 @@ export {
   sanitizeRemoteEnv,
   sshToolProgram,
   SshToolShimClient,
-  validatePtyOpenOptions,
   type ParsedSshTarget,
 } from './ssh-remote.ts';
 export { generateServiceConfig } from './subcommands.ts';

@@ -3,8 +3,9 @@
  */
 
 import { homedir } from 'node:os';
-import { basename } from 'node:path';
+import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
+import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
@@ -109,7 +110,7 @@ export function checkNeverRunWithPatterns(
   isOnAnotherMachine = false,
 ): string | undefined {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
-  const builtIn = checkBuiltInNeverRun(plain, read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
+  const builtIn = checkBuiltInNeverRun(read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
   const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
   if (builtIn !== undefined || own.length === 0) return builtIn;
   const isAsWritten = plain === command && !knownFolders;
@@ -162,11 +163,11 @@ function readForNeverRun(
   return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, readScripts };
 }
 
-function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | undefined {
+function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
   const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
-    if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+    if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
       return neverRunAtAll('deleting the whole system or your home folder');
     }
     const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
@@ -204,7 +205,7 @@ function checkBuiltInNeverRun(command: string, read: NeverRunReading): string | 
       recoveryBudget -= 1;
       const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
       if (
-        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, trimmedSub)
+        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments)
         || hasCatastrophicRm(trimmedSub, baseCwd)
       ) {
         return neverRunAtAll('deleting the whole system or your home folder');
@@ -526,7 +527,7 @@ function checkWithValues(
   }, astUnread !== undefined);
   const check = (text: string, cwd: string): string | undefined => {
     const plain = plainCommand(text, cwd);
-    return checkBuiltInNeverRun(plain, readForNeverRun(plain, cwd, undefined, knownFolders))
+    return checkBuiltInNeverRun(readForNeverRun(plain, cwd, undefined, knownFolders))
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
   };
   for (const { commands, cwd } of found) {
@@ -555,13 +556,23 @@ function lostForGood(what: string): string {
   return `What ${program ? `"${program}"` : 'this'} deletes or overwrites can't be brought back.`;
 }
 
+/** Says of a file what it is also called, if a rule is about that name. */
+function asOtherName(others: ReadonlyMap<string, readonly string[]> | undefined, is: (name: string) => boolean, root: string): string | undefined {
+  const shown = (path: string): string => (isPathAtOrInside(path, root) ? relative(root, path) : path);
+  for (const [path, names] of others ?? []) {
+    const name = names.find(is);
+    if (name !== undefined) return `"${shown(path)}" is another name of "${shown(name)}".`;
+  }
+  return undefined;
+}
+
 /** The tools of an `--ssh` session, and the one for registered SSH hosts. */
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
 
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
   const memory: Memory = new Map();
   const deletions = remembering(() => findRequestedDeletions(rawReq), memory);
-  const decision = await remembering(() => decide(ctx, rawReq, deletions), memory);
+  const decision = await remembering(() => decide(ctx, rawReq, deletions, memory), memory);
   // A path worked out on this machine would be wrong for another one.
   return decision.action !== 'deny' && deletions.paths.length > 0 && !runsOnAnotherMachine(rawReq.toolName)
     ? { ...decision, deletes: deletions.paths }
@@ -580,7 +591,14 @@ function findRequestedDeletions(req: PolicyRequest): Deletions {
   });
 }
 
-async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletions: Deletions): Promise<PolicyDecision> {
+/** `otherNames`: what else the files it uses are called, once that was looked up. */
+async function decide(
+  ctx: PolicyGateEvalContext,
+  rawReq: PolicyRequest,
+  deletions: Deletions,
+  memory: Memory,
+  otherNames?: ReadonlyMap<string, readonly string[]>,
+): Promise<PolicyDecision> {
   // Enforce OS-native ManagedPolicy ceilings BEFORE any mode-based fast-paths (e.g. YOLO or Just-Vibes).
   const effectiveMode = applyManagedPolicyToPermissionMode(rawReq.mode, ctx.managedPolicy);
   const req: PolicyRequest = effectiveMode !== rawReq.mode ? { ...rawReq, mode: effectiveMode } : rawReq;
@@ -853,15 +871,23 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   const expandedCmdPaths = plainCommands.length > 0
     ? expandCommandPathsForSensitiveCheck(plainCommands, req.workspaceRoot, req.rawInput, knownFolders)
     : [];
-  const touchesSensitivePath =
-    expandedTargetPaths.some((p) => pathMatchesSensitivePattern(p))
-    || expandedCmdPaths.some((p) => pathMatchesSensitivePattern(p))
+  // What a rule says of a file by its name holds for each of its names (hard links). They have to be looked for, and what is
+  // remembered of this request only holds for work without a pause, so after that all is gone through once more.
+  const usedPaths = [...expandedTargetPaths, ...expandedCmdPaths];
+  if (!otherNames && !runsOnAnotherMachine(req.toolName) && usedPaths.some(hasSeveralNames)) {
+    const found = await otherNamesIn([req.workspaceRoot, ...(req.additionalWorkspaceRoots ?? [])], usedPaths);
+    return remembering(() => decide(ctx, rawReq, deletions, memory, found), memory);
+  }
+  const isSensitiveByItself =
+    usedPaths.some((p) => pathMatchesSensitivePattern(p))
     || plainCandidates.some((c) => pathMatchesSensitivePattern(c));
-  if (touchesSensitivePath) {
+  const sensitiveAs = isSensitiveByItself ? undefined : asOtherName(otherNames, pathMatchesSensitivePattern, req.workspaceRoot);
+  if (isSensitiveByItself || sensitiveAs !== undefined) {
+    const also = sensitiveAs === undefined ? '' : ` ${sensitiveAs}`;
     if (req.turnInputParty?.party === 'other') {
       return {
         action: 'deny',
-        reason: 'It uses a file that usually holds passwords or keys, and this work was not started by you.',
+        reason: `It uses a file that usually holds passwords or keys, and this work was not started by you.${also}`,
         decidedBy: 'rule',
       };
     }
@@ -869,13 +895,13 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       if (req.mode === 'plan') {
         return {
           action: 'deny',
-          reason: 'Not in Plan mode: it uses a file that usually holds passwords or keys.',
+          reason: `Not in Plan mode: it uses a file that usually holds passwords or keys.${also}`,
           decidedBy: 'rule',
         };
       }
       const answer = held({
         action: 'ask',
-        reason: 'It uses a file that usually holds passwords or keys.',
+        reason: `It uses a file that usually holds passwords or keys.${also}`,
         decidedBy: 'rule',
         hardBoundary: true,
       }, 'it uses a file that usually holds passwords or keys');
@@ -906,6 +932,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       candidateCwds,
       allCommandsReadOnly,
       knownFolders,
+      otherNames,
     );
     if (runByItselfTarget) {
       if (req.mode === 'plan') {

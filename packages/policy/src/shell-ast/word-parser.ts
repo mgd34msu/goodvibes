@@ -65,6 +65,8 @@ export interface ShellWord {
   readonly hasUnquotedBrace?: boolean | undefined;
   /** True when this word was produced by expanding an unquoted bash brace expression (`{a,b}` or `{x..y}`). */
   readonly fromBraceExpansion?: boolean | undefined;
+  /** True for a brace expression as it is written that comes to more words than are taken for it. The first of them stand before it. */
+  readonly hasMoreWords?: boolean | undefined;
   /** Raw unquoted here-document bodies attached to a `<<EOF` / `<<-EOF` delimiter token. */
   readonly heredocBodies?: readonly string[] | undefined;
   /** Raw quoted here-document bodies attached to a `<<'EOF'` / `<<"EOF"` / `<<\EOF` delimiter token (no shell expansion). */
@@ -911,6 +913,8 @@ interface ShellTokens {
   readonly tokens: readonly ShellToken[];
   readonly truncated: boolean;
   readonly readable: number;
+  /** A shell can read it. It only has brackets in brackets to a depth at which the search for their ends was given up. */
+  readonly isTooDeep: boolean;
   readonly text: string;
 }
 
@@ -1350,7 +1354,9 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
     }
   }
 
-  return { tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, text: input };
+  return {
+    tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, isTooDeep: memoHasBudgetExceeded(memo), text: input,
+  };
   } finally {
     unpinParenMemo(memo);
   }

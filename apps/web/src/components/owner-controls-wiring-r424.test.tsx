@@ -639,7 +639,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         return { events: [...events] };
       },
       'calendar.accounts.list': () => ({
-        accounts: [{ id: 'acc_1', label: 'Primary', provider: 'google-oauth', emailOrUser: 'owner@example.test' }],
+        accounts: [{ id: 'acc_1', label: 'Primary', provider: 'google-oauth', emailOrUser: 'owner@example.test', calendars: [] }],
       }),
       'calendar.subscriptions.list': () => ({ subscriptions: [] }),
       'calendar.rsvp': (params) => {

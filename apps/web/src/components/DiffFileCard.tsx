@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
@@ -40,6 +40,8 @@ export interface DiffFileCardProps {
   readonly onUnstageHunk?: ((filePath: string, hunk: ParsedDiffHunk) => void) | undefined;
   readonly onRevertHunk?: ((filePath: string, hunk: ParsedDiffHunk) => void) | undefined;
   readonly onSendHunkComment?: ((filePath: string, hunk: ParsedDiffHunk, comment: string) => void) | undefined;
+  /** Counts the files in which a comment is being written. */
+  readonly onCommenting?: ((count: (before: number) => number) => void) | undefined;
 }
 
 export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps) {
@@ -63,6 +65,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     onUnstageHunk,
     onRevertHunk,
     onSendHunkComment,
+    onCommenting,
   } = props;
 
   // Keep hunk review comment draft local to this card so typing never re-renders sibling diff files
@@ -70,6 +73,12 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
   const [hunkCommentText, setHunkCommentText] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const [expandedAll, setExpandedAll] = useState(false);
+  const isCommenting = commentingHunkId !== null;
+  useEffect(() => {
+    if (!isCommenting || !onCommenting) return undefined;
+    onCommenting((n) => n + 1);
+    return () => onCommenting((n) => n - 1);
+  }, [isCommenting, onCommenting]);
 
   const flatRows = useMemo<readonly FlatDiffRow[]>(() => {
     if (file.hunks.length > 0) {

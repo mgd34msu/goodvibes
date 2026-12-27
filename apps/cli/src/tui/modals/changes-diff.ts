@@ -17,6 +17,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  typedText,
   wrapLines,
   type InsetLine,
   type KitHint,
@@ -153,16 +154,22 @@ function headOfFile(focused: ChangedFileEntry | undefined, notice: string | unde
 
 /** What is being typed, at the bottom of the window. */
 function draftRows(
-  input: { readonly commentDraft?: string | undefined; readonly commitDraft?: string | undefined; readonly commit?: CommitView | undefined },
+  input: {
+    readonly commentDraft?: string | undefined; readonly commitDraft?: string | undefined; readonly commit?: CommitView | undefined;
+    /** Where the cursor stands in what is typed. */
+    readonly cursor?: number | undefined;
+  },
   width: number,
 ): { text: string; isNote: boolean }[] {
-  const { commentDraft, commitDraft, commit } = input;
+  const { commentDraft, commitDraft, commit, cursor } = input;
+  const typed = (name: string, text: string): { text: string; isNote: boolean } =>
+    ({ text: `${name}: ${typedText(text, width - name.length - 2, cursor, '▏')}`, isNote: false });
   return [
-    ...(commentDraft !== undefined ? [{ text: `Comment: ${sanitizeModalInput(commentDraft)}▏`, isNote: false }] : []),
+    ...(commentDraft !== undefined ? [typed('Comment', commentDraft)] : []),
     ...(commitDraft !== undefined && commit?.hooksNote
       ? wrapLines(sanitizeModalInput(commit.hooksNote), width).slice(0, 3).map((text) => ({ text, isNote: true }))
       : []),
-    ...(commitDraft !== undefined ? [{ text: `Commit message: ${sanitizeModalInput(commitDraft)}▏`, isNote: false }] : []),
+    ...(commitDraft !== undefined ? [typed('Commit message', commitDraft)] : []),
   ];
 }
 
@@ -238,6 +245,7 @@ export function buildChangesModal(input: {
   readonly recentCommits?: readonly string[] | undefined;
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
+  readonly cursor?: number | undefined;
   readonly statusNotice?: string | undefined;
   readonly commit?: CommitView | undefined;
   /** Why the changes could not be read. */

@@ -22,13 +22,18 @@ export interface SyncMark {
 /** The calendars that are set up through secrets or environment values instead of an account. No account can have such an id. */
 export const FROM_ENVIRONMENT = { 'google-oauth': '@google', caldav: '@caldav' } as const;
 
-/** The calendar of an account that is synced when no other is named. */
+/** The account a source stands for, if it is one. */
+export const accountOf = (source: string): string | undefined => (source.startsWith('@') ? undefined : source);
+
+/** The main calendar of an account, which is synced when no other is named. Here it has this id whatever its own one is. */
 export const FIRST_CALENDAR = { 'google-oauth': 'primary', 'msgraph-oauth': 'msgraph', caldav: 'caldav' } as const;
 const FIRST_IDS: ReadonlySet<string> = new Set(Object.values(FIRST_CALENDAR));
 
+export const isFirstCalendar = ({ calendarId, address }: Omit<SyncedCalendar, 'source'>): boolean => address === '' && FIRST_IDS.has(calendarId);
+
 /** The first calendar of an account has the account's id, so that how it stands with it is found under that. */
-export function syncKey({ source, calendarId, address }: SyncedCalendar): string {
-  return address === '' && FIRST_IDS.has(calendarId) ? source : `${source}\0${calendarId}\0${address}`;
+export function syncKey(calendar: SyncedCalendar): string {
+  return isFirstCalendar(calendar) ? calendar.source : `${calendar.source}\0${calendar.calendarId}\0${calendar.address}`;
 }
 
 export class SyncMarks {
@@ -39,19 +44,6 @@ export class SyncMarks {
       `SELECT mark, read_at AS readAt, synced_at AS syncedAt FROM mod_calendar_sync_marks
         WHERE source = ? AND calendar_id = ? AND address = ?`,
     ).get(source, calendarId, address);
-  }
-
-  /** The calendars of a source that were synced before. */
-  calendarsOf(source: string): SyncedCalendar[] {
-    return this.db.query<SyncedCalendar, [string]>(
-      'SELECT source, calendar_id AS calendarId, address FROM mod_calendar_sync_marks WHERE source = ? ORDER BY calendar_id, address',
-    ).all(source);
-  }
-
-  lastSyncedAt(source: string): number | undefined {
-    return this.db.query<{ at: number | null }, [string]>(
-      'SELECT MIN(synced_at) AS at FROM mod_calendar_sync_marks WHERE source = ?',
-    ).get(source)?.at ?? undefined;
   }
 
   /** All of the calendar was read. An older mark can stay: with it, at most too much counts as changed. */
@@ -67,5 +59,10 @@ export class SyncMarks {
     this.db.query(
       'UPDATE mod_calendar_sync_marks SET mark = ?, synced_at = ? WHERE source = ? AND calendar_id = ? AND address = ?',
     ).run(mark, at, source, calendarId, address);
+  }
+
+  /** The events of the calendar are not here any more. */
+  forget({ source, calendarId, address }: SyncedCalendar): void {
+    this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ? AND calendar_id = ? AND address = ?').run(source, calendarId, address);
   }
 }

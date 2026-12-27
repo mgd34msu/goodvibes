@@ -46,7 +46,7 @@ export async function readAddedTurns({
   if (newest && newest === added.at(-1) && time(newest['completedAt']) === undefined) {
     const before = newestFirst[1];
     // One that was added to the reply has the id of the turn in front of its own.
-    const unfinished = messages.flatMap(({ role, nativeId }) => (role === 'user' && nativeId?.split(' ', 1)[0] === newest['id'] ? nativeId : []));
+    const unfinished = messages.flatMap(({ role, nativeId }) => (role === 'user' && nativeId && nativeId.split(' ', 1)[0] === newest['id'] ? nativeId : []));
     return { messages, unfinished, position: before ? positionOf(before, undefined) : known };
   }
   return {

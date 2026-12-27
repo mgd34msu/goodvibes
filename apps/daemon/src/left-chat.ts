@@ -43,6 +43,7 @@ export interface LeftModel extends Left {
 type Piece = Partial<Omit<LeftChat, 'beside'>> & Partial<LeftModel> & { readonly beside?: Partial<KeptBesideMessages> | undefined };
 
 export const packPiece = (piece: Piece): Uint8Array => Bun.zstdCompressSync(JSON.stringify(piece));
+export const unpackPiece = async (body: Uint8Array): Promise<Piece> => JSON.parse((await Bun.zstdDecompress(body)).toString('utf8')) as Piece;
 
 /** The pieces of messages and of what belongs to their turns. */
 export async function packLeaving(
@@ -85,7 +86,7 @@ export async function leftFor(sink: EventSink, summaryId: string): Promise<LeftC
   const pieces: Piece[] = [];
   try {
     for (const body of readSummaryPieces(sink.db, summaryId)) {
-      pieces.push(JSON.parse((await Bun.zstdDecompress(body)).toString('utf8')) as Piece);
+      pieces.push(await unpackPiece(body));
       await pace.rest();
     }
   } catch {

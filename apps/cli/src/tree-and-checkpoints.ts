@@ -1,4 +1,4 @@
-import { describeLeftAlone, nameOfProgram, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { firstChars, shownMessage, type CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -161,8 +161,11 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
     `The branches of this chat (${messageCount(nodes.length)}${activeLeafId ? `, now at ${sanitizeDisplayText(activeLeafId)}` : ''}):`,
   ];
   const visited = new Set<string>();
-  const walk = (node: NormalizedCliTreeNode, depth: number): void => {
-    if (visited.has(node.id)) return;
+  // A list instead of a function that calls itself: a long chat is as deep as it has messages.
+  const waiting = [...roots, ...nodes].reverse().map((node) => ({ node, depth: 0 }));
+  for (let next = waiting.pop(); next; next = waiting.pop()) {
+    const { node, depth } = next;
+    if (visited.has(node.id)) continue;
     visited.add(node.id);
     const indent = '  '.repeat(Math.min(depth, 12));
     const marker = activeLeafId && node.id === activeLeafId ? '*' : '-';
@@ -172,15 +175,7 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
       ? ` ${firstChars(sanitizeDisplayText(node.content.replace(/\s+/g, ' ').trim()), 72)}`
       : '';
     lines.push(`${indent}${marker} ${sanitizeDisplayText(node.id)} ${roleTag}${branchTag}${snippet}`);
-    for (const child of children.get(node.id) ?? []) {
-      walk(child, depth + 1);
-    }
-  };
-  for (const root of roots) {
-    walk(root, 0);
-  }
-  for (const node of nodes) {
-    if (!visited.has(node.id)) walk(node, 0);
+    for (const child of (children.get(node.id) ?? []).reverse()) waiting.push({ node: child, depth: depth + 1 });
   }
   return `${lines.join('\n')}\n`;
 }
@@ -257,28 +252,6 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
     return;
   }
 
-  const sessions = ctx.client.getState().sessions;
-  const activeSess = sessions.find((s) => s.id === ctx.sessionId);
-  try {
-    const res = await ctx.client.call<SessionTreeResponse>('session.tree', {
-      sessionId: ctx.sessionId,
-    });
-    const nodes = res?.nodes ?? res?.messages ?? res?.tree ?? [];
-    if (nodes.length > 0 || sub === 'list') {
-      ctx.write(formatSessionTreeOutput(res ?? {}, activeSess?.activeLeafId));
-      return;
-    }
-  } catch {
-    // Fall back to session-family listing if older daemon lacks `session.tree`
-  }
-
-  const rootId = activeSess?.parentSessionId ?? ctx.sessionId;
-  const family = sessions.filter((s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === ctx.sessionId);
-  const list = family.length > 0 ? family : sessions.slice(0, 10);
-  ctx.write('This chat and those made from it:\n');
-  for (const s of list) {
-    const indent = s.parentSessionId ? '  └─ ' : '● ';
-    const marker = s.id === ctx.sessionId ? ' (this one)' : '';
-    ctx.write(`${indent}${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.title)} [${nameOfProgram(s.driverId)}]${marker}\n`);
-  }
+  const tree = await ctx.client.call<SessionTreeResponse>('session.tree', { sessionId: ctx.sessionId });
+  ctx.write(formatSessionTreeOutput(tree, ctx.client.getState().sessions.find((s) => s.id === ctx.sessionId)?.activeLeafId));
 }

@@ -77,14 +77,18 @@ export function fitModalHeight(screenRows: number, desiredBodyRows: number, hint
   return Math.max(9, Math.min(maxH, desired));
 }
 
+/** The rows of a list of lines. They are kept as well: a question can name thousands of files. */
 function wrapSurfaceModalBodyLines(
   bodyLines: readonly string[],
   cols: number,
   rows: number,
-): string[] {
+): readonly string[] {
   const layout = computeModalFrameLayout(cols, rows, { center: true });
   const wrapWidth = Math.max(1, layout.innerWidth);
+  const known = wrappedTexts.get(bodyLines);
+  if (known?.width === wrapWidth) return known.lines;
   const wrappedLines: string[] = [];
+  wrappedTexts.set(bodyLines, { width: wrapWidth, lines: wrappedLines });
   for (const rawLine of bodyLines) {
     if (rawLine.length === 0) {
       wrappedLines.push('');

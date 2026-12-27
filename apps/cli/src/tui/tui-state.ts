@@ -198,6 +198,8 @@ export type ActiveWorkspaceModal =
       readonly kind: 'changes';
       scope: ChangesViewScope;
       files: ChangedFileEntry[];
+      /** The files marked as reviewed in the scopes that were left. */
+      reviewedIn?: Partial<Record<ChangesViewScope, readonly ChangedFileEntry[]>> | undefined;
       recentCommits: string[];
       selectedIndex: number;
       diffScrollOffset: number;

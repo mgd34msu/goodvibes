@@ -1,13 +1,13 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { lastChars } from '@goodvibes/contracts';
 import { openExternalUrl } from './desktop-actions.ts';
 import { parseSafeDaemonUrl } from './desktop-bridge.ts';
 import type {
   TerminalBackend,
   TerminalBackendCreateOptions,
   TerminalDisposable,
+  TerminalText,
   TerminalThemePalette,
 } from './terminal-backend.ts';
 
@@ -103,16 +103,17 @@ class XtermTerminalBackend implements TerminalBackend {
     return { dispose: () => disposable.dispose() };
   }
 
-  extractRecentText(maxLines = 120, maxChars = 2400): string {
+  extractRecentText(maxLines: number): TerminalText {
+    const marked = this.term.getSelection();
+    if (marked.trim()) return { text: marked, linesBefore: 0 };
     const buf = this.term.buffer.active;
-    const total = buf.length;
-    const start = Math.max(0, total - maxLines);
-    const out: string[] = [];
-    for (let i = start; i < total; i += 1) {
-      const line = buf.getLine(i);
-      if (line) out.push(line.translateToString(true));
-    }
-    return lastChars(out.join('\n').trim(), maxChars);
+    const lineAt = (at: number): string => buf.getLine(at)?.translateToString(true) ?? '';
+    let end = buf.length;
+    while (end > 0 && !lineAt(end - 1).trim()) end -= 1;
+    const start = Math.max(0, end - maxLines);
+    let text = '';
+    for (let i = start; i < end; i += 1) text += `${i > start && !buf.getLine(i)?.isWrapped ? '\n' : ''}${lineAt(i)}`;
+    return { text, linesBefore: start };
   }
 
   dispose(): void {

@@ -18,6 +18,7 @@ import {
   filterModuleModalEntries,
   filterSettingsEntries,
   isSettingsSidebarVisible,
+  isTypedField,
   ONBOARDING_TOPICS,
   type ModuleModalEntry,
   type SettingsModalEntry,
@@ -30,6 +31,7 @@ import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { openChat } from '../open-chat.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
@@ -610,6 +612,20 @@ export function loadSetupModels(
     .catch(() => {});
 }
 
+/** Changes the text of the selected field of the setup; `false` when it has none to type. */
+export function typeInSetup(
+  actions: Pick<TuiSessionActions, 'renderNow'>, wm: Extract<ActiveWorkspaceModal, { kind: 'setup' }>, change: (text: string) => string,
+): boolean {
+  const fields = wm.fieldsByTopic[ONBOARDING_TOPICS[wm.topicIndex] ?? 'model'] ?? [];
+  const field = fields[wm.selectedIndex];
+  if (!field || typeof field.value !== 'string' || !isTypedField(field)) return false;
+  wm.pendingYoloConfirm = false;
+  const value = change(field.value);
+  if (value !== field.value) fields[wm.selectedIndex] = { ...field, value, dirty: true, validationError: undefined };
+  actions.renderNow();
+  return true;
+}
+
 export function handleOnboardingModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -620,6 +636,9 @@ export function handleOnboardingModalKey(
   // `setup` (Onboarding Wizard)
   const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
   const fields = wm.fieldsByTopic[topic] ?? [];
+  const press = pressedInLine(wm, ev);
+  // The arrows alone go to another topic.
+  if ((ev.name === 'left' || ev.name === 'right') && (ev.ctrl || ev.alt) && press && typeInSetup(actions, wm, press)) return;
   if (nav === 'move-left' || ev.name === 'left') {
     wm.pendingYoloConfirm = false;
     wm.topicIndex = (wm.topicIndex - 1 + ONBOARDING_TOPICS.length) % ONBOARDING_TOPICS.length;
@@ -677,25 +696,13 @@ export function handleOnboardingModalKey(
         const names = ['auto', ...(wm.modelNames?.names ?? [])];
         const curIdx = names.indexOf(acpSelection(String(f.value)).model ?? 'auto');
         fields[wm.selectedIndex] = { ...f, value: names[(curIdx + 1) % names.length]!, dirty: true, validationError: undefined };
-      } else if (ev.char === ' ' && typeof f.value === 'string' && f.kind === 'text') {
-        fields[wm.selectedIndex] = { ...f, value: `${f.value} `, dirty: true, validationError: undefined };
+      } else if (ev.char === ' ' && f.kind === 'text' && press) {
+        typeInSetup(actions, wm, press);
       }
       actions.renderNow();
     }
-  } else if (ev.name === 'backspace') {
-    const f = fields[wm.selectedIndex];
-    if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-      wm.pendingYoloConfirm = false;
-      fields[wm.selectedIndex] = { ...f, value: deleteLastCodePoint(f.value), dirty: true, validationError: undefined };
-      actions.renderNow();
-    }
-  } else if (ev.char && !ev.ctrl && !ev.alt) {
-    const f = fields[wm.selectedIndex];
-    if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-      wm.pendingYoloConfirm = false;
-      fields[wm.selectedIndex] = { ...f, value: f.value + ev.char, dirty: true, validationError: undefined };
-      actions.renderNow();
-    }
+  } else if (press) {
+    typeInSetup(actions, wm, press);
   } else if (ev.ctrl && ev.name === 's') {
     const allowedDrivers: readonly DriverId[] = tui.deps.sshActive
       ? ['native']

@@ -128,6 +128,7 @@ import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
+import { DeletedPaths } from './DeletedPaths.tsx';
 import type { ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
@@ -1063,8 +1064,10 @@ export function ChatView(props: {
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
-    e.preventDefault();
     setDragging(false);
+    // The browser puts text into the field itself
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
     const { files, problems } = droppedFiles(e.dataTransfer);
     if (files.length > 0) void ingestFiles(files);
     if (problems.length > 0) onNotify(problems.join(' '), 'error');
@@ -1425,7 +1428,11 @@ export function ChatView(props: {
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
       data-state={isNewChat ? 'new' : 'active'}
-      onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >
@@ -1798,6 +1805,7 @@ export function ChatView(props: {
                   </span>
                 </div>
                 {!app.questions && <div>{app.summary}</div>}
+                <DeletedPaths deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                 )}

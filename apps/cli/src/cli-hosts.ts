@@ -1113,11 +1113,6 @@ export class CliMultiHostController {
     let savedAccess: HostAccess | undefined;
 
     if (matchedEnv) {
-      if (matchedEnv.powerState === 'sleeping' || matchedEnv.powerState === 'offline') {
-        throw new Error(
-          `"${sanitizeDisplayText(matchedEnv.label ?? matchedEnv.environmentId)}" is ${matchedEnv.powerState === 'sleeping' ? 'asleep. Wake it first.' : 'off. Start it first.'}`,
-        );
-      }
       savedAccess = await this.accessOfSaved(matchedEnv.environmentId);
       const safeRoutes = savedAccess?.routes ?? matchedEnv.routes.filter((r) => normalizeDaemonWsUrl(r.url) !== null);
       if (safeRoutes.length === 0) {
@@ -1222,7 +1217,12 @@ export class CliMultiHostController {
       const host = this.nameOf(targetEnvId, targetLabel, targetRoutes);
       const why = await whyNoConnection(err, host, { routes: targetRoutes, token: targetToken });
       if (why instanceof HostNotPairedError && why.removal && !isSameHost) await this.forgetRemoved(host, targetToken, why.removal.serviceId, false);
-      throw why instanceof HostNotPairedError ? why : new Error(whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why), { cause: err });
+      if (why instanceof HostNotPairedError) throw why;
+      // What the other computers have heard of it can be old, so it is only told when nobody answers there.
+      const said = whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why);
+      const lastHeard = matchedEnv?.powerState === 'sleeping' ? 'The last thing heard of it is that it sleeps. Wake it first.'
+        : matchedEnv?.powerState === 'offline' ? 'The last thing heard of it is that it is off. Start it first.' : undefined;
+      throw new Error(lastHeard ? `${said.replace(/\.?$/, '.')} ${lastHeard}` : said, { cause: err });
     }
   }
 

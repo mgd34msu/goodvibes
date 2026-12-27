@@ -80,6 +80,8 @@ describe('new files of a command whose folder is the home folder', () => {
       'rm ~/gone.txt', 'rm -r ~/old', 'mv ~/first.txt ~/second.txt', 'mv report.txt ~/taken.txt', 'sed -i s/set/SET/ ~/.config/set',
       'echo -n n > ~/n.tmp', 'mv ~/n.tmp ~/n', 'echo -n m > ~/m.tmp', 'mv ~/m.tmp ~/n',
       '! rm -f ~/.bashrc', '! mv ~/.ssh ~/ssh', '! mv ~/n ~/.zshrc', '! rmdir ~/.config/gh',
+      // By a second name, a tool of GoodVibes would write into them.
+      '! ln ~/.bashrc ~/bashrc', '! ln ~/.bashrc bashrc', '! ln ~/.ssh/id id',
     ].join(' && ');
     const res = await runContained(['sh', '-c', command], {
       cwd: join(home, 'project'), useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),

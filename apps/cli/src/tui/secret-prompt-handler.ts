@@ -8,7 +8,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
-import { deleteLastCodePoint } from './width.ts';
+import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
 
 // ---------------------------------------------------------------------------
 // Masked Hidden-Echo Secret Prompt Handler
@@ -124,7 +124,8 @@ export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | unde
   if (secretFieldsOf(tui).entered === field) {
     return {
       title: label,
-      text: problem ?? '•'.repeat(Math.min([...draft].length, 32)),
+      text: problem ?? '•'.repeat(draft.length),
+      ...(problem === undefined ? { cursor: cursorIn(field, draft) } : {}),
       controls: [
         { id: 'send', key: 'enter', label: 'send' },
         { id: 'cancel', key: 'esc', label: 'cancel' },
@@ -209,7 +210,7 @@ export function handleTuiSecretPromptInput(
   if (ev.kind === 'paste') {
     const cleanPaste = stripAllAnsi(pastedSecret(ev.text));
     if (cleanPaste.length > 0) {
-      current.draft += cleanPaste;
+      current.draft = typedInLine(current, cleanPaste)(current.draft);
       actions.renderNow();
     }
     return true;
@@ -229,18 +230,11 @@ export function handleTuiSecretPromptInput(
     return true;
   }
 
-  if (ev.name === 'backspace') {
-    current.draft = deleteLastCodePoint(current.draft);
+  const press = ev.char && /[\x00-\x1f\x7f]/.test(ev.char) ? undefined : pressedInLine(current, ev);
+  if (press) {
+    current.draft = press(current.draft);
     actions.renderNow();
-    return true;
   }
-
-  if (!ev.ctrl && !ev.alt && ev.char && !/[\r\n\x00-\x1f\x7f]/.test(ev.char)) {
-    current.draft += ev.char;
-    actions.renderNow();
-    return true;
-  }
-
   return true;
 }
 

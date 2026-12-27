@@ -105,7 +105,7 @@ describe('pty', () => {
       await exited;
 
       // Buffer remains readable AFTER `pty.exited`!
-      expect(mgr.list().length).toBe(0);
+      expect(mgr.list()).toMatchObject([{ ptyId: pipeInfo.ptyId, number: 1, running: false, exitCode: 0 }]);
       const snap = mgr.readBufferSnapshot(pipeInfo.ptyId);
       expect(snap.buffer).toContain('FINAL_PIPE_LINE');
       expect(snap.totalChars).toBeGreaterThan(0);
@@ -117,7 +117,10 @@ describe('pty', () => {
         for (let i = 0; i < 4; i += 1) mgr.create(own, withFewerRights);
         expect(() => mgr.create(own, withFewerRights)).toThrow('4 terminals');
         for (let i = 0; i < 20; i += 1) mgr.create(own);
-        expect(mgr.list().length).toBe(24);
+        // Until it is closed, the one that has ended is there too.
+        expect(mgr.list().map(({ number }) => number)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+        await mgr.kill(pipeInfo.ptyId);
+        expect(mgr.create(own).number).toBe(1);
       } finally {
         await mgr.killAll();
       }

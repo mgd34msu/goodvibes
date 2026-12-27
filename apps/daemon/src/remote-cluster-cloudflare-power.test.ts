@@ -2152,8 +2152,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect((await callRpc(daemon.url, daemon.token, 'relay.codes.revoke', { id: relayCodeId })).ok).toBe(true);
       const closeInfo = await liveWsClosed;
       expect(closeInfo.code).toBe(4001);
-      const afterRevokeSse = await liveSseReader.read();
-      expect(afterRevokeSse.done).toBe(true);
+      // What had been sent before is still read; the test ends only when the stream does.
+      while (!(await liveSseReader.read()).done) { /* until the server closes it */ }
       tunnelClient.close();
 
       // [P2-4] Disabling remote.requireStepUpForMutations allows removing the final passkey

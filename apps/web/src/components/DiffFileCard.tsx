@@ -272,7 +272,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         className="gv-input"
                         style={{ flex: '1 1 230px', minWidth: 0, fontSize: 12 }}
                         aria-label={`What the agent should know about ${file.path}, line ${hunk.newStart}`}
-                        placeholder="What the agent should know about it"
+                        placeholder="What the agent should know"
                         value={hunkCommentText}
                         onChange={(e) => setHunkCommentText(e.target.value)}
                         onKeyDown={(e) => {

@@ -27,7 +27,17 @@ export function NoticeRoom() {
       style.setProperty('--gv-notices-from', `${box}px`);
     });
     observer.observe(stack);
-    return () => observer.disconnect();
+    // When there are more than fit, the newest one is in view, from its first line
+    const follow = new MutationObserver((changes) => {
+      const newest = changes.flatMap((change) => [...change.addedNodes]).findLast((node) => node instanceof HTMLElement);
+      const notice = newest instanceof HTMLElement ? newest.closest<HTMLElement>('.gv-toast') : null;
+      if (notice) stack.scrollTop = notice.offsetTop - 8;
+    });
+    follow.observe(stack, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      follow.disconnect();
+    };
   }, [box]);
   useEffect(() => () => { delete document.documentElement.dataset['notices']; }, []);
   return <span ref={ref} hidden />;

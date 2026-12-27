@@ -1,3 +1,23 @@
+/* Around them there is room for their shadows, through which one can press what is under it */
+.gv-toast-stack { pointer-events: none; }
+.gv-toast { pointer-events: auto; }
+
+/* On a wide page they stand over the chat, also while the side panel is open beside it */
+@media (min-width: 901px) {
+  .gv-toast-stack {
+    --gv-left: var(--sidebar-width);
+    --gv-right: 0px;
+    right: calc(var(--gv-right) + 16px);
+    margin: -24px;
+    padding: 24px;
+    max-width: calc(48px + min(560px, 100vw - var(--gv-left) - var(--gv-right) - 32px));
+    max-height: calc(48px + 100dvh - var(--gv-notices-from, 0px) - var(--header-h) - 24px);
+    overflow-y: auto;
+  }
+  #root:has(> .gv-shell.sidebar-collapsed) ~ .gv-toast-stack { --gv-left: var(--sidebar-width-collapsed); }
+  #root:not([inert]):has(> .gv-shell > .gv-inspector) ~ .gv-toast-stack { --gv-right: var(--inspector-width); }
+}
+
 /* On a narrow page the notices lie over nothing: over the message box the chat makes room for them, else what ends at the lower edge */
 
 @media (max-width: 900px) {
@@ -10,7 +30,12 @@
     max-height: 40dvh;
     overflow-y: auto;
   }
-  :is(#root[inert], #root:has(> .gv-shell > .gv-mobile-backdrop)) ~ .gv-toast-stack { bottom: calc(16px + env(safe-area-inset-bottom, 0px)) !important; }
+  /* The message box stays on the page below them */
+  :root[data-notices='box'] .gv-toast-stack { max-height: max(96px, min(40dvh, 100dvh - var(--gv-notices-from) - var(--header-h-phone) - 36px)); }
+  :is(#root[inert], #root:has(> .gv-shell > .gv-mobile-backdrop)) ~ .gv-toast-stack {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px)) !important;
+    max-height: 40dvh;
+  }
 
   :root[data-notices] { --gv-notices-edge: calc(var(--gv-notices) + 8px + env(safe-area-inset-bottom, 0px)); }
   :root[data-notices='edge'] .gv-main { height: calc(100dvh - var(--gv-notices-edge)); }

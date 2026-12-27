@@ -26,7 +26,7 @@ Opening **`http://localhost:4878/`** from a browser on the same machine connects
 
 - The daemon injects a per-process bootstrap token into the served local HTML (`<meta name="gv-local-bootstrap">`).
 - The WebUI exchanges it via same-origin `POST /api/local-session` with the `x-goodvibes-local-bootstrap` header, `Sec-Fetch-Site: same-origin`, and strict loopback `Host` / `Origin` matching.
-- Before the daemon mints an `HttpOnly; SameSite=Strict` session cookie, it looks up which program holds the other end of the connection. It has to be one of your own account that you started, also from a terminal in GoodVibes. Commands, programs and extensions that GoodVibes has started get no sign-in, and neither does a browser that comes in through an SSH tunnel ([more](security.md#per-principal-daemon-isolation--remote-access-appsdaemon-goodvibesrelay-protocol-mod-remote-access-mod-cloudflare)).
+- Before the daemon mints an `HttpOnly; SameSite=Strict` session cookie, it looks up which program holds the other end of the connection. It has to be one of your own account that you started, also from a terminal in GoodVibes. A browser that comes in through an SSH tunnel to your account is signed in as well. Commands, programs and extensions that GoodVibes has started get no sign-in ([more](security.md#per-principal-daemon-isolation--remote-access-appsdaemon-goodvibesrelay-protocol-mod-remote-access-mod-cloudflare)).
 - When the page isn't let in by itself, run `goodvibes pair` in a terminal and enter the code it shows, or open the address it shows.
 
 ### Workspaces & 100% Web/Desktop Parity

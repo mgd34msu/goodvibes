@@ -1358,8 +1358,11 @@ async function computeAstPatternEdit(
   const astGrep = await loadAstGrep();
   const ext = filePath ? extname(filePath).toLowerCase() : '';
   const langKey = AST_GREP_LANG_BY_EXTENSION[ext];
+  const instead = 'so the file was searched for the target as it is written';
   if (!astGrep || !langKey || astGrep.Lang[langKey] === undefined) {
-    warnings.push(`ast_pattern unavailable for "${filePath ?? '(unknown)'}"; falling back to exact match.`);
+    warnings.push(langKey
+      ? `ast_pattern isn't available on this computer, ${instead}.`
+      : `ast_pattern only works on TypeScript, JavaScript, CSS and HTML files, ${instead}.`);
     return null;
   }
   const parse = (source: string): AstGrepNodeLike => astGrep.parse(astGrep.Lang[langKey], source).root();
@@ -1369,7 +1372,7 @@ async function computeAstPatternEdit(
     nodes = root.findAll(find);
     if (nodes.length === 0 && langKey === 'Css') nodes = cssDeclarations(root, find);
   } catch (err) {
-    warnings.push(`ast_pattern parse failed (${err instanceof Error ? err.message : String(err)}); falling back to exact match.`);
+    warnings.push(`ast_pattern could not read the target (${err instanceof Error ? err.message : String(err)}), ${instead}.`);
     return null;
   }
 

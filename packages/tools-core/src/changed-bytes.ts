@@ -228,7 +228,7 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
       multiline: input.multiline,
     },
   }, { isIntended });
-  if (status !== 'applied' || updatedContent === undefined) return error ?? `Edit failed (${status}) in ${path}`;
+  if (status !== 'applied' || updatedContent === undefined) return [error ?? `Edit failed (${status}) in ${path}`, ...warnings].join('\n');
   const warned = warnings.length > 0 ? `\nWarnings:\n- ${warnings.join('\n- ')}` : '';
   return { text: updatedContent, encoding, output: () => `Updated ${path} (${replacements} replacement${replacements === 1 ? '' : 's'})${warned}`, summary: path };
 }

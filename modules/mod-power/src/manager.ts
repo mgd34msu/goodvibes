@@ -687,7 +687,7 @@ export class PowerManager {
     if (this.stopped) return;
     const key = id.trim();
     if (!key) return;
-    if (this.workSignals.holdNamed(key, reason, this.cappedWork)) {
+    if (this.workSignals.holdNamed(key, reason)) {
       void this.enqueue(() => this.reconcileAll());
     }
   }

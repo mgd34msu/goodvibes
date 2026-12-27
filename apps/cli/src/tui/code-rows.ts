@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { firstChars, lastChars, parseDiffLines, type DiffLine } from '@goodvibes/contracts';
-import { stripAllAnsi } from './ansi-sanitize.ts';
+import { stripAllAnsi, withLinesAsTheyEnded } from './ansi-sanitize.ts';
 import { createEmptyCell, mixHex, stringToLine, type Cell, type FoldedCode, type Line } from './cell-grid.ts';
 import { changedWords, type TextRange } from './changed-words.ts';
 import { RowGroup } from './row-group.ts';
@@ -185,17 +185,17 @@ function codeTint(look: CodeLook): string {
   return mixHex(look.terminalBg ?? look.tokens.backgroundPanel, look.tokens.text, 0.07);
 }
 
-/** The lines of a piece of text. A line rewritten in place, as progress bars do, shows what it ended as. */
-const cleanPiece = (text: string): string[] =>
-  stripAllAnsi(text.replace(/\r\n/g, '\n')).split('\n').map((line) => line.slice(line.lastIndexOf('\r') + 1));
+/** The lines of a piece of what a program wrote. */
+const cleanPiece = (text: string): string[] => stripAllAnsi(withLinesAsTheyEnded(text)).split('\n');
+
+/** The lines of a piece of a file. A return in the middle of one has a sign, for nothing was written over there. */
+const codePiece = (text: string): string[] => stripAllAnsi(text.replace(/\r\n/g, '\n').replaceAll('\r', '␍')).split('\n');
 
 const withoutLastBreak = (text: string): string => text.replace(/\r?\n$/, '');
 
-const cleanLines = (text: string): string[] => {
-  const lines = cleanPiece(text);
-  if (lines.at(-1) === '') lines.pop();
-  return lines;
-};
+const withoutLastEmpty = (lines: string[]): string[] => (lines.at(-1) === '' ? lines.slice(0, -1) : lines);
+const cleanLines = (text: string): string[] => withoutLastEmpty(cleanPiece(text));
+const codeLines = (text: string): string[] => withoutLastEmpty(codePiece(text));
 
 const charsIn = (lines: ReadonlyArray<{ readonly text: string }>): number => lines.reduce((sum, { text }) => sum + text.length, 0);
 
@@ -286,7 +286,7 @@ interface DiffPart {
 }
 
 function paintDiff(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {
-  const all = parseDiffLines(cleanLines(body.text));
+  const all = parseDiffLines(codeLines(body.text));
   if (whole && isLongText(body.text)) return { rows: diffGroups(all, body.path, width, look), settled: true };
   const total = all.filter(isCodeLine).length;
   const limit = whole || total < BODY_LINES + MIN_LEFT_OUT ? total : BODY_LINES;
@@ -446,14 +446,14 @@ function paintCode(body: ToolBody, width: number, whole: boolean, look: CodeLook
   const firstLine = body.firstLine ?? 1;
   if (whole && isLongText(body.text)) {
     const text = withoutLastBreak(body.text);
-    const code = onceMade(() => cleanPiece(text).join('\n'));
+    const code = onceMade(() => codePiece(text).join('\n'));
     const room = Math.max(2, width - RIGHT_MARGIN - BODY_INDENT - 8);
     const digits = fileDigits(firstLine + newLinesIn(text));
     const draw = (slice: string, piece: TextPiece): Line[] =>
-      fileRows(pieceRoles(code, cleanPiece(slice), piece, lang, look), firstLine + piece.line, digits, width, look, piece.join !== undefined);
+      fileRows(pieceRoles(code, codePiece(slice), piece, lang, look), firstLine + piece.line, digits, width, look, piece.join !== undefined);
     return { rows: textGroups(text, 'code', { cols: width, width: room }, draw, coloursOf(look)), settled: true };
   }
-  const { shown, more } = shownLines(cleanLines(body.text).map((text) => ({ text })), whole);
+  const { shown, more } = shownLines(codeLines(body.text).map((text) => ({ text })), whole);
   const { lines, settled } = highlight(shown.map(({ text }) => text), lang, look);
   const rows = fileRows(shown.map((_, i) => lines[i]), firstLine, fileDigits(firstLine + shown.length - 1), width, look);
   if (!more) return { rows, settled };
@@ -626,8 +626,10 @@ export const forgetPaintedBody = (body: ToolBody): boolean => paintedBodies.dele
 
 /** What copying an opened call gives: its code without numbers or marks, and for an edit the code as it now is. */
 export function toolBodyText(body: ToolBody): string {
-  if (body.kind !== 'diff') return [body.error, stripAllAnsi(body.text)].filter(Boolean).join('\n');
-  const lines = parseDiffLines(cleanLines(body.text)).filter(isCodeLine);
+  if (body.kind !== 'diff') {
+    return [body.error, stripAllAnsi(body.kind === 'code' ? body.text : withLinesAsTheyEnded(body.text))].filter(Boolean).join('\n');
+  }
+  const lines = parseDiffLines(codeLines(body.text)).filter(isCodeLine);
   const now = lines.filter((l) => l.kind !== 'removed');
   return (now.some((l) => l.kind === 'added') ? now : lines).map((l) => l.text).join('\n');
 }

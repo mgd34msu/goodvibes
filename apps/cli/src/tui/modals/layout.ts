@@ -41,10 +41,8 @@ export function computeModalBodyHeight(rows: number): number {
 const wrappedTexts = new WeakMap<object, { readonly width: number; readonly lines: readonly string[] }>();
 
 /** The lines of a text from outside, without anything that a terminal would act on. */
-export const plainLines = (text: string): readonly string[] => stripAllAnsi(text)
-  .replace(/\r\n?/g, '\n')
+export const plainLines = (text: string): readonly string[] => stripAllAnsi(text.replace(/\r\n?/g, '\n'))
   .replace(/\t/g, '  ')
-  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
   .trimEnd()
   .split('\n');
 

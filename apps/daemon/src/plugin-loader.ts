@@ -156,6 +156,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_checkout_reprice',
   'payments_checkout_verify',
   'payments_profiles_list',
+  'payments_window_bank_check',
   'payments_window_fill_card',
   'payments_window_open',
   'payments_window_status',
@@ -923,12 +924,7 @@ export class DaemonPluginHost {
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
-        checkNeverRun: (command, cwd) => {
-          const policyGate = this.getPolicyGate?.();
-          if (!policyGate) return undefined;
-          const reason = policyGate.checkNeverRun(command, cwd);
-          return reason ? { blocked: true, reason } : undefined;
-        },
+        checkNeverRun: (command, cwd, stop) => this.getPolicyGate?.()?.checkNeverRunAside(command, cwd, stop),
         ...(options.storage
           ? {
               hostStorageGet: (pluginId, key, takeRoom) => options.storage!.get(pluginId, key, takeRoom),

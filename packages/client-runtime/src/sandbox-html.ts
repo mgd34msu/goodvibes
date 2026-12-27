@@ -9,7 +9,7 @@ import {
 /**
  * Shared WHATWG HTML5 §13.2 sandboxed HTML hardening module used by BOTH:
  * - `apps/daemon` (`GET /api/mcp/apps/:serverName` and `GET /api/plugins/panel-html/:pluginId/:panelId`)
- * - `apps/web` (`McpAppFrame`, `PluginPanelRenderer`, `preview-tunnel-client`)
+ * - `apps/web` (`McpAppFrame`, `PluginPanelRenderer`)
  *
  * Uses `parse5` (exact WHATWG HTML5 tokenizer + tree builder + serializer) with
  * dual-mode (`scriptingEnabled: true` AND `scriptingEnabled: false`) AST sanitization
@@ -25,7 +25,7 @@ const VALID_MCP_APP_NAV_TOKEN_RE = /^[a-fA-F0-9]{32,128}$/;
 
 /**
  * Authoritative opaque-origin HTTP Content-Security-Policy for `GET /api/mcp/apps/:serverName`.
- * Matches `buildSandboxedSrcDocCsp({ allowInlineScripts: true, allowForms: false })` plus
+ * Matches `buildSandboxedSrcDocCsp({ allowInlineScripts: true })` plus
  * `sandbox allow-scripts` and `frame-ancestors` parity with `PLUGIN_PANEL_HTML_SANDBOX_CSP`
  * so the daemon's byte-0 navigation/liveness bootstrap `<script>` and MCP App UI scripts
  * execute while blocking network egress, cross-origin framing, forms, and `<base>`.
@@ -43,7 +43,6 @@ export const PLUGIN_PANEL_HTML_SANDBOX_CSP =
   "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
 
 export interface HardenSandboxedSrcDocOptions {
-  readonly allowForms?: boolean | undefined;
   readonly allowInlineScripts?: boolean | undefined;
   readonly maxBytes?: number | undefined;
   readonly navigationRevokeToken?: string | undefined;
@@ -392,12 +391,8 @@ export function buildNavigationRevokeBeaconTag(token: string): string {
 /**
  * Build the `<meta http-equiv="Content-Security-Policy">` directive value for a page that the web app puts into a frame.
  */
-export function buildSandboxedSrcDocCsp(options?: {
-  readonly allowForms?: boolean | undefined;
-  readonly allowInlineScripts?: boolean | undefined;
-}): string {
+export function buildSandboxedSrcDocCsp(options?: Pick<HardenSandboxedSrcDocOptions, 'allowInlineScripts'>): string {
   const allowInlineScripts = options?.allowInlineScripts !== false;
-  const formAction = options?.allowForms === true ? "form-action 'self'" : "form-action 'none'";
   const directives: string[] = [
     "default-src 'none'",
     ...(allowInlineScripts ? ["script-src 'unsafe-inline'"] : []),
@@ -406,7 +401,7 @@ export function buildSandboxedSrcDocCsp(options?: {
     'font-src data:',
     "connect-src 'none'",
     "frame-src 'none'",
-    formAction,
+    "form-action 'none'",
     "base-uri 'none'",
   ];
   return directives.join('; ');
@@ -596,8 +591,8 @@ export function hardenMcpAppServedHtml(
 }
 
 /**
- * Client-side CSP and size hardening for the HTML that `McpAppFrame`, `PluginPanelRenderer`, and
- * `preview-tunnel-client` put into an opaque-origin sandboxed frame (`PageFrame`):
+ * Client-side CSP and size hardening for the HTML that `McpAppFrame` and `PluginPanelRenderer`
+ * put into an opaque-origin sandboxed frame (`PageFrame`):
  * - Refuses more than `MAX_SANDBOXED_HTML_BYTES`.
  * - Strips all untrusted `<base>` and `<meta http-equiv=...>` via `parse5` dual-mode
  *   sanitization and post-serialization verification under BOTH `scriptingEnabled: true`
@@ -617,10 +612,7 @@ export function hardenSandboxedSrcDocHtml(
     }
     bootstrapBody = buildNavRevokeBootstrapScriptBody(options.navigationRevokeToken);
   }
-  const csp = buildSandboxedSrcDocCsp({
-    allowForms: options?.allowForms,
-    allowInlineScripts,
-  });
+  const csp = buildSandboxedSrcDocCsp({ allowInlineScripts });
 
   return safePage(rawHtml, { maxBytes: options?.maxBytes, scriptingEnabled: allowInlineScripts }, (doc) => {
     const head = findOrCreateHeadElement(doc);

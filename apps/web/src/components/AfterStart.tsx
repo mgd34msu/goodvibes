@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { endingLine, loadRelayParts, stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { X } from 'lucide-react';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { isLoopbackBrowserOrigin, isTauriDesktop } from '../lib/desktop-bridge.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
 import { keepParts } from '../lib/keep-parts.ts';
 import { loadAhead } from '../lib/lazy-part.ts';
@@ -64,6 +65,12 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
   useBegunCommits(client, computer, onNotify);
   useEffect(() => { void loadAhead(loadRelayParts); }, []);
   useEffect(() => { if (isConnected) keepParts(); }, [isConnected]);
+  useEffect(() => {
+    if (!client || !isConnected || isTauriDesktop() || isLoopbackBrowserOrigin() || !globalThis.isSecureContext) return;
+    const end = new AbortController();
+    void import('../lib/preview-places.ts').then(({ keepPlaces }) => keepPlaces(client, end.signal)).catch(() => { /* Where one is needed this browser asks for it. */ });
+    return () => end.abort();
+  }, [client, isConnected]);
   return (
     <>
       <NoticeRoom />

@@ -487,7 +487,6 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
         const shown = shownHtml.current;
         if (shown?.raw === rawHtml && shown.styleSheet === styleSheet && shown.remade === remade) return;
         const doc = await makePageSafe(rawHtml, {
-          allowForms: false,
           allowInlineScripts: true,
           navigationRevokeToken: createNavigationRevokeToken(),
           styleSheet,

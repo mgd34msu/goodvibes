@@ -76,6 +76,13 @@ import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** So much of the event stream is made before its reader takes it. */
 const SSE_QUEUE_BYTES = 65_536;
+/**
+ * WebKit on Linux, which the desktop app shows its pages with there: of a piece of an answer that goes on it gives the page
+ * the first 124 bytes, and often the rest only when more comes.
+ */
+const holdsPiecesBack = (browser: string | null): boolean => browser !== null && /\bLinux\b.*\bAppleWebKit\//.test(browser) && !browser.includes('Chrome/');
+/** After such pauses more comes for it. The first one can be too early on a busy computer. */
+const MORE_AFTER_MS = [30, 220, 750] as const;
 /** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
 const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
 
@@ -689,11 +696,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const goOnWithLongEvents = (): void => {
             for (let [first] = longEvents; first && isLineFree() && !closed; [first] = longEvents) {
               const next = first.parts.next();
-              if (next.done) longEvents.shift();
-              else enqueueText(next.value);
+              if (next.done) {
+                longEvents.shift();
+                sendMoreSoon();
+              } else enqueueText(next.value);
             }
           };
           const enqueueText = (text: string): void => {
+            write(text);
+            sendMoreSoon();
+          };
+          const write = (text: string): void => {
             if (closed) return;
             const bytes = encoder.encode(text);
             hasWritten = true;
@@ -703,6 +716,18 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             } catch {
               cleanup();
             }
+          };
+          const needsMore = holdsPiecesBack(req.headers.get('user-agent'));
+          let moreTimer: ReturnType<typeof setTimeout> | undefined;
+          const sendMoreSoon = (pauses: readonly number[] = MORE_AFTER_MS): void => {
+            clearTimeout(moreTimer);
+            const [pause, ...others] = pauses;
+            if (!needsMore || closed || pause === undefined) return;
+            moreTimer = setTimeout(() => {
+              if (hasRoom()) write(':\n\n');
+              sendMoreSoon(others);
+            }, pause);
+            unrefTimer(moreTimer);
           };
           let currentPrincipal: AuthPrincipal = principal;
           const revalidateSsePrincipal = (): AuthPrincipal | null => {
@@ -860,6 +885,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             feed.end();
             portions.end();
             longEvents.length = 0;
+            clearTimeout(moreTimer);
             notes.clear();
             if (keepAlive) {
               clearInterval(keepAlive);

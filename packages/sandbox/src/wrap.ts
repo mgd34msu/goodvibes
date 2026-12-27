@@ -1322,12 +1322,15 @@ export function wrapContainedCommand(
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
 
+      const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       const questions = helper?.canWatch
         ? standIns?.answerAbout(boundGitFolders, isOfSession, unlessClosed((git, settings) => submoduleText(
             gitFolderView(git).watched.map((one) => (one.target === git.path ? { ...one, settings: settings?.folder } : one)), settings?.mounts() ?? [],
-          )))
+          )), isOfSession && boundGitFolders.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
         : undefined;
-      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(helper && isOfSession ? boundGitFolders.map(({ path }) => path) : [], isOfSession && questions !== undefined)
+      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(
+        helper && isOfSession ? boundGitFolders.map(({ path }) => path) : [], isOfSession && questions !== undefined && withSubmodules.size > 0,
+      )
         ?? { mounts: [], folders: undefined };
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
@@ -1398,7 +1401,6 @@ export function wrapContainedCommand(
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
-      const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       const watched = helper?.canWatch && standIns
         ? [
             ...gitViews.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target), questions: withSubmodules.has(one.target) ? questions : undefined })),
@@ -1515,7 +1517,10 @@ export function wrapContainedCommand(
     const rightsBefore = rightsOfWorktrees(decided);
     if (decided.length > 0) gitCopies?.noteWorktreeRights(decided, rightsBefore);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
-    const questions = gitCopies?.answerAbout(withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)));
+    const questions = gitCopies?.answerAbout(
+      withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)),
+      withSubmodules.length > 0 || gitSettings?.size ? (settings) => settings.lookAndPutRealFirst() : undefined,
+    );
     // Nothing can stand in the place of a closed file here. So what holds nothing that a command isn't told anyway stays open for
     // reading, and a Git that is started without the variables finds other settings by a script.
     const needsSettings = !hasHelper && !options.noOtherPrograms && realHome !== '';

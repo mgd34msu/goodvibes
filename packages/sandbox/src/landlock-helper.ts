@@ -5,6 +5,7 @@ import { PERL_ACCESS_WHEN_NEEDED } from './access-answers.ts';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
+import { ASIDE, QUESTIONS } from './helper-questions.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
@@ -143,7 +144,7 @@ open STDIN, '<', '/dev/null';
 open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
-my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, @terminals, @waiting, @opened) = (-1);
+my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, %written, @terminals, @waiting, @opened) = (-1);
 my $sockets = '';
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
@@ -547,7 +548,7 @@ sub begin_held {
   my ($f) = @_;
   look_after(open_exactly($f->{path}), $f);
   return unless $f->{copy};
-  $f->{copy}{open} = open_exactly($f->{copy}{path});
+  @{$f->{copy}}{'open', 'settings'} = (open_exactly($f->{copy}{path}), "/proc/self/fd/$f->{open}/config");
   delete $f->{copy} if $f->{copy}{open} < 0;
 }
 # A folder that is looked after may have got another path.
@@ -704,20 +705,74 @@ sub place_in {
 }
 # The settings of a repository are closed, but not which remote branch belongs to a branch, and Git keeps both in one file.
 # So the command changes a copy, as with bubblewrap, and GoodVibes saves from there what it may. Git makes a new file, which
-# then takes the place of the old one: that happens beside the copy. Once there is something in it, the command sees the copy.
+# then takes the place of the old one: that happens beside the copy. Once it begins with that, the command sees the copy.
+sub use_copy { $_[0]{is_used} = 1; see_all() }
 sub copy_of {
   my ($f) = @_;
-  $f->{copy}{is_used} = 1;
-  see_all();
+  use_copy($f->{copy});
   return ($f->{copy}, "/proc/self/fd/$f->{copy}{open}");
 }
 sub settings_at {
   my ($open, $changes) = @_;
   my $real = readlink("/proc/self/fd/$open") // return;
+  # Another program has put a new file in its place just now.
+  $real =~ s{/config\K \(deleted\)\z}{};
   return $cover if !$changes && $covered{$real};
   my $f = $real =~ s{/config\z}{} && ($folder_at{$real} || $changes && adopt($real, "$real/config"));
   return unless $f && $f->{copy} && ($changes || $f->{copy}{is_used});
-  return (copy_of($f))[1] . '/config';
+  my ($copy, $dir) = copy_of($f);
+  if ($changes) {
+    $written{$copy->{path}} = $copy;
+    let_go($copy) if ($copy->{locked_by} // 0) == $asker;
+    return "$dir/config";
+  }
+  my $has_lock = ($copy->{locked_by} // 0) == $asker && lstat "$dir/config.lock";
+  return "/proc/self/fd/$copy->{read}" if $has_lock && defined $copy->{read};
+  my $path = follow_others($copy) eq 'aside' ? "$copy->{path}${ASIDE}" : "$dir/config";
+  my $read = $has_lock ? syscall($n{openat}, -100, $path, 0x80000 | $n{nofollow}, 0) : -1;
+  return $path if $read < 0;
+  $copy->{read} = $read;
+  return "/proc/self/fd/$read";
+}
+# Git opens the settings twice while it has the lock, and takes from the first one what it has found in the second. So the
+# program that has the lock gets the same file each time, whatever others change meanwhile. This forgets which one.
+sub let_go { my $read = delete $_[0]{read}; syscall($n{close}, $read) if defined $read }
+# When others have changed the real settings since, has GoodVibes put that into the copy. Returns what it has said.
+sub follow_others {
+  my ($copy) = @_;
+  my $lengths = sub { return map { (stat $_)[7] // -1 } $copy->{settings}, "/proc/self/fd/$copy->{open}/config" };
+  my ($real, $own) = $lengths->();
+  # With something that isn't saved, the copy stays longer.
+  return '' if $real == $own || "$real $own" eq ($copy->{lengths} // '');
+  $written{$copy->{path}} = $copy;
+  save_settings();
+  my ($real_now, $own_now) = $lengths->();
+  # Not if others may have changed the real ones since GoodVibes has looked.
+  $copy->{lengths} = "$real_now $own_now" if !$written{$copy->{path}} && $real_now == $real;
+  return $copy->{answer};
+}
+# Has GoodVibes save what the command has written there. A program that asks how long the settings are is told it of the real
+# file, and some read no more than that. So the copy has to be as long before the command goes on.
+sub save_settings {
+  for my $path (keys %written) {
+    my $copy = $written{$path};
+    $copy->{answer} = 'again';
+    my $open = syscall($n{openat}, -100, "/proc/self/fd/$copy->{open}/config", 0x80000 | $n{nofollow}, 0);
+    next if $open < 0;
+    # Refused while a program has it open to write.
+    my $is_ready = syscall($n{fcntl}, $open, 1024, 0) == 0 || $! != 11;
+    syscall($n{close}, $open);
+    # Not while another program changes the real ones: then the next program that starts has it tried again.
+    $copy->{answer} = ask($path =~ s{[^/]+\z}{${QUESTIONS}}r, $path) if $is_ready;
+    delete $written{$path} if $copy->{answer} eq '';
+  }
+}
+# The new settings that a program is making. They are beside the copy, and not where the command has made them.
+sub lock_at {
+  my ($folder, $path) = @_;
+  my ($f, $name, $dir) = $path =~ m{(?:\A|/)config\.lock\z} ? place_in($folder, $path) : ();
+  return unless $f && $f->{is_copy} && lstat "$dir/$name";
+  return -f _ ? "$dir/$name" : undef;
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
 
@@ -912,8 +967,8 @@ sub open_folders {
 
 # Opens what a path of the command leads to, only to refer to it.
 sub refer {
-  my ($folder, $at, $flags) = @_;
-  my $path = path_at($at);
+  my ($folder, $at, $flags, $path) = @_;
+  $path //= path_at($at);
   return if !defined $path || $path eq '' || $path =~ /$elsewhere/o && index($path, '/../') < 0;
   $path = as_seen($folder, $path);
   my $open = syscall($n{openat}, -100, $path, 0x280000 | $flags & $n{nofollow}, 0);
@@ -945,31 +1000,31 @@ sub place_of_open {
 # here, and also the ones above it: Bun wants to see all of them.
 sub open_here {
   my ($id, $folder, $at, $flags) = @_;
-  if (!$has_new && !@terminals && !($flags & (3 | $n{directory}))) {
+  my $text = path_at($at) // return;
+  my ($path, $sandbox) = (scalar lock_at($folder, $text));
+  if (!defined $path) {
     # As long as nothing has come, only the folders are left.
-    my $path = path_at($at) // return;
-    return unless $path =~ $folder_name || $has_worktrees && $path =~ m{/\.git\z};
+    return unless $has_new || @terminals || $flags & (3 | $n{directory}) || $text =~ $folder_name || $has_worktrees && $text =~ m{/\.git\z};
+    my $which = refer($folder, $at, $flags, $text) // return;
+    $path = "/proc/self/fd/$which";
+    my @s = stat $path or return;
+    if (-d _) {
+      my $id = "$s[0] $s[1]";
+      return if $flags & 0103;
+      if (defined $above{$id}) { $path = $above{$id} if $above{$id} ne '' }
+      else {
+        my $f = $known{$id} || adopt(readlink($path) // '');
+        return unless $f && ($f->{unread} || $f->{own});
+      }
+    } elsif (-c _) { $path = terminal($which, @s) // return }
+    elsif (!-f _) { return }
+    elsif ($flags & 3 && (readlink($path) // '') =~ $of_process) { my $who = $1; return unless is_its_process($who); $sandbox = above_sandbox_of($who) }
+    elsif (defined(my $copy = settings_at($which, $flags & 3))) { $path = $copy }
+    elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
+    else { return unless () = place_of_open($which, $flags & 3) }
   }
-  my $open = refer($folder, $at, $flags) // return;
-  my $path = "/proc/self/fd/$open";
-  my @s = stat $path or return;
-  my $sandbox;
-  if (-d _) {
-    my $which = "$s[0] $s[1]";
-    return if $flags & 0103;
-    if (defined $above{$which}) { $path = $above{$which} if $above{$which} ne '' }
-    else {
-      my $f = $known{$which} || adopt(readlink($path) // '');
-      return unless $f && ($f->{unread} || $f->{own});
-    }
-  } elsif (-c _) { $path = terminal($open, @s) // return }
-  elsif (!-f _) { return }
-  elsif ($flags & 3 && (readlink($path) // '') =~ $of_process) { my $who = $1; return unless is_its_process($who); $sandbox = above_sandbox_of($who) }
-  elsif (defined(my $copy = settings_at($open, $flags & 3))) { $path = $copy }
-  elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
-  else { return unless () = place_of_open($open, $flags & 3) }
   my $how = $flags & ~($n{nofollow} | 0100) | 0x80100;
-  $open = defined $sandbox ? open_in_sandbox($sandbox, $path, $how) : syscall($n{openat}, -100, $path, $how, 0);
+  my $open = defined $sandbox ? open_in_sandbox($sandbox, $path, $how) : syscall($n{openat}, -100, $path, $how, 0);
   return $! + 0 if $open < 0;
   note_terminal($path, $open) if $path =~ m{/ptmx\z};
   my $value = hand_over($id, $open, $flags);
@@ -1029,7 +1084,11 @@ sub make_file {
     last if $is_closed && $f->{copy} && $name eq 'config' && !($flags & 0200);
     return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
     return if defined $f->{trees} || is_only_its_own($f, $name);
+    # From now on others can't change what the program reads, so it has to begin with what is there now.
+    if ($f->{is_copy}) { use_copy($f); follow_others($f) }
     my $path = "$dir/$name";
+    # GoodVibes has the lock itself for a moment, but no longer once it has answered.
+    ask($f->{path} =~ s{[^/]+\z}{${QUESTIONS}}r, $f->{path}) if $f->{is_copy} && $name eq 'config.lock' && ((lstat $path)[7] // 2) < 2;
     if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
     my $was = umask umask_of();
     my $open = syscall($n{openat}, -100, $path, $flags | 0200 | $n{nofollow} | 0x80000, ($mode || 0) + 0);
@@ -1038,6 +1097,7 @@ sub make_file {
     next if $error == 17;
     return $error if $error;
     claim($f, $name, id_of($open)) if $f->{own};
+    if ($f->{is_copy} && $name eq 'config.lock') { let_go($f); $f->{locked_by} = $asker }
     my $value = hand_over($id, $open, $flags);
     return (0, $value) if defined $value;
     # The program has ended meanwhile, or asks again. Its lock would stay for good.
@@ -1049,10 +1109,15 @@ sub make_file {
 
 sub shorten {
   my ($at, $length) = @_;
-  my $open = refer(0xffffff9c, $at, 0) // return;
-  my $path = "/proc/self/fd/$open";
-  stat $path;
-  return unless -f _ && (() = place_of_open($open, 1));
+  my $text = path_at($at) // return;
+  my $path = lock_at(0xffffff9c, $text);
+  if (!defined $path) {
+    my $open = refer(0xffffff9c, $at, 0, $text) // return;
+    $path = "/proc/self/fd/$open";
+    stat $path;
+    return unless -f _;
+    $path = settings_at($open, 1) // (place_of_open($open, 1) ? $path : return);
+  }
   return syscall($n{truncate}, $path, $length + 0) == 0 ? 0 : $! + 0;
 }
 
@@ -1060,6 +1125,7 @@ sub shorten {
 # same one in a file from the store.
 sub start_program {
   my ($folder, $at, $flags) = @_;
+  save_settings() if %written;
   return unless $has_new;
   my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
   my ($f, $name, $dir) = place_of_open($open, 1) or return;
@@ -1183,6 +1249,8 @@ sub remove {
     my $aside = put_aside($path);
     my $error = unlink($path) ? 0 : $! + 0;
     after($error, @{$aside || []});
+    # Some programs write to the settings themselves, and have this file only for as long as that takes.
+    save_settings() if $f->{is_copy} && %written;
     return $error;
   }
   my $gone = @s ? delete $known{"$s[0] $s[1]"} : undef;
@@ -1224,8 +1292,9 @@ sub move {
   claim($g, $to, id_of($path)) or return 5 if $g->{own};
   claim($f, $from, id_of($path_to)) or return 5 if $f->{own} && $flags & 2 && $is_own_to;
   my $aside = $is_own_to && !$flags ? put_aside($path_to) : undef;
-  my $error = rename_with($path, $path_to, $flags & 0xffffffff);
+  my $error = $g->{is_copy} && !$flags ? rename_to_copy($path, $path_to) : rename_with($path, $path_to, $flags & 0xffffffff);
   after($error, @{$aside || []});
+  if ($g->{is_copy} && $to eq 'config' && !$error) { $written{$g->{path}} = $g; save_settings() }
   look_where() if !$error && -d $path_to;
   return $error;
 }

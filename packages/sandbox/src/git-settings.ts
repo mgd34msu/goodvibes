@@ -18,7 +18,9 @@ import { runBackendSyncProbe } from './backends.ts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { boxGit, hasGitBox } from './git-box.ts';
+import { lineFor } from './git-identity.ts';
 import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+import { ASIDE } from './helper-questions.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
@@ -34,6 +36,8 @@ const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
 export const MEMORY_SHARE = 16;
 const NAMED_SETTINGS = 20;
+/** What a lock of this process holds. */
+const NOT_EMPTY = Buffer.from('\n');
 
 /** The values of each setting. Null is a setting without a value. */
 export type Settings = Map<string, readonly (string | null)[]>;
@@ -88,6 +92,13 @@ function settingsIn(file: string): Settings {
 
 const sameValues = (a: readonly (string | null)[] | undefined, b: readonly (string | null)[] | undefined): boolean =>
   (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((value, i) => value === b?.[i]);
+
+const differing = (a: Settings, b: Settings): readonly string[] => [...new Set([...a.keys(), ...b.keys()])].filter((key) => !sameValues(a.get(key), b.get(key)));
+
+function put(settings: Settings, key: string, values: readonly (string | null)[] | undefined): void {
+  if (values) settings.set(key, values);
+  else settings.delete(key);
+}
 
 /** The branch and the name of one of its settings. */
 const ofBranch = (key: string): readonly [branch: string, name: string] | null => {
@@ -276,12 +287,29 @@ function writeOver(folder: HeldFolder, name: string, text: Buffer, before: Buffe
   }
 }
 
+/**
+ * What the helper is told once GoodVibes has looked at a copy: nothing if all is saved, or that it has to be tried again while
+ * another program changes the real file. With `aside`, what a program is to read now lies beside the copy.
+ */
+export type AfterLook = '' | 'again' | 'aside';
+
 export class GitSettingsCopy {
   /** The settings the copy began with, with what has been saved since. */
   private known: Settings | undefined;
+  /** The settings when the copy and the real file last held the same, apart from what isn't saved. */
+  private began: Settings = new Map();
+  /** What was in the copy when Git was last asked about it. */
+  private last: { readonly text: Buffer; readonly stamp: string; readonly settings: Settings } | undefined;
+  /** What a program has been given aside of what others have set. It may write that into the copy. */
+  private givenAside: Buffer[] = [];
   private copyStamp: string | null = null;
-  private realStamp: string | null = null;
+  /** The real file when the copy last had what is in it. */
+  private real: FileNow | undefined;
+  /** The stamps of the copy that `putRealFirst` has written, and of the real file that it begins with. */
+  private stampsThen: { readonly copy: string; readonly real: string } | undefined;
   private refused: readonly string[] = [];
+  /** Those of them that a program may have taken out of the copy because it didn't see them (see `lookAndPutRealFirst`). */
+  private unseen: readonly string[] = [];
   private isShown = false;
   /** The permissions of the real file before the command. */
   private mode: number | undefined;
@@ -341,9 +369,14 @@ export class GitSettingsCopy {
 
   private isRight(): boolean {
     return this.refused.length === 0
-      && this.realStamp !== null && stampOf(this.file) === this.realStamp
+      && this.isAsKnown()
       && this.copyStamp !== null && stampOf(this.copy) === this.copyStamp
       && readdirSync(this.folder).length === 1;
+  }
+
+  /** Whether nobody has changed the real file since. */
+  private isAsKnown(): boolean {
+    return this.real !== undefined && stampOf(this.file) === this.real.stamp;
   }
 
   private write(): void {
@@ -355,14 +388,20 @@ export class GitSettingsCopy {
     writeFileSync(`${this.folder}.before`, real.text, { mode: 0o600 });
     writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
     this.known = undefined;
+    this.last = undefined;
+    this.givenAside = [];
     this.refused = [];
-    this.realStamp = real.stamp;
+    this.unseen = [];
+    this.real = real;
     this.copyStamp = stampOf(this.copy);
   }
 
-  /** Saves what the command has set so far, and shows it what others have set meanwhile. */
-  look(): void {
-    if (!this.isShown) return;
+  /**
+   * Saves what the command has set so far, and shows it what others have set meanwhile. Returns whether it is done: while
+   * another program changes the real file, it has to be tried again.
+   */
+  look(): boolean {
+    if (!this.isShown) return true;
     try {
       for (const file of this.locked) this.unlock(file);
       this.save();
@@ -370,6 +409,85 @@ export class GitSettingsCopy {
     } catch {
       // Another program is changing them now, or the command is. It is tried again, at the latest when the command ends.
     }
+    return this.copyStamp !== null && stampOf(this.copy) === this.copyStamp && this.isAsKnown();
+  }
+
+  /**
+   * For Landlock, where a program that asks how long the settings are is told it of the real file, and some read no more than
+   * that from the copy. They would miss the end of it, and leave it out of what they write next. So this saves what there is to
+   * save, and lets the copy begin with the real file. What isn't saved comes after that.
+   */
+  lookAndPutRealFirst(): AfterLook {
+    const isDone = this.look();
+    try {
+      if (this.isShown && !this.putRealFirst()) return 'aside';
+    } catch {
+      return 'again'; // As in `look`.
+    }
+    return isDone ? '' : 'again';
+  }
+
+  /** Returns whether it is in the copy. A program that has the lock of the copy finds it aside. */
+  private putRealFirst(): boolean {
+    const [real, copy] = [this.readReal(), readFileAt(this.copy)];
+    const isAsKnown = real.stamp === this.real?.stamp;
+    // Nothing is missed in an empty one. A program that has emptied it is about to write it anew.
+    if (copy.text.length === 0) return true;
+    if (isAsKnown && (real.text.length === copy.text.length || (copy.stamp === this.stampsThen?.copy && real.stamp === this.stampsThen.real))) return true;
+    // When others have changed it just now, nobody knows whether the program has asked how long it is before that or since. So it
+    // gets the shorter one of the two, and lines without anything up to the length of the other one.
+    const then = this.real ?? real;
+    const [first, longer] = real.text.length < then.text.length ? [real.text, then.text] : [then.text, real.text];
+    const known = this.known ?? this.settingsOf(then.text);
+    const now = this.last?.stamp === copy.stamp ? this.last.settings : this.settingsOf(copy.text);
+    const next = `${this.folder}.next`;
+    writeFileSync(next, first, { mode: 0o600 });
+    const others = differing(known, now);
+    for (const key of others) if (known.has(key) || !isAsKnown) askGit('config', '--file', next, '--unset-all', key);
+    const kept = readFileSync(next);
+    const text = Buffer.concat([
+      kept,
+      Buffer.alloc(Math.max(longer.length - kept.length, others.length > 0 ? 1 : 0), '\n'),
+      Buffer.from(others.flatMap((key) => (now.get(key) ?? []).map((value) => lineFor(key, value))).join('')),
+    ]);
+    this.unseen = this.refused;
+    const stamp = isAsKnown ? this.putInCopy(text, copy.stamp) : null;
+    if (stamp === null) {
+      if (!isAsKnown) this.givenAside.push(real.text);
+      // A new file: another program can be reading the last one.
+      removeIfPossible(`${this.folder}${ASIDE}`);
+      writeFileSync(`${this.folder}${ASIDE}`, text, { mode: 0o600 });
+      return false;
+    }
+    writeFileSync(`${this.folder}.before`, real.text);
+    this.beginWith(known);
+    // What another program has kept from being saved is still to be.
+    this.copyStamp = this.copyStamp === copy.stamp ? stamp : null;
+    this.stampsThen = { copy: stamp, real: real.stamp };
+    return true;
+  }
+
+  /** Not while a program of the command has the lock, or when one has changed the copy since `stamp`. Returns its new stamp. */
+  private putInCopy(text: Buffer, stamp: string | null): string | null {
+    const next = `${this.folder}.next`;
+    writeFileSync(next, text, { mode: 0o600 });
+    const nextStamp = stampOf(next);
+    let isDone = false;
+    try {
+      this.whileLocked(this.copy, (folder, hasLock) => {
+        if (stampOf(this.copy) !== stamp || !hasLock()) return;
+        const beside = openFolder(dirname(next));
+        try {
+          beside.rename(basename(next), FILE_NAME, folder);
+          isDone = true;
+        } finally {
+          beside.close();
+        }
+      });
+    } catch {
+      // A program has the lock.
+    }
+    return isDone ? nextStamp : null;
   }
 
   /** Saves the rest once the command has ended. Returns what was not saved. */
@@ -439,7 +557,7 @@ export class GitSettingsCopy {
   remove(): void {
     // The first one tells the next start that there is something to save. The second line is what `GitFiles` keeps there.
     for (const ending of [
-      '.of', '', '.before', '.link', '.next', '.never', '.hooks',
+      '.of', '', '.before', '.link', '.next', ASIDE, '.never', '.hooks',
       '.files', '.files.next', '.packed-refs', '.index', '.index.now', '.locks', '.again', '.HEAD', '.trees',
     ]) removeIfPossible(`${this.folder}${ending}`);
   }
@@ -459,27 +577,26 @@ export class GitSettingsCopy {
   }
 
   /**
-   * Git's own lock for a settings file: whoever makes `<file>.lock` may write. Throws while another program has it. If
-   * `use` returns text, it becomes the file, and the stamp of that is returned.
+   * Git's own lock for a settings file: whoever makes `<file>.lock` may write. Throws while another program has it. Some look
+   * whether it is there and then open it without asking for a new file, and so get into one that was made in between, which
+   * empties it. Then it is theirs, and `hasLock` says so.
    */
-  private whileLocked(file: string, use: (folder: HeldFolder) => Buffer | undefined): string | null {
+  private whileLocked(file: string, use: (folder: HeldFolder, hasLock: () => boolean) => void): void {
     if (this.locked.has(file)) this.unlock(file);
     const folder = openFolder(dirname(file));
     try {
-      const lock = `${basename(file)}.lock`;
-      const fd = folder.open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+      const fd = folder.open(`${basename(file)}.lock`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
       this.locked.add(file);
+      const hasLock = (): boolean => fstatSync(fd).size > 0;
+      let isMine = true;
       try {
-        const text = use(folder);
-        if (!text) return null;
-        writeAllSync(fd, text);
-        const stamp = stampFrom(fstatSync(fd, { bigint: true }));
-        folder.rename(lock, basename(file));
-        this.locked.delete(file);
-        return stamp;
+        writeAllSync(fd, NOT_EMPTY);
+        use(folder, hasLock);
+        isMine = hasLock();
       } finally {
         closeSync(fd);
-        if (this.locked.has(file)) this.unlockIn(folder, file);
+        if (isMine) this.unlockIn(folder, file);
+        else this.locked.delete(file);
       }
     } finally {
       folder.close();
@@ -505,26 +622,61 @@ export class GitSettingsCopy {
     const stamp = stampOf(this.copy);
     if (stamp !== null && stamp === this.copyStamp) return;
     const now = readFileAt(this.copy);
+    // At once: while Git is asked below, others can change it again.
+    const changed = this.isAsKnown() ? undefined : this.readReal().text;
     if (this.storeAsItIs(now.text)) {
       this.copyStamp = now.stamp;
+      this.last = undefined;
       return;
     }
-    const next = `${this.folder}.next`;
-    writeFileSync(next, now.text, { mode: 0o600 });
-    const known = (this.known ??= settingsIn(`${this.folder}.before`));
-    const { saved, refused } = sortChanges(known, settingsIn(next), (branch) => this.hasBranch(branch));
+    const known = this.known ?? this.beginWith(settingsIn(`${this.folder}.before`));
+    const settings = this.last?.stamp === now.stamp ? this.last.settings : this.settingsOf(now.text);
+    if (changed) this.leaveToOthers(known, settings, now.text, changed);
+    this.last = { ...now, settings };
+    const { saved, refused } = sortChanges(known, settings, (branch) => this.hasBranch(branch));
     if (saved.size > 0) {
       const { before, now: after } = this.store(saved);
-      if (before === this.realStamp) this.realStamp = after;
-      for (const [key, values] of saved) {
-        if (values.length > 0) known.set(key, values);
-        else known.delete(key);
-      }
+      for (const [key, values] of saved) put(known, key, values.length > 0 ? values : undefined);
       // After a crash, what is saved now isn't saved again.
       writeFileSync(`${this.folder}.before`, now.text);
+      if (before === this.real?.stamp) {
+        this.real = after;
+        this.beginWith(known);
+      }
     }
-    this.refused = refused;
+    this.refused = [...new Set([...this.unseen, ...refused])];
     this.copyStamp = now.stamp;
+  }
+
+  private settingsOf(text: Buffer): Settings {
+    const next = `${this.folder}.next`;
+    writeFileSync(next, text, { mode: 0o600 });
+    return settingsIn(next);
+  }
+
+  private beginWith(settings: Settings): Settings {
+    this.known = settings;
+    this.began = new Map(settings);
+    return settings;
+  }
+
+  /**
+   * What others have set in the real file since is no change of the command. When another file has taken its place, the command
+   * can have read it for a moment instead of its copy. Then what it had set itself is missing in what it has written. That isn't
+   * so when what was there before is still the start of it: then a program had written only that much, and now the rest.
+   */
+  private leaveToOthers(known: Settings, now: Settings, text: Buffer, changed: Buffer): void {
+    let hasRead = false;
+    for (const read of [...this.givenAside, changed]) {
+      const real = this.settingsOf(read);
+      for (const key of differing(real, known)) {
+        if (!sameValues(real.get(key), now.get(key))) continue;
+        put(known, key, real.get(key));
+        hasRead = true;
+      }
+    }
+    if (!hasRead || !this.last || text.subarray(0, this.last.text.length).equals(this.last.text)) return;
+    for (const key of differing(this.began, this.last.settings)) if (sameValues(now.get(key), this.began.get(key))) put(now, key, this.last.settings.get(key));
   }
 
   /** Without Git, if the copy began as the real file is now and nothing in it has changed but what is saved. */
@@ -534,13 +686,16 @@ export class GitSettingsCopy {
     if (text.equals(before)) return true;
     if (!differInRemoteBranchesOnly(before, text)) return false;
     let stored: string | undefined;
-    this.whileLocked(this.file, (folder) => {
-      const name = basename(this.file);
-      if (readOpened(folder.open(name, TO_READ)).text.equals(before)) stored = writeOver(folder, name, text, before);
-      return undefined;
-    });
+    try {
+      this.whileLocked(this.file, (folder) => {
+        const name = basename(this.file);
+        if (readOpened(folder.open(name, TO_READ)).text.equals(before)) stored = writeOver(folder, name, text, before);
+      });
+    } catch {
+      return false; // Then `save` notes what there is to be saved.
+    }
     if (stored === undefined) return false;
-    this.realStamp = stored;
+    this.real = { text, stamp: stored };
     writeFileSync(`${this.folder}.before`, text);
     this.known = undefined;
     return true;
@@ -561,43 +716,54 @@ export class GitSettingsCopy {
     return [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))];
   }
 
-  /** Puts these values into the real file. Returns the stamps it had before and has now. */
-  private store(saved: Settings): { readonly before: string; readonly now: string } {
-    const next = `${this.folder}.next`;
+  /** Puts these values into the real file. Returns the stamp it had before, and what it is now. */
+  private store(saved: Settings): { readonly before: string; readonly now: FileNow | undefined } {
     const name = basename(this.file);
     let before = '';
-    let now = '';
+    let now: FileNow | undefined;
+    // The Git of a person fails while the lock is there, so what takes long comes before that. Mostly nobody changes it meanwhile.
+    const then = this.readReal();
+    const ahead = this.withValues(then.text, saved);
     this.whileLocked(this.file, (folder) => {
       const real = readOpened(folder.open(name, TO_READ));
       before = real.stamp;
-      writeFileSync(next, real.text, { mode: 0o600 });
-      for (const [setting, values] of saved) {
-        const key = setting.replace(/pushremote$/, 'pushRemote');
-        const [first, ...others] = values;
-        if (first === undefined || first === null) {
-          askGit('config', '--file', next, '--unset-all', key);
-          continue;
-        }
-        const isDone = askGit('config', '--file', next, '--replace-all', key, first) !== null
-          && others.every((value) => askGit('config', '--file', next, '--add', key, value ?? '') !== null);
-        if (!isDone) throw new Error(`Git can not write ${key}`);
-      }
-      now = writeOver(folder, name, readFileSync(next), real.text);
-      return undefined;
+      const text = real.stamp === then.stamp ? ahead : this.withValues(real.text, saved);
+      now = { text, stamp: writeOver(folder, name, text, real.text) };
     });
     return { before, now };
   }
 
+  private withValues(text: Buffer, saved: Settings): Buffer {
+    const next = `${this.folder}.next`;
+    writeFileSync(next, text, { mode: 0o600 });
+    for (const [setting, values] of saved) {
+      const key = setting.replace(/pushremote$/, 'pushRemote');
+      const [first, ...others] = values;
+      if (first === undefined || first === null) {
+        askGit('config', '--file', next, '--unset-all', key);
+        continue;
+      }
+      const isDone = askGit('config', '--file', next, '--replace-all', key, first) !== null
+        && others.every((value) => askGit('config', '--file', next, '--add', key, value ?? '') !== null);
+      if (!isDone) throw new Error(`Git can not write ${key}`);
+    }
+    return readFileSync(next);
+  }
+
   private refresh(): void {
     const stamp = stampOf(this.file);
-    if (stamp === null || stamp === this.realStamp) return;
+    // A program that has emptied the copy is about to write it anew.
+    if (stamp === null || stamp === this.real?.stamp || this.last?.text.length === 0) return;
     const real = this.readReal();
-    const fresh = this.whileLocked(this.copy, () => (stampOf(this.copy) === this.copyStamp ? real.text : undefined));
+    const fresh = this.putInCopy(real.text, this.copyStamp);
     if (fresh === null) return;
     writeFileSync(`${this.folder}.before`, real.text);
     this.known = undefined;
+    this.last = undefined;
+    this.givenAside = [];
+    this.unseen = this.refused;
     this.copyStamp = fresh;
-    this.realStamp = real.stamp;
+    this.real = real;
   }
 
   private hasBranch(name: string): boolean {

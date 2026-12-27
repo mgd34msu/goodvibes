@@ -23,7 +23,7 @@ import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
-import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
+import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
@@ -401,16 +401,20 @@ export class StandInFolders {
   /**
    * Lets the helper ask about the submodules of these repositories, each when the command first changes something in it.
    * `tell` says what there is to know about one that the command may write to. With `isOfSession`, it gets a copy of the
-   * settings too. Returns where to ask, or nothing if there is nothing to ask about.
+   * settings too. `save`: there are such copies already. The helper says when the command has written to one, and is
+   * told what this returns. Returns where to ask, or nothing if there is nothing to ask about.
    */
   answerAbout(
     repositories: readonly GitFolder[],
     isOfSession: boolean,
     tell: (submodule: GitFolder, settings: GitSettingsCopy | undefined) => string,
+    save: ((settings: GitSettingsCopy) => AfterLook) | undefined,
   ): string | undefined {
     const withSubmodules = repositories.filter((git) => git.submoduleAt);
-    if (withSubmodules.length === 0) return undefined;
+    if (withSubmodules.length === 0 && !save) return undefined;
     const questions = new HelperQuestions(this.dir, (path) => {
+      const written = this.gitSettings.find(({ folder }) => folder === path);
+      if (written) return save?.(written) ?? '';
       for (const { submoduleAt } of withSubmodules) {
         const submodule = submoduleAt?.(path);
         if (!submodule) continue;

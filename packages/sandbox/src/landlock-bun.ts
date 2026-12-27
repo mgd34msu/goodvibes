@@ -1,5 +1,6 @@
 import { BUN_ACCESS, BUN_WITHOUT_RING_CHANGES } from './access-answers.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
+import { ASIDE, QUESTIONS } from './helper-questions.ts';
 import { BUN_ANSWERS, BUN_CALLS, HELPER } from './mount-helper.ts';
 import { LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
@@ -439,7 +440,9 @@ const lookAfter = (open, f) => {
 };
 const beginHeld = (f) => {
   lookAfter(openExactly(f.path), f);
-  if (f.copy && (f.copy.open = openExactly(f.copy.path)) < 0) f.copy = undefined;
+  if (!f.copy) return;
+  Object.assign(f.copy, { open: openExactly(f.copy.path), settings: "/proc/self/fd/" + f.open + "/config" });
+  if (f.copy.open < 0) f.copy = undefined;
 };
 // A folder that is looked after may have got another path.
 const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [readlink("/proc/self/fd/" + f.open), f])); };
@@ -572,18 +575,73 @@ const placeIn = (folder, path) => {
 };
 // The settings of a repository are closed, but not which remote branch belongs to a branch, and Git keeps both in one file.
 // So the command changes a copy, as with bubblewrap, and GoodVibes saves from there what it may. Git makes a new file, which
-// then takes the place of the old one: that happens beside the copy. Once there is something in it, the command sees the copy.
+// then takes the place of the old one: that happens beside the copy. Once it begins with that, the command sees the copy.
+const useCopy = (copy) => { copy.isUsed = true; seeAll(); };
 const copyOf = ({ copy }) => {
-  copy.isUsed = true;
-  seeAll();
+  useCopy(copy);
   return { f: copy, name: "config", dir: "/proc/self/fd/" + copy.open };
 };
 const settingsAt = (open, isChanged) => {
-  const real = readlink("/proc/self/fd/" + open) ?? "";
+  // The ending says that another program has put a new file in its place just now.
+  const real = (readlink("/proc/self/fd/" + open) ?? "").replace(/(?<=\/config) \(deleted\)$/, "");
   if (!isChanged && covered.has(real)) return cover;
   const folder = real.endsWith("/config") ? real.slice(0, -7) : undefined;
   const f = folder && (folderAt.get(folder) ?? (isChanged ? adopt(folder, real) : undefined));
-  return f?.copy && (isChanged || f.copy.isUsed) ? copyOf(f).dir + "/config" : null;
+  if (!f?.copy || !isChanged && !f.copy.isUsed) return null;
+  const { f: copy, dir } = copyOf(f);
+  if (isChanged) {
+    writtenTo.add(copy);
+    if (copy.lockedBy === asker) letGo(copy);
+    return dir + "/config";
+  }
+  const hasLock = copy.lockedBy === asker && Boolean(lstat(dir + "/config.lock"));
+  if (hasLock && copy.read !== undefined) return "/proc/self/fd/" + copy.read;
+  const path = followOthers(copy) === "aside" ? copy.path + "${ASIDE}" : dir + "/config";
+  const read = hasLock ? call("openat", -100, path, 0x80000 | n.nofollow, 0) : -1;
+  if (read < 0) return path;
+  copy.read = read;
+  return "/proc/self/fd/" + read;
+};
+// Git opens the settings twice while it has the lock, and takes from the first one what it has found in the second. So the
+// program that has the lock gets the same file each time, whatever others change meanwhile. This forgets which one.
+const letGo = (copy) => {
+  if (copy.read !== undefined) call("close", copy.read);
+  copy.read = undefined;
+};
+// When others have changed the real settings since, has GoodVibes put that into the copy. Returns what it has said.
+const followOthers = (copy) => {
+  const lengths = () => [copy.settings, "/proc/self/fd/" + copy.open + "/config"].map((path) => stat(path)?.size);
+  const [real, own] = lengths();
+  // With something that isn't saved, the copy stays longer.
+  if (real === own || real + " " + own === copy.lengths) return "";
+  writtenTo.add(copy);
+  saveSettings();
+  const now = lengths();
+  // Not if others may have changed the real ones since GoodVibes has looked.
+  if (!writtenTo.has(copy) && now[0] === real) copy.lengths = now.join(" ");
+  return copy.answer;
+};
+// Has GoodVibes save what the command has written there. A program that asks how long the settings are is told it of the real
+// file, and some read no more than that. So the copy has to be as long before the command goes on.
+const writtenTo = new Set();
+const saveSettings = () => {
+  for (const copy of writtenTo) {
+    copy.answer = "again";
+    const open = call("openat", -100, "/proc/self/fd/" + copy.open + "/config", 0x80000 | n.nofollow, 0);
+    if (open < 0) continue;
+    // Refused while a program has it open to write.
+    const isReady = does("fcntl", open, 1024, 0) || error !== 11;
+    call("close", open);
+    // Not while another program changes the real ones: then the next program that starts has it tried again.
+    if (isReady) copy.answer = ask(copy.path.replace(/[^/]+$/, "${QUESTIONS}"), copy.path);
+    if (copy.answer === "") writtenTo.delete(copy);
+  }
+};
+// The new settings that a program is making. They are beside the copy, and not where the command has made them.
+const lockAt = (folder, path) => {
+  const found = /(?:^|\/)config\.lock$/.test(path) ? placeIn(folder, path) : null;
+  const lock = found?.f.isCopy ? found.dir + "/" + found.name : null;
+  return lock && lstat(lock)?.isFile ? lock : null;
 };
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
 const allowed = (folder, at) => { const found = placeOf(folder, at); return found && !found.closed ? found : null; };
@@ -801,9 +859,11 @@ const placeOfOpen = (open, isChanged) => {
 // here, and also the ones above it: Bun wants to see all of them.
 const openHere = (id, folder, at, flags) => {
   const text = textAt(at);
+  const lock = text && lockAt(folder, text);
   // As long as nothing has come, only the folders are left.
-  if (!text || !hasNew && !terminals.length && !(flags & (3 | n.directory)) && !folderName.test(text) && !(hasWorktrees && text.endsWith("/.git"))) return;
-  const open = refer(folder, at, flags, text);
+  if (!text || !lock && !hasNew && !terminals.length && !(flags & (3 | n.directory)) && !folderName.test(text) && !(hasWorktrees && text.endsWith("/.git"))) return;
+  const open = lock ? call("openat", -100, lock, 0x280000, 0) : refer(folder, at, flags, text);
+  if (lock && open >= 0) opened.push(open);
   let path = "/proc/self/fd/" + open;
   let sandbox;
   const s = open < 0 ? null : stat(path);
@@ -821,7 +881,7 @@ const openHere = (id, folder, at, flags) => {
   } else if (whose) {
     if (!isMine(Number(whose))) return;
     sandbox = aboveSandboxOf(whose);
-  } else {
+  } else if (!lock) {
     const copy = s.isFile ? settingsAt(open, flags & 3) : null;
     if (!copy && (!s.isFile || !(hasWorktrees && !(flags & 3) && isOfWorktree(readlink(path) ?? "")) && !placeOfOpen(open, Boolean(flags & 3)))) return;
     path = copy ?? path;
@@ -873,7 +933,11 @@ const createFile = (id, folder, at, flags, mode) => {
     if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
     if (found.closed) return found.f.tree === undefined ? undefined : openInTree(id, found.f, found.name, flags);
     if (found.f.trees !== undefined || isOnlyItsOwn(found.f, found.name)) return;
+    // From now on others can't change what the program reads, so it has to begin with what is there now.
+    if (found.f.isCopy) { useCopy(found.f); followOthers(found.f); }
     const path = found.dir + "/" + found.name;
+    // GoodVibes has the lock itself for a moment, but no longer once it has answered.
+    if (found.f.isCopy && found.name === "config.lock" && Number(lstat(path)?.size ?? 2) < 2) ask(found.f.path.replace(/[^/]+$/, "${QUESTIONS}"), found.f.path);
     if (flags & 0o200 ? isThere(found) : lstat(path)) {
       if (flags & 0o200) return 17;
       break;
@@ -882,6 +946,7 @@ const createFile = (id, folder, at, flags, mode) => {
     if (open < 0 && error === 17) continue;
     if (open < 0) return error;
     if (found.f.own) claim(found.f, found.name, idOf(open)?.id);
+    if (found.f.isCopy && found.name === "config.lock") { letGo(found.f); found.f.lockedBy = asker; }
     const value = handOver(id, open, flags);
     // The program has ended meanwhile, or asks again. Its lock would stay for good.
     if (value === undefined) call("unlink", path);
@@ -891,15 +956,21 @@ const createFile = (id, folder, at, flags, mode) => {
 };
 
 const shorten = (at, length) => {
-  const open = refer(0xffffff9cn, at, 0);
-  const path = "/proc/self/fd/" + open;
-  if (open < 0 || !stat(path)?.isFile || !placeOfOpen(open, true)) return;
+  const text = textAt(at);
+  let path = text && lockAt(0xffffff9cn, text);
+  if (!path) {
+    const open = refer(0xffffff9cn, at, 0, text);
+    if (open < 0 || !stat("/proc/self/fd/" + open)?.isFile) return;
+    path = settingsAt(open, true) ?? (placeOfOpen(open, true) ? "/proc/self/fd/" + open : null);
+    if (!path) return;
+  }
   return does("truncate", path, length) ? 0 : error;
 };
 
 // The kernel asks the file itself whether it may be started. So a program that the command has made is replaced with the
 // same one in a file from the store.
 const startProgram = (folder, at, flags) => {
+  if (writtenTo.size) saveSettings();
   if (!hasNew) return;
   const which = refer(folder, at, flags & 0x100 ? n.nofollow : 0);
   const { f, name, dir } = (which < 0 ? null : placeOfOpen(which, true)) ?? {};
@@ -1000,7 +1071,10 @@ const remove = (folder, at, flags) => {
   if (result || result === 0 && (found.closed || !(flags & 0x200))) return result;
   if (!(flags & 0x200)) {
     const aside = putAside(path);
-    return after(does("unlink", path) ? 0 : error, aside);
+    result = after(does("unlink", path) ? 0 : error, aside);
+    // Some programs write to the settings themselves, and have this file only for as long as that takes.
+    if (found.f.isCopy && writtenTo.size) saveSettings();
+    return result;
   }
   result ??= removeFolder(path) ?? (does("rmdir", path) ? 0 : error);
   if (result) return result;
@@ -1037,7 +1111,8 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
   if (from.f.own && flags & 2 && isItsTo && !claim(from.f, from.name, idOf(pathTo)?.id)) return 5;
   const aside = isItsTo && !flags ? putAside(pathTo) : null;
-  const result = after(renameWith(path, pathTo, flags), aside);
+  const result = after(to.f.isCopy && !flags ? renameToCopy(path, pathTo) : renameWith(path, pathTo, flags), aside);
+  if (to.f.isCopy && to.name === "config" && !result) { writtenTo.add(to.f); saveSettings(); }
   if (!result && stat(pathTo)?.isFolder) lookWhere();
   return result;
 };

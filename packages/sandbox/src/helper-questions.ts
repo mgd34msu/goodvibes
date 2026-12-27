@@ -3,16 +3,23 @@ import { join } from 'node:path';
 import { makePipe } from './held-folder.ts';
 import { removeIfPossible } from './rights.ts';
 
-/** The two pipes begin with this. The helper gets the path up to here (see `ask` in `mount-helper.ts`). */
-const NAME = 'questions';
+/**
+ * The two pipes begin with this. The helper gets the path up to here (see `ask` in `mount-helper.ts`), or knows that they lie
+ * beside the copies of Git's settings.
+ */
+export const QUESTIONS = 'questions';
+/** After the path of such a copy: what a program is to read instead (see `lookAndPutRealFirst` in `git-settings.ts`). */
+export const ASIDE = '.aside';
 const [ASKED, TOLD] = ['asked', 'told'];
 /** An answer can be longer than what the system keeps in a pipe. How soon there is room again after the helper has read. */
 const AGAIN_MS = 1;
 
 /**
  * What the helper of a running command asks GoodVibes, one after the other: a path, for which the answer is what the
- * helper's list would have said if it had been known before that the command needs it. The command can't reach the pipes, and
- * an answer goes by nothing but what GoodVibes finds there itself.
+ * helper's list would have said if it had been known before that the command needs it. The path of a copy of Git's settings
+ * says that the command has written to it, or that others have changed the real ones: then the answer comes once GoodVibes has
+ * looked, and is an `AfterLook`. The command can't reach the pipes, and an answer goes by nothing but what GoodVibes finds
+ * there itself.
  */
 export class HelperQuestions {
   readonly path: string;
@@ -20,7 +27,7 @@ export class HelperQuestions {
   private stop: (() => void) | undefined;
 
   constructor(private readonly dir: string, private readonly answerTo: (path: string) => string) {
-    this.path = join(dir, NAME);
+    this.path = join(dir, QUESTIONS);
   }
 
   /** Whether it can be asked. */
@@ -69,7 +76,7 @@ export class HelperQuestions {
 
   /** Also what a GoodVibes has left behind that is no longer running. */
   static remove(dir: string): void {
-    for (const name of [ASKED, TOLD]) removeIfPossible(join(dir, `${NAME}.${name}`));
+    for (const name of [ASKED, TOLD]) removeIfPossible(join(dir, `${QUESTIONS}.${name}`));
   }
 
   /** The answer with its length in front. The helper waits for one in any case. */

@@ -84,6 +84,8 @@ sub to_change {
   # It isn't in any folder: a pipe, a socket, or a file that is deleted.
   return (0, $path) if ord $real != 47 || !$s[3] && $real =~ / \(deleted\)\z/;
   return (0, $path) if is_kind($path, 0020000) && is_its_terminal($open, @s);
+  my $copy = settings_at($open, 1);
+  return (0, $copy) if defined $copy;
   my $itself = $folder_at{$real};
   return (0, $path) if $itself && $itself->{project} || may_use($real, 1);
   # The kernel says it like this when it has another owner.
@@ -221,6 +223,8 @@ const toChange = (flags, folder, at) => {
   // It isn't in any folder: a pipe, a socket, or a file that is deleted.
   if (!real.startsWith("/") || !s.links && real.endsWith(" (deleted)")) return path;
   if (s.device && isItsTerminal(open, s)) return path;
+  const copy = settingsAt(open, true);
+  if (copy) return copy;
   if (folderAt.get(real)?.isInProject || mayUse(real, true)) return path;
   // The kernel says it like this when it has another owner.
   return process.geteuid() && s.owner !== process.geteuid() ? 1 : 13;

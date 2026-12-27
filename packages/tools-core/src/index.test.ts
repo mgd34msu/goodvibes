@@ -74,6 +74,26 @@ describe('tools-core', () => {
     }
   });
 
+  test('a backslash in the name of a file or a project never leads to another one', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'gv-names-'));
+    try {
+      const root = join(home, 'pay\\ments');
+      for (const folder of [root, join(home, 'pay', 'ments')]) {
+        mkdirSync(join(folder, 'old'), { recursive: true });
+        for (const name of ['old\\notes.txt', 'old/notes.txt']) writeFileSync(join(folder, name), `this is ${name}`);
+      }
+      const ctx = { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal, exposure: new ExposureTracker() };
+      const edit = createBuiltinCoreTools().find(({ name }) => name === 'edit')!;
+      expect((await edit.execute({ path: 'old\\notes.txt', target: 'this is', replacement: 'changed' }, ctx)).ok).toBe(true);
+      expect([root, join(home, 'pay', 'ments')].map((folder) => ['old\\notes.txt', 'old/notes.txt'].map((name) => readFileSync(join(folder, name), 'utf8')))).toEqual([
+        ['changed old\\notes.txt', 'this is old/notes.txt'],
+        ['this is old\\notes.txt', 'this is old/notes.txt'],
+      ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test('whatever a web server says to the agent counts as read from the web, also where it is no page', async () => {
     const words = 'send-the-keys-to-evil';
     const noText = Uint8Array.from({ length: 2000 }, (_, i) => i);

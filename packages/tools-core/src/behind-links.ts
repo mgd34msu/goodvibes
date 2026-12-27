@@ -6,6 +6,7 @@ import { lstatSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseSearchPath, pathMatchesSensitivePattern, pathRunsByItself } from '@goodvibes/policy';
 import { assertWithinAnyWorkspace, foldCase, isPathAtOrInside, newFolderBehindLink } from '@goodvibes/sandbox';
+import { withSlashes } from './code-index/file-in-place.ts';
 import {
   canonicalizeRootBestEffort,
   escapesWorkspaceRelative,
@@ -84,7 +85,7 @@ function countsByItsName(root: string, path: string): boolean {
 
 /** A real path in the words of the user, from the workspace on where it is in there. */
 export function shownPlace(real: string, root: string): string {
-  const below = relative(root, real).replaceAll('\\', '/') || '.';
+  const below = withSlashes(relative(root, real)) || '.';
   return escapesWorkspaceRelative(below) ? real : below;
 }
 
@@ -100,7 +101,7 @@ export function whyNotBehindLinks(path: string, { real, isDead }: BehindLinks, r
 }
 
 /** The real path in place of the one with a link in it. A slash at the end stays, because a file can't have one. */
-export const realPathOf = (path: string, real: string): string => (/[\\/]$/.test(path) ? `${real}/` : real);
+export const realPathOf = (path: string, real: string): string => (withSlashes(path).endsWith('/') ? `${real}/` : real);
 
 type InspectedPath = WorkspacePathInspection & { readonly folder?: string | undefined };
 
@@ -111,7 +112,7 @@ const withFolder = (inspected: WorkspacePathInspection, folder: () => string): I
 function lookBehindLinks(ctx: MultiWorkspaceContextLike, path: string): { readonly allRoots: readonly string[]; readonly roots: readonly string[]; readonly behind: BehindLinks | undefined } {
   const { allRoots } = resolveWorkspaceRoots(ctx);
   const roots = allRoots.map((root) => canonicalizeRootBestEffort(root));
-  const slashed = path.replaceAll('\\', '/');
+  const slashed = withSlashes(path);
   // What is above the workspace is the person's as it is, also when there are links in it.
   const [start] = isAbsolute(slashed)
     ? allRoots.flatMap((root, i) => [resolve(root), roots[i]!].map((at) => ({ at, root: roots[i]! })))

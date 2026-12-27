@@ -1,9 +1,8 @@
 /** What a search of the code index found: in which order it is given, and what is shown of it. */
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, isTooLongToRead, JUDGMENT_FAILURE_REASONS, JudgmentError, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
-import { codeSearchRerankBattery } from '../batteries.ts';
+import { CALL_LIMIT_MS, isTooLongToRead, JudgmentError, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
+import { codeSearchRerankBattery, whyNoAnswer } from '../batteries.ts';
 import { MAX_CHUNK_EMBED_CHARS } from './chunking.ts';
-import { errorText } from './index-build.ts';
 import type { FoundPiece } from './index-search.ts';
 import type { CodeIndexSearchHit } from './store.ts';
 import { whereFound } from './text-pieces.ts';
@@ -80,8 +79,7 @@ export async function inDecidedOrder<T extends FoundText>(
     };
   } catch (err) {
     if (signal?.aborted) throw new Error('Code index search aborted.');
-    const why = err instanceof JudgmentError && err.reason ? `. ${JUDGMENT_FAILURE_REASONS[err.reason]}` : `: ${errorText(err)}.`;
-    return { pieces: found, problem: `The decision model did not put the hits in order${why}` };
+    return { pieces: found, problem: `The decision model did not put the hits in order${whyNoAnswer(err)}` };
   }
 }
 

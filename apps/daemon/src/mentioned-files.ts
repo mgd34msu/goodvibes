@@ -3,8 +3,7 @@
  * files go as if they had been attached.
  */
 import { lstatSync } from 'node:fs';
-import { mentionsIn } from '@goodvibes/client-runtime';
-import { fileAttached, fileInMessage, fileLeftOut, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
+import { fileAttached, fileInMessage, fileLeftOut, mentionsIn, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
 import { Pace } from '@goodvibes/sandbox';
 import {
   asAttachment,

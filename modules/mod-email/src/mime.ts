@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { firstChars, readCharacters } from '@goodvibes/contracts';
+import { charactersInSteps, firstChars, readCharacters } from '@goodvibes/contracts';
 import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
@@ -350,7 +350,7 @@ export async function decodeTransferEncoding(raw: Uint8Array, encoding: string):
 
 export async function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): Promise<string> {
   if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
-  return readCharacters(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
+  return doInSteps(charactersInSteps(await decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset));
 }
 
 /**

@@ -226,7 +226,7 @@ class MailReader {
       }
     };
     const content = await readMailContent(mail, readText);
-    const isCut = content.missing.some((why) => why !== 'too-long');
+    const isCut = content.missing.includes('refused');
     const attachments = attachmentsInImapMail(content);
     let body = content.text;
     if (content.isUnread && !content.hasText) {
@@ -257,7 +257,7 @@ class MailReader {
         ...(receivedAt !== undefined ? { receivedAt } : {}),
         ...(record.internalDate !== undefined ? { arrivedAt: record.internalDate } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
-        isIncomplete: content.isUnread || isCut || (isPlain && !isText),
+        isIncomplete: content.isUnread || content.missing.length > 0 || (isPlain && !isText),
       },
     };
   }

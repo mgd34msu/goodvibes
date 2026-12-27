@@ -91,6 +91,8 @@ export function createEmailModule(
       storageNs?.registerOwnedTables([
         'mod_emails',
         'mod_emails_fts',
+        'mod_email_text_pieces',
+        'mod_email_text_pieces_fts',
         'mod_email_attachments',
         'mod_email_file_pieces',
         'mod_email_accounts',
@@ -287,7 +289,7 @@ export function createEmailModule(
           const svc = getService();
           const p = input as { id: string; offset?: number };
           if (!p.offset) await svc.completeMail(p.id, toolCtx?.signal);
-          const m = svc.read(p.id, sessionId);
+          const m = await svc.read(p.id, sessionId);
           const account = svc.accountOf(m);
           const head = [
             `From: ${m.fromAddr}`,
@@ -408,7 +410,7 @@ export function createEmailModule(
         inputSchema: z.object({ threadId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const sessionId = chats.ofCall(p.sessionId);
-          return { messages: getService().getThread(p.threadId, sessionId) };
+          return { messages: await getService().getThread(p.threadId, sessionId) };
         },
       });
       ctx.registerRpc({

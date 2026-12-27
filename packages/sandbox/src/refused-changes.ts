@@ -11,6 +11,8 @@ export interface FoldersNotToChange {
   readonly canList: (folder: string) => boolean;
   /** Where the command starts. */
   readonly cwd: string;
+  /** The home folder, as `~` stands for it. */
+  readonly home: string;
 }
 
 /** More names of closed places don't make it any clearer. */
@@ -59,6 +61,7 @@ const isOpenToPerson = (path: string): boolean => {
 function realPaths(): (path: string) => string | undefined {
   const realOf = remembered((path): string | undefined => {
     if (path === '/') return path;
+    if (path.length >= LONGEST_PATH) return undefined;
     const [above, name] = [realOf(dirname(path)), basename(path)];
     if (above === undefined || name === '.') return above;
     if (name === '..') return dirname(above);
@@ -113,15 +116,14 @@ const BETWEEN_WORDS = /[\s'"<>=;&|()]+/g;
  * and of a script, `make` or `git`, nobody knows in which folder it was by then. And a name that isn't in the command itself
  * can come from a file that it shows.
  */
-function whetherFromStart(command: readonly string[]): (name: string) => boolean {
-  const [shell = '', flag, script = ''] = command;
-  const text = command.length === 3 && flag === '-c' && /(?:^|\/)(?:ba|da|k|z)?sh$/.test(shell) ? script : command.join(' ');
+function whetherFromStart(text: string): (name: string) => boolean {
   // Quotes are not looked at: at worst, a word in them is taken for a program that isn't known.
   const programs = text.replace(/[<>]&|&>/g, ' ').split(/[;&|(){}`\n]/).flatMap((part) => part.trim().split(/\s/, 1)).filter((word) => word !== '');
   if (!programs.every((word) => STAYING.has(word)) || /\s-(?:exec|ok)/.test(text)) return () => false;
   const words = ` ${text.replace(BETWEEN_WORDS, ' ')} `;
+  const each = new Set(words.split(' '));
   return (name) => {
-    if (name === '.' && words.includes(' ls ')) return true;
+    if (each.has(name === '.' ? 'ls' : name)) return true;
     let given = name.replace(BETWEEN_WORDS, ' ');
     // `mkdir -p a/b` says `a`, and `mv x a` says `a/x`.
     if (words.includes(` ${given}/`)) return true;
@@ -132,6 +134,15 @@ function whetherFromStart(command: readonly string[]): (name: string) => boolean
     }
     return true;
   };
+}
+
+/** Where a command goes, as in `cd a` and `git -C a`. */
+const GOES_TO = /(?:^|[\s'"`;&|(){}])(?:cd|pushd|-C)(?=[\s;&|)]|$)(?:[ \t]+['"]?([^\s'"`;&|(){}<>]+))?/g;
+
+/** The folders with something closed in them that a command goes to. In which one it is when something is refused isn't known. */
+function foldersGoneTo(text: string, { held, cwd, home }: FoldersNotToChange, realOf: (path: string) => string | undefined): readonly string[] {
+  const ways = new Set([...text.matchAll(GOES_TO)].map(([, to = '~']) => to.replace(/^(?:~|\$HOME)(?=\/|$)/, () => home)));
+  return [...ways].flatMap((way) => realOf(isAbsolute(way) ? way : `${cwd}/${way}`) ?? []).filter((folder) => held.has(folder));
 }
 
 /** Whether this path, or a folder it lies in, is closed. */
@@ -183,12 +194,15 @@ function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): reado
 export function explainRefusedChanges(folders: FoldersNotToChange, command: readonly string[], said: string): readonly string[] {
   const found = new Set<string>();
   let isUnsure = false;
+  const [shell = '', flag, script = ''] = command;
+  const text = command.length === 3 && flag === '-c' && /(?:^|\/)(?:ba|da|k|z)?sh$/.test(shell) ? script : command.join(' ');
   let isFromStart: ((name: string) => boolean) | undefined;
+  let goneTo: readonly string[] | undefined;
   const realOf = realPaths();
   for (const line of said.split('\n')) {
     const names = new Set(namesIn(line));
     if (names.size === 0) continue;
-    const isMeantHere = [...names].some((name) => !isAbsolute(name) && (isFromStart ??= whetherFromStart(command))(name));
+    const isMeantHere = [...names].some((name) => !isAbsolute(name) && (isFromStart ??= whetherFromStart(text))(name));
     for (const name of names) {
       const isKnown = isMeantHere || isAbsolute(name);
       // Of a way like `./gradlew`, a shell says it because the file can't be started, and in another folder nobody can look.
@@ -196,6 +210,10 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
       const folder = folderFor(name, line, folders, realOf);
       if (folder && isKnown) found.add(folder);
       else if (folder !== undefined) isUnsure = true;
+      else if (!isKnown) {
+        goneTo ??= foldersGoneTo(text, folders, realOf);
+        isUnsure = goneTo.some((cwd) => folderFor(name, line, { ...folders, cwd }, realOf) !== undefined);
+      }
     }
   }
   if (found.size === 0 && isUnsure) {

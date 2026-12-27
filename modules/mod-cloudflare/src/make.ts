@@ -4,10 +4,16 @@
  */
 import { CloudflareControlPlaneError, CloudflareUnansweredError } from './types.ts';
 
-/** Whether Cloudflare may have done what it was asked for, although it did not say so. The error of a gateway leaves it open too. */
+/** It never got there, or Cloudflare has said that it did not do it. */
+const SURELY_NOT_DONE = new Set(['CLOUDFLARE_REQUEST_FAILED', 'CLOUDFLARE_REFUSED', 'CLOUDFLARE_REDIRECT_BLOCKED']);
+
+/** Whether Cloudflare may have done what it was asked for, or may yet do it, although it did not say so. The error of a gateway leaves it open too. */
 export const mayBeDone = (err: unknown): boolean =>
   err instanceof CloudflareUnansweredError
-  || (err instanceof CloudflareControlPlaneError && err.status >= 500 && err.code !== 'CLOUDFLARE_REQUEST_FAILED');
+  || (err instanceof CloudflareControlPlaneError && err.status >= 500 && !SURELY_NOT_DONE.has(err.code));
+
+/** Cloudflare itself has said that it failed, so it is no longer at it. A gateway gives other numbers, and with no answer nobody knows. */
+const isOver = (err: unknown): boolean => err instanceof CloudflareControlPlaneError && err.status === 500;
 
 /** What an error says, without what to do now, for more to follow behind a full stop. */
 export const saidBy = (err: unknown): string =>
@@ -16,12 +22,14 @@ const unclear = (err: unknown, whatMayBe: string, whatToDo: string): CloudflareU
   const said = `${saidBy(err)}. ${whatMayBe}`;
   return new CloudflareUnansweredError(`${said}. ${whatToDo}`, said);
 };
+const notKnownYet = (err: unknown, what: string): CloudflareUnansweredError =>
+  unclear(err, `It is not known yet whether the ${what} was made`, 'Look before you try again.');
 const notDone = (err: unknown, whatFollows: string): CloudflareControlPlaneError =>
   new CloudflareControlPlaneError(`${saidBy(err)}. ${whatFollows}`, 'CLOUDFLARE_REQUEST_FAILED', 502);
 
 /** For what is noted, so that nobody has to look for it. */
 export const foundNextTime = (err: unknown): unknown =>
-  (err instanceof CloudflareUnansweredError ? unclear(err, 'If so, GoodVibes finds it the next time', 'Try again.') : err);
+  (err instanceof CloudflareUnansweredError ? unclear(err, 'GoodVibes looks for it when this is set up again or switched off', 'Try again.') : err);
 
 /** The one that wasn't there before. When there are several, or it has another name, it isn't known whether one of them is it. */
 export function onlyNew<T extends { readonly id: string; readonly name: string }>(
@@ -47,8 +55,7 @@ export async function makeOnce<T>({ what, make, find }: Making<T, T>): Promise<T
     if (!mayBeDone(err)) throw err;
     const made = await find().catch(() => null);
     if (made) return made;
-    if (made === undefined) throw notDone(err, `The ${what} was not made.`);
-    throw unclear(err, `The ${what} may have been made all the same`, 'Look before you try again.');
+    throw made === undefined && isOver(err) ? notDone(err, `The ${what} was not made.`) : notKnownYet(err, what);
   }
 }
 
@@ -71,9 +78,9 @@ export async function makeKey<T, F extends { readonly id: string }>(
     } catch (err) {
       if (!mayBeDone(err)) throw err;
       const lost = await find().catch(() => null);
-      if (lost === undefined) throw notDone(err, `The ${what} was not made.`);
-      const isGone = lost !== null && await remove(lost.id).then(() => true, () => false);
-      if (!isGone) throw unclear(err, `The ${what} may have been made all the same, but its value is lost`, 'Delete it at Cloudflare.');
+      if (!lost) throw lost === undefined && isOver(err) ? notDone(err, `The ${what} was not made.`) : notKnownYet(err, what);
+      const isGone = await remove(lost.id).then(() => true, () => false);
+      if (!isGone) throw unclear(err, `The ${what} was made, but its value is lost, and it could not be deleted again`, 'Delete it at Cloudflare.');
       if (isAgain) throw notDone(err, `The ${what} was made, but its value got lost on the way, so it was deleted again.`);
     }
   }

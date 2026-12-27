@@ -1,10 +1,11 @@
 /** What a screen says of a session from the state. Keeping the state needs none of this, so the web app gets it with the chat. */
-import type {
-  FleetNodeRecord,
-  LimitedRights,
-  NextMessageSuggestion,
-  OneUseSecretPromptRecord,
-  SessionRecord,
+import {
+  mayCall,
+  type FleetNodeRecord,
+  type LimitedRights,
+  type NextMessageSuggestion,
+  type OneUseSecretPromptRecord,
+  type SessionRecord,
 } from '@goodvibes/contracts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
@@ -58,7 +59,7 @@ export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, 
 
 /** On a connection that isn't given the questions of the agent: that a chat waits for the answer to one. */
 export function askedElsewhereLine(rights: LimitedRights | undefined, session: Pick<SessionRecord, 'status'> | undefined): string | undefined {
-  if (rights !== 'chats' || session?.status !== 'waiting_approval') return undefined;
+  if (mayCall(rights, 'approval.resolve') || session?.status !== 'waiting_approval') return undefined;
   return 'The agent waits for your answer on the computer GoodVibes runs on, or on a device with full rights.';
 }
 

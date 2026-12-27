@@ -3,6 +3,12 @@ import { htmlMailText, TextWithoutMarks, type PageText, type ShownPicture } from
 import { changedInSteps, doInSteps, textPieces } from '@goodvibes/sandbox';
 import { noteMissing, type MissingText } from './mail-text.ts';
 
+/**
+ * So deep parts can lie in each other, as each level is a call within a call. A mail that was forwarded inside of others
+ * again and again has two levels for each time.
+ */
+export const DEEPEST_PART = 400;
+
 /** A part of a mail. Each mail service adds what is needed to fetch it there. */
 export interface MailPart {
   /** `text/plain`, in small letters. */

@@ -3,15 +3,12 @@ import { charactersInSteps, firstChars, readCharacters } from '@goodvibes/contra
 import { doAtOnce, doInSteps } from '@goodvibes/sandbox';
 import { readImapLiteralSize } from './imap-protocol.ts';
 import { addressOnTheWay } from './mail-address.ts';
-import type { MailPart } from './mail-content.ts';
+import { DEEPEST_PART, type MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
  * and RFC 5322 message composition.
  */
-
-const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;
-const MAX_BODYSTRUCTURE_DEPTH = 24;
 
 /** A part of a mail on an IMAP server. */
 export interface ImapPart extends MailPart {
@@ -54,13 +51,12 @@ export interface ComposedMail {
 type SExpr = string | null | SExpr[];
 
 /**
- * Depth- and size-bounded RFC 3501 S-expression tokenizer/parser for IMAP BODYSTRUCTURE.
+ * Depth-bounded RFC 3501 S-expression tokenizer/parser for IMAP BODYSTRUCTURE.
  * Never throws on malformed server input.
  */
 function parseSExpr(input: string): SExpr | null {
   if (!input) return null;
   const buf = Buffer.from(input, 'utf8');
-  if (buf.length > MAX_BODYSTRUCTURE_BYTES) return null;
   let pos = 0;
   const len = buf.length;
 
@@ -76,7 +72,7 @@ function parseSExpr(input: string): SExpr | null {
   };
 
   const parseNode = (depth: number): SExpr | undefined => {
-    if (depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
+    if (depth > DEEPEST_PART) return undefined;
     skipWs();
     if (pos >= len) return undefined;
     const b = buf[pos]!;
@@ -97,22 +93,11 @@ function parseSExpr(input: string): SExpr | null {
       return list;
     }
     if (b === 0x22) { // '"'
+      const start = pos + 1;
+      for (pos = start; pos < len && buf[pos] !== 0x22;) pos += buf[pos] === 0x5c ? 2 : 1; // '\\'
+      const text = buf.toString('utf8', start, pos);
       pos += 1;
-      const bytes: number[] = [];
-      while (pos < len) {
-        const c = buf[pos]!;
-        if (c === 0x5c && pos + 1 < len) { // '\\'
-          bytes.push(buf[pos + 1]!);
-          pos += 2;
-        } else if (c === 0x22) { // '"'
-          pos += 1;
-          return Buffer.from(bytes).toString('utf8');
-        } else {
-          bytes.push(c);
-          pos += 1;
-        }
-      }
-      return Buffer.from(bytes).toString('utf8');
+      return text.includes('\\') ? text.replace(/\\([^])/g, '$1') : text;
     }
     const literal = readImapLiteralSize(buf, pos);
     if (literal) {
@@ -183,7 +168,7 @@ function parseParamList(node: SExpr | undefined): Record<string, string> {
 }
 
 function readBodyStructure(node: SExpr | undefined, prefix: string, depth: number): ImapPart | undefined {
-  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
+  if (!Array.isArray(node) || node.length === 0 || depth > DEEPEST_PART) return undefined;
 
   // Multipart: starts with one or more nested arrays followed by subtype string
   if (Array.isArray(node[0])) {

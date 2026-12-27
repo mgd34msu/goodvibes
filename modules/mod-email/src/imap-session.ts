@@ -3,10 +3,10 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { assertSignInIsRead } from './headers-and-attachments.ts';
 import {
   buildImapAppendHeader,
-  inlineImapListChunks,
   parseListedMailboxes,
   parseSpecialUseMailboxes,
   quoteImapString,
+  withLiteral,
 } from './imap-protocol.ts';
 import { NO_SIGN_IN, refusedByServer, type ImapMailbox } from './imap.ts';
 import type { ComposedMail } from './mime.ts';
@@ -61,8 +61,8 @@ export async function signIn(mailbox: ImapMailbox): Promise<ImapSession> {
       sent += 1;
       const tag = `A${sent}`;
       io.sendLine(buildImapAppendHeader(tag, name, mail.sizeBytes, flags, date));
-      const { ready, lines } = await io.readImapUntilContinuationOrTag(tag);
-      if (!ready) return { isOk: false, status: statusIn(lines.at(-1)), chunks: [] };
+      const { ready, line } = await io.readImapUntilContinuationOrTag(tag);
+      if (!ready) return { isOk: false, status: statusIn(line), chunks: [] };
       // A server that does not take it can say so before it has all of it.
       const answer = new RegExp(`^(?:${tag}|\\* BYE)\\b[^\\n]*\\n`, 'im');
       if (await io.sendAll(mail.pieces(), answer)) await io.sendAll(['\r\n'], answer);
@@ -86,7 +86,7 @@ export async function signIn(mailbox: ImapMailbox): Promise<ImapSession> {
   }
 }
 
-const linesOf = ({ isOk, chunks }: ImapAnswer): readonly string[] => (isOk ? inlineImapListChunks(chunks) : []);
+const linesOf = ({ isOk, chunks }: ImapAnswer): readonly string[] => (isOk ? chunks.map(withLiteral) : []);
 
 /** Puts a mail that is not finished yet into the folder for drafts, or the named one. */
 export async function appendDraftViaImap(config: ImapMailbox & {

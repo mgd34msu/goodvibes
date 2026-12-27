@@ -1,5 +1,5 @@
 import { commitDoneLine, commitRunLine, followCommit, limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
-import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
+import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
@@ -465,7 +465,7 @@ export function handleChangesModalKey(
     const delta = ev.name === 'tab' && ev.shift ? CHANGES_VIEWS.length - 1 : 1;
     const nextScope = CHANGES_VIEWS[(CHANGES_VIEWS.indexOf(wm.scope) + delta) % CHANGES_VIEWS.length]!;
     switchChangesScope(tui, actions, wm, nextScope);
-  } else if (rights && ev.char && 'srgx'.includes(ev.char) && !ev.ctrl && !ev.alt) {
+  } else if (rights && !mayCall(rights, 'git.commit') && ev.char && 'srgx'.includes(ev.char) && !ev.ctrl && !ev.alt) {
     wm.statusNotice = failedNotice(limitedLine(rights));
     actions.renderNow();
   } else if (ev.char === 's') {
@@ -939,7 +939,7 @@ export function handleInspectorModalKey(
       return;
     }
     const { rights } = tui.client.getState();
-    if (rights) {
+    if (rights && (wm.resourceKind === 'worktrees' || wm.resourceKind === 'checkpoints')) {
       wm.statusNotice = failedNotice(limitedLine(rights));
       actions.renderNow();
       return;

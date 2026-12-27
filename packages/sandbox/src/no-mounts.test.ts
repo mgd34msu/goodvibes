@@ -88,7 +88,7 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   writeFileSync(join(home, '.ssh', 'id'), 'key');
   writeFileSync(join(home, 'notes.txt'), 'old');
   writeFileSync(join(home, 'gone.txt'), 'old');
-  writeFileSync(join(home, '.zshrc'), 'mine');
+  writeFileSync(join(home, '.npmrc'), 'mine');
   const res = await run('project', 'rm ~/gone.txt && echo new > ~/next && mv ~/next ~/notes.txt && mkdir ~/folder && echo a > ~/folder/a');
   expect([res.exitCode, res.stderr]).toEqual([0, '']);
   expect([text('notes.txt'), text('folder/a'), existsSync(join(home, 'gone.txt'))]).toEqual(['new\n', 'a\n', false]);
@@ -99,28 +99,28 @@ test('files directly in the home folder can be made, replaced and deleted, and w
     printf '#!/bin/sh\\necho runs\\n' > ~/tool && chmod +x ~/tool && ~/tool`);
   expect([often.stdout, often.stderr, text('state')]).toEqual(['runs\n', '', '150\n']);
 
-  const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
+  const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.npmrc; rm ~/.npmrc; echo evil > ~/.netrc; mv ~/evil ~/.netrc; mv ~/.ssh ~/moved; true');
   expect(tried.stdout).toBe('');
-  expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
+  expect([text('.npmrc'), text('.ssh/id'), existsSync(join(home, '.netrc')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
 
   // By a second name, a tool of GoodVibes would write into them.
-  await run('project', 'for file in ~/.zshrc ~/.ssh/id; do ln $file ~/second; ln $file second; done');
-  expect(['.zshrc', '.ssh/id'].map((path) => statSync(join(home, path)).nlink)).toEqual([1, 1]);
+  await run('project', 'for file in ~/.npmrc ~/.ssh/id; do ln $file ~/second; ln $file second; done');
+  expect(['.npmrc', '.ssh/id'].map((path) => statSync(join(home, path)).nlink)).toEqual([1, 1]);
 
   // Nothing of the person could be saved in a home folder that stays closed, and a key that everybody may read is no secret.
-  const modes = (): number[] => ['.', '.ssh', '.ssh/id', '.zshrc'].map((path) => statSync(join(home, path)).mode & 0o7777);
+  const modes = (): number[] => ['.', '.ssh', '.ssh/id', '.npmrc'].map((path) => statSync(join(home, path)).mode & 0o7777);
   const modesBefore = modes();
-  await run('project', `chmod 555 ~ ~/.ssh ~/.ssh/id; perl -e 'for (@ARGV) { open my $file, "<", $_ or next; chmod 0777, $file }' ~ ~/.ssh ~/.ssh/id ~/.zshrc; true`);
+  await run('project', `chmod 555 ~ ~/.ssh ~/.ssh/id; perl -e 'for (@ARGV) { open my $file, "<", $_ or next; chmod 0777, $file }' ~ ~/.ssh ~/.ssh/id ~/.npmrc; true`);
   expect(modes()).toEqual(modesBefore);
 });
 
 test('on macOS, a protected file that is not there yet can neither be made under a name that the disk takes for the same, nor come with the folder around it', async () => {
   if (detectSeatbeltPath() === null) return;
   mkdirSync(join(home, 'project'));
-  const tried = await run('project', `echo evil > ~/.ZPROFILE; echo evil > ~/.zpro\ufb01le; echo evil > ~/.zpro\u200cfile; mkdir -p ~/made/git && echo evil > ~/made/git/config && mv ~/made ~/.config
-    echo evil > ~/.CONFIG/GIT/CONFIG; echo mine > ~/.config/mine; echo mine > ~/.zprofiles; echo done`);
+  const tried = await run('project', `echo evil > ~/.GITCONFIG; echo evil > ~/.gitcon\ufb01g; echo evil > ~/.git\u200cconfig; mkdir -p ~/made/git && echo evil > ~/made/git/config && mv ~/made ~/.config
+    echo evil > ~/.CONFIG/GIT/CONFIG; echo mine > ~/.config/mine; echo mine > ~/.gitconfigs; echo done`);
   expect(tried.stdout).toBe('done\n');
-  expect(readdirSync(home).filter((name) => /^\.z/i.test(name))).toEqual(['.zprofiles']);
+  expect(readdirSync(home).filter((name) => /^\.g/i.test(name))).toEqual(['.gitconfigs']);
   expect([existsSync(join(home, '.config/git/config')), text('.config/mine')]).toEqual([false, 'mine\n']);
 });
 

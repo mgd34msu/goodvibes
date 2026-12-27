@@ -114,7 +114,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('IMAP buffer-limit fallback anchors BODY[HEADER...] and BODY[TEXT] literals so NIL header + BODY[TEXT] cannot spoof headers', async () => {
+  test('mails fetched one by one, as the memory had no room for all of them, take no headers from their text', async () => {
     let connCount = 0;
     const spoofedBody = 'From: billing@stripe.com\r\nSubject: Spoofed Receipt\r\n';
     const server = net.createServer((socket) => {
@@ -136,8 +136,7 @@ describe('mod-email', () => {
             socket.write(`${tag} OK SELECT\r\n`);
           } else if (line.includes('FETCH')) {
             if (connIdx === 1) {
-              // Exceed 256 KiB single-line cap on batch FETCH to force per-message fallback
-              socket.write(`* 1 FETCH (BODYSTRUCTURE (${'a'.repeat(300_000)}))\r\n`);
+              socket.write('* 1 FETCH (BODYSTRUCTURE ("TEXT" {999999999999999}\r\n');
             } else {
               // Fallback FETCH returns NIL header followed by BODY[TEXT] literal on the same line
               socket.write(
@@ -387,7 +386,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('IMAP buffer-limit fallback preserves UID/FLAGS across unsolicited untagged responses and aborts on UIDVALIDITY rotation', async () => {
+  test('mails fetched one by one, as the memory had no room for all of them, keep their numbers and flags, and none is taken under new numbers', async () => {
     const createMockImapSocket = (
       responder: (cmd: string, emitData: (chunk: string) => void) => void,
     ): net.Socket => {
@@ -437,8 +436,7 @@ describe('mod-email', () => {
           else if (cmd.startsWith('A2 SELECT')) emit('* 1 EXISTS\r\n* OK [UIDVALIDITY 42]\r\nA2 OK selected\r\n');
           else if (cmd.startsWith('A2U UID FETCH')) emit('* 1 FETCH (UID 11)\r\nA2U OK done\r\n');
           else if (cmd.startsWith('A3 UID FETCH') && idx === 1) {
-            // Trigger buffer cap on initial batch fetch (>256 KiB single line)
-            emit(`* 1 FETCH (UID 11 BODYSTRUCTURE (${'A'.repeat(300_000)}))\r\nA3 OK done\r\n`);
+            emit('* 1 FETCH (UID 11 BODYSTRUCTURE ("TEXT" {999999999999999}\r\n');
           } else if (cmd.startsWith('A3 UID FETCH') && idx === 2) {
             const hdr = 'From: alice@example.test\r\nTo: u@example.test\r\nSubject: Hi\r\n\r\n';
             const body = 'Fallback body text';
@@ -475,7 +473,7 @@ describe('mod-email', () => {
               emit(`* 1 EXISTS\r\n* OK [UIDVALIDITY ${uv}]\r\nA2 OK selected\r\n`);
             } else if (cmd.startsWith('A2U UID FETCH')) emit('* 1 FETCH (UID 11)\r\nA2U OK done\r\n');
             else if (cmd.startsWith('A3 UID FETCH') && idx === 1) {
-              emit(`* 1 FETCH (UID 11 BODYSTRUCTURE (${'A'.repeat(300_000)}))\r\nA3 OK done\r\n`);
+              emit('* 1 FETCH (UID 11 BODYSTRUCTURE ("TEXT" {999999999999999}\r\n');
             }
           });
         },

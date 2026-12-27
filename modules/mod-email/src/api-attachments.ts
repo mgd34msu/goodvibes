@@ -42,23 +42,17 @@ export function mailApi(service: 'Gmail' | 'Outlook', request: AccountRequest, s
 // --- Gmail ---
 
 const GMAIL_MESSAGES = 'https://gmail.googleapis.com/gmail/v1/users/me/messages';
-/** How deep parts of a mail are looked for in each other. */
-const MAX_DEPTH = 12;
+/** So many levels of parts within parts are asked for at first, as each makes the address longer. Few mails have more. */
+const LEVELS_ASKED = 12;
 const PART_FIELDS = 'partId,mimeType,filename,headers,body(attachmentId,size)';
 
 /** Everything about the parts of a mail but what is in them, as the answer that is asked for. */
-function partFields(depth = MAX_DEPTH): string {
+function partFields(depth: number): string {
   return depth === 0 ? PART_FIELDS : `${PART_FIELDS},parts(${partFields(depth - 1)})`;
 }
 
 export function gmailMailUrl(gmailId: string, query: string): string {
   return buildContainedUrl(`${GMAIL_MESSAGES}/`, gmailId, query, 'Gmail messageId');
-}
-
-async function gmailParts(api: MailApi, gmailId: string, fields: string): Promise<GmailMessagePart | undefined> {
-  const mail = (await api.json(gmailMailUrl(gmailId, `?format=full&fields=${encodeURIComponent(`payload(${fields})`)}`))) as
-    { readonly payload?: GmailMessagePart } | undefined;
-  return mail && (mail.payload ?? {});
 }
 
 /**
@@ -87,17 +81,21 @@ function findPart(part: GmailMessagePart, partId: string): GmailMessagePart | un
 }
 
 export async function fetchGmailFile(api: MailApi, place: Extract<AttachmentPlace, { in: 'gmail' }>): Promise<Buffer | undefined> {
+  const urlFor = (fields: string): string => gmailMailUrl(place.mail, `?format=full&fields=${encodeURIComponent(fields)}`);
+  const partIn = (mail: unknown): GmailMessagePart | undefined => (
+    findPart((mail as { readonly payload?: GmailMessagePart }).payload ?? {}, place.part)
+  );
   // The id a file is fetched with is a new one each time the mail is asked for.
-  const payload = await gmailParts(api, place.mail, partFields());
-  const part = payload && findPart(payload, place.part);
-  if (!part) return undefined;
-  if (part.body?.attachmentId) {
-    return api.file(buildContainedUrl(`${gmailMailUrl(place.mail, '')}/attachments/`, part.body.attachmentId, '', 'Gmail attachmentId'), 'data');
+  const listed = await api.json(urlFor(`payload(${partFields(LEVELS_ASKED)})`));
+  if (listed === undefined) return undefined;
+  let part = partIn(listed);
+  if (!part?.body?.attachmentId) {
+    // What is in a small part comes only with the whole mail, as does a part that lies deeper than was asked for.
+    const mail = await api.file(urlFor('payload'), 'answer');
+    part = mail && partIn(JSON.parse(mail.toString('utf8')));
   }
-  // What is in a small part comes with the mail.
-  const answer = await api.file(gmailMailUrl(place.mail, '?format=full&fields=payload'), 'answer');
-  const mail = answer && (JSON.parse(answer.toString('utf8')) as { readonly payload?: GmailMessagePart });
-  const data = mail?.payload && findPart(mail.payload, place.part)?.body?.data;
+  const { attachmentId, data } = part?.body ?? {};
+  if (attachmentId) return api.file(buildContainedUrl(`${gmailMailUrl(place.mail, '')}/attachments/`, attachmentId, '', 'Gmail attachmentId'), 'data');
   return data === undefined ? undefined : Buffer.from(data, 'base64url');
 }
 

@@ -68,6 +68,12 @@
   contain-intrinsic-height: auto 3000px;
 }
 
+/* Half a line shows that there are more. */
+.gv-mail-receivers {
+  max-height: 4.5lh;
+  overflow-y: auto;
+}
+
 /* Diff Multibuffer */
 .gv-diff-file {
   border: 1px solid var(--line);

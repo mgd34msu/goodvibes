@@ -3,7 +3,7 @@ import { doInSteps, readBoundedJsonStrict, readFittingJson } from '@goodvibes/sa
 import type { AccountRequest } from './api-attachments.ts';
 import type { EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
-import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
+import { DEEPEST_PART, readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
 import { MailTextError, noteMissing, readLongTextJson, type MissingText } from './mail-text.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
@@ -91,8 +91,6 @@ interface GmailPart extends MailPart {
   readonly raw: GmailMessagePart;
 }
 
-const MAX_GMAIL_PART_DEPTH = 32;
-
 function headerOf(part: GmailMessagePart, name: string): string {
   return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
 }
@@ -112,7 +110,7 @@ function gmailPart(raw: GmailMessagePart, depth = 0): GmailPart {
     ...(raw.filename ? { filename: raw.filename } : {}),
     ...(/^\s*attachment\b/i.test(headerOf(raw, 'content-disposition')) ? { isAttached: true } : {}),
     ...(contentId ? { contentId } : {}),
-    ...(isWrapper ? { parts: depth < MAX_GMAIL_PART_DEPTH ? (raw.parts ?? []).map((child) => gmailPart(child, depth + 1)) : [] } : {}),
+    ...(isWrapper ? { parts: depth < DEEPEST_PART ? (raw.parts ?? []).map((child) => gmailPart(child, depth + 1)) : [] } : {}),
   };
 }
 

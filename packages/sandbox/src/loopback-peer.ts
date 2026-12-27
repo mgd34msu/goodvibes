@@ -337,8 +337,6 @@ const DARWIN_PROC_BSDINFO_UID_OFFSET = 20;
 const DARWIN_PROC_PIDT_SHORTBSDINFO = 13;
 const DARWIN_SHORTBSDINFO_SIZE = 64;
 const DARWIN_SHORTBSDINFO_PPID_OFFSET = 4;
-const DARWIN_SHORTBSDINFO_COMM_OFFSET = 16;
-const DARWIN_SHORTBSDINFO_COMM_SIZE = 16;
 /** `struct proc_pidcoalitioninfo`: the numbers of the two groups in which launchd starts each job, then three that are not used. */
 const DARWIN_PROC_PIDCOALITIONINFO = 20;
 const DARWIN_COALITIONINFO_SIZE = 40;
@@ -479,16 +477,14 @@ function loadDarwinLibProc(): DarwinLibProcFfi | null {
 }
 
 /** What macOS says about a process: see `ProcessFacts`. */
-export function darwinProcess(pid: number): { readonly name: string; readonly parent: number; readonly session: number; readonly job?: bigint } | null {
+export function darwinProcess(pid: number): { readonly parent: number; readonly session: number; readonly job?: bigint } | null {
   const lib = loadDarwinLibProc();
   if (!lib) return null;
   const facts = new Uint8Array(DARWIN_SHORTBSDINFO_SIZE);
   if (lib.proc_pidinfo(pid, DARWIN_PROC_PIDT_SHORTBSDINFO, 0n, facts, facts.byteLength) !== facts.byteLength) return null;
-  const name = facts.subarray(DARWIN_SHORTBSDINFO_COMM_OFFSET, DARWIN_SHORTBSDINFO_COMM_OFFSET + DARWIN_SHORTBSDINFO_COMM_SIZE);
   const job = new Uint8Array(DARWIN_COALITIONINFO_SIZE);
   const hasJob = lib.proc_pidinfo(pid, DARWIN_PROC_PIDCOALITIONINFO, 0n, job, job.byteLength) === job.byteLength;
   return {
-    name: new TextDecoder().decode(name).split('\0', 1)[0]!,
     parent: new DataView(facts.buffer).getInt32(DARWIN_SHORTBSDINFO_PPID_OFFSET, true),
     session: lib.getsid(pid),
     ...(hasJob ? { job: new DataView(job.buffer).getBigUint64(0, true) } : {}),

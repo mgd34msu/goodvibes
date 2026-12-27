@@ -108,11 +108,12 @@ export async function provisionOperation(
   const persist = input.persistConfig !== false;
 
   const warnings: string[] = [];
-  const { selectedAccount } = await discoverAccounts(client, {
+  const { accounts, selectedAccount } = await discoverAccounts(client, {
     accountId: input.accountId,
     configuredAccountId: config.accountId,
     warnings,
   });
+  ctx.state.noteAccounts(accounts);
   const accountId = cleanString(input.accountId) || selectedAccount?.id || config.accountId;
   if (!accountId) {
     throw new CloudflareControlPlaneError(
@@ -123,8 +124,7 @@ export async function provisionOperation(
   }
 
   const sameAccountConfig = !config.accountId || config.accountId === accountId ? config : null;
-  const prevProvisioned = ctx.state.readProvisioned();
-  const sameAccountProvisioned = prevProvisioned && prevProvisioned.accountId === accountId ? prevProvisioned : null;
+  const sameAccountProvisioned = ctx.state.readProvisionedIn(accountId);
   const needsZone = Boolean(
     components.dns || input.zoneId || input.zoneName || sameAccountConfig?.zoneId || sameAccountConfig?.zoneName,
   );
@@ -1527,6 +1527,11 @@ export async function provisionOperation(
       }
       const rollbackSteps = await rollbackProvisionedResources(client, rollbackTracker, ctx.secretStore);
       const stayed = rollbackSteps.filter(({ status }) => status !== 'ok').map(({ name, message }) => message ?? name);
+      if (ctx.isDisposed()) {
+        const { message, code, status } = cloudflareIsOver();
+        const left = isUnclear || stayed.length > 0 ? ' What was made for it by then stays at Cloudflare. GoodVibes finds it the next time.' : '';
+        throw new CloudflareControlPlaneError(`${message}${persist ? left : ''}`, code, status);
+      }
       const takenBack = stayed.length > 0
         ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
         : rollbackSteps.length > 0

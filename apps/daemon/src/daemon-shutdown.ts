@@ -55,7 +55,6 @@ export interface DaemonCleanupRefs {
   writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
   projectPlaces: ProjectPlaces | null;
-  forgetAgentFolders: (() => void) | null;
   secrets: EncryptedSecretsStore | null;
   decisionLog: SqliteDecisionLog | null;
   engine: SessionEngine | null;
@@ -96,7 +95,6 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     writtenFolders: null,
     sink: null,
     projectPlaces: null,
-    forgetAgentFolders: null,
     secrets: null,
     decisionLog: null,
     engine: null,
@@ -385,7 +383,6 @@ export function createDaemonStopper(deps: {
       await pluginsSaved();
       try { await sink.closeAsync(); } catch { /* ignore */ }
       cleanupRefs.projectPlaces?.stop();
-      cleanupRefs.forgetAgentFolders?.();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
       // Last, because everything is stored now, however long this takes.
@@ -557,7 +554,6 @@ export async function cleanupFailedStartup(deps: {
   await pluginsSaved?.();
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
   cleanupRefs.projectPlaces?.stop();
-  cleanupRefs.forgetAgentFolders?.();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
   try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }

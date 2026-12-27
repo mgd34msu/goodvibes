@@ -6,6 +6,9 @@
  * - Safe Trash-first deletion guard (never permanently expunges without `\Trash`)
  * - `APPEND` draft command formatting & `IDLE` notification detection
  */
+import { isUtf8 } from 'node:buffer';
+import { readCharacters } from '@goodvibes/contracts';
+import type { ImapResponseChunk } from './pinned-transport.ts';
 
 export interface SpecialUseMailboxes {
   readonly drafts?: string | undefined;
@@ -28,24 +31,12 @@ export function quoteImapString(value: string, label = 'argument'): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
-/**
- * Reconstruct RFC 3501 `LIST` response lines from literal-safe IMAP chunks,
- * inlining `{N}\r\n<literal>` mailbox names as IMAP quoted strings so `parseListedMailboxes`
- * resolves literal mailbox names cleanly.
- */
-export function inlineImapListChunks(
-  chunks: readonly { readonly line: string; readonly literal?: string | undefined }[],
-): string[] {
-  const lines: string[] = [];
-  for (const chunk of chunks) {
-    if (chunk.literal !== undefined && /\{\d+\+?\}$/.test(chunk.line)) {
-      const safeLit = quoteImapString(chunk.literal.replace(/[\r\n\0]+/g, ' '), 'mailbox');
-      lines.push(chunk.line.replace(/\{\d+\+?\}$/, () => safeLit));
-    } else {
-      lines.push(chunk.line);
-    }
-  }
-  return lines;
+/** A line of an answer with the literal behind it, `{N}\r\n<literal>`, written into it in quotes. */
+export function withLiteral({ line, literalBytes, charset }: ImapResponseChunk): string {
+  if (!literalBytes) return line;
+  const text = isUtf8(literalBytes) ? literalBytes.toString('utf8') : readCharacters(literalBytes, charset);
+  const quoted = quoteImapString(text.replace(/[\r\n\0]+/g, ' '), 'literal');
+  return line.replace(/\{\d+\+?\}$/, () => quoted);
 }
 
 /**

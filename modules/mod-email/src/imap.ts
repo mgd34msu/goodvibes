@@ -98,7 +98,7 @@ export const refusedByServer = (what: string, status: string): string => `The ma
 
 /** The first piece of a text, fetched along with the headers: enough for most mails. */
 export const FIRST_TEXT_BYTES = 16_384;
-/** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
+/** Further pieces of a longer text. */
 export const NEXT_TEXT_BYTES = 200 * 1024;
 
 /** The bytes a server answered for one section of a mail, sent as a literal or as a quoted string. */
@@ -106,7 +106,7 @@ export function readSectionPiece(
   chunks: readonly ImapResponseChunk[],
   section: string,
 ): { readonly origin: number | undefined; readonly bytes: Buffer } | undefined {
-  const re = new RegExp(`BODY\\[${section.replace(/\./g, '\\.')}\\]\\s*(?:<(\\d+)>)?\\s*(?:\\{\\d+\\}$|"((?:\\\\.|[^"\\\\])*)")`, 'i');
+  const re = new RegExp(`BODY\\[${section.replace(/\./g, '\\.')}\\]\\s*(?:<(\\d+)>)?\\s*(?:\\{\\d+\\}$|"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)")`, 'i');
   for (const chunk of chunks) {
     const m = re.exec(chunk.line);
     if (!m) continue;

@@ -14,6 +14,8 @@ export interface BegunThing {
   readonly zoneId?: string | undefined;
   /** The keys that had this name before, as two can have the same. They are not GoodVibes' to delete. */
   readonly others?: readonly string[] | undefined;
+  /** Cloudflare gave no clear answer, so it can be there, or come up yet. */
+  readonly isUnclear?: boolean | undefined;
 }
 
 /**
@@ -33,6 +35,10 @@ export class BegunThings {
     return this.store.readBegun().filter((thing) => thing.accountId === this.accountId && thing.kind === kind);
   }
 
+  unclear(kind: BegunKind): readonly BegunThing[] {
+    return this.all(kind).filter(({ isUnclear }) => isUnclear);
+  }
+
   private has(kind: BegunKind, name: string): boolean {
     return this.all(kind).some((thing) => thing.name === name);
   }
@@ -42,14 +48,35 @@ export class BegunThings {
     return this.all(kind).some((thing) => thing.name === name && !thing.others?.includes(id));
   }
 
-  add(thing: Omit<BegunThing, 'accountId'>): void {
-    if (this.has(thing.kind, thing.name)) return;
+  /** False if an earlier time has noted it already. */
+  add(thing: Omit<BegunThing, 'accountId'>): boolean {
+    if (this.has(thing.kind, thing.name)) return false;
     this.store.writeBegun([...this.store.readBegun(), { accountId: this.accountId, ...thing }]);
+    return true;
+  }
+
+  private mark(kind: BegunKind, name: string, isUnclear: boolean): void {
+    const things = this.store.readBegun();
+    const isIt = (thing: BegunThing): boolean => thing.accountId === this.accountId && thing.kind === kind && thing.name === name;
+    if (!things.some((thing) => isIt(thing) && Boolean(thing.isUnclear) !== isUnclear)) return;
+    this.store.writeBegun(things.map((thing) => {
+      if (!isIt(thing)) return thing;
+      const { isUnclear: _before, ...rest } = thing;
+      void _before;
+      return isUnclear ? { ...rest, isUnclear } : rest;
+    }));
+  }
+
+  /** It could not be made. The note stays when it isn't sure that it is not there: from this time, or from an earlier one. */
+  fail(kind: BegunKind, name: string, err: unknown, { isNew, others }: { readonly isNew: boolean; readonly others?: readonly string[] | undefined }): void {
+    if (mayBeDone(err)) this.mark(kind, name, true);
+    else if (isNew) this.drop(kind, name, others);
   }
 
   /** What is there now, made this time or found, gets into the records. True if GoodVibes made it, also when that was earlier. */
   take(kind: BegunKind, name: string): boolean {
     if (!this.has(kind, name)) return false;
+    this.mark(kind, name, false);
     this.ofThisTime.push({ kind, name });
     return true;
   }
@@ -73,16 +100,35 @@ export async function noting<T>(
   begun: BegunThings | undefined, thing: Omit<BegunThing, 'accountId'>, make: () => Promise<T>,
 ): Promise<T> {
   const { kind, name, others } = thing;
-  begun?.add(thing);
+  const isNew = begun?.add(thing) === true;
   try {
     const made = await make();
     begun?.take(kind, name);
     return made;
   } catch (err) {
     if (!begun) throw err;
-    if (!mayBeDone(err)) begun.drop(kind, name, others);
+    begun.fail(kind, name, err, { isNew, others });
     throw foundNextTime(err);
   }
+}
+
+/**
+ * Cloudflare can still have been at something when the next time looked for it at first. So that one looks once more when it
+ * is done, for what two can have the same name of, and what isn't there then counts as not made.
+ */
+export async function cameUpSince<T extends { readonly id: string; readonly name: string }>(
+  begun: BegunThings,
+  unclear: readonly BegunThing[],
+  { seen, list }: { readonly seen: readonly { readonly id: string; readonly name: string }[]; readonly list: () => Promise<readonly T[]> },
+): Promise<readonly T[]> {
+  if (unclear.length === 0) return [];
+  const now = await list().catch(() => undefined);
+  if (!now) return [];
+  const isNoted = ({ name, others }: BegunThing, row: T): boolean => row.name === name && !others?.includes(row.id);
+  for (const thing of unclear) {
+    if (!now.some((row) => isNoted(thing, row))) begun.drop(thing.kind, thing.name);
+  }
+  return now.filter((row) => !seen.some(({ id }) => id === row.id) && unclear.some((thing) => isNoted(thing, row)));
 }
 
 /** For a person. */
@@ -100,42 +146,45 @@ export function describeBegun({ kind, name }: BegunThing): string {
   }
 }
 
-/** Deletes it at Cloudflare, if it is there. */
-export async function removeBegun(client: CloudflareApiClient, { accountId, kind, name, zoneId, others }: BegunThing): Promise<void> {
-  const named = <T extends { readonly name: string }>(rows: readonly T[]): readonly T[] => rows.filter((row) => row.name === name);
+/** Deletes it at Cloudflare. False if it isn't there. */
+export async function removeBegun(client: CloudflareApiClient, { accountId, kind, name, zoneId, others }: BegunThing): Promise<boolean> {
+  const each = async (ids: readonly string[], remove: (id: string) => Promise<unknown>): Promise<boolean> => {
+    for (const id of ids) await remove(id);
+    return ids.length > 0;
+  };
+  const named = (rows: readonly { readonly id: string; readonly name: string }[]): readonly string[] =>
+    rows.filter((row) => row.name === name).map(({ id }) => id);
   switch (kind) {
-    case 'dns-record':
-      if (!zoneId) return;
-      for (const { id, name: its, comment } of await client.listDnsRecords(zoneId, { type: 'CNAME', name })) {
-        if (comment === DNS_RECORD_COMMENT && normalizeHostname(its) === normalizeHostname(name)) await client.deleteDnsRecord(zoneId, id);
-      }
-      return;
+    case 'dns-record': {
+      if (!zoneId) return false;
+      const own = (await client.listDnsRecords(zoneId, { type: 'CNAME', name }))
+        .filter((record) => record.comment === DNS_RECORD_COMMENT && normalizeHostname(record.name) === normalizeHostname(name));
+      return each(own.map(({ id }) => id), (id) => client.deleteDnsRecord(zoneId, id));
+    }
     case 'tunnel':
-      for (const { id, deletedAt } of named(await client.listTunnels(accountId, { name, isDeleted: false }))) {
-        if (!deletedAt) await client.deleteTunnel(accountId, id);
-      }
-      return;
-    case 'access-app':
-      for (const app of await client.listAccessApplications(accountId, { domain: name })) {
-        if (app.name === ACCESS_APP_NAME && normalizeHostname(app.domain) === name) await client.deleteAccessApplication(accountId, app.id);
-      }
-      return;
+      return each(named((await client.listTunnels(accountId, { name, isDeleted: false })).filter(({ deletedAt }) => !deletedAt)), (id) => client.deleteTunnel(accountId, id));
+    case 'access-app': {
+      const own = (await client.listAccessApplications(accountId, { domain: name }))
+        .filter((app) => app.name === ACCESS_APP_NAME && normalizeHostname(app.domain) === name);
+      return each(own.map(({ id }) => id), (id) => client.deleteAccessApplication(accountId, id));
+    }
     case 'service-token':
-      for (const { id } of named(await client.listAccessServiceTokens(accountId))) await client.deleteAccessServiceToken(accountId, id);
-      return;
+      return each(named(await client.listAccessServiceTokens(accountId)), (id) => client.deleteAccessServiceToken(accountId, id));
     case 'key':
-      for (const { id } of named(await client.readUserTokens())) if (!others?.includes(id)) await client.revokeUserToken(id);
-      return;
-    case 'queue':
-      for (const { queueId, queueName } of await client.listQueues(accountId)) if (queueName === name) await client.deleteQueue(accountId, queueId);
-      return;
-    case 'kv':
-      for (const { id, title } of await client.listKvNamespaces(accountId)) if (title === name) await client.deleteKvNamespace(accountId, id);
-      return;
-    case 'r2':
-      for (const bucket of named(await client.listR2Buckets(accountId))) await client.deleteR2Bucket(accountId, bucket.name);
-      return;
+      return each(named(await client.readUserTokens()).filter((id) => !others?.includes(id)), (id) => client.revokeUserToken(id));
+    case 'queue': {
+      const own = (await client.listQueues(accountId)).filter(({ queueName }) => queueName === name);
+      return each(own.map(({ queueId }) => queueId), (id) => client.deleteQueue(accountId, id));
+    }
+    case 'kv': {
+      const own = (await client.listKvNamespaces(accountId)).filter(({ title }) => title === name);
+      return each(own.map(({ id }) => id), (id) => client.deleteKvNamespace(accountId, id));
+    }
+    case 'r2': {
+      const own = (await client.listR2Buckets(accountId)).filter((bucket) => bucket.name === name);
+      return each(own.map((bucket) => bucket.name), (bucketName) => client.deleteR2Bucket(accountId, bucketName));
+    }
     case 'secrets-store':
-      for (const { id } of named(await client.listSecretsStores(accountId))) await client.deleteSecretsStore(accountId, id);
+      return each(named(await client.listSecretsStores(accountId)), (id) => client.deleteSecretsStore(accountId, id));
   }
 }

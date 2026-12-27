@@ -55,8 +55,8 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer,
+  cleanRpcOutputForPrincipal,
   isAdminPrincipal, isPeerPrincipal,
-  isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
@@ -249,19 +249,6 @@ export function registerProviderRpcs(
         })),
         ...pluginProviders,
       ];
-      if (isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) {
-        // Enough to choose a model. Addresses and keys are for who may set a provider up.
-        return {
-          providers: providers.map((p) => ({
-            id: p.id,
-            ...('displayName' in p ? { displayName: p.displayName } : { name: p.name }),
-            configured: p.configured,
-            defaultModels: p.defaultModels,
-            ...('localOnly' in p ? { localOnly: p.localOnly } : {}),
-            ...('accountModelsOnly' in p ? { accountModelsOnly: p.accountModelsOnly } : {}),
-          })),
-        };
-      }
       return { providers: providers.map((p) => (!p.configured || ('hold' in p && p.hold) ? p : { ...p, hold: nativeDriver?.keyHold(p.id) })) };
     },
   });
@@ -1168,8 +1155,8 @@ export function registerProviderRpcs(
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      assertPluginSurfaceCaller();
-      return {
+      const caller = assertPluginSurfaceCaller();
+      return cleanRpcOutputForPrincipal({
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
           panelId: panel.id,
@@ -1178,7 +1165,7 @@ export function registerProviderRpcs(
           ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
           ...(panel.description !== undefined ? { description: panel.description } : {}),
         })),
-      };
+      }, caller);
     },
   });
 
@@ -1256,9 +1243,9 @@ export function registerProviderRpcs(
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller();
+      const caller = assertPluginSurfaceCaller();
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
-      return sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
     },
   });
 
@@ -1272,8 +1259,8 @@ export function registerProviderRpcs(
       limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
     }),
     handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
-      assertPluginSurfaceCaller();
-      return { rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) };
+      const caller = assertPluginSurfaceCaller();
+      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
     },
   });
 

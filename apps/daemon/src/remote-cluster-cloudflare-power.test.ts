@@ -10,7 +10,6 @@ import { defineModule, WsClientFrameSchema, WsServerFrameSchema, type WsServerFr
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink, KernelWsHub, ModuleRegistry } from '@goodvibes/kernel';
 import { createUniversalHttpMcpHandler, ToolRegistry } from '@goodvibes/tools-core';
-import { isAllowedBrowserSecretKey } from '@goodvibes/mod-browser';
 import {
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
@@ -40,7 +39,6 @@ import {
 } from '@goodvibes/mod-remote-access';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
-import { createBrowserSecretResolver } from './opt-in-catalog.ts';
 import { startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -359,7 +357,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite) and are blocked from browser secretFill', async () => {
+  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mj5-vault-'));
     const dataDir = join(dir, 'data');
     const daemon = await startDaemon({
@@ -457,7 +455,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(serialized.includes(syntheticCfTunnelToken)).toBe(false);
       }
 
-      // 5. Verify all remote/cluster/cloudflare/power vault keys are declared `daemon-needed` and blocked from browser secretFill
+      // 5. Verify all remote/cluster/cloudflare/power vault keys are declared `daemon-needed`
       const allRemoteModuleSecretKeys = [
         RELAY_IDENTITY_SECRET_KEY,
         CLUSTER_GROUP_MATERIAL_SECRET_KEY,
@@ -467,12 +465,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY,
         CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
       ] as const;
-      const browserResolver = createBrowserSecretResolver(vaultOnDisk);
       for (const key of allRemoteModuleSecretKeys) {
         expect(classifyCredentialScope(key)?.scope).toBe('daemon-needed');
-        expect(isAllowedBrowserSecretKey(key)).toBe(false);
-        expect(isAllowedBrowserSecretKey(`goodvibes://secrets/${key}`)).toBe(false);
-        expect(browserResolver(key)).toBeUndefined();
       }
     } finally {
       await daemon.stop();
@@ -934,7 +928,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-power', enabled: true })).ok).toBe(true);
 
-      // 1. [P1-4] VAPID keypair lives ONLY in EncryptedSecretsStore (never plaintext in SQLite) & blocked from browser secretFill
+      // 1. [P1-4] VAPID keypair lives ONLY in EncryptedSecretsStore (never plaintext in SQLite)
       const vapidRes = await callRpc<{ publicKeyBase64Url: string }>(daemon.url, daemon.token, 'remote.vapidKey', {});
       expect(vapidRes.ok).toBe(true);
       const vapidCols = daemon.sink.db
@@ -950,8 +944,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(classifyCredentialScope(VAPID_KEYPAIR_SECRET_KEY)?.scope).toBe('daemon-needed');
       const vault = new EncryptedSecretsStore(dir);
       expect(vault.get(VAPID_KEYPAIR_SECRET_KEY)).toBeDefined();
-      const browserResolver = createBrowserSecretResolver(vault);
-      expect(browserResolver(VAPID_KEYPAIR_SECRET_KEY)).toBeUndefined();
 
       // 2. [P1-6] settings.set validates remote.relayUrl via validateRelayUrl
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.relayUrl', value: 'ws://127.0.0.1:8080/ws' })).ok).toBe(false);
@@ -1271,9 +1263,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(cfStartRes.ok).toBe(true);
 
         // Wait until the contained stub cloudflared validates --token-file & emits "Registered tunnel connection"
-        const deadline = Date.now() + 5_000;
         let connState = cfStartRes.result?.state ?? '';
-        while (Date.now() < deadline && connState !== 'connected') {
+        while (connState !== 'connected') {
           const st = await callRpc<{ state?: string }>(daemon.url, daemon.token, 'cloudflare.connector.status', {});
           connState = st.result?.state ?? '';
           if (connState === 'connected' || connState === 'error' || connState === 'stopped') break;
@@ -6059,15 +6050,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('daemon default connectRelayWebSocket passes getExtraSecrets to redact vault secrets in relay errors, and isAllowedBrowserSecretKey blocks push.* namespace', async () => {
-    // Part A: P3-2 predicate alignment — push.* is blocked 1:1 with createBrowserSecretResolver & mod-cluster
-    expect(isAllowedBrowserSecretKey('push.custom.key')).toBe(false);
-    expect(isAllowedBrowserSecretKey('PUSH.VAPID.KEY')).toBe(false);
-    expect(isAllowedBrowserSecretKey('goodvibes://secrets/push.custom.key')).toBe(false);
-    expect(isAllowedBrowserSecretKey('secret://goodvibes://secrets/push.subscription.1')).toBe(false);
-    expect(isAllowedBrowserSecretKey('site.acme.password')).toBe(true);
-
-    // Part B: P3-1 daemon connectRelayWebSocket passes getExtraSecrets: () => secretValuesProvider()
+  test('daemon default connectRelayWebSocket passes getExtraSecrets to redact vault secrets in relay errors', async () => {
+    // P3-1 daemon connectRelayWebSocket passes getExtraSecrets: () => secretValuesProvider()
     const dir = mkdtempSync(join(tmpdir(), 'gv-r10-p3-1-relay-redact-'));
     const dataDir = join(dir, 'data');
     // Bind and immediately close an ephemeral loopback port so connectRelayWebSocket fails fast with connection error

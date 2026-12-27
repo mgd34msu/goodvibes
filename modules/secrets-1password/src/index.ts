@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, whyNotSent, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -95,8 +95,6 @@ function said({ exitCode, stdout, stderr, timedOut }: OpAnswer, secrets: readonl
 export interface OnePasswordServiceOptions {
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly listVaultKeys?: (() => readonly string[]) | undefined;
-  /** The server that a saved token was saved for. */
-  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
 }
 
 export class OnePasswordService {
@@ -178,36 +176,8 @@ export class OnePasswordService {
   }
 
   private validateConnectHost(): string | undefined {
-    const vaultConnectHost = this.options?.vaultSecretResolver?.('OP_CONNECT_HOST')?.trim();
-    const envConnectHost = this.env['OP_CONNECT_HOST']?.trim();
-    const vaultConnectToken = this.options?.vaultSecretResolver?.('OP_CONNECT_TOKEN')?.trim();
-    const vaultServiceAccountToken = this.options?.vaultSecretResolver?.('OP_SERVICE_ACCOUNT_TOKEN')?.trim();
-    const hasVaultSession = Boolean(
-      this.options?.vaultSecretResolver
-      && (this.options.listVaultKeys?.() ?? []).some(
-        (k) => /^OP_SESSION_/i.test(k) && Boolean(this.options?.vaultSecretResolver?.(k)?.trim()),
-      ),
-    );
-    const hasVaultAuth = Boolean(vaultConnectToken || vaultServiceAccountToken || hasVaultSession);
-    if (hasVaultAuth && !vaultConnectHost && envConnectHost) {
-      throw new Error(
-        'The sign-in for 1Password is saved in GoodVibes, but the address of its Connect server (OP_CONNECT_HOST) is only set in the environment GoodVibes was started in. Save the address in GoodVibes too, or take it out of the environment.',
-      );
-    }
-    const rawHost = hasVaultAuth
-      ? vaultConnectHost
-      : (vaultConnectHost || envConnectHost);
-    if (rawHost === undefined || rawHost.length === 0) {
-      return undefined;
-    }
-    const problem = whyNotSent(
-      'OP_CONNECT_TOKEN',
-      { value: vaultConnectToken || this.env['OP_CONNECT_TOKEN'], isSaved: Boolean(vaultConnectToken) },
-      { value: rawHost, isSaved: Boolean(vaultConnectHost) },
-      { env: this.env, savedFor: this.options?.serverOfToken },
-    );
-    if (problem !== undefined) throw new Error(problem);
-    return assertSafeServiceBaseUrl(rawHost, '1Password Connect host');
+    const host = this.options?.vaultSecretResolver?.('OP_CONNECT_HOST')?.trim() || this.env['OP_CONNECT_HOST']?.trim();
+    return host ? assertSafeServiceBaseUrl(host, '1Password Connect host') : undefined;
   }
 
   private getRedactionSecrets(): string[] {

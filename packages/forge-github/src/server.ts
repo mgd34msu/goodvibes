@@ -14,8 +14,6 @@ export interface SavedKeys {
   readonly get: (key: string) => string | undefined;
   /** Also true for one that can't be read. */
   readonly isSaved: (key: string) => boolean;
-  /** The server that it was saved for, where that is noted. */
-  readonly savedFor: (key: string) => string | undefined;
 }
 
 export const GITHUB_COM: GitHubServer = { apiBaseUrl: 'https://api.github.com', ownHost: undefined };

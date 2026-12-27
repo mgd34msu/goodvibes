@@ -68,8 +68,7 @@ function variableChange(known: AccountVariable, { value, isSecret, isRemoved }: 
   if (isRemoved) return { name, value: null };
   // An empty box over a stored value means that it stays.
   if (known.isStored) return value ? { name, value } : undefined;
-  // One that was entered for another address or program may be the right one for this too.
-  const isSame = (value ?? known.value) === known.value && !(known.isForOther && value) && (isSecret ?? known.isSecret) === known.isSecret;
+  const isSame = (value ?? known.value) === known.value && (isSecret ?? known.isSecret) === known.isSecret;
   return isSame ? undefined : { name, ...(value === undefined ? {} : { value }), isSecret: isSecret ?? known.isSecret };
 }
 
@@ -80,7 +79,7 @@ export function draftChange(account: ProgramAccountSettings, draft: AccountDraft
   const fields = Object.entries(draft.fields).filter(([id, value]) => {
     const isStored = account.storedFields.includes(id);
     if (known.find((field) => field.id === id)?.kind === 'secret' && isStored) return value !== '';
-    return (value ?? '') !== (account.fields[id] ?? '') || Boolean(value && account.fieldsForOther?.includes(id));
+    return (value ?? '') !== (account.fields[id] ?? '');
   });
   const variables = [
     ...account.variables.flatMap((variable) => variableChange(variable, draft.variables[variable.name] ?? {}) ?? []),

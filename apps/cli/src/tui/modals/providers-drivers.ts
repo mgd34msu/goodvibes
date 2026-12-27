@@ -735,11 +735,9 @@ export function buildProvidersModal(input: {
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
     if (input.mode === 'set-key' && keyTarget) {
-      const known = input.providers.find(({ id }) => id === keyTarget.id);
-      const keyPlace = known?.keyPlace;
+      const keyPlace = input.providers.find(({ id }) => id === keyTarget.id)?.keyPlace;
       return [
         { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
-        ...(known?.hold?.why === 'other-server' ? holdReasonLines(known, tokens) : []),
         { text: '', typed: typedHidden(input.keyDraft, input.cursor), style: { fg: tokens.text } },
         { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
         ...(keyPlace?.isVariable ? [{ text: providerKeyLine({ keyPlace }, keyTarget.apiKeyEnv ?? ''), style: { fg: tokens.warning } }] : []),

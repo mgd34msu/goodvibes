@@ -919,7 +919,6 @@ export function authorizePrincipalSessionScope(
 
 export const SESSION_CEILING_SETTING_PREFIX = 'session.ceiling.';
 export const LOCAL_EMBEDDINGS_KEY_BINDING_SETTING = 'local.embeddings.apiKeyBinding';
-export const LOCAL_EMBEDDINGS_REPLICATED_SETTING = 'local.embeddings.fromCluster';
 
 export interface SessionCeilingRecord {
   readonly permissionCeiling?: PermissionMode | undefined;

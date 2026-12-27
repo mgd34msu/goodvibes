@@ -47,8 +47,6 @@ export interface HomeAssistantClientOptions {
   readonly exposure?: HomeAssistantExposurePort | undefined;
   readonly taintLedger?: HomeAssistantTaintLedgerPort | undefined;
   readonly secretStore?: HomeAssistantSecretStorePort | undefined;
-  /** The server that a saved token was saved for. */
-  readonly serverOfToken?: ((key: string) => Promise<string | undefined> | string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly db?: Database | undefined;
@@ -667,8 +665,6 @@ export class HomeAssistantClient {
         ? undefined
         : async (name) => this.resolveExternalRefAsync(await secretResolverAsync(name), kindOf(name)),
       readEnv: (name) => this.lookupEnvAsync(name, kindOf(name)),
-      env: this.env,
-      savedFor: this.options?.serverOfToken,
     });
     if (!address || !token) throw new NotConfiguredError();
     return {

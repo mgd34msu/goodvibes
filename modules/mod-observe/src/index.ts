@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir, platform, release, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  cantBeRead, defineModule, firstChars, hasLineBreak, isAtServerOf, KEEPS_NO_KEYS, type GoodVibesModule, type KeyPlaces,
+  cantBeRead, defineModule, firstChars, hasLineBreak, KEEPS_NO_KEYS, type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { DECISIONS_KEPT_DAYS } from '@goodvibes/contracts/decision-model';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -78,13 +78,13 @@ export interface ObserveServiceOptions {
   readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
   readonly getOtlpAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
   readonly getOtlpAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
-  /** Where the Authorization header is kept, with the address it is for. */
-  readonly secretStore?: (KeyPlaces & {
+  /** Where the Authorization header is kept. */
+  readonly secretStore?: {
     getAsync(key: string): Promise<string | undefined>;
-    set(key: string, value: string, isFor?: string): void;
+    set(key: string, value: string): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
-  }) | undefined;
+  } | undefined;
   readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
@@ -179,9 +179,7 @@ export class ObserveService {
 
     this.secretStore = opts.secretStore;
     const savedOtlp = this.loadOtlpConfig();
-    // GoodVibes up to 4.4 sent the header to whatever address was entered: it is for the one that is entered now.
-    this.noteHeaderIsFor(savedOtlp?.endpoint);
-    const getAuthHeaderAsync = (goesTo: string): Promise<string | undefined> => this.headerFor(goesTo, opts);
+    const getAuthHeaderAsync = (): Promise<string | undefined> => this.authHeader(opts);
     let exporter: OtlpExporter;
     try {
       exporter = new OtlpExporter({
@@ -217,19 +215,10 @@ export class ObserveService {
     this.syncVolumeMonitor(true);
   }
 
-  private noteHeaderIsFor(address: string | undefined): void {
-    this.secretStore?.noteFor?.({ [OTLP_HEADER_KEY]: address || undefined });
-  }
-
   /** What is saved comes before what stands where GoodVibes was started, also when it can't be read. */
-  private async headerFor(
-    goesTo: string,
-    { getOtlpAuthHeader, getOtlpAuthHeaderAsync }: ObserveServiceOptions,
-  ): Promise<string | undefined> {
+  private async authHeader({ getOtlpAuthHeader, getOtlpAuthHeaderAsync }: ObserveServiceOptions): Promise<string | undefined> {
     const store = this.secretStore;
     if (!store?.has?.(OTLP_HEADER_KEY)) return this.askForKey(async () => (getOtlpAuthHeaderAsync ? getOtlpAuthHeaderAsync() : getOtlpAuthHeader?.()));
-    const isFor = store.savedFor?.(OTLP_HEADER_KEY);
-    if (isFor && !isAtServerOf(goesTo, isFor)) return undefined;
     const saved = await this.askForKey(() => store.getAsync(OTLP_HEADER_KEY));
     if (saved === undefined) throw new Error(cantBeRead(OTLP_HEADER_KEY));
     return saved;
@@ -490,7 +479,7 @@ export class ObserveService {
     }));
   }
 
-  /** `authorization` is the header for the address in `patch`; `null` removes the saved one. */
+  /** `authorization` is the header that goes along; `null` removes the saved one. */
   configureOtlp({ authorization, ...patch }: OtlpConfigPatch & { readonly authorization?: string | null | undefined }): OtlpConfig {
     if (this.disposed) {
       throw new Error('ObserveService is disposed');
@@ -514,10 +503,8 @@ export class ObserveService {
           next.maxQueueSize,
           next.maxRetries,
         );
-        if (authorization) this.secretStore?.set('OTEL_EXPORTER_OTLP_AUTH_HEADER', authorization, next.endpoint || undefined);
+        if (authorization) this.secretStore?.set('OTEL_EXPORTER_OTLP_AUTH_HEADER', authorization);
         else if (authorization === null) this.secretStore?.delete(OTLP_HEADER_KEY);
-        // One that was entered by its name under Keys and Passwords is for the address that stood here then.
-        else this.noteHeaderIsFor(prev.endpoint || next.endpoint);
       })();
     } catch (err) {
       this.otlp.configure(prev);
@@ -539,11 +526,7 @@ export class ObserveService {
   }
 
   getOtlpStatus(): OtlpStatusSnapshot {
-    const status = this.otlp.status();
-    const headerIsFor = this.secretStore?.has?.(OTLP_HEADER_KEY)
-      ? this.secretStore.savedFor?.(OTLP_HEADER_KEY) ?? status.endpoint
-      : undefined;
-    return { ...status, ...(headerIsFor !== undefined ? { headerIsFor } : {}) };
+    return { ...this.otlp.status(), hasKey: this.secretStore?.has?.(OTLP_HEADER_KEY) ?? false };
   }
 
   async flushOtlp(): Promise<{ readonly exported: number; readonly failed: number; readonly status: OtlpStatusSnapshot }> {

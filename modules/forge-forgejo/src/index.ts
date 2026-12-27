@@ -127,7 +127,6 @@ export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -159,7 +158,6 @@ export class ForgejoService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
     });
   }
 

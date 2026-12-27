@@ -46,7 +46,6 @@ import {
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   reclampAllSessionCeilingsForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
@@ -105,7 +104,6 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
 /** Written by the service alone. */
 const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
 ]);
@@ -1065,9 +1063,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1337,9 +1332,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(keptByGoodVibes(p.key));
       }
-      if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
-        throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');
-      }
       if (p.key === 'embeddings.apiKeyOrigin') {
         if (p.value !== null && typeof p.value !== 'string') {
           throw new Error('embeddings.apiKeyOrigin must be a string or null');
@@ -1478,9 +1470,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {

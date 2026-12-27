@@ -3,13 +3,11 @@ import { z } from 'zod';
 import {
   cantBeRead,
   defineModule,
-  isKeyFor,
   joinSpoken,
   notEntered,
   speechLanguage,
   speechRequests,
   spokenText,
-  whyNotSent,
   type EnteredKey,
   type GoodVibesModule,
   type OutsideKey,
@@ -116,9 +114,6 @@ const EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|
  */
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const URL_CONFIG_KEYS = new Set(['OPENAI_BASE_URL', 'GOODVIBES_WHISPER_URL', 'GOODVIBES_PIPER_URL']);
-/** The keys of Google's models are for its speech too. */
-const KEYS_OF_GEMINI = new Set(['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
-const GEMINI_SERVER = 'https://generativelanguage.googleapis.com';
 
 function failClosedSecretValue(raw: string | undefined, isUrlKey = false): string | undefined {
   const trimmed = raw?.trim();
@@ -249,8 +244,6 @@ export class VoiceService {
       readonly device?: (() => string) | undefined;
       readonly hasOnlyItsOwn?: (() => boolean) | undefined;
     } = {},
-    /** The server that a saved key was saved for. */
-    private readonly savedFor?: (key: string) => Promise<string | undefined> | string | undefined,
     /** What is known of a key that another password manager keeps, without waiting for that one. */
     private readonly outsideKey?: (key: string) => OutsideKey | undefined,
   ) {
@@ -368,19 +361,13 @@ export class VoiceService {
   private async lookupAsync(key: string): Promise<string | undefined> {
     const isUrlKey = URL_CONFIG_KEYS.has(key);
     const vault = await this.lookupVaultDetailedAsync(key, isUrlKey);
-    return vault.present && !await this.isForOther(key) ? vault.value : this.lookupEnvAsync(key);
-  }
-
-  /** Whether a saved key of Google's models is for another server than Google's. Then it isn't used here. */
-  private async isForOther(key: string): Promise<boolean> {
-    return KEYS_OF_GEMINI.has(key) && !isKeyFor(GEMINI_SERVER, await this.savedFor?.(key));
+    return vault.present ? vault.value : this.lookupEnvAsync(key);
   }
 
   /** Why none of these keys gave anything: what is set can't be read, or nothing is set. */
   private async nothingFor(...keys: readonly [string, ...string[]]): Promise<Error> {
     for (const key of keys) {
-      const isSet = this.env[key]?.trim() || (!await this.isForOther(key) && (await this.lookupVaultDetailedAsync(key, URL_CONFIG_KEYS.has(key))).present);
-      if (isSet) return this.unreadable(key);
+      if (this.env[key]?.trim() || (await this.lookupVaultDetailedAsync(key, URL_CONFIG_KEYS.has(key))).present) return this.unreadable(key);
     }
     return new Error(notEntered(keys[0]));
   }
@@ -401,9 +388,6 @@ export class VoiceService {
     if (!key.value) throw await this.nothingFor('OPENAI_API_KEY');
     const address = await this.enteredAsync('OPENAI_BASE_URL');
     if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw this.unreadable('OPENAI_BASE_URL');
-    const isFor = key.isSaved ? await this.savedFor?.('OPENAI_API_KEY') : undefined;
-    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: () => isFor });
-    if (problem !== undefined) throw new Error(problem);
     return { apiKey: key.value, baseUrl: address.value ?? 'https://api.openai.com/v1' };
   }
 
@@ -464,7 +448,7 @@ export class VoiceService {
     /** The list does not wait for another password manager: its key counts as there until that one says it does not give it. */
     const isThere = async (key: string): Promise<boolean> => {
       const kept = this.outsideKey?.(key);
-      return kept ? kept.problem === undefined && !await this.isForOther(key) : Boolean(await this.lookupAsync(key));
+      return kept ? kept.problem === undefined : Boolean(await this.lookupAsync(key));
     };
     const [openai, elevenlabs, deepgram, gSpeech, gApi, azKey, azReg, whisper, piper] = await Promise.all([
       isThere('OPENAI_API_KEY'),

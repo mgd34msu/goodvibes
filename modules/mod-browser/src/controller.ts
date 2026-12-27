@@ -31,6 +31,7 @@ import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, 
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
+import type { PageOrigin, PageTrail } from './page-trail.ts';
 import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
 import {
   clearPagesImpl,
@@ -86,6 +87,7 @@ export class BrowserController {
   private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
   private readonly cardMarks = new Map<string, string>();
+  private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -658,6 +660,7 @@ export class BrowserController {
       controlFrames: this.controlFrames,
       controlRefs: this.controlRefs,
       cardMarks: this.cardMarks,
+      pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
@@ -804,6 +807,12 @@ export class BrowserController {
   frameOfControl(pageId: string, ref: string): { readonly url: string; readonly around?: readonly string[] | undefined } | undefined {
     const placed = this.controlFrames.get(pageId)?.get(ref);
     return placed && BrowserController.addressesOf(placed);
+  }
+
+  /** For `mod-payments` only: from where a page was reached. */
+  originOfPage(pageId: string, sessionId: string): PageOrigin {
+    this.assertPageOwnedBySession(pageId, sessionId);
+    return this.pageTrails.get(pageId)?.origin() ?? { sites: [] };
   }
 
   /** For `mod-payments` only: the frames of a page with a field for a card in them that can be seen. */

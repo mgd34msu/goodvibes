@@ -47,8 +47,8 @@ export interface PurchaseWindowRecord {
    * still has it was approved without an answer.
    */
   readonly buysAt?: number | undefined;
-  /** The payment service or other host of the shop whose frame takes the card, as the user is told before the purchase. */
-  readonly cardGoesTo?: string | undefined;
+  /** The payment services or other hosts of the shop that may take the card, as the user is told before the purchase. */
+  readonly cardGoesTo?: readonly string[] | undefined;
   /** The one that got it. */
   readonly cardWentTo?: string | undefined;
   readonly createdAt: number;
@@ -263,7 +263,7 @@ export class PurchaseWindowManager {
       state: row.state as PurchaseWindowState,
       agentWaits: row.agent_waits === 1,
       ...(row.buys_at !== null ? { buysAt: row.buys_at } : {}),
-      ...(row.card_goes_to !== null ? { cardGoesTo: row.card_goes_to } : {}),
+      ...(row.card_goes_to !== null ? { cardGoesTo: row.card_goes_to.split(' ') } : {}),
       ...(row.card_went_to !== null ? { cardWentTo: row.card_went_to } : {}),
       createdAt: row.created_at,
       expiresAt: row.expires_at,
@@ -347,7 +347,7 @@ export class PurchaseWindowManager {
     readonly shippingAddressId?: string | undefined;
     readonly agentWaits?: boolean | undefined;
     readonly buysAt?: number | undefined;
-    readonly cardGoesTo?: string | undefined;
+    readonly cardGoesTo?: readonly string[] | undefined;
     /** How long it waits for the user. */
     readonly ttlMs?: number | undefined;
   }): PurchaseWindowRecord {
@@ -399,7 +399,7 @@ export class PurchaseWindowManager {
       input.shippingAddressId ?? null,
       input.agentWaits ? 1 : 0,
       input.buysAt ?? null,
-      input.cardGoesTo ?? null,
+      input.cardGoesTo?.join(' ') ?? null,
       now,
       expiresAt,
     );

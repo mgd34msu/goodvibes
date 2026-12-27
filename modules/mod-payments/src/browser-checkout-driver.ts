@@ -6,6 +6,7 @@ import type { CardFieldGuard } from './card-redaction.ts';
 import {
   fillCard,
   parseHttpsUrlWithoutUserinfo,
+  receiverAt,
   registrableDomain,
   type ApprovedCheckoutDecision,
   type CardFieldSelectors,
@@ -24,9 +25,11 @@ import {
   type OrderAnswerTiming,
   type OrderListReading,
   type OrderReading,
+  type OtherPlace,
 } from './order-answer.ts';
 import { answeringPlaces, placeOfButton, readTotal } from './order-frames.ts';
 import { readPage } from './page-reading.ts';
+import { isServicePage, sayPageRefused } from './payment-services.ts';
 import { firstChars } from '@goodvibes/contracts';
 import type { PurchaseWindowRecord } from './checkout-flow.ts';
 
@@ -51,10 +54,19 @@ export interface TermsCheck {
   readonly frame?: CheckoutFrame | undefined;
   /** What was shown before the order, so that the answer to it can be told from that. */
   readonly before?: Parameters<typeof waitForOrderAnswer>[0]['before'] | undefined;
-  /** The order can't be sent with this button. The total is right. */
-  readonly isAboutButton?: boolean | undefined;
+  /** The page does not show the approved total. */
+  readonly isAboutTotal?: boolean | undefined;
   /** The fields that the card was filled into are empty again. */
   readonly isCardGone?: boolean | undefined;
+}
+
+interface PayPage {
+  readonly url: string;
+  readonly title: string;
+  readonly text: string;
+  readonly isShop: boolean;
+  /** It speaks of a payment, as a payment service does. With a payment link that is the shop's page as well. */
+  readonly isService: boolean;
 }
 
 /** An order that was sent stays sent: when its answer can't be read, what became of it is unclear. */
@@ -130,14 +142,9 @@ export class BrowserCheckoutDriver {
         reason: 'Refused checkout verification: checkout/credential page must use https: without URL userinfo.',
       };
     }
-    const currentReg = registrableDomain(url);
-    const approvedReg = registrableDomain(params.decision.approvedDomain);
-    if (!currentReg || !approvedReg || currentReg !== approvedReg) {
-      return {
-        ok: false,
-        reason: `Page domain "${currentReg || 'unknown'}" drifted from approved merchant "${approvedReg || 'unknown'}"`,
-      };
-    }
+    const { approvedDomain, sessionId } = params.decision;
+    const onPage = receiverAt(this.engine, params.pageId, sessionId, url, approvedDomain);
+    if ('refused' in onPage) return { ok: false, reason: sayPageRefused(onPage, approvedDomain) };
     if (!this.engine.observeCheckoutSnapshot && !this.engine.snapshotControls) {
       return {
         ok: false,
@@ -155,27 +162,22 @@ export class BrowserCheckoutDriver {
       };
     }
     const verifiedOrigin = parsedSnapUrl.origin;
-    const snapReg = registrableDomain(snap.url);
-    if (!snapReg || snapReg !== approvedReg) {
-      return {
-        ok: false,
-        reason: `Page snapshot domain "${snapReg || 'unknown'}" drifted from approved checkout domain "${approvedReg}".`,
-      };
-    }
+    const inSnapshot = receiverAt(this.engine, params.pageId, sessionId, snap.url, approvedDomain);
+    if ('refused' in inSnapshot) return { ok: false, reason: sayPageRefused(inSnapshot, approvedDomain) };
     const { textExcerpt, title, frameTexts } = snap;
     const { approvedTotalMinor: totalMinor, currency } = params.decision;
     const read = await this.readFrames(params.pageId, params.decision.sessionId);
     const { ok, reason } = await readTotal({
       page: { title, text: textExcerpt, frameTexts },
       frames: read.frames,
-      shopDomain: approvedReg,
+      shopDomain: approvedDomain,
       approved: formatMinorUnits(totalMinor, currency),
-      readTerms: (shownTitle, text) => readPage('readApprovedTerms', { title: shownTitle, text, totalMinor, currency, shop: approvedReg }),
+      readTerms: (shownTitle, text) => readPage('readApprovedTerms', { title: shownTitle, text, totalMinor, currency, shop: approvedDomain }),
     }).catch((err: Error) => ({ ok: false, reason: `The checkout page could not be checked: ${err.message}` }));
-    if (!ok) return { ok, reason, textExcerpt };
+    if (!ok) return { ok, reason, textExcerpt, isAboutTotal: true };
     const { submitRef } = params;
-    const button = submitRef === undefined ? {} : placeOfButton(submitRef, this.engine.frameOfControl?.(params.pageId, submitRef), read, approvedReg);
-    if ('refused' in button) return { ok: false, reason: button.refused, textExcerpt, isAboutButton: true, isCardGone: button.isCardGone };
+    const button = submitRef === undefined ? {} : placeOfButton(submitRef, this.engine.frameOfControl?.(params.pageId, submitRef), read, approvedDomain);
+    if ('refused' in button) return { ok: false, reason: button.refused, textExcerpt, isCardGone: button.isCardGone };
     const { frame } = button;
     return {
       ok,
@@ -184,9 +186,36 @@ export class BrowserCheckoutDriver {
       origin: frame ? new URL(frame.url).origin : verifiedOrigin,
       url: snap.url,
       title,
-      before: { url: snap.url, title, text: wholeText(snap), elsewhere: answeringPlaces(read.frames, approvedReg) },
+      before: { url: snap.url, title, text: wholeText(snap), elsewhere: answeringPlaces(read.frames, approvedDomain) },
       frame,
     };
+  }
+
+  /**
+   * The open pages that led to a window of a payment service, each with the next one before it. When the payment is done
+   * the window often closes itself, and the page that opened it goes on.
+   */
+  pagesLeadingTo(pageId: string, sessionId: string, shopDomain: string): readonly string[] {
+    const pages: string[] = [];
+    let id = this.engine.originOfPage?.(pageId, sessionId).openedBy;
+    while (id !== undefined && !pages.includes(id)) {
+      const url = this.engine.getPageUrl(id);
+      if (url === undefined || 'refused' in receiverAt(this.engine, id, sessionId, url, shopDomain)) break;
+      pages.push(id);
+      id = this.engine.originOfPage?.(id, sessionId).openedBy;
+    }
+    return pages;
+  }
+
+  /** What stands beside the page an order is sent from: its frames, and the pages that led to it with theirs. */
+  private async placesBeside(pageId: string, sessionId: string, shopDomain: string, ledBy: readonly string[]): Promise<readonly OtherPlace[]> {
+    const beside = await Promise.all([pageId, ...ledBy].map(async (id) => {
+      if (this.engine.getPageUrl(id) === undefined) return [];
+      const frames = answeringPlaces((await this.readFrames(id, sessionId)).frames, shopDomain);
+      const page = id === pageId ? undefined : await this.readPayPage(id, sessionId, shopDomain).catch(() => undefined);
+      return page && 'text' in page ? [{ id, ...page }, ...frames] : frames;
+    }));
+    return beside.flat();
   }
 
   private async readFrames(pageId: string, sessionId: string): Promise<CheckoutFrames> {
@@ -271,6 +300,10 @@ export class BrowserCheckoutDriver {
       if (termsCheck.isCardGone) this.redactor.clearFilledCardBinding?.(sessionId, pageId);
       return { status: 'refused', evaluatedBy: 'deterministic', reason: termsCheck.reason };
     }
+    const ledBy = this.pagesLeadingTo(pageId, sessionId, decision.approvedDomain);
+    const readElsewhere = (): Promise<readonly OtherPlace[]> => this.placesBeside(pageId, sessionId, decision.approvedDomain, ledBy);
+    const before = termsCheck.before ?? { url: '', title: '', text: '', elsewhere: [] };
+    const elsewhereBefore = ledBy.length > 0 ? await readElsewhere() : before.elsewhere;
     if (decision.expiresAt <= Date.now()) {
       return { status: 'refused', evaluatedBy: 'deterministic', reason: 'Checkout approval decision expired before submission.' };
     }
@@ -322,8 +355,10 @@ export class BrowserCheckoutDriver {
       engine: this.engine,
       pageId,
       sessionId: decision.sessionId,
-      before: termsCheck.before ?? { url: '', title: '', text: '', elsewhere: [] },
-      readElsewhere: async () => answeringPlaces((await this.readFrames(pageId, sessionId)).frames, decision.approvedDomain),
+      before: { ...before, elsewhere: elsewhereBefore },
+      ledBy,
+      readElsewhere,
+      isServiceAt: isServicePage,
       readAnswer,
       belongsToOrder: (question) => readPage('belongsToApprovedOrder', question, decision.approvedTotalMinor, decision.currency).catch(() => false),
       scrub,
@@ -344,10 +379,12 @@ export class BrowserCheckoutDriver {
         reason: `The shop asked "${firstChars(answer.refusedQuestion, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
       };
     }
-    // What shows the outcome by its wording comes first, and the page before the frames in it.
+    // What shows the outcome by its wording comes first, and the page before what stands beside it.
     const onPage = { url, title, text: answer.text, reading: answer.reading };
-    const inFrames = elsewhere.map(({ text, reading }) => ({ url, title, text, reading }));
-    const said = [onPage, ...inFrames].sort((a, b) => Number(b.reading !== undefined) - Number(a.reading !== undefined));
+    const beside = elsewhere.map(({ place, text, reading }) => (place.title === undefined
+      ? { url, title, text, reading }
+      : { url: scrub(place.url), title: scrub(place.title), text, reading }));
+    const said = [onPage, ...beside].sort((a, b) => Number(b.reading !== undefined) - Number(a.reading !== undefined));
     for (const each of said) {
       const res = await this.judgeAnswer(each);
       if (res.status !== 'unclear') return res;
@@ -356,14 +393,15 @@ export class BrowserCheckoutDriver {
   }
 
   /**
-   * Whether an order that was sent has gone through by now, by what a page of the shop shows. `isAnswer` when it is the
-   * page the shop answers the order on. Any other one, such as the list of orders, may speak of another order.
+   * Whether an order that was sent has gone through by now, by what a page of the shop or of its payment service shows.
+   * `isAnswer` when it is the page the order is answered on. Any other one, such as the list of orders, may speak of
+   * another order.
    */
   async readOrderPage(pageId: string, sessionId: string, purchase: SentPurchase, isAnswer: boolean): Promise<SubmitOrderResult> {
-    const page = await this.readShopPage(pageId, sessionId, purchase.merchantDomain);
+    const page = await this.readPayPage(pageId, sessionId, purchase.merchantDomain);
     if ('problem' in page) return { status: 'unclear', evaluatedBy: 'deterministic', reason: page.problem };
     const { url, title, text } = page;
-    const res = await this.judgeAnswer({ url, title, text, reading: await readAnswer(title, text) ?? undefined });
+    const res = await this.judgeAnswer({ url, title, text, reading: await readAnswer(title, text, page.isService) ?? undefined });
     const isAboutThisOrder = isAnswer
       || (res.status !== 'failed' && await readPage('showsAmount', `${title}\n${text}`, purchase.totalMinor, purchase.currency).catch(() => false));
     return isAboutThisOrder ? res : { ...res, status: 'unclear', reason: 'The page does not show for certain what became of this order.' };
@@ -371,8 +409,9 @@ export class BrowserCheckoutDriver {
 
   /** Whether the shop's list of orders lacks an order that was sent, so that the shop did not take it. */
   async readOrderList(pageId: string, sessionId: string, purchase: SentPurchase): Promise<OrderListReading> {
-    const page = await this.readShopPage(pageId, sessionId, purchase.merchantDomain);
+    const page = await this.readPayPage(pageId, sessionId, purchase.merchantDomain);
     if ('problem' in page) return { isMissing: false, reason: page.problem };
+    if (!page.isShop) return { isMissing: false, reason: `The page is at ${registrableDomain(page.url)}, not at the shop.` };
     const { summary, totalMinor, currency, createdAt } = purchase;
     const choice = await this.decide(async (port, signal) => {
       const run = await orderListBattery.run(
@@ -394,7 +433,8 @@ export class BrowserCheckoutDriver {
       .catch((err: Error) => ({ isMissing: false, reason: `The page could not be read: ${err.message}` }));
   }
 
-  private async readShopPage(pageId: string, sessionId: string, merchantDomain: string): Promise<{ readonly url: string; readonly title: string; readonly text: string } | { readonly problem: string }> {
+  /** Reads a page of the shop, or one of a payment service that the shop led to. */
+  private async readPayPage(pageId: string, sessionId: string, shopDomain: string): Promise<PayPage | { readonly problem: string }> {
     this.engine.assertPageOwnedBySession?.(pageId, sessionId);
     const snap = this.engine.observeCheckoutSnapshot
       ? await this.engine.observeCheckoutSnapshot(pageId, sessionId)
@@ -402,8 +442,9 @@ export class BrowserCheckoutDriver {
     if (!snap) return { problem: 'The page can\'t be read.' };
     const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
     const domain = registrableDomain(snap.url);
-    if (!domain || domain !== registrableDomain(merchantDomain)) return { problem: `The page is at ${domain || 'an unknown address'}, not at the shop.` };
-    return { url: scrub(snap.url), title: scrub(snap.title), text: scrub(snap.textExcerpt) };
+    const isShop = domain !== '' && domain === registrableDomain(shopDomain);
+    if (!isShop && 'refused' in receiverAt(this.engine, pageId, sessionId, snap.url, shopDomain)) return { problem: `The page is at ${domain || 'an unknown address'}, not at the shop.` };
+    return { url: scrub(snap.url), title: scrub(snap.title), text: scrub(wholeText(snap)), isShop, isService: isServicePage(snap.url) };
   }
 
   /** Asks the decision model, if one is set. When it doesn't answer, the wording decides. */

@@ -4,6 +4,7 @@ import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
+import type { PageTrail } from './page-trail.ts';
 import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
@@ -81,6 +82,8 @@ export interface BrowserControllerHost {
   readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
   /** For each page with the card in a frame, what that frame was marked with when the card was typed into it. */
   readonly cardMarks: Map<string, string>;
+  /** For each page in the browser, how it was reached. */
+  readonly pageTrails: Map<string, PageTrail>;
   /** The whole text of the pages that were read without a browser. */
   readonly pageTexts: Map<string, string>;
   /** For each page, the tabs it opened that have not been reported yet. */

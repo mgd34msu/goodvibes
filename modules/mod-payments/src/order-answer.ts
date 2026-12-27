@@ -135,14 +135,15 @@ export interface OrderAnswer {
   readonly reading?: OrderReading | undefined;
   /** A question of the shop that was answered with Cancel because it isn't part of the approved purchase. */
   readonly refusedQuestion?: string | undefined;
-  /** What frames on the page show now that wasn't there before. */
+  /** What the other places show now that wasn't there before. */
   readonly elsewhere?: readonly AnswerElsewhere[] | undefined;
 }
 
-/** A frame on the page in which the order can be answered as well. */
+/** A frame on the page in which the order can be answered as well, or a page that led to this one, with its title. */
 export interface OtherPlace {
   readonly id: string;
   readonly url: string;
+  readonly title?: string | undefined;
   readonly text: string;
   /** It belongs to a payment service and not to the shop. */
   readonly isService: boolean;
@@ -163,17 +164,21 @@ export const wholeText = ({ textExcerpt, frameTexts = [] }: { readonly textExcer
 
 /**
  * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page or of a
- * frame in it, or a message box. It stops as soon as the wording shows the outcome, and otherwise when the page stays as
- * it is and a decision model can read it, or when the time is up. A frame or a page that goes away has no answer in it,
- * and what is there then counts.
+ * frame in it, or a message box. A window of a payment service can also close itself, and the page that opened it answers.
+ * It stops as soon as the wording shows the outcome, and otherwise when the page stays as it is and a decision model can
+ * read it, or when the time is up. A frame or a page that goes away has no answer in it, and what is there then counts.
  */
 export async function waitForOrderAnswer(input: {
   readonly engine: CheckoutBrowserEngine;
   readonly pageId: string;
   readonly sessionId: string;
   readonly before: { readonly url: string; readonly title: string; readonly text: string; readonly elsewhere: readonly OtherPlace[] };
+  /** The pages that led to this one, each with the next one before it. */
+  readonly ledBy: readonly string[];
   /** The other places in which the order can be answered, as they are now. Asked only while the page itself has no answer. */
   readonly readElsewhere: () => Promise<readonly OtherPlace[]>;
+  /** Whether a page belongs to a payment service. */
+  readonly isServiceAt: (url: string) => boolean;
   /** What a page says by its wording. */
   readonly readAnswer: (title: string, text: string, isService?: boolean) => Promise<OrderReading | null>;
   /** Whether OK to a question of the shop is part of the approved purchase. */
@@ -200,29 +205,39 @@ export async function waitForOrderAnswer(input: {
     const places = await input.readElsewhere().catch(() => []);
     const found = await Promise.all(places.map(async (place) => {
       const known = elsewhere.find((each) => each.place.id === place.id);
-      if (known && known.place.url === place.url && known.place.text === place.text) return known;
+      if (known && known.place.url === place.url && known.place.title === place.title && known.place.text === place.text) return known;
       const old = before.elsewhere.find(({ id }) => id === place.id);
-      const oldText = new Set(old && pageAddress(old.url) === pageAddress(place.url) ? textLines(old.text) : []);
-      const text = scrub(textLines(place.text).filter((line) => !oldText.has(line)).join('\n'));
-      return { place, text, reading: text ? await input.readAnswer('', text, place.isService) ?? undefined : undefined };
+      const isSamePage = old !== undefined && pageAddress(old.url) === pageAddress(place.url);
+      const oldText = new Set(isSamePage ? textLines(old.text) : []);
+      const newTitle = isSamePage && old.title === place.title ? '' : scrub(place.title ?? '');
+      const text = scrub(textLines(place.text).filter((line) => !oldText.has(line)).join('\n')) || newTitle;
+      return { place, text, reading: text ? await input.readAnswer(newTitle, text, place.isService) ?? undefined : undefined };
     }));
     return found.filter(({ text }) => text);
   };
+  const isOpen = (id: string): boolean => engine.getPageUrl(id) !== undefined;
+  const pages = [pageId, ...input.ledBy];
 
-  while (engine.getPageUrl(pageId) !== undefined) { // The shop may close its own page.
-    const box = engine.answerCheckoutBox ? engine.checkoutBox?.(pageId, sessionId) : undefined;
-    if (box) {
+  while (pages.some(isOpen)) { // The shop may close its own page.
+    const boxAt = pages.filter(isOpen).flatMap((id) => {
+      const box = engine.answerCheckoutBox ? engine.checkoutBox?.(id, sessionId) : undefined;
+      return box ? [{ id, box }] : [];
+    })[0];
+    if (boxAt) {
+      const { id, box } = boxAt;
       let accept = box.type === 'alert' || box.type === 'beforeunload';
       if (box.type === 'alert') messages.push(box.message);
       if (box.type === 'confirm') accept = await input.belongsToOrder(box.message);
       if (!accept) refusedQuestion = scrub(box.message);
-      await engine.answerCheckoutBox!(pageId, sessionId, accept).catch(() => {});
+      await engine.answerCheckoutBox!(id, sessionId, accept).catch(() => {});
       changedAt = Date.now();
     } else {
-      const snap = await (engine.observeCheckoutSnapshot
+      const isClosed = !isOpen(pageId);
+      const snap = isClosed ? null : await (engine.observeCheckoutSnapshot
         ? engine.observeCheckoutSnapshot(pageId, sessionId)
         : engine.snapshotControls!(pageId)
       ).catch(() => null); // A page that is just being replaced can't be read for a moment.
+      if (isClosed) working = false;
       if (snap) {
         const whole = wholeText(snap);
         if (last?.text !== whole || last.title !== snap.title || last.url !== snap.url || last.messages !== messages.length) {
@@ -231,7 +246,7 @@ export async function waitForOrderAnswer(input: {
           const lines = samePage ? textLines(whole).filter((line) => !oldLines.has(line)) : textLines(whole);
           const text = scrub([...messages, ...lines].join('\n'));
           const newTitle = samePage && snap.title === before.title ? '' : scrub(snap.title);
-          answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading: await input.readAnswer(newTitle, text) ?? undefined };
+          answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading: await input.readAnswer(newTitle, text, input.isServiceAt(snap.url)) ?? undefined };
           const now = `${snap.url}\n${newTitle}\n${text}`;
           if (now !== shown) {
             shown = now;
@@ -240,13 +255,15 @@ export async function waitForOrderAnswer(input: {
           working = STILL_WORKING_RE.test(`${newTitle}\n${text}`);
         }
         if (answer.reading && !(working && answer.reading.byOrderNumber)) break;
+      }
+      if (snap || isClosed) {
         const now = await lookElsewhere();
         const isWorking = ({ text }: AnswerElsewhere): boolean => STILL_WORKING_RE.test(text);
         if (now.length !== elsewhere.length || now.some((each, i) => each.place.id !== elsewhere[i]!.place.id || each.text !== elsewhere[i]!.text)) changedAt = Date.now();
         elsewhere = now;
         if (elsewhere.some((each) => each.reading && !(each.reading.byOrderNumber && isWorking(each)))) break;
         const still = Date.now() - changedAt >= settleMs;
-        const isAnswered = answer.text !== '' || elsewhere.length > 0;
+        const isAnswered = (answer.text !== '' && !isClosed) || elsewhere.length > 0;
         if (still && !working && !elsewhere.some(isWorking) && (isAnswered ? input.modelReads : refusedQuestion !== undefined)) break;
       }
     }

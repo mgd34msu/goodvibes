@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { placesOfOlderKeys } from '@goodvibes/contracts';
+import { PROVIDER_KEYS_SENT_TO } from '@goodvibes/driver-native';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
 /**
@@ -41,13 +42,13 @@ function orAtNextStart(note: () => void): void {
 }
 
 /**
- * The same for the keys whose address is saved under a name beside them. That of Home Assistant stood in a table up to
- * 4.4 and is put beside its token here.
+ * The same for the keys whose address stands under a name beside them, saved or in the environment. That of Home
+ * Assistant stood in a table up to 4.4 and is put beside its token here.
  */
 export async function noteServersOfKeys(db: Database, secrets: EncryptedSecretsStore): Promise<void> {
   const { addressToCarry, SAVED_ADDRESS } = await import('@goodvibes/mod-homeassistant/saved-address');
   const home = addressToCarry(db, secrets.get(SAVED_ADDRESS));
   const saved = (name: string): string | undefined => (name === SAVED_ADDRESS && home ? home : secrets.get(name));
-  noteWhatKeysAreFor(secrets, placesOfOlderKeys(saved, (name) => process.env[name]));
+  noteWhatKeysAreFor(secrets, placesOfOlderKeys(saved, (name) => process.env[name], PROVIDER_KEYS_SENT_TO));
   if (home) orAtNextStart(() => { secrets.setAll({ [SAVED_ADDRESS]: home }); });
 }

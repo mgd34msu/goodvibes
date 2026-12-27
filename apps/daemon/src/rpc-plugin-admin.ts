@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
@@ -603,6 +603,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         };
       }
 
+      call?.goesThrough();
       const receipt = installVerifiedBundle({
         unpacked,
         source: resolvedSource,
@@ -730,7 +731,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       publicKeyPem: z.string().trim().min(1).optional(),
       confirmed: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const ecosystemDir = getEcosystemDir();
       const trustStore = getTrustStore();
       const split = splitQualifiedPluginId(p.id);
@@ -837,8 +838,11 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
 
-      const plugins = await pluginHost.reload([trustKey]);
-      emitPluginChangedEvent(daemon, 'trust.set', split.bareId);
+      const plugins = await pluginHost.reload([trustKey], undefined, call?.signal)
+        .catch((err: unknown) => {
+          throw call?.signal.aborted ? new StoppedError(`The trust of "${split.bareId}" is saved, but loading the plugins was stopped.`) : err;
+        })
+        .finally(() => emitPluginChangedEvent(daemon, 'trust.set', split.bareId));
 
       return {
         ok: true,

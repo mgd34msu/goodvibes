@@ -22,6 +22,7 @@ import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
 import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
+import { addressOf } from './provider-keys.ts';
 import { ProviderHttpError } from './retry.ts';
 import { fillerBefore, TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
 
@@ -55,6 +56,8 @@ export interface NativeProviderEndpoint {
   readonly isConnection?: boolean | undefined;
   /** It takes requests without a key. */
   readonly isKeyless?: boolean | undefined;
+  /** Why the key that is saved for it isn't sent. It is asked without one. */
+  readonly keptBack?: string | undefined;
 }
 
 /** Whether a request can be sent: there is a key, or none is needed. */
@@ -489,6 +492,12 @@ export function kindOf(spec: BuiltinProviderSpec, baseUrl: string): NativeProvid
   return spec.id === 'openrouter' || spec.id === 'ollama' || spec.id === 'openai' ? spec.id : 'custom';
 }
 
+/** Where a model is asked that has no provider in its name: `claude-sonnet-4-6` at Anthropic. */
+export function makerOf(model: string): 'anthropic' | 'google' | 'openai' {
+  const family = inferProviderFamily(model);
+  return family === 'anthropic' || family === 'google' ? family : 'openai';
+}
+
 export function defaultResolveEndpoint(
   model: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -498,47 +507,18 @@ export function defaultResolveEndpoint(
   const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
   const { provider: prefix } = parseProviderModel(model, localEnvIds);
 
-  if (prefix) {
-    const spec = BUILTIN_PROVIDER_MAP.get(prefix);
-    if (spec) {
-      const baseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
-      const apiKey =
-        lookupCredential(spec.apiKeyEnv, env, secretResolver)
-        ?? lookupCredential(spec.altApiKeyEnv, env, secretResolver)
-        ?? (spec.localOnly ? 'local' : undefined);
-      return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
-    }
-    const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
-    if (localEnvEp) {
-      return { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
-    }
-    // Fail closed on unknown explicit provider prefixes instead of silently routing to OpenAI
-    return undefined;
+  const spec = BUILTIN_PROVIDER_MAP.get(prefix ?? makerOf(model));
+  if (spec) {
+    const baseUrl = addressOf(spec, env);
+    const apiKey =
+      lookupCredential(spec.apiKeyEnv, env, secretResolver)
+      ?? lookupCredential(spec.altApiKeyEnv, env, secretResolver)
+      ?? (spec.localOnly ? 'local' : undefined);
+    return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
   }
-
-  const family = inferProviderFamily(model);
-  if (family === 'anthropic') {
-    const baseUrl = (Object.hasOwn(env, 'ANTHROPIC_BASE_URL') ? env['ANTHROPIC_BASE_URL']?.trim() : undefined) || 'https://api.anthropic.com';
-    return {
-      kind: 'anthropic',
-      baseUrl,
-      apiKey: lookupCredential('ANTHROPIC_API_KEY', env, secretResolver),
-    };
-  }
-  if (family === 'google') {
-    const baseUrl = (Object.hasOwn(env, 'GEMINI_BASE_URL') ? env['GEMINI_BASE_URL']?.trim() : undefined) || 'https://generativelanguage.googleapis.com/v1beta';
-    return {
-      kind: 'google',
-      baseUrl,
-      apiKey: lookupCredential('GEMINI_API_KEY', env, secretResolver) ?? lookupCredential('GOOGLE_API_KEY', env, secretResolver),
-    };
-  }
-  const openAiBaseUrl = (Object.hasOwn(env, 'OPENAI_BASE_URL') ? env['OPENAI_BASE_URL']?.trim() : undefined) || 'https://api.openai.com/v1';
-  return {
-    kind: isOpenAiItself(openAiBaseUrl) ? 'openai-responses' : 'openai',
-    baseUrl: openAiBaseUrl,
-    apiKey: lookupCredential('OPENAI_API_KEY', env, secretResolver),
-  };
+  // An unknown provider is not taken for OpenAI.
+  const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
+  return localEnvEp && { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
 }
 
 export async function defaultResolveEndpointAsync(
@@ -551,49 +531,18 @@ export async function defaultResolveEndpointAsync(
   const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
   const { provider: prefix } = parseProviderModel(model, localEnvIds);
 
-  if (prefix) {
-    const spec = BUILTIN_PROVIDER_MAP.get(prefix);
-    if (spec) {
-      const baseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
-      const apiKey =
-        (await lookupCredentialAsync(spec.apiKeyEnv, env, secretResolverAsync, secretResolver))
-        ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, secretResolverAsync, secretResolver))
-        ?? (spec.localOnly ? 'local' : undefined);
-      return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
-    }
-    const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
-    if (localEnvEp) {
-      return { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
-    }
-    // Fail closed on unknown explicit provider prefixes instead of silently routing to OpenAI
-    return undefined;
+  const spec = BUILTIN_PROVIDER_MAP.get(prefix ?? makerOf(model));
+  if (spec) {
+    const baseUrl = addressOf(spec, env);
+    const apiKey =
+      (await lookupCredentialAsync(spec.apiKeyEnv, env, secretResolverAsync, secretResolver))
+      ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, secretResolverAsync, secretResolver))
+      ?? (spec.localOnly ? 'local' : undefined);
+    return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
   }
-
-  const family = inferProviderFamily(model);
-  if (family === 'anthropic') {
-    const baseUrl = (Object.hasOwn(env, 'ANTHROPIC_BASE_URL') ? env['ANTHROPIC_BASE_URL']?.trim() : undefined) || 'https://api.anthropic.com';
-    return {
-      kind: 'anthropic',
-      baseUrl,
-      apiKey: await lookupCredentialAsync('ANTHROPIC_API_KEY', env, secretResolverAsync, secretResolver),
-    };
-  }
-  if (family === 'google') {
-    const baseUrl = (Object.hasOwn(env, 'GEMINI_BASE_URL') ? env['GEMINI_BASE_URL']?.trim() : undefined) || 'https://generativelanguage.googleapis.com/v1beta';
-    return {
-      kind: 'google',
-      baseUrl,
-      apiKey:
-        (await lookupCredentialAsync('GEMINI_API_KEY', env, secretResolverAsync, secretResolver))
-        ?? (await lookupCredentialAsync('GOOGLE_API_KEY', env, secretResolverAsync, secretResolver)),
-    };
-  }
-  const openAiBaseUrl = (Object.hasOwn(env, 'OPENAI_BASE_URL') ? env['OPENAI_BASE_URL']?.trim() : undefined) || 'https://api.openai.com/v1';
-  return {
-    kind: isOpenAiItself(openAiBaseUrl) ? 'openai-responses' : 'openai',
-    baseUrl: openAiBaseUrl,
-    apiKey: await lookupCredentialAsync('OPENAI_API_KEY', env, secretResolverAsync, secretResolver),
-  };
+  // An unknown provider is not taken for OpenAI.
+  const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
+  return localEnvEp && { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
 }
 
 export function stripProviderPrefix(model: string, customProviderIds?: ReadonlySet<string>): string {

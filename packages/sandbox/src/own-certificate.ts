@@ -96,7 +96,8 @@ export function certificateFor(host: string): OwnCertificate {
   const cert = certify(
     signer,
     nameOf('GoodVibes'),
-    der(SEQUENCE, OTHER_NAMES, der(BYTES, der(SEQUENCE, isIP(host) ? der(0x87, addressBytes(host)) : der(0x82, Buffer.from(host))))),
+    // For a program, an address with a dot at the end is a name.
+    der(SEQUENCE, OTHER_NAMES, der(BYTES, der(SEQUENCE, ...(isIP(host) ? [der(0x87, addressBytes(host))] : []), ...(isIP(host) === 6 ? [] : [der(0x82, Buffer.from(host))])))),
     der(SEQUENCE, USES, der(BYTES, der(SEQUENCE, FOR_SERVERS))),
   );
   const certificate = { cert, key: signer.key.export({ type: 'pkcs8', format: 'pem' }).toString() };

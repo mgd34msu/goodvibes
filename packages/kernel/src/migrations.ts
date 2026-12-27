@@ -1216,6 +1216,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'permission_rules', 'host', 'TEXT');
     },
   },
+  {
+    version: 31,
+    name: 'core_v4_gone_checkpoints',
+    checksumSource: '-- additive:checkpoints(gone)',
+    up(db) {
+      ensureColumn(db, 'checkpoints', 'gone', 'TEXT');
+    },
+  },
 ];
 
 /**

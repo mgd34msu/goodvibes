@@ -705,6 +705,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.agentRuns': SCOPED_READ_SESSION_REQUIRED,
   'session.attachedPdf': SCOPED_READ_SESSION_REQUIRED,
   'session.attachedPicture': SCOPED_READ_SESSION_REQUIRED,
+  'session.checkpoints': SCOPED_READ_SESSION_REQUIRED,
   'session.commands': SCOPED_READ_SESSION_REQUIRED,
   'session.compact': SCOPED_WRITE_SESSION_REQUIRED,
   'session.contextEdit': SCOPED_WRITE_SESSION_REQUIRED,

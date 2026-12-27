@@ -44,8 +44,6 @@ function createStubClient(
       messagesBySession: {},
       queuedBySession: {},
       checkpointsBySession: {},
-      ptyOutputById: {},
-      ptyTotalLenById: {},
       thinkingByMessage: {},
       lastUsageBySession: {},
     }),

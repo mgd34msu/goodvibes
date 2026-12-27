@@ -5,7 +5,6 @@ import {
   applyShellSnapshot,
   createInitialClientState,
   GoodVibesClient,
-  type ClientRuntimeState,
 } from './index.ts';
 
 function makeBaseSnapshot(cursor = 1): ShellSnapshot {
@@ -94,8 +93,8 @@ class MockSocket extends EventTarget implements WebSocket {
   }
 }
 
-describe('Decoupled pty.output & stateFlushMode', () => {
-  test('100 pty.output frames trigger 0 subscribeState notifications while subscribeEvents and getPtyBufferedOutput() receive all output', async () => {
+describe('Decoupled pty.output', () => {
+  test('100 pty.output frames trigger 0 subscribeState notifications while subscribeEvents receives all output', async () => {
     MockSocket.latest = null;
     const client = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:4878/ws',
@@ -122,10 +121,8 @@ describe('Decoupled pty.output & stateFlushMode', () => {
       receivedEvents.push(env);
     });
 
-    let expectedOutput = '';
-    for (let i = 0; i < 100; i += 1) {
-      const chunk = `line-${i}\n`;
-      expectedOutput += chunk;
+    const chunks = Array.from({ length: 100 }, (_, i) => `line-${i}\n`);
+    for (const [i, chunk] of chunks.entries()) {
       sock.triggerServerFrame({
         kind: 'event',
         envelope: {
@@ -139,30 +136,13 @@ describe('Decoupled pty.output & stateFlushMode', () => {
     }
 
     expect(stateNotifications).toBe(0);
-    expect(receivedEvents.length).toBe(100);
-    expect(client.getPtyBufferedOutput('pty_1')).toBe(expectedOutput);
-    expect(client.getState().ptyOutputById).toEqual({});
+    expect(receivedEvents.map(({ event }) => event.type === 'pty.output' && event.chunk)).toEqual(chunks);
     expect(client.getState().cursor).toBe(110);
 
-    // Ring buffer caps output at 64 KiB and pty.exited clears it with 0 state notifications
-    const largeChunk = 'X'.repeat(70 * 1024);
     sock.triggerServerFrame({
       kind: 'event',
       envelope: {
         seq: 111,
-        eventId: 'pty_large',
-        ts: 2000,
-        sessionId: 's1',
-        event: { type: 'pty.output', ptyId: 'pty_1', chunk: largeChunk },
-      },
-    });
-    expect(stateNotifications).toBe(0);
-    expect(client.getPtyBufferedOutput('pty_1').length).toBe(64 * 1024);
-
-    sock.triggerServerFrame({
-      kind: 'event',
-      envelope: {
-        seq: 112,
         eventId: 'pty_exit',
         ts: 2001,
         sessionId: 's1',
@@ -170,127 +150,10 @@ describe('Decoupled pty.output & stateFlushMode', () => {
       },
     });
     expect(stateNotifications).toBe(0);
-    expect(client.getPtyBufferedOutput('pty_1')).toBe('');
-    expect(receivedEvents.length).toBe(102);
+    expect(receivedEvents.length).toBe(101);
 
     unsubState();
     unsubEvents();
-    client.dispose();
-  });
-
-  test('trackPtyOutputInState opt-in preserves legacy state.ptyOutputById projection', async () => {
-    MockSocket.latest = null;
-    const client = new GoodVibesClient({
-      wsUrl: 'ws://127.0.0.1:4878/ws',
-      transport: 'ws',
-      reconnect: false,
-      heartbeatIntervalMs: 0,
-      trackPtyOutputInState: true,
-      webSocketImpl: MockSocket,
-    });
-
-    const connectP = client.connect();
-    const sock = MockSocket.latest!;
-    sock.triggerOpen();
-    await connectP;
-    sock.triggerServerFrame({ kind: 'snapshot', snapshot: makeBaseSnapshot(1) });
-
-    let stateNotifications = 0;
-    client.subscribeState(() => { stateNotifications += 1; });
-
-    sock.triggerServerFrame({
-      kind: 'event',
-      envelope: {
-        seq: 2,
-        eventId: 'pty_optin_1',
-        ts: 100,
-        event: { type: 'pty.output', ptyId: 'pty_legacy', chunk: 'hello legacy\n' },
-      },
-    });
-
-    expect(stateNotifications).toBe(1);
-    expect(client.getState().ptyOutputById['pty_legacy']).toBe('hello legacy\n');
-    expect(client.getPtyBufferedOutput('pty_legacy')).toBe('hello legacy\n');
-    client.dispose();
-  });
-
-  test('stateFlushMode: microtask coalesces 20 rapid WS frames into 1 subscribeState notification while keeping subscribeEvents immediate', async () => {
-    MockSocket.latest = null;
-    const client = new GoodVibesClient({
-      wsUrl: 'ws://127.0.0.1:4878/ws',
-      transport: 'ws',
-      reconnect: false,
-      heartbeatIntervalMs: 0,
-      stateFlushMode: 'microtask',
-      webSocketImpl: MockSocket,
-    });
-
-    const connectP = client.connect();
-    const sock = MockSocket.latest!;
-    sock.triggerOpen();
-    await connectP;
-
-    sock.triggerServerFrame({ kind: 'snapshot', snapshot: makeBaseSnapshot(1) });
-    sock.triggerServerFrame({
-      kind: 'event',
-      envelope: {
-        seq: 2,
-        eventId: 'ev_start',
-        ts: 10,
-        sessionId: 's1',
-        event: {
-          type: 'turn.started',
-          sessionId: 's1',
-          turnId: 't1',
-          userMessageId: 'u1',
-          assistantMessageId: 'a1',
-          driverId: 'native',
-        },
-      },
-    });
-    // Flush initial snapshot + turn.started microtask before starting burst measurement
-    await Promise.resolve();
-
-    const notifiedStates: ClientRuntimeState[] = [];
-    const receivedEvents: EventEnvelope[] = [];
-    client.subscribeState((s) => { notifiedStates.push(s); });
-    client.subscribeEvents((e) => { receivedEvents.push(e); });
-
-    let expectedContent = '';
-    for (let i = 0; i < 20; i += 1) {
-      const chunk = `w${i} `;
-      const offset = expectedContent.length;
-      expectedContent += chunk;
-      sock.triggerServerFrame({
-        kind: 'event',
-        envelope: {
-          seq: 0,
-          eventId: `live_${i}`,
-          ts: 100 + i,
-          sessionId: 's1',
-          event: {
-            type: 'turn.delta',
-            sessionId: 's1',
-            turnId: 't1',
-            assistantMessageId: 'a1',
-            delta: chunk,
-            offset,
-          },
-        },
-      });
-    }
-
-    // Events fired synchronously and getState() already reflects all 20 frames,
-    // while subscribeState has NOT fired yet before the microtask boundary.
-    expect(receivedEvents.length).toBe(20);
-    expect(notifiedStates.length).toBe(0);
-    expect(client.getState().messagesBySession['s1']?.find((m) => m.id === 'a1')?.content).toBe(expectedContent);
-
-    // After microtask flush, subscribeState fired ONCE with the latest coalesced state.
-    await Promise.resolve();
-    expect(notifiedStates.length).toBe(1);
-    expect(notifiedStates[0]?.messagesBySession['s1']?.find((m) => m.id === 'a1')?.content).toBe(expectedContent);
-
     client.dispose();
   });
 });

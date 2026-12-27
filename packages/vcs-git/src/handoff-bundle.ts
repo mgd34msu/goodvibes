@@ -231,7 +231,7 @@ async function commitNamed(cwd: string, rev: string, c: VcsContainmentOptions): 
 }
 
 /** Those of these that are commits here. */
-async function commitsAmong(cwd: string, shas: readonly string[], c: VcsContainmentOptions): Promise<string[]> {
+export async function commitsAmong(cwd: string, shas: readonly string[], c: VcsContainmentOptions): Promise<string[]> {
   const asked = shas.filter((sha) => STRICT_SHA_RE.test(sha));
   const known: string[] = [];
   if (asked.length === 0) return known;

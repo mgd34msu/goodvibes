@@ -656,6 +656,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'session.attachedPicture': 'ui',
   'session.branch.summarize': 'ui',
   'session.branch.switch': 'ui',
+  'session.checkpoints': 'ui',
   'session.commands': 'ui',
   'session.compact': 'ui',
   'session.contextEdit': 'ui',

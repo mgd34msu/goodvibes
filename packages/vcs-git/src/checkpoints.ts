@@ -578,6 +578,8 @@ export interface PruneHiddenCheckpointsOptions extends VcsContainmentOptions {
 
 export interface PruneHiddenCheckpointsResult {
   readonly deletedRefs: readonly string[];
+  /** Those among them that can't be restored any more, since something of them is lost. */
+  readonly brokenRefs: readonly string[];
   readonly keptCount: number;
 }
 
@@ -618,13 +620,13 @@ export async function pruneHiddenCheckpoints(
   const listed = (): Promise<readonly CheckpointRef[]> => listCheckpointRefs(safeRepoRoot, 'committerdate:unix', c);
   const gitFolder = sharedGitFolder(safeRepoRoot);
   const lost = gitFolder === undefined ? new Set<string>() : await clearEmptyFiles(gitFolder);
-  const deletedRefs: string[] = lost.size > 0 && !mended.has(gitFolder) ? [...await deleteBrokenRefs(safeRepoRoot, lost, c)] : [];
+  const brokenRefs: string[] = lost.size > 0 && !mended.has(gitFolder) ? [...await deleteBrokenRefs(safeRepoRoot, lost, c)] : [];
   mended.add(gitFolder);
   const entries = [...await listed().catch(async (err: unknown) => {
     // Git tells the time of none when the commit of one is missing.
     const broken = await deleteBrokenRefs(safeRepoRoot, lost, c);
     if (broken.length === 0) throw err;
-    deletedRefs.push(...broken);
+    brokenRefs.push(...broken);
     return listed();
   })].map(({ refName, said }) => {
     const [sessionKey = '', name] = refName.slice(CHECKPOINT_REFS.length + 1).split('/');
@@ -644,7 +646,7 @@ export async function pruneHiddenCheckpoints(
     }
   }
   await deleteRefs(safeRepoRoot, old, c);
-  return { deletedRefs: [...deletedRefs, ...old], keptCount };
+  return { deletedRefs: [...brokenRefs, ...old], brokenRefs, keptCount };
 }
 
 interface CheckpointRef {

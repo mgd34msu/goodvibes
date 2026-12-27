@@ -445,6 +445,17 @@ interface CloudflareEnvelope {
   };
 }
 
+/** Adds the rows of a page that weren't there yet, and says whether there were any. */
+function addNewRows<T>(collected: Map<string, T>, rows: readonly T[]): boolean {
+  const before = collected.size;
+  for (const row of rows) {
+    const { id, queue_id: queueId, name } = (row ?? {}) as { readonly id?: unknown; readonly queue_id?: unknown; readonly name?: unknown };
+    const key = JSON.stringify(id || queueId || name || row);
+    if (!collected.has(key)) collected.set(key, row);
+  }
+  return collected.size > before;
+}
+
 export interface CloudflareCreatedUserTokenPolicy {
   readonly effect?: string | undefined;
   readonly resources?: Readonly<Record<string, unknown>> | undefined;
@@ -641,8 +652,9 @@ export class CloudflareApiClient {
   }
 
   /**
-   * A whole list of Cloudflare API v4, page after page: `page = 1..total_pages`, or up to a short or empty page where
-   * Cloudflare doesn't say how many there are.
+   * A whole list of Cloudflare API v4, page after page: `page = 1..total_pages`, or up to a short page where Cloudflare
+   * doesn't say how many there are. Some lists come whole for every page that is asked for, so one with nothing new in it
+   * is the end too.
    */
   async requestPaginated<T>(
     path: string,
@@ -652,10 +664,8 @@ export class CloudflareApiClient {
     },
     perPage = 100,
   ): Promise<T[]> {
-    const collected: T[] = [];
-    let page = 1;
-
-    while (true) {
+    const collected = new Map<string, T>();
+    for (let page = 1; ; page += 1) {
       const { result, resultInfo } = await this.requestRaw<T[]>(path, {
         method: 'GET',
         query: {
@@ -663,30 +673,21 @@ export class CloudflareApiClient {
           page,
           per_page: perPage,
         },
-        preserveSecretsInResult: init?.preserveSecretsInResult,
+        preserveSecretsInResult: true,
       });
       const rows = Array.isArray(result) ? result : [];
-      if (rows.length === 0) break;
-      collected.push(...rows);
-
-      const totalPages = typeof resultInfo?.total_pages === 'number' && Number.isFinite(resultInfo.total_pages)
-        ? resultInfo.total_pages
-        : undefined;
-      if (totalPages !== undefined) {
-        if (page >= totalPages) break;
-        page += 1;
-        continue;
-      }
-
-      if (!resultInfo) break;
-      const effectivePerPage = typeof resultInfo.per_page === 'number' && Number.isFinite(resultInfo.per_page) && resultInfo.per_page > 0
-        ? resultInfo.per_page
-        : perPage;
-      if (rows.length < effectivePerPage) break;
-      page += 1;
+      if (!addNewRows(collected, rows) || !resultInfo) break;
+      const isCount = (count: number | undefined): count is number => typeof count === 'number' && Number.isFinite(count);
+      const { total_pages: totalPages, per_page: given } = resultInfo;
+      if (isCount(totalPages) ? page >= totalPages : rows.length < (isCount(given) && given > 0 ? given : perPage)) break;
     }
+    const rows = [...collected.values()];
+    return init?.preserveSecretsInResult ? rows : this.masked(rows);
+  }
 
-    return collected;
+  /** Not before a list is whole: masked, two different names can look the same. */
+  private masked<T>(rows: readonly T[]): T[] {
+    return redactValue(rows, 'local', { secretValues: this.secretList() }) as T[];
   }
 
   // -------------------------------------------------------------------------
@@ -1640,8 +1641,7 @@ export class CloudflareApiClient {
   async listR2Buckets(accountId: string): Promise<CloudflareR2BucketRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const perPage = 100;
-    const collected: CloudflareR2BucketRecord[] = [];
-    const seenCursors = new Set<string>();
+    const collected = new Map<string, { readonly name?: string; readonly creation_date?: string }>();
     let cursor: string | undefined;
 
     while (true) {
@@ -1653,23 +1653,18 @@ export class CloudflareApiClient {
             per_page: perPage,
             ...(cursor ? { cursor } : {}),
           },
+          preserveSecretsInResult: true,
         },
       );
-      const rows = Array.isArray(result.buckets) ? result.buckets : [];
-      if (rows.length === 0) break;
-
-      collected.push(...rows.map((b) => ({
-        name: String(b.name ?? ''),
-        ...(typeof b.creation_date === 'string' ? { creationDate: b.creation_date } : {}),
-      })));
-
-      const nextCursor = typeof resultInfo?.cursor === 'string' ? resultInfo.cursor.trim() : '';
-      if (!nextCursor || seenCursors.has(nextCursor)) break;
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
+      const hasNew = addNewRows(collected, Array.isArray(result.buckets) ? result.buckets : []);
+      cursor = typeof resultInfo?.cursor === 'string' ? resultInfo.cursor.trim() : '';
+      if (!hasNew || !cursor) break;
     }
 
-    return collected;
+    return this.masked([...collected.values()]).map((b) => ({
+      name: String(b.name ?? ''),
+      ...(typeof b.creation_date === 'string' ? { creationDate: b.creation_date } : {}),
+    }));
   }
 
   async createR2Bucket(accountId: string, name: string): Promise<CloudflareR2BucketRecord> {

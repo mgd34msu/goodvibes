@@ -657,7 +657,7 @@ export class McpUpstreamGateway {
       }
       const parsedArgs = parseToolInput(tool.inputSchema, effectiveArgs);
       if (!parsedArgs.success) {
-        return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
+        return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.problem}`);
       }
       const { activeTurnId } = sess;
       const ownCallId = callIdOfProgram(params['_meta']);

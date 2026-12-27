@@ -541,6 +541,7 @@ fn clamps_window_state_and_handles_corrupt_files() {
             x: Some(-99999),
             y: Some(99999),
             maximized: true,
+            zoom: None,
         },
     )
     .expect("save");
@@ -607,6 +608,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(2100),
         y: Some(150),
         maximized: false,
+        zoom: None,
     };
     assert_eq!(
         clamp_window_state_to_monitors(on_secondary.clone(), &[primary, secondary]),
@@ -628,6 +630,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(1420), // 500px inside [0, 1920] => 50% area
         y: Some(200),
         maximized: false,
+        zoom: None,
     };
     assert_eq!(
         clamp_window_state_to_monitors(half_visible.clone(), &[primary]),
@@ -641,6 +644,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(1820), // 100px inside [0, 1920] => 10% area (< 25%)
         y: Some(200),
         maximized: true,
+        zoom: None,
     };
     let recentered = clamp_window_state_to_monitors(barely_visible, &[primary]);
     assert_eq!(recentered.x, Some(460));
@@ -662,6 +666,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
         x: Some(3000),
         y: Some(100),
         maximized: false,
+        zoom: None,
     };
     let fit_laptop = clamp_window_state_to_monitors(huge_unplugged, &[laptop]);
     assert_eq!(fit_laptop.width, 1280);
@@ -677,6 +682,7 @@ fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
             x: Some(100),
             y: Some(100),
             maximized: false,
+            zoom: None,
         },
         &[],
     );
@@ -820,6 +826,7 @@ fn refuses_symlinks_for_daemon_boot_log_logs_dir_and_desktop_hosts() {
                 x: None,
                 y: None,
                 maximized: false,
+                zoom: None,
             },
         )
         .is_err(),
@@ -1296,11 +1303,30 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         );
     }
 
-    // 6. Corrupt desktop-hosts.json falls back cleanly to default local store
+    // 6. An entry that can't be used is told of, and stays in the file until it is changed or removed
+    fs::write(
+        &file_path,
+        r#"{"hosts":[{"id":"a","label":"A","url":"https://a.example"},{"id":"old","label":"Old","url":"http://10.0.0.5:4878","isDefault":true},{"id":"a","label":"Again","url":"https://b.example"},{"label":"No address"}]}"#,
+    )
+    .expect("write a file with bad entries");
+    let left_out = |store: &DesktopHostsStore| store.left_out.iter().map(|host| host.id.clone()).collect::<Vec<_>>();
+    assert_eq!(left_out(&load_desktop_hosts_from(&dir)), ["old", "#1", "#2"]);
+    let changed = DesktopHostProfile { label: "B".to_string(), ..old.hosts.iter().find(|h| h.id == "b").expect("b").clone() };
+    save_desktop_host_in(&dir, changed).expect("save another host");
+    let kept = load_desktop_hosts_from(&dir);
+    assert_eq!(left_out(&kept), ["old", "#1", "#2"]);
+    assert_eq!(kept.left_out[0].entry["url"], "http://10.0.0.5:4878");
+    assert_eq!(left_out(&remove_desktop_host_in(&dir, "#1").expect("remove the double one")), ["old", "#2"]);
+    assert_eq!(load_desktop_hosts_from(&dir).hosts.len(), 3);
+
+    // 7. A list that can't be read is put aside, and the next one doesn't take its place
     fs::write(&file_path, "{not-valid-json").expect("corrupt json");
     let fallback = load_desktop_hosts_from(&dir);
     assert_eq!(fallback.active_host_id, "local");
     assert_eq!(fallback.hosts.len(), 1);
+    let aside = dir.join("desktop-hosts.json.unreadable");
+    assert_eq!(fallback.put_aside.as_deref(), aside.to_str());
+    assert_eq!(fs::read_to_string(aside).expect("the list put aside"), "{not-valid-json");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1335,6 +1361,7 @@ fn validates_plugins_routes_rejects_symlinks_and_hardens_window_state() {
         x: Some(50),
         y: Some(60),
         maximized: false,
+        zoom: Some(1.2),
     };
     save_window_state_to(&dir, state.clone()).expect("save window state");
     let loaded = load_window_state_from(&dir).expect("load window state");

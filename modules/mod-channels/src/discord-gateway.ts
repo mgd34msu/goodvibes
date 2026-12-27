@@ -2,7 +2,9 @@ import {
   assertSafePublicHttpsUrlResolved,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -16,49 +18,12 @@ function isUnresolvedSecretValue(value: string): boolean {
   return /[\r\n\0]/.test(value) || UNRESOLVED_SECRET_REF_RE.test(value);
 }
 
-async function readBoundedJsonWithAbort(
-  resp: Response,
-  maxBytes: number,
-  label: string,
-  signal: AbortSignal,
-): Promise<unknown> {
-  if (signal.aborted) {
-    await resp.body?.cancel().catch(() => {});
-    throw signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`);
-  }
-  return new Promise<unknown>((resolve, reject) => {
-    let settled = false;
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      void resp.body?.cancel().catch(() => {});
-      reject(signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted`));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    readBoundedJsonStrict(resp, maxBytes, label).then(
-      (val) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 export const DISCORD_FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 export const DISCORD_SESSION_RESET_CLOSE_CODES = new Set([1000, 1001, 4007, 4009]);
 const DISCORD_RECONNECT_BASE_MS = 3_000;
 const DISCORD_RECONNECT_MAX_MS = 60_000;
 const DISCORD_HEARTBEAT_MIN_MS = 5_000;
 const DISCORD_HEARTBEAT_MAX_MS = 120_000;
-const DISCORD_HELLO_TIMEOUT_MS = 15_000;
 
 class DiscordFatalAuthError extends Error {
   readonly status: number;
@@ -147,7 +112,6 @@ export class DiscordGatewayClient {
     private readonly options: {
       readonly botToken: string;
       readonly intents?: number | undefined;
-      readonly helloTimeoutMs?: number | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
@@ -201,31 +165,22 @@ export class DiscordGatewayClient {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const gatewayApiUrl = 'https://discord.com/api/v10/gateway/bot';
     const headers = { authorization: `Bot ${botToken}` };
-    const timer = setTimeout(() => {
-      try { ac.abort(new Error('Discord did not answer within 15 seconds.')); } catch { /* ignore */ }
-    }, 15_000);
-    unrefTimer(timer);
     try {
-      let resp: Response;
-      if (fetchImpl === fetch) {
-        const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal });
-        resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal: ac.signal });
-        if (resp.status >= 300 && resp.status < 400) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(movedText('Discord', resp.status));
-        }
-      } else {
-        resp = await fetchImpl(gatewayApiUrl, {
-          redirect: 'error',
-          headers,
-          signal: ac.signal,
-        });
+      const dest = fetchImpl === fetch
+        ? await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true, signal: ac.signal })
+        : undefined;
+      const resp = await requestUntilSilent('Discord', (signal) => (dest
+        ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal })
+        : fetchImpl(gatewayApiUrl, { redirect: 'error', headers, signal })), ac.signal);
+      if (dest && resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(movedText('Discord', resp.status));
       }
       if (!resp.ok) {
         const { text } = await refusalOf('Discord', resp);
         throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, text) : new Error(text);
       }
-      const rawData = await readBoundedJsonWithAbort(resp, 64 * 1024, 'Discord gateway', ac.signal);
+      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { url?: unknown })
         : {};
@@ -236,7 +191,6 @@ export class DiscordGatewayClient {
       if (ac.signal.aborted) throw new Error('Discord gateway/bot aborted');
       return wsUrl;
     } finally {
-      clearTimeout(timer);
       if (this.bootstrapAbort === ac) this.bootstrapAbort = null;
     }
   }
@@ -290,7 +244,11 @@ export class DiscordGatewayClient {
       return;
     }
     this.ws = ws;
+    // Nothing can be seen arriving before it is open, and then before the first word of Discord.
     this.startHelloTimeout(gen, ws);
+    ws.addEventListener('open', () => {
+      if (this.ws === ws) this.startHelloTimeout(gen, ws);
+    });
 
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
@@ -429,15 +387,11 @@ export class DiscordGatewayClient {
 
   private startHelloTimeout(gen: number, wsRef: WebSocket): void {
     this.clearHelloTimeout();
-    const rawTimeout = this.options.helloTimeoutMs ?? DISCORD_HELLO_TIMEOUT_MS;
-    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
-      ? Math.min(DISCORD_HEARTBEAT_MAX_MS, Math.max(50, Math.floor(rawTimeout)))
-      : DISCORD_HELLO_TIMEOUT_MS;
     this.helloTimer = setTimeout(() => {
       this.helloTimer = null;
       if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
       this.forceReconnectSocket(4000, false);
-    }, timeoutMs);
+    }, SILENCE_MS);
     unrefTimer(this.helloTimer);
   }
 

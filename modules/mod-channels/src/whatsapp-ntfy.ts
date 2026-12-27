@@ -6,6 +6,7 @@ import {
   readBoundedJsonStrict,
   requestUntilSilent,
   resolveSafePublicDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -307,7 +308,6 @@ export class NtfySubscriber {
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly reconnectDelayMs?: number | undefined;
-      readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
       /** From when on ntfy sends what it has kept, in seconds, each time the stream begins; without it only what is new. */
       readonly since?: (() => number | undefined) | undefined;
@@ -347,17 +347,9 @@ export class NtfySubscriber {
     if (this.stopped || gen !== this.startGen) return null;
     const ac = new AbortController();
     this.abort = ac;
-    const connectTimeoutMs =
-      typeof this.options.connectTimeoutMs === 'number'
-      && Number.isFinite(this.options.connectTimeoutMs)
-      && this.options.connectTimeoutMs > 0
-        ? this.options.connectTimeoutMs
-        : 15_000;
-    let timedOut = false;
-    const connectTimer = setTimeout(() => {
-      timedOut = true;
-      try { ac.abort(new Error(`ntfy stream connect/header timeout after ${connectTimeoutMs}ms`)); } catch { /* ignore */ }
-    }, connectTimeoutMs);
+    // How long the stream may be quiet later is another question: ntfy says something in it from time to time.
+    const silence = new DOMException('ntfy did not answer for a minute', 'TimeoutError');
+    const connectTimer = setTimeout(() => ac.abort(silence), SILENCE_MS);
     unrefTimer(connectTimer);
     const headers: Record<string, string> = {};
     if (accessToken) headers['authorization'] = `Bearer ${accessToken}`;
@@ -376,23 +368,20 @@ export class NtfySubscriber {
       } else {
         resp = await fetchImpl(dest.url.toString(), { redirect: 'error', headers, signal: ac.signal });
       }
-    } catch (err) {
-      if (timedOut) {
-        throw new Error(`ntfy did not answer within ${connectTimeoutMs / 1000} seconds.`);
+      if (this.stopped || gen !== this.startGen) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
       }
-      throw err;
+      if (!resp.ok || !resp.body) {
+        const { text } = await refusalOf('ntfy', resp);
+        throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
+      }
+      return resp;
+    } catch (err) {
+      throw ac.signal.reason === silence ? silence : err;
     } finally {
       clearTimeout(connectTimer);
     }
-    if (this.stopped || gen !== this.startGen) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    if (!resp.ok || !resp.body) {
-      const { text } = await refusalOf('ntfy', resp);
-      throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
-    }
-    return resp;
   }
 
   private clearIdleTimer(): void {

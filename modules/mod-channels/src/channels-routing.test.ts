@@ -1192,8 +1192,7 @@ describe('mod-channels', () => {
       expect(sockets.length).toBe(3);
       const countBeforeStaleReject = scheduled.length;
       rejectDeferredFetch!(new Error('stale reconnect failed'));
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       expect(scheduled.length).toBe(countBeforeStaleReject);
 
       // 3. Authentic reconnect failure (still same generation) DOES schedule a retry timer
@@ -1202,9 +1201,7 @@ describe('mod-channels', () => {
       const reconnect3 = activeTimers()[0]!;
       fetchMode = 'reject';
       reconnect3.fn();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       const activeAfterReject = activeTimers();
       expect(activeAfterReject.length).toBe(1);
       expect(activeAfterReject[0]).not.toBe(reconnect3);

@@ -101,6 +101,8 @@ export interface MessageTaker {
 }
 
 export interface MessageSharing {
+  /** Settles when GoodVibes has started so far that this machine may fetch messages. */
+  whenReady?(): Promise<void>;
   /** Whether another machine takes messages from this place too. */
   isShared(place: string): boolean;
   /** How many of the user's machines have an earlier version, which can't be asked what it has answered. */

@@ -169,6 +169,6 @@ export { ClientPace, GONE_AFTER_MS, TOLD_SOON, type UnreadBytes } from './client
 export { keepTextsWhole } from './whole-texts.ts';
 export { clearWaiting, waitingFolder } from './waiting-on-disk.ts';
 export { TableReads, type ReadApart } from './table-reads.ts';
-export { matchOfWord, queryForWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts, type RowWithWord } from './word-index.ts';
+export { matchOfWord, searchedWords, wordsOf, type IndexedTexts } from './word-index.ts';
 export { WebSocketOutbox, type BackpressureSocketLike } from './ws-outbox.ts';
 export { encodeWebSocketMessage, sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';

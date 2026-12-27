@@ -725,6 +725,10 @@ export function buildSeatbeltRules(
     '(allow process-info* (target same-sandbox))',
     '(allow sysctl-read)',
     `(allow mach-lookup ${machLookupExpr})`,
+    // The names under which the processes of a browser find each other. One made from Chromium ends at once when it can't have its own,
+    // and answers nobody there but the processes that it started.
+    ...[String.raw`[.]MachPortRendezvousServer[.][0-9]+$`, String.raw`^org[.]mozilla[.]machname[.]-?[0-9]+$`]
+      .map((name) => `(allow mach-lookup mach-register (global-name-regex #"${name}"))`),
     '(allow ipc-posix-shm*)',
     '(allow ipc-posix-sem*)',
     '(allow pseudo-tty)',

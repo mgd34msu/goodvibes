@@ -3,7 +3,7 @@
  * those, GoodVibes' own agent and the ACP agents from what GoodVibes noted of their replies.
  */
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { z } from 'zod';
 import { DRIVER_IDS, PROGRAM_NAMES, acpSelection, isSwitchOn, programKey, type DriverId } from '@goodvibes/contracts/programs';
 import {
@@ -13,7 +13,7 @@ import {
 } from '@goodvibes/contracts/usage';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
 import { isDriverAllowedByManagedPolicy } from '@goodvibes/policy';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { harnessProfileOf, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { UsageHistoryThread, type NotedEntry, type ProgramFolders } from '@goodvibes/usage-history';
 import { UsageLedger, type LedgerRow, type ReplyUsage } from '@goodvibes/usage-history/ledger';
 import type { DaemonContext } from './daemon-context.ts';
@@ -67,10 +67,11 @@ export interface ProgramRecords {
   readonly folders: readonly string[];
 }
 
-/** Where a folder with records really is. */
+/** Where a folder with records really is. In one that GoodVibes keeps, the program can put links from a sandbox: none is followed. */
 function placeOf(path: string): string {
+  const within = harnessProfileOf(path) ?? path;
   try {
-    return resolvePathThroughSymlinks(path);
+    return join(resolvePathThroughSymlinks(within), relative(within, path));
   } catch {
     // A link that leads to itself.
     return path;
@@ -135,7 +136,7 @@ export class DaemonUsageHistory {
     const known = new Set((this.folders.get(program) ?? []).map(({ path }) => placeOf(path)));
     const left = folders.filter((path) => !known.has(placeOf(path)));
     if (left.length === 0 || !this.isCounted(program)) return;
-    await this.thread.ask('readNow', { program, folders: left.map((path) => ({ path })) });
+    await this.thread.ask('readNow', { program, folders: left.map((path) => ({ path, within: harnessProfileOf(path) })) });
   }
 
   /** With `read`, the records are gone through once more, and the answer says how far that is. */
@@ -293,13 +294,14 @@ export class DaemonUsageHistory {
     const folders = drivers.get(program)?.recordFolders?.();
     const found = new Map<string, ProgramFolders['folders'][number]>();
     if (folders) {
-      found.set(placeOf(folders.account), { path: folders.account, isSubscription: harnessProviderService.isSubscription(program) });
+      const { account } = folders;
+      found.set(placeOf(account), { path: account, within: harnessProfileOf(account), isSubscription: harnessProviderService.isSubscription(program) });
     }
     const ofAgents = [...ALSO_RECORDED].flatMap(([acpAgentId, recorded]) =>
       recorded.program === program ? programAccounts.startNow({ driverId: 'acp', acpAgentId })?.variables[recorded.folder] ?? [] : []);
     for (const path of [...folders?.others ?? [], ...ofAgents]) {
       const place = placeOf(path);
-      if (!found.has(place)) found.set(place, { path });
+      if (!found.has(place)) found.set(place, { path, within: harnessProfileOf(path) });
     }
     return [...found.values()];
   }

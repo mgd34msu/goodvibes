@@ -1192,6 +1192,13 @@ export function pathsOfProfile(path: string, home: string): readonly string[] {
   return [...new Set(paths)];
 }
 
+/** The folder of the profile in `HARNESS_PROFILES` that a path names. Its program can put links in there, also from a sandbox. */
+export function harnessProfileOf(path: string, home = process.env['HOME']?.trim() || homedir()): string | undefined {
+  const top = join(home, HARNESS_PROFILES);
+  const [program, profile] = isPathAtOrInside(path, top) ? relative(top, path).split(/[\\/]/) : [];
+  return program && profile ? join(top, program, profile) : undefined;
+}
+
 /** Whether this really is, or lies in, the folder of one profile in `HARNESS_PROFILES`. */
 export function isInHarnessProfile(path: string): boolean {
   const home = resolveRealOrParent(process.env['HOME']?.trim() || homedir());

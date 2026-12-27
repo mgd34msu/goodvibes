@@ -122,6 +122,7 @@ export {
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
   HARNESS_PROFILES,
+  harnessProfileOf,
   inPlainLetters,
   isCaseInsensitivePlatform,
   isGoodVibesDatabaseFile,

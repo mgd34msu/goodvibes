@@ -175,7 +175,7 @@ interface TokenAnswer {
 }
 
 async function readTokenAnswer(resp: Response): Promise<TokenAnswer> {
-  const reading = readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'answer of the sign-in service').then(fieldsOf);
+  const reading = readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'The sign-in service').then(fieldsOf);
   const body = await (resp.ok ? reading : reading.catch(() => undefined));
   const code = asOptionalString(body?.['error']);
   // Some services refuse with HTTP 200.
@@ -397,7 +397,7 @@ export class OidcSsoService {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`No sign-in service answers at ${baseIssuer} (HTTP ${resp.status}). Check its address.`);
     }
-    const raw = await readBoundedJsonStrict(resp, MAX_DISCOVERY_BYTES, 'answer of the sign-in service');
+    const raw = await readBoundedJsonStrict(resp, MAX_DISCOVERY_BYTES, 'The sign-in service');
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new Error(`What answers at ${baseIssuer} is not a sign-in service. Check its address.`);
     }
@@ -446,7 +446,7 @@ export class OidcSsoService {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`The sign-in service did not give the keys its sign-ins are checked with (HTTP ${resp.status}).`);
     }
-    const raw = await readBoundedJsonStrict(resp, MAX_JWKS_BYTES, 'answer of the sign-in service');
+    const raw = await readBoundedJsonStrict(resp, MAX_JWKS_BYTES, 'The sign-in service');
     const rawKeys = raw && typeof raw === 'object' && 'keys' in raw ? raw.keys : undefined;
     if (!Array.isArray(rawKeys)) {
       throw new Error('GoodVibes does not understand the keys of the sign-in service.');

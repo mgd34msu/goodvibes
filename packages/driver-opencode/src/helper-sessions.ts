@@ -24,7 +24,7 @@ export function openCodeSessionReader(server: OpenCodeServer, route: string): (i
         await discardBody(resp);
         return undefined;
       }
-      const body = record(await readBoundedJsonStrict(resp, MAX_SESSION_BYTES, 'OpenCode session'));
+      const body = record(await readBoundedJsonStrict(resp, MAX_SESSION_BYTES, 'OpenCode'));
       const session = record(body?.['data']) ?? body;
       if (!session) return undefined;
       return {

@@ -184,7 +184,7 @@ export class JiraTrackerService {
         await resp.body?.cancel().catch(() => {});
         return {} as T;
       }
-      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
+      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));

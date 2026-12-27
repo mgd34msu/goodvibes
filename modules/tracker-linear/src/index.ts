@@ -26,6 +26,7 @@ import {
   readBoundedTextStrict,
   requestFromService,
   resolveSafeServiceDestination,
+  UnreadableAnswerError,
   whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -144,7 +145,7 @@ export class LinearTrackerService {
           rawParsed = JSON.parse(rawText);
         } catch {
           if (!resp.ok) throw new ServiceRefusedError('Linear', resp.status);
-          throw new Error('Linear gave an answer that GoodVibes can\'t read.');
+          throw new UnreadableAnswerError('Linear', rawText);
         }
       }
       const parsed = (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed) ? rawParsed : {}) as {

@@ -842,7 +842,7 @@ export class EmailAccountRegistry {
       }
       throw new Error(`${SIGN_IN_AT[provider]} did not renew the sign-in of this mailbox: HTTP ${resp.status}`);
     }
-    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'email OAuth refresh');
+    const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, SIGN_IN_AT[provider]);
     const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as {
       access_token?: unknown;
       refresh_token?: unknown;

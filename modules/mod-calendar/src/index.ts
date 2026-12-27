@@ -2883,7 +2883,7 @@ export class CalendarStore {
       throw refusedSync('Google', resp.status, whatNow);
     }
     const at = Date.parse(resp.headers.get('date') ?? '');
-    const data = await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Google Calendar') as T;
+    const data = await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Google') as T;
     this.assertNotDisposed();
     return { data, at: Number.isNaN(at) ? undefined : at };
   }

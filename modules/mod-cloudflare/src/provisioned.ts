@@ -8,6 +8,8 @@ import type { CloudflareControlPlaneConfig, CloudflareDeployedThing, CloudflareP
 const STATE_KEY_CONFIG = 'control_plane_config';
 const STATE_KEY_PROVISIONED = 'provisioned_resources';
 const STATE_KEY_BEGUN = 'begun_things';
+const STATE_KEY_ELSEWHERE = 'provisioned_elsewhere';
+const STATE_KEY_ACCOUNT_NAMES = 'account_names';
 
 export interface StoredTunnelRow {
   readonly id: string;
@@ -31,7 +33,7 @@ export class CloudflareStateStore {
   private schemaReady = false;
   private memConfig: CloudflareControlPlaneConfig = { ...DEFAULT_CLOUDFLARE_CONFIG };
   private memProvisioned: CloudflareProvisionedResources | null = null;
-  private memBegun: readonly BegunThing[] = [];
+  private memNotes: ReadonlyMap<string, unknown> = new Map();
   private readonly memTunnels = new Map<string, StoredTunnelRow>();
 
   constructor(private readonly db?: Database) {}
@@ -48,14 +50,14 @@ export class CloudflareStateStore {
     }
     const prevConfig = { ...this.memConfig };
     const prevProvisioned = this.memProvisioned ? structuredClone(this.memProvisioned) : null;
-    const prevBegun = this.memBegun;
+    const prevNotes = this.memNotes;
     const prevTunnels = new Map(this.memTunnels);
     try {
       return fn();
     } catch (err) {
       this.memConfig = prevConfig;
       this.memProvisioned = prevProvisioned;
-      this.memBegun = prevBegun;
+      this.memNotes = prevNotes;
       this.memTunnels.clear();
       for (const [k, v] of prevTunnels) {
         this.memTunnels.set(k, v);
@@ -151,8 +153,7 @@ export class CloudflareStateStore {
     patch: Partial<Omit<CloudflareProvisionedResources, 'version' | 'updatedAt'>> & { readonly accountId: string },
   ): CloudflareProvisionedResources {
     const prev = this.readProvisioned();
-    const sameAccount = prev && prev.accountId === patch.accountId ? prev : null;
-    const base: CloudflareProvisionedResources = sameAccount ?? {
+    const base: CloudflareProvisionedResources = this.readProvisionedIn(patch.accountId) ?? {
       version: 1,
       accountId: patch.accountId,
       updatedAt: 0,
@@ -172,8 +173,102 @@ export class CloudflareStateStore {
       accountId: patch.accountId,
       updatedAt: Date.now(),
     };
+    // What the account that was used before holds is still there.
+    if (prev && prev.accountId !== patch.accountId) this.writeElsewhere([...this.readElsewhere().filter((record) => record.accountId !== prev.accountId), prev]);
     this.replaceProvisioned(next);
+    if (this.readElsewhere().some((record) => record.accountId === patch.accountId)) {
+      this.writeElsewhere(this.readElsewhere().filter((record) => record.accountId !== patch.accountId));
+    }
     return next;
+  }
+
+  /** What GoodVibes has in the accounts that it used before. */
+  private readElsewhere(): readonly CloudflareProvisionedResources[] {
+    const records = this.readNote(STATE_KEY_ELSEWHERE);
+    return Array.isArray(records) ? records as CloudflareProvisionedResources[] : [];
+  }
+
+  private writeElsewhere(records: readonly CloudflareProvisionedResources[]): void {
+    const kept = records.filter((record) => describeDeployedResources(record).length > 0);
+    this.writeNote(STATE_KEY_ELSEWHERE, kept.length > 0 ? kept : undefined);
+  }
+
+  /** The record of each account that has one, that of the account in use first. */
+  readAllProvisioned(): readonly CloudflareProvisionedResources[] {
+    const record = this.readProvisioned();
+    return [...(record ? [record] : []), ...this.readElsewhere()];
+  }
+
+  readProvisionedIn(accountId: string): CloudflareProvisionedResources | null {
+    return this.readAllProvisioned().find((record) => record.accountId === accountId) ?? null;
+  }
+
+  /** Writes what is left in this account. */
+  replaceProvisionedIn(accountId: string, record: CloudflareProvisionedResources | null): void {
+    if (this.readProvisioned()?.accountId === accountId) this.replaceProvisioned(record);
+    else this.writeElsewhere([...this.readElsewhere().filter((other) => other.accountId !== accountId), ...(record ? [record] : [])]);
+  }
+
+  /** Keeps what the accounts are called, to be able to name one that the key no longer reaches. */
+  noteAccounts(accounts: readonly { readonly id: string; readonly name: string }[]): void {
+    const known = this.accountNames();
+    const news = accounts.filter(({ id, name }) => id && name && name !== id && known[id] !== name);
+    if (news.length > 0) this.writeNote(STATE_KEY_ACCOUNT_NAMES, { ...known, ...Object.fromEntries(news.map(({ id, name }) => [id, name])) });
+  }
+
+  private accountNames(): Readonly<Record<string, string>> {
+    const names = this.readNote(STATE_KEY_ACCOUNT_NAMES);
+    return names !== null && typeof names === 'object' ? names as Record<string, string> : {};
+  }
+
+  /** For a person. */
+  placeOf(accountId: string, isInUse: boolean): string {
+    const name = this.accountNames()[accountId];
+    if (name) return `in the account "${name}"`;
+    return isInUse ? 'in your account' : 'in another account';
+  }
+
+  /** What GoodVibes made or uses at Cloudflare in all accounts. What is in another than this one says so. */
+  deployedThings(accountId: string, records = this.readAllProvisioned()): readonly CloudflareDeployedThing[] {
+    const begun = this.readBegun();
+    const ids = [...new Set([...records, ...begun].map((of) => of.accountId))];
+    const inUse = accountId || (ids.length === 1 ? ids[0] : undefined);
+    return ids.flatMap((id) => describeDeployedResources(
+      records.find((record) => record.accountId === id) ?? null,
+      begun.filter((thing) => thing.accountId === id),
+      id === inUse ? '' : `, ${this.placeOf(id, false)}`,
+    ));
+  }
+
+  private readNote(key: string): unknown {
+    if (!this.db) return this.memNotes.get(key);
+    this.ensureSchema();
+    const row = this.db
+      .query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cloudflare_state WHERE key = ?')
+      .get(key);
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.value_json) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeNote(key: string, value: unknown): void {
+    if (!this.db) {
+      this.memNotes = new Map([...this.memNotes, [key, value]]);
+      return;
+    }
+    this.ensureSchema();
+    if (value === undefined) {
+      this.db.query('DELETE FROM mod_cloudflare_state WHERE key = ?').run(key);
+      return;
+    }
+    this.db
+      .query(
+        'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
+      )
+      .run(key, JSON.stringify(value), Date.now());
   }
 
   /** What GoodVibes began to make in this account and has in no record yet. */
@@ -182,35 +277,12 @@ export class CloudflareStateStore {
   }
 
   readBegun(): readonly BegunThing[] {
-    if (!this.db) return this.memBegun;
-    this.ensureSchema();
-    const row = this.db
-      .query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cloudflare_state WHERE key = ?')
-      .get(STATE_KEY_BEGUN);
-    if (!row) return [];
-    try {
-      const parsed = JSON.parse(row.value_json) as unknown;
-      return Array.isArray(parsed) ? parsed as BegunThing[] : [];
-    } catch {
-      return [];
-    }
+    const things = this.readNote(STATE_KEY_BEGUN);
+    return Array.isArray(things) ? things as BegunThing[] : [];
   }
 
   writeBegun(things: readonly BegunThing[]): void {
-    if (!this.db) {
-      this.memBegun = things;
-      return;
-    }
-    this.ensureSchema();
-    if (things.length === 0) {
-      this.db.query('DELETE FROM mod_cloudflare_state WHERE key = ?').run(STATE_KEY_BEGUN);
-      return;
-    }
-    this.db
-      .query(
-        'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
-      )
-      .run(STATE_KEY_BEGUN, JSON.stringify(things), Date.now());
+    this.writeNote(STATE_KEY_BEGUN, things.length > 0 ? things : undefined);
   }
 
   upsertTunnel(row: StoredTunnelRow): void {
@@ -292,18 +364,20 @@ export class CloudflareStateStore {
   }
 }
 
-/** One summary line per resource currently deployed in Cloudflare. */
+/** One summary line per resource currently deployed in Cloudflare. `where` is said of each: `, in the account "Club"`. */
 export function describeDeployedResources(
   record: CloudflareProvisionedResources | null,
   begun: readonly BegunThing[] = [],
+  where = '',
 ): readonly CloudflareDeployedThing[] {
   const out: CloudflareDeployedThing[] = begun.map((thing) => ({
     kind: thing.kind,
     id: thing.name,
-    message: `${describeBegun(thing)}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
+    message: `${describeBegun(thing)}${where}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
   }));
   if (!record) return out;
-  const add = (kind: string, id: string | undefined, what: string, isAdopted?: boolean): void => {
+  const add = (kind: string, id: string | undefined, name: string, isAdopted?: boolean): void => {
+    const what = `${name}${where}`;
     if (id) out.push(isAdopted ? { kind, id, message: `${what}, which was there before`, isMade: false } : { kind, id, message: what });
   };
   const { worker, queues, tunnel, access, kv, r2, secretsStore } = record;

@@ -165,7 +165,7 @@ export class CloudflareControlPlaneManager {
   async discover(input?: CloudflareDiscoverInput): Promise<CloudflareDiscoverResult> {
     const { client } = await this.createClient(input);
     const config = this.state.readConfig();
-    return discoverAccountResources(client, {
+    const found = await discoverAccountResources(client, {
       accountId: input?.accountId,
       configuredAccountId: config.accountId,
       zoneId: input?.zoneId,
@@ -174,6 +174,8 @@ export class CloudflareControlPlaneManager {
       configuredZoneName: config.zoneName,
       includeResources: input?.includeResources,
     });
+    if (!this.over.signal.aborted) this.state.noteAccounts(found.accounts);
+    return found;
   }
 
   /**

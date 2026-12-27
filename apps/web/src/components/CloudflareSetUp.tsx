@@ -153,7 +153,8 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
         {status.deployed.length > 0 && (
           <Fold name="cloudflare.made" title="What GoodVibes has at Cloudflare">
             <ul style={{ ...SMALL, margin: '6px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
-              {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}`}>{message}</li>)}
+              {/* Two accounts can have something of the same name. */}
+              {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}:${message}`}>{message}</li>)}
             </ul>
           </Fold>
         )}

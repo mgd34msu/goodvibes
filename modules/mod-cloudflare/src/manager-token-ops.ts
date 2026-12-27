@@ -227,11 +227,12 @@ export async function createOperationalTokenOperation(
   const requirements = buildTokenRequirements(components, false);
   const config = ctx.state.readConfig();
 
-  const { selectedAccount } = await discoverAccounts(client, {
+  const { accounts, selectedAccount } = await discoverAccounts(client, {
     accountId: input.accountId,
     configuredAccountId: config.accountId,
     warnings,
   });
+  ctx.state.noteAccounts(accounts);
   const rawAccountId = cleanString(input.accountId) || selectedAccount?.id || config.accountId;
   if (!rawAccountId) {
     throw new CloudflareControlPlaneError(

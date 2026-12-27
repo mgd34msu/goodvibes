@@ -1,7 +1,7 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
 import { MAILS } from './kept-names.ts';
-import { forgetText, hearWindows, keepText, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
+import { hearWindows, keepText, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
 import { alsoForgotten } from './safe-browser.ts';
 
 /** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */
@@ -61,9 +61,11 @@ export function forgetUnsentMail(hostId: string, id: string): void {
 }
 
 hearWindows(MAILS, (key, done) => {
-  if (textOf(key) !== done) return;
+  const was = textOf(key);
+  if (was !== done) return;
   drop(key);
-  forgetText(key);
+  // What stands there now can be the text of a third window
+  keepText(key, '', was);
 });
 
 alsoForgotten((isForgotten) => {

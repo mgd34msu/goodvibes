@@ -152,6 +152,7 @@ describe('fleet', () => {
       const detected = detectObservedExternalProcesses([
         { pid: 1001, args: ['/usr/local/bin/claude', '--print', 'a password'] },
         { pid: 1002, args: ['node', '/usr/bin/codex', 'exec', 'a password'] },
+        { pid: 1003, parent: 1002, args: ['/usr/lib/node_modules/@openai/codex-linux-x64/codex', 'exec', 'a password'] },
         { pid: 1004, args: ['/Applications/Claude.app/Contents/MacOS/Claude'] },
         { pid: 1005, args: ['node', '/home/me/Projects/opencode/server.js'] },
         { pid: 1006, args: ['/bin/bash'] },

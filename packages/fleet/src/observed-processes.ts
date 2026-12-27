@@ -4,6 +4,8 @@ import type { ObservedExternalProcess } from './remote-proxy.ts';
 /** A program that runs on this machine. */
 export interface RunningProgram {
   readonly pid: number;
+  /** The process that started it. */
+  readonly parent?: number | undefined;
   /** What it was started as, and with. */
   readonly args: readonly string[];
 }
@@ -88,7 +90,12 @@ function commandOfScript(script: string): string | undefined {
   return known?.command ?? /(?:^|\/)\.?bin\/([^/]+)$/.exec(script)?.[1];
 }
 
-function agentProgramOf(args: readonly string[]): (AgentProgram & { readonly command: string }) | undefined {
+interface FoundProgram extends AgentProgram {
+  readonly isScript: boolean;
+  readonly command: string;
+}
+
+function agentProgramOf(args: readonly string[]): FoundProgram | undefined {
   const own = startedAs(args[0] ?? '');
   const ownName = nameIn(own);
   const script = SCRIPT_RUNTIMES.has(ownName) ? scriptAt(args) : undefined;
@@ -96,15 +103,20 @@ function agentProgramOf(args: readonly string[]): (AgentProgram & { readonly com
   if (program === undefined) return undefined;
   const subcommand = args[(script ?? 0) + 1]?.toLowerCase() ?? '';
   const path = script === undefined ? own : args[script]!;
-  return { ...program, command: SUBCOMMANDS.has(subcommand) ? `${path} ${subcommand}` : path };
+  return { ...program, isScript: script !== undefined, command: SUBCOMMANDS.has(subcommand) ? `${path} ${subcommand}` : path };
 }
 
-/** The agent programs among those that run on this machine. `own` are the processes that belong to GoodVibes. */
+/** The agent programs among those that run on this machine, each once. `own` are the processes that belong to GoodVibes. */
 export function detectObservedExternalProcesses(running: Iterable<RunningProgram>, own: ReadonlySet<number> = new Set([process.pid])): ObservedExternalProcess[] {
-  const found: ObservedExternalProcess[] = [];
-  for (const { pid, args } of running) {
+  const found = new Map<number, FoundProgram & { readonly parent: number | undefined }>();
+  for (const { pid, parent, args } of running) {
     const program = own.has(pid) ? undefined : agentProgramOf(args);
-    if (program) found.push({ pid, driverId: program.driverId, command: program.command, label: `${program.label} (pid ${pid})` });
+    if (program) found.set(pid, { ...program, parent });
   }
-  return found;
+  return [...found].flatMap(([pid, { driverId, label, command, parent }]) => {
+    // Installed as a package, a program is a script that starts the real one and waits for it.
+    const starter = parent === undefined ? undefined : found.get(parent);
+    if (starter?.isScript && starter.driverId === driverId) return [];
+    return [{ pid, driverId, command, label: `${label} (pid ${pid})` }];
+  });
 }

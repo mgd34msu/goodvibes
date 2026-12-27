@@ -1250,7 +1250,7 @@ export function createDaemonFleetCoordinator(deps: {
           const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
           const parent = Number.parseInt(stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[1] ?? '', 10);
           if (Number.isFinite(parent)) parents.set(pid, parent);
-          running.push({ pid, args: readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0') });
+          running.push({ pid, parent, args: readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0') });
         } catch {
           // Process exited or unreadable
         }

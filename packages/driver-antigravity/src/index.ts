@@ -1,6 +1,5 @@
 /** Antigravity's `agy acp`, in a profile of its own. */
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +54,7 @@ import { AntigravityError, innerError } from './error.ts';
 import { AntigravityHelpers } from './helpers.ts';
 import { AntigravityInstaller } from './installer.ts';
 import { profileMcpServerNames, profileMcpServersSettled } from './mcp-servers.ts';
+import { openOwnFolder, removeOwnFile } from './own-folder.ts';
 import {
   ANTIGRAVITY_APP_DATA_NAME,
   bringProfileUpToDate,
@@ -63,7 +63,7 @@ import {
   type AntigravityProfilePaths,
 } from './profile.ts';
 import { AntigravityReports } from './reports.ts';
-import { AntigravityRunFolder, removeLeftRuns } from './run-folder.ts';
+import { AntigravityRunFolder, antigravityRunsFolder, removeLeftRuns } from './run-folder.ts';
 import { antigravitySessionIsElsewhere, removeAntigravitySession } from './session-files.ts';
 import { AntigravityAuthFlowManager, type AntigravityAccountCheck } from './sign-in.ts';
 import { antigravitySignInLine, checkAntigravityBrowserHelper } from './sign-in-link.ts';
@@ -209,6 +209,10 @@ export class AntigravityAgentDriver implements AgentDriver {
     };
   }
 
+  private get runs(): string {
+    return antigravityRunsFolder(this.options.stateDir ?? this.baseHome);
+  }
+
   private copyDir(): string {
     return resolveIsolatedHarnessProfileDir('antigravity', this.baseHome, 'program');
   }
@@ -273,7 +277,7 @@ export class AntigravityAgentDriver implements AgentDriver {
     const { paths } = this;
     bringProfileUpToDate(paths, join(homedir(), '.gemini'));
     writeAntigravitySettings(paths, auth);
-    removeLeftRuns(paths);
+    await removeLeftRuns(this.runs);
     if (!this.options.spawnImpl) await checkAntigravityBrowserHelper(antigravitySetupEnvironment(this.env), paths.profileDir);
   }
 
@@ -331,14 +335,18 @@ export class AntigravityAgentDriver implements AgentDriver {
     const { requireOsContainment, stateDir, spawnImpl, spawnContainedImpl } = this.options;
     const logs = join(paths.appDataDir, 'log');
     const logFile = join(logs, `acp-server-goodvibes-${randomUUID()}.log`);
-    mkdirSync(logs, { recursive: true, mode: 0o700 });
+    openOwnFolder(paths.profileDir, logs, 'make').close();
     const isContained = typeof requireOsContainment === 'function' ? requireOsContainment() : requireOsContainment === true;
     // A contained program sees no other temporary folder than that of its session.
     const tmp = isContained ? containedTmpFolder(session.sessionId, stateDir) : tmpdir();
-    const folder = spawnImpl || !tmp ? undefined : new AntigravityRunFolder(paths, tmp);
-    const removeFiles = (): void => {
-      folder?.end();
-      rmSync(logFile, { force: true });
+    const folder = spawnImpl || !tmp ? undefined : new AntigravityRunFolder(this.runs, tmp);
+    const removeFiles = async (): Promise<void> => {
+      await folder?.end();
+      try {
+        removeOwnFile(paths.profileDir, logFile);
+      } catch (err) {
+        console.warn(`[goodvibes] Could not delete the log of Antigravity: ${err instanceof Error ? err.message : String(err)}`);
+      }
     };
     const acp = new AcpAgentDriver({
       id: this.id,
@@ -356,8 +364,8 @@ export class AntigravityAgentDriver implements AgentDriver {
       extraRoBinds: this.readableFolders(),
       extraRwBinds: [paths.geminiDir],
       signInFirst: auth.method,
-      beforeFirstPrompt: (stopped) => profileMcpServersSettled(paths.geminiDir, logFile, stopped),
-      exitError: (code) => antigravityDiskFull(code, logFile),
+      beforeFirstPrompt: (stopped) => profileMcpServersSettled(paths, logFile, stopped),
+      exitError: (code) => antigravityDiskFull(code, paths, logFile),
       ...extra,
       traits: this.traits(),
       onStarted: (program) => {
@@ -382,12 +390,12 @@ export class AntigravityAgentDriver implements AgentDriver {
           try {
             await started.stop();
           } finally {
-            removeFiles();
+            await removeFiles();
           }
         },
       };
     } catch (err) {
-      removeFiles();
+      await removeFiles();
       throw err;
     }
   }
@@ -431,7 +439,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       check.signal.throwIfAborted();
       return { models, ...(defaultModel ? { defaultModel } : {}) };
     } finally {
-      removeAntigravitySession(paths, conversation, cwd);
+      await removeAntigravitySession(paths, conversation, cwd);
       await removeTree(cwd);
     }
   }

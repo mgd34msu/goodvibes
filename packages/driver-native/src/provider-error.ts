@@ -1,5 +1,6 @@
 /** What a person reads when a provider refuses a request, or sends something that is no answer. */
 import { answeredWithError, endedTooSoon, leadsElsewhere, providerRefusal, readableErrorBody, refusal, signInRefusal } from '@goodvibes/contracts';
+import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { readBoundedTextStream } from '@goodvibes/sandbox';
 import { extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError } from './retry.ts';
@@ -49,7 +50,7 @@ export function saidError(
 
 /** `why` goes on after "can't be read: ". */
 export const unreadableAnswer = (who: string, why: string): ProviderHttpError =>
-  new ProviderHttpError(`${who} sent an answer that can't be read: ${why}.`, { statusCode: 502 });
+  new ProviderHttpError(sentUnreadable(who, why), { statusCode: 502 });
 
 export const brokenOffAnswer = (endpoint: Pick<NativeProviderEndpoint, 'name' | 'kind'>): ProviderHttpError =>
   new ProviderHttpError(endedTooSoon(providerName(endpoint)), { statusCode: 502 });

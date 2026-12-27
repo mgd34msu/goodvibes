@@ -3,7 +3,7 @@
  * said in it last, and before a session takes a message of it, it gets what was said on the others. When a machine goes
  * away while it works on a reply, another one tells the chat.
  */
-import type { MessageRecord, SessionEvent } from '@goodvibes/contracts';
+import { isInConversation, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ExposureTracker, PolicyGate } from '@goodvibes/policy';
 import { z } from 'zod';
@@ -29,14 +29,20 @@ const SaidSchema = z.object({
   sender: z.string(),
   /** The machine it was said on; empty when it was read from the chat service. */
   nodeId: z.string(),
-  /** Written in the chat, or in the app in the same session, or a reply. */
-  kind: z.enum(['chat', 'app', 'reply']),
+  /** Written in the chat, or in the app in the same session, or a reply, or what stands for the messages before it. */
+  kind: z.enum(['chat', 'app', 'reply', 'summary']),
   text: z.string(),
   at: z.number(),
   /** What its session had read from outside by then. */
   readFrom: ReadFromSchema,
 });
 type Said = z.infer<typeof SaidSchema>;
+const WRITTEN_BY: Readonly<Record<Said['kind'], Pick<MessageRecord, 'role' | 'isSummary'>>> = {
+  chat: { role: 'user' },
+  app: { role: 'user' },
+  reply: { role: 'assistant' },
+  summary: { role: 'system', isSummary: true },
+};
 const HeardSchema = z.object({ place: IdSchema, ids: z.array(IdSchema) });
 const IdsSchema = z.array(IdSchema);
 /** A reply a machine has begun, and the message it is to. `text`: what that message says, while it still waits in the queue of its session. */
@@ -253,17 +259,17 @@ export class SharedChats implements ChatSharer {
     if (said.length === 0) return;
     const begunOn = new Map([...this.begun()].flatMap(([nodeId, begun]) => begun.map(({ id, goesOn }) => [id, this.saidOfBegun(nodeId, goesOn)] as const)));
     let at = db.query<{ at: number | null }, [string]>('SELECT MAX(created_at) AS at FROM messages WHERE session_id = ?').get(sessionId)?.at ?? 0;
-    const bring = (id: string, role: MessageRecord['role'], content: string, writtenAt: number): void => {
+    const bring = (id: string, who: Pick<MessageRecord, 'role' | 'isSummary'>, content: string, writtenAt: number): void => {
       at = Math.max(at, writtenAt);
-      sink.commit(sink.asNewestMessage({ id, sessionId, role, content, deliveryState: 'sent', createdAt: at, updatedAt: at }));
+      sink.commit(sink.asNewestMessage({ id, sessionId, ...who, content, deliveryState: 'sent', createdAt: at, updatedAt: at }));
     };
     db.transaction(() => {
       engine.addNote({ sessionId, id: `chat_${said[0]!.id}`, tone: 'plain', text: this.whereSaid(said) });
       for (const { id, nodeId, kind, text, at: writtenAt } of said) {
         if (this.isInSession(id)) continue;
-        bring(nodeId === '' ? readAs(id) : id, kind === 'reply' ? 'assistant' : 'user', kind === 'chat' ? chatLine(chat, text) : text, writtenAt);
+        bring(nodeId === '' ? readAs(id) : id, WRITTEN_BY[kind], kind === 'chat' ? chatLine(chat, text) : text, writtenAt);
         const begun = begunOn.get(id);
-        if (begun !== undefined) bring(`${id}_begun`, 'assistant', begun, writtenAt);
+        if (begun !== undefined) bring(`${id}_begun`, WRITTEN_BY.reply, begun, writtenAt);
       }
       db.query('UPDATE daemon_shared_chats SET is_here = 1 WHERE place = ? AND sender = ?').run(place, chat.sender);
     })();
@@ -376,12 +382,12 @@ export class SharedChats implements ChatSharer {
       const line = chatLine({ channelId, sender }, '');
       const readFrom = exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
       const messages = sink.listMessages(sessionId)
-        .filter(({ role, content, deliveryState, ownTurn }) => role !== 'system' && content.trim() && deliveryState === 'sent' && !ownTurn).slice(-KEPT_MESSAGES);
-      for (const { id, role, content, createdAt: at } of messages) {
+        .filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn).slice(-KEPT_MESSAGES);
+      for (const { id, role, content, isSummary, createdAt: at } of messages) {
         const isChat = content.startsWith(line);
         this.insert({
           id, place, sender, nodeId: machines.nodeId, at, readFrom,
-          kind: role === 'assistant' ? 'reply' : isChat ? 'chat' : 'app',
+          kind: isSummary ? 'summary' : role === 'assistant' ? 'reply' : isChat ? 'chat' : 'app',
           text: isChat ? content.slice(line.length) : content,
         }, sessionId, true);
       }

@@ -1,3 +1,4 @@
+import { holdOfKeys, keyHoldReason, type OutsideKey } from './key-hold.ts';
 import { RefusedError } from './rpc-parts.ts';
 import { firstChars } from './text-piece.ts';
 
@@ -92,6 +93,14 @@ export const notEntered = (key: string): string => `The ${nameOf(key)} is not en
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
 
+/** The same with what the password manager said that keeps it, or that this one has not answered yet. */
+export function whyNotRead(key: string, kept: OutsideKey | undefined): string {
+  const hold = holdOfKeys([kept]);
+  const reason = hold && keyHoldReason(hold);
+  if (reason === undefined) return cantBeRead(key);
+  return hold?.why === 'awaited' ? reason : `${cantBeRead(key)} ${reason}`;
+}
+
 const EXAMPLES: Readonly<Record<string, string>> = {
   IRC_SERVER_URL: 'ircs://irc.example.com',
   TEAMS_SERVICE_URL: 'https://smba.trafficmanager.net',
@@ -121,9 +130,12 @@ const SIGN_IN_PARTS: Readonly<Record<string, string>> = {
 };
 const signInPart = (part: string): string => SIGN_IN_PARTS[part] ?? part;
 
-/** `parts` are kept in a password manager, and the sign-in of a mailbox or calendar only says where. */
-export const partsNotRead = (whose: string, parts: readonly string[]): string =>
-  `What ${whose} signs in with can't be read from the password manager: ${parts.map(signInPart).join(', ')}.`;
+/** `parts` are kept in a password manager, and the sign-in of a mailbox or calendar only says where. `kept` is what is known of these. */
+export function partsNotRead(whose: string, parts: readonly string[], kept: readonly (OutsideKey | undefined)[] = []): string {
+  const hold = holdOfKeys(kept);
+  const reason = hold && keyHoldReason(hold);
+  return `What ${whose} signs in with can't be read from the password manager: ${parts.map(signInPart).join(', ')}.${reason === undefined ? '' : ` ${reason}`}`;
+}
 
 export const partHasLineBreak = (part: string): string => `The ${signInPart(part)} has a line break in it. Enter it again.`;
 

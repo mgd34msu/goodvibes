@@ -10,6 +10,7 @@ import {
   partsOf,
   partTexts,
   partThinking,
+  shownMessage,
   startingCalls,
   type AgentRunRecord,
   type Cost,
@@ -594,6 +595,14 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     }, ...inner);
     return { branch: { lane, endedAt }, sum };
   };
+
+  if (reply.isSummary) {
+    const id = `summary:${reply.id}`;
+    const row = cache.text(id, SPINE, reply.content, (): Bead => ({
+      kind: 'bead', id, lane: SPINE, tool: shownMessage(reply), status: 'ok', unmarked: true, body: { kind: 'text', text: reply.content },
+    }));
+    return { events: [row], missing, uses };
+  }
 
   const rows: LaneEvent[] = [];
   const sum = writeMessage(rows, reply, look.thinking, SPINE, 0);

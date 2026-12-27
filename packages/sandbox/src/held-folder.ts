@@ -9,8 +9,9 @@ import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
 import { carryOver, onlyRights } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
+import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
-import { Pace } from './pace.ts';
+import { doAtOnce, doInSteps } from './pace.ts';
 import { leadsElsewhere, resolveRealOrParent } from './paths.ts';
 import { folderListeners, unfinishedName } from './unfinished-files.ts';
 
@@ -57,6 +58,8 @@ export interface HeldFolder {
   copyIn(from: string | number, name: string): Promise<void>;
   /** `other`: the folder it moves to, on the same drive. */
   rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  /** The same, but only to a name that nothing has. False when that isn't possible: see `exchange-paths.ts`. */
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   /** Deletes a file or a link. */
   remove(name: EntryName): void;
   /** Deletes a folder that has nothing in it. */
@@ -108,6 +111,44 @@ const namesIn = (path: EntryName): readonly EntryName[] => {
   return names;
 };
 
+/** No path is longer on any system. */
+const LONGEST_PATH = 4096;
+
+/** Where an entry of a folder is. A path that is longer than any system takes is only for messages, and ends there. */
+const pathIn = (folder: string, name: EntryName): string => {
+  if (folder.length > LONGEST_PATH) return folder;
+  const path = join(folder, name.toString());
+  return path.length > LONGEST_PATH ? `${path}${sep}…` : path;
+};
+
+/** Something in a folder that is gone through. */
+interface Entry {
+  readonly name: EntryName;
+  /** Where the system doesn't tell, it is taken for one. */
+  readonly isFolder: boolean;
+  /** What the system said when it was taken for the other kind. */
+  readonly refused?: unknown;
+}
+
+/** A folder on the way down, and what is still to be done in it. */
+interface Level {
+  readonly name: EntryName;
+  /** Not there while the work is far below. */
+  folder: Held | undefined;
+  left: Entry[];
+}
+
+/**
+ * On the way down, so many folders stay open behind the last one, and of those further up only each that many. The rest is opened
+ * again on the way back, by name from the next one above that is open: on Linux, `..` takes longer the deeper a folder lies.
+ */
+const STAY_OPEN = 128;
+
+/** There is a file or a link where a folder was to be opened. */
+const isOther = (err: unknown): boolean => ['ELOOP', 'ENOTDIR'].includes(codeOf(err));
+/** What was to be deleted as a file is a folder. */
+const isFolderAfterAll = (err: unknown): boolean => codeOf(err) === (isMac ? 'EPERM' : 'EISDIR');
+
 abstract class Held implements HeldFolder {
   abstract readonly path: string;
   abstract open(name: EntryName, flags: number, mode?: number): number;
@@ -122,19 +163,20 @@ abstract class Held implements HeldFolder {
   abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   abstract copyIn(from: string | number, name: string): Promise<void>;
   abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  abstract renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean;
   abstract remove(name: EntryName): void;
   abstract removeEmpty(name: EntryName): void;
   abstract sync(): void;
   abstract synced(): Promise<void>;
   abstract close(): void;
   protected abstract enter(name: EntryName): Held;
+  protected abstract all(): Entry[];
   protected abstract make(name: EntryName, mode: number): void;
-  protected abstract removeTree(name: EntryName): Promise<void>;
 
-  /** From this folder down to `path`, each folder opened in the one before, so that no link is on the way. */
-  protected down(path: EntryName): HeldFolder {
+  /** From this folder down, each folder opened in the one before, so that no link is on the way. */
+  down(names: readonly EntryName[]): Held {
     let folder: Held = this;
-    for (const name of namesIn(path)) {
+    for (const name of names) {
       const above = folder;
       try {
         folder = above.enter(name);
@@ -145,53 +187,115 @@ abstract class Held implements HeldFolder {
     return folder;
   }
 
+  /**
+   * Goes through a folder with all that is in it, in small steps. `opens`: lets the owner do everything with each folder on the way
+   * in. Go, for one, takes the right to change the folders of its packages away. `deletes`: files on the way in, folders on the way
+   * out, also while another program is at work there. Each thing is reached from the opened folder it is in, so it takes no longer
+   * and needs no longer path the deeper it lies.
+   */
+  *through(name: EntryName, { opens = false, deletes = false }: { readonly opens?: boolean; readonly deletes?: boolean }): Generator<void, void> {
+    const all: Entry = { name, isFolder: true };
+    const top: Level = { name: '', folder: this, left: [all] };
+    const way = [top];
+    /** The last one on the way, and the same opened. */
+    let [level, folder]: [Level, Held] = [top, this];
+    let rounds = 0;
+    /** What another program has changed meanwhile has its turn once more. */
+    const again = (at: Level, entry: Entry, why: unknown): void => {
+      rounds += 1;
+      if (rounds > DELETION_ROUNDS) throw why;
+      at.left.push(entry);
+    };
+    const goIn = (entry: Entry): void => {
+      if (opens) folder.openIfPossible(entry.name);
+      folder = folder.enter(entry.name);
+      level = { name: entry.name, folder, left: [] };
+      way.push(level);
+      level.left = folder.all();
+    };
+    const openAgain = (at: number): Held => {
+      const one = way[at] ?? top;
+      return (one.folder ??= openAgain(at - 1).enter(one.name));
+    };
+    const goOut = (): void => {
+      const done = level;
+      way.pop();
+      folder.close();
+      try {
+        folder = openAgain(way.length - 1);
+        level = way.at(-1) ?? top;
+      } catch (err) {
+        if (codeOf(err) !== 'ENOENT' && !isOther(err)) throw err;
+        for (const { folder: open } of way.splice(1)) open?.close();
+        [level, folder] = [top, this];
+        return again(top, all, err);
+      }
+      try {
+        if (deletes) folder.removeEmpty(done.name);
+      } catch (err) {
+        if (codeOf(err) === 'ENOTEMPTY' || isOther(err)) again(level, { name: done.name, isFolder: true }, err);
+        else if (codeOf(err) !== 'ENOENT') throw err;
+      }
+    };
+    try {
+      for (;;) {
+        const entry = level.left.pop();
+        if (entry) {
+          const at = level;
+          try {
+            if (entry.isFolder) goIn(entry);
+            else if (deletes) folder.remove(entry.name);
+          } catch (err) {
+            const isWrong = entry.isFolder ? isOther(err) : isFolderAfterAll(err);
+            const other = { name: entry.name, isFolder: !entry.isFolder, refused: entry.refused ?? err };
+            if (deletes && isWrong && !entry.refused) at.left.push(other);
+            else if (deletes && isWrong) again(at, other, entry.refused);
+            else if (deletes && codeOf(err) !== 'ENOENT') throw err;
+          }
+          const behind = way.length - 1 - STAY_OPEN;
+          const far = behind % STAY_OPEN === 0 ? undefined : way[behind];
+          far?.folder?.close();
+          if (far) far.folder = undefined;
+        } else {
+          if (level === top) return;
+          goOut();
+        }
+        yield;
+      }
+    } finally {
+      for (const { folder: open } of way.slice(1)) open?.close();
+    }
+  }
+
+  private openIfPossible(name: EntryName): void {
+    try {
+      this.openUp(name);
+    } catch {
+      // It belongs to another user, or is no folder. What can't be done with it then, the system says.
+    }
+  }
+
   async removeAll(name: EntryName): Promise<void> {
     try {
       await this.removeTree(name);
-    } catch (err) {
-      if (!(await this.openAll(name, new Pace()))) throw err;
+    } catch {
+      await doInSteps(this.through(name, { opens: true }));
       await this.removeTree(name);
     }
   }
 
+  protected removeTree(name: EntryName): Promise<void> {
+    return doInSteps(this.through(name, { deletes: true }));
+  }
+
   removeNow(name: EntryName): void {
-    let folder: Held;
     try {
       return this.remove(name);
     } catch (err) {
       if (codeOf(err) === 'ENOENT') return;
       if (!['EISDIR', 'EPERM'].includes(codeOf(err))) throw err;
-      try {
-        this.openUp(name);
-        folder = this.enter(name);
-      } catch (other) {
-        throw codeOf(other) === 'ENOTDIR' ? err : other;
-      }
     }
-    try {
-      for (const one of folder.names()) folder.removeNow(one);
-    } finally {
-      folder.close();
-    }
-    this.removeEmpty(name);
-  }
-
-  /** Go, for one, takes the right to change the folders of its packages away. Whether it is a folder. */
-  private async openAll(name: EntryName, pace: Pace): Promise<boolean> {
-    if (pace.isDue()) await pace.rest();
-    let folder: Held;
-    try {
-      this.openUp(name);
-      folder = this.enter(name);
-    } catch {
-      return false;
-    }
-    try {
-      for (const entry of await folder.entries()) if (entry.isDirectory()) await folder.openAll(entry.name, pace);
-      return true;
-    } finally {
-      folder.close();
-    }
+    doAtOnce(this.through(name, { opens: true, deletes: true }));
   }
 
   folder(name: EntryName, how?: 'make' | 'replace', mode = 0o777): HeldFolder {
@@ -200,8 +304,7 @@ abstract class Held implements HeldFolder {
         return this.enter(name);
       } catch (err) {
         const isMissing = codeOf(err) === 'ENOENT';
-        const isOther = ['ELOOP', 'ENOTDIR'].includes(codeOf(err));
-        if (attempt > ATTEMPTS || !(isMissing ? how : isOther && how === 'replace')) throw err;
+        if (attempt > ATTEMPTS || !(isMissing ? how : isOther(err) && how === 'replace')) throw err;
       }
       try {
         this.make(name, mode);
@@ -241,7 +344,7 @@ export class FolderByPath extends Held {
 
   /** `path` is a real path. This also finds what is written in another way there, on a drive where `A` and `a` are the same. */
   static to(path: EntryName): HeldFolder {
-    return new FolderByPath(sep, openSync(sep, PLACE)).down(path);
+    return new FolderByPath(sep, openSync(sep, PLACE)).down(namesIn(path));
   }
 
   /** In a message, the folder has its own name. */
@@ -263,7 +366,14 @@ export class FolderByPath extends Held {
   }
 
   protected enter(name: EntryName): FolderByPath {
-    return this.do(() => new FolderByPath(join(this.path, name.toString()), openSync(placeIn(this.at, name), PLACE | NOFOLLOW)));
+    return this.do(() => new FolderByPath(pathIn(this.path, name), openSync(placeIn(this.at, name), PLACE | NOFOLLOW)));
+  }
+
+  protected all(): Entry[] {
+    const entries = this.do(() => readdirSync(this.at, { withFileTypes: true }));
+    if (!entries.some(({ name }) => name.includes('\ufffd'))) return entries.map((entry) => ({ name: entry.name, isFolder: entry.isDirectory() }));
+    // Bun gives the bytes of a name only without its kind.
+    return this.do(() => readdirSync(this.at, 'buffer')).map((name) => ({ name: Buffer.from(name), isFolder: true }));
   }
 
   protected make(name: EntryName, mode: number): void {
@@ -335,6 +445,11 @@ export class FolderByPath extends Held {
     this.do(() => renameSync(placeIn(this.at, from), placeIn(folder.at, to)));
   }
 
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByPath ? other : this;
+    return renameIfFree(NO_FOLDER, withEnd(placeIn(this.at, from)), NO_FOLDER, withEnd(placeIn(folder.at, to)));
+  }
+
   remove(name: EntryName): void {
     this.do(() => unlinkSync(placeIn(this.at, name)));
   }
@@ -343,7 +458,7 @@ export class FolderByPath extends Held {
     this.do(() => rmdirSync(placeIn(this.at, name)));
   }
 
-  protected async removeTree(name: EntryName): Promise<void> {
+  protected override async removeTree(name: EntryName): Promise<void> {
     await removeTree(placeIn(this.at, name)).catch((err: unknown) => {
       throw this.named(err);
     });
@@ -423,17 +538,77 @@ const REMOVE_FOLDER = isMac ? 0x80 : 0x200;
 const ONLY_THROUGH = isMac ? 0x40000000 : PLACE;
 
 const COPIED_AT_ONCE = 1024 * 1024;
-/** No path is longer on any system. */
-const LONGEST_TARGET = 4096;
 
 /** For the system, a name ends with a zero. */
 const withEnd = (name: EntryName): Buffer => (typeof name === 'string' ? Buffer.from(`${name}\0`) : Buffer.concat([name, Buffer.of(0)]));
+
+function loadListing() {
+  const { i32, ptr } = FFIType;
+  const [open, next] = [{ args: [i32], returns: ptr }, { args: [ptr], returns: ptr }] as const;
+  for (const library of LIBRARIES) {
+    try {
+      const { closedir } = dlopen(library, { closedir: { args: [ptr], returns: i32 } }).symbols;
+      if (isMac && process.arch === 'x64') {
+        // On Intel, the plain names are those of calls from before macOS 10.6, with another answer.
+        const { symbols } = dlopen(library, { fdopendir$INODE64: open, readdir$INODE64: next });
+        return { openList: symbols.fdopendir$INODE64, nextOf: symbols.readdir$INODE64, closeList: closedir };
+      }
+      const { symbols } = dlopen(library, { fdopendir: open, readdir: next });
+      return { openList: symbols.fdopendir, nextOf: symbols.readdir, closeList: closedir };
+    } catch {
+      // Not the library of this system.
+    }
+  }
+  throw new Error('the library of the system was not found');
+}
+
+let listing: ReturnType<typeof loadListing> | undefined;
+
+/** Where in the answer of the system the kind of an entry and its name are. The name ends with a zero. */
+const [KIND_AT, NAME_AT] = isMac ? [20, 21] : [18, 19];
+const IS_FOLDER = 4;
+const IS_UNKNOWN = 0;
+
+/** What is in an opened folder, wherever that is. Closes it. */
+function entriesOf(fd: number): Entry[] {
+  const { openList, nextOf, closeList } = (listing ??= loadListing());
+  const list = openList(fd);
+  if (list === null) {
+    closeSync(fd);
+    throw withCode('EIO', 'EIO: a folder could not be read');
+  }
+  const entries: Entry[] = [];
+  try {
+    for (let at = nextOf(list); at !== null; at = nextOf(list)) {
+      // `toBuffer` gives the bytes to Bun, which later frees memory that isn't its own.
+      const bytes: number[] = [];
+      for (let byte = read.u8(at, NAME_AT); byte !== 0; byte = read.u8(at, NAME_AT + bytes.length)) bytes.push(byte);
+      const name = Buffer.from(bytes);
+      const isItself = ['.', '..'].includes(name.toString());
+      if (!isItself) entries.push({ name, isFolder: [IS_FOLDER, IS_UNKNOWN].includes(read.u8(at, KIND_AT)) });
+    }
+  } finally {
+    closeList(list);
+  }
+  return entries;
+}
 
 /** Without `/proc`, as on macOS: the calls of the system that take an opened folder and a name in it. */
 export class FolderByNumber extends Held {
   /** `path` is a real path. */
   static to(path: EntryName): HeldFolder {
-    return new FolderByNumber(openSync(sep, FOLDER), sep).down(path);
+    return new FolderByNumber(openSync(sep, FOLDER), sep).down(namesIn(path));
+  }
+
+  /** `path` may go through links. */
+  static behind(path: EntryName): FolderByNumber {
+    const open = (more: number): FolderByNumber => new FolderByNumber(openSync(path, FOLDER | more), path.toString());
+    try {
+      return open(0);
+    } catch (err) {
+      if (codeOf(err) !== 'EACCES') throw err;
+      return open(ONLY_THROUGH);
+    }
   }
 
   private constructor(private readonly fd: number, readonly path: string) {
@@ -459,13 +634,26 @@ export class FolderByNumber extends Held {
   }
 
   protected enter(name: EntryName): FolderByNumber {
-    const path = join(this.path, name.toString());
+    const path = pathIn(this.path, name);
     try {
       return new FolderByNumber(this.openIn(name, FOLDER), path);
     } catch (err) {
       if (codeOf(err) !== 'EACCES') throw err;
       return new FolderByNumber(this.openIn(name, FOLDER | ONLY_THROUGH), path);
     }
+  }
+
+  /** The names come by the path as long as there is one the system takes, and only those that are in this folder count. */
+  protected all(): Entry[] {
+    try {
+      const entries = this.path.length > LONGEST_PATH ? undefined : readdirSync(this.path, { withFileTypes: true });
+      if (entries && !entries.some(({ name }) => name.includes('\ufffd'))) {
+        return entries.flatMap((entry) => (this.has(entry.name) ? { name: entry.name, isFolder: entry.isDirectory() } : []));
+      }
+    } catch {
+      // The path is too long, or it leads somewhere else by now.
+    }
+    return entriesOf(this.openIn('.', FOLDER));
   }
 
   protected make(name: EntryName, mode: number): void {
@@ -504,7 +692,7 @@ export class FolderByNumber extends Held {
   }
 
   target(name: EntryName): Buffer {
-    const found = Buffer.alloc(LONGEST_TARGET);
+    const found = Buffer.alloc(LONGEST_PATH);
     return found.subarray(0, this.do('read', name, ({ readlinkat }, fd, text) => Number(readlinkat(fd, text, found, found.length))));
   }
 
@@ -547,46 +735,17 @@ export class FolderByNumber extends Held {
     this.do('rename', from, ({ renameat }, fd, text) => renameat(fd, text, folder.fd, withEnd(to)));
   }
 
+  renameIfFree(from: EntryName, to: EntryName, other?: HeldFolder): boolean {
+    const folder = other instanceof FolderByNumber ? other : this;
+    return renameIfFree(this.fd, withEnd(from), folder.fd, withEnd(to));
+  }
+
   remove(name: EntryName): void {
     this.do('delete', name, ({ unlinkat }, fd, text) => unlinkat(fd, text, 0));
   }
 
   removeEmpty(name: EntryName): void {
     this.do('delete', name, ({ unlinkat }, fd, text) => unlinkat(fd, text, REMOVE_FOLDER));
-  }
-
-  protected async removeTree(name: EntryName): Promise<void> {
-    const pace = new Pace();
-    for (let round = 1; ; round += 1) {
-      try {
-        return await this.removeOne(name, pace);
-      } catch (err) {
-        if (codeOf(err) === 'ENOENT') return;
-        // Another program is still making files in it.
-        if (codeOf(err) !== 'ENOTEMPTY' || round >= DELETION_ROUNDS) throw err;
-      }
-    }
-  }
-
-  private async removeOne(name: EntryName, pace: Pace): Promise<void> {
-    if (pace.isDue()) await pace.rest();
-    let folder: FolderByNumber;
-    try {
-      folder = this.enter(name);
-    } catch (err) {
-      if (!['ELOOP', 'ENOTDIR'].includes(codeOf(err))) throw err;
-      return this.remove(name);
-    }
-    try {
-      for (const entry of await folder.entries()) {
-        await folder.removeOne(entry.name, pace).catch((err: unknown) => {
-          if (codeOf(err) !== 'ENOENT') throw err;
-        });
-      }
-    } finally {
-      folder.close();
-    }
-    this.removeEmpty(name);
   }
 
   sync(): void {
@@ -714,6 +873,27 @@ export function thoseInPlace(paths: readonly string[]): ReadonlySet<string> {
     }
   }
   return found;
+}
+
+/**
+ * Deletes a folder that lies `inside` the one at `path`, or that one itself, in small steps: see `through`. Links on the way to `path`
+ * lead where they do for everybody, but none further down is followed.
+ */
+export function* removeDeep(path: EntryName, inside: string): Generator<void, void> {
+  const bytes = typeof path === 'string' ? Buffer.from(path) : path;
+  const own = namesIn(bytes).at(-1);
+  if (own === undefined) return;
+  const around = bytes.subarray(0, bytes.lastIndexOf(own));
+  const at = around.length > 0 ? around : '.';
+  const names = [own, ...namesIn(inside)];
+  const last = names.pop() ?? own;
+  const start: Held = showsOpenFiles() ? new FolderByPath(at.toString(), openSync(at, PLACE)) : FolderByNumber.behind(at);
+  const folder = start.down(names);
+  try {
+    yield* folder.through(last, { deletes: true });
+  } finally {
+    folder.close();
+  }
 }
 
 /** Deletes a folder with all that is in it, by its real path and only there. One that is gone already is no error. */

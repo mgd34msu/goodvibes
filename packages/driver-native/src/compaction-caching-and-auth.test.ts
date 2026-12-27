@@ -78,7 +78,7 @@ import {
   type NativeDriverTurnCallbacks,
 } from './index.ts';
 import { listedModels } from './catalog.ts';
-import { estimateConversationTokens, extractCumulativeTrackedFiles } from './compaction.ts';
+import { estimateConversationTokens, extractCumulativeTrackedFiles, messageCount } from './compaction.ts';
 import { resolveWellKnownAdcPath } from './cloud-auth.ts';
 import { keptOfModelsDev } from './model-catalog-service.ts';
 
@@ -263,7 +263,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(events).toContain('COMPACTION_BOUNDARY_COMMIT');
       expect(events).toContain('COMPACTION_DONE');
 
-      expect(run1.snapshot).toMatchObject({ sessionId: 'sess_1', trigger: 'auto', messagesBefore: longConversation.length, messagesAfter: run1.messages.length });
+      expect(run1.snapshot).toMatchObject({ sessionId: 'sess_1', trigger: 'auto', messagesBefore: longConversation.length, messagesAfter: messageCount(run1.messages) });
 
       // 2. Distiller fallback when distiller omits mandatory headings
       const fallbackRes = await distillConversation(longConversation, {
@@ -6548,8 +6548,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       ]);
       expect(compacted[1]?.role).toBe('user');
       expect(compacted[1]?.content).toContain('Earlier conversation summary');
-      expect(compacted[2]?.role).toBe('assistant');
-      expect(compacted[2]?.content).toBe('Understood, continuing with that context.');
+      expect(compacted[2]).toMatchObject({ role: 'assistant', isFiller: true });
       expect(compacted[3]?.role).toBe('user');
       // Confirm no adjacent duplicate user/user roles
       for (let i = 1; i < compacted.length; i += 1) {
@@ -6814,7 +6813,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         strategy: 'reactive',
         trigger: 'prompt_too_long',
         beforeCommit: async (compacted) => {
-          receivedCompactedCount = compacted.length;
+          receivedCompactedCount = messageCount(compacted);
         },
       });
       expect(receivedCompactedCount).toBeGreaterThan(0);

@@ -42,6 +42,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
+export * from './chat-state.ts';
 export * from './code-fence.ts';
 export * from './command-line.ts';
 export * from './connections.ts';

@@ -1,6 +1,7 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { CloudflareAccessJwtVerifier } from './access-client.ts';
+import { noting } from './begun.ts';
 import { CloudflareApiClient } from './client.ts';
 import {
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
@@ -11,6 +12,7 @@ import {
 } from './constants.ts';
 import { discoverAccounts, resolveZone } from './discovery.ts';
 import { assertCloudflareSlug, cleanString } from './hostnames.ts';
+import { freeKeyName, makeKey, onlyNew } from './make.ts';
 import { type OperationalTokenStore, operationalTokenSignature } from './operational-token-record.ts';
 import type { CloudflareStateStore } from './provisioned.ts';
 import type { ProvisionRollbackTracker } from './resources.ts';
@@ -327,7 +329,10 @@ export async function createOperationalTokenOperation(
     }
   }
 
-  const permissionGroups = await client.listPermissionGroups();
+  const [permissionGroups, keysBefore] = await Promise.all([
+    client.listPermissionGroups(),
+    client.readUserTokens().catch(() => undefined),
+  ]);
   const { resolved, missing } = resolvePermissionGroups(requirements, permissionGroups);
   if (missing.length > 0) {
     throw new CloudflareControlPlaneError(
@@ -338,15 +343,33 @@ export async function createOperationalTokenOperation(
   }
 
   const policies = buildTokenPolicies(resolved, accountId, zoneId);
-  const tokenName = cleanString(input.tokenName) || `goodvibes-operational-${accountId.slice(0, 8)}`;
-  const created = await client.createUserToken({
-    name: tokenName,
-    policies,
-    expiresOn: input.expiresOn,
-  });
-  if (created.value) {
-    mintedSecrets.push(created.value);
-  }
+  const tokenName = cleanString(input.tokenName)
+    || freeKeyName(`goodvibes-operational-${accountId.slice(0, 8)}`, (keysBefore ?? []).map((key) => key.name), ctx.nowFn());
+  const begun = ctx.state.begunIn(accountId);
+  // The value of one that an earlier time made and did not save is lost, so it is of no use.
+  const lostKeys = (keysBefore ?? []).filter((key) => key.id !== existingRecord?.tokenId && begun.isLost('key', key));
+  const others = (keysBefore ?? []).filter((key) => key.name === tokenName).map(({ id }) => id);
+  // Without the list it isn't known which of this name are the user's own, so nothing is noted that would be deleted by its name.
+  const created = await noting(keysBefore && begun, { kind: 'key', name: tokenName, ...(others.length > 0 ? { others } : {}) }, () => makeKey({
+    what: `key "${tokenName}"`,
+    make: async () => {
+      const made = await client.createUserToken({ name: tokenName, policies, expiresOn: input.expiresOn });
+      if (!made.id || !made.value) {
+        throw new CloudflareControlPlaneError(
+          'Cloudflare made a key for GoodVibes and did not give it out.',
+          'CLOUDFLARE_TOKEN_CREATE_FAILED',
+          502,
+        );
+      }
+      return { ...made, value: made.value };
+    },
+    find: async () => {
+      if (!keysBefore) throw new Error('It is not known which keys there were before.');
+      return onlyNew((await client.readUserTokens()).filter((key) => key.name === tokenName), keysBefore, tokenName);
+    },
+    remove: (id) => client.revokeUserToken(id),
+  }));
+  mintedSecrets.push(created.value);
 
   let storedInVault = false;
   let apiTokenRef: string | undefined;
@@ -372,13 +395,6 @@ export async function createOperationalTokenOperation(
     }
 
     verifyCreatedTokenPolicies(policies, created.policies);
-    if (!created.id || !created.value) {
-      throw new CloudflareControlPlaneError(
-        'Cloudflare made a key for GoodVibes and did not give it out.',
-        'CLOUDFLARE_TOKEN_CREATE_FAILED',
-        502,
-      );
-    }
 
     if (input.storeApiToken !== false) {
       const vaultRes = await ctx.operationalTokens.storeSecret(created.value, CLOUDFLARE_OPERATIONAL_TOKEN_KEY);
@@ -387,7 +403,7 @@ export async function createOperationalTokenOperation(
         apiTokenRef = vaultRes.ref;
       } else if (!input.returnGeneratedToken) {
         throw new CloudflareControlPlaneError(
-          'The key for GoodVibes was made at Cloudflare, but could not be saved here, so it was deleted there again.',
+          'The key for GoodVibes was made at Cloudflare, but could not be saved here.',
           'CLOUDFLARE_TOKEN_NOT_STORED',
           500,
         );
@@ -419,6 +435,7 @@ export async function createOperationalTokenOperation(
           apiTokenRef: storedInVault && apiTokenRef ? apiTokenRef : undefined,
         });
       }
+      begun.settle();
     });
   } catch (err) {
     if (stateWriteAttempted && !ctx.hasDb) {
@@ -433,11 +450,13 @@ export async function createOperationalTokenOperation(
       }
     }
     await restorePreviousVaultSecret();
-    if (created.id) {
-      await client.revokeUserToken(created.id).catch(() => {});
-    }
+    const isGone = await client.revokeUserToken(created.id).then(() => true, () => false);
+    if (isGone && keysBefore) begun.drop('key', tokenName, others);
+    const whatHappened = (err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
     const safeMsg = redactLocalText(
-      err instanceof Error ? err.message : String(err),
+      `${whatHappened}. ${isGone
+        ? 'The new key was deleted at Cloudflare again.'
+        : `The new key "${tokenName}" could not be deleted at Cloudflare again. ${keysBefore ? 'GoodVibes tries that once more when you make another one.' : 'Delete it there.'}`}`,
       currentOpSecrets(),
     );
     if (err instanceof CloudflareControlPlaneError) {
@@ -450,6 +469,16 @@ export async function createOperationalTokenOperation(
   if (input.persistConfig !== false && accountChangedOnMint) {
     await ctx.connector.stop().catch(() => {});
     await clearStaleAccountVaultSecrets(ctx, config);
+  }
+
+  for (const { id, name } of lostKeys) {
+    try {
+      await client.revokeUserToken(id);
+      begun.drop('key', name);
+    } catch (err) {
+      const safeErr = redactLocalText(err instanceof Error ? err.message : String(err), currentOpSecrets());
+      warnings.push(`The key "${name}" is no longer used, but could not be deleted at Cloudflare: ${safeErr}`);
+    }
   }
 
   let revokedPreviousTokenId: string | undefined;

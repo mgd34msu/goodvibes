@@ -10,6 +10,7 @@ import {
   effortSettingKey,
   firstChars,
   getAutonomyLevelSpec,
+  isInConversation,
   MAY_ONLY,
   notAllowed,
   permissionModeToAutonomyLevel,
@@ -2148,7 +2149,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               nativeSess.addContextEdit?.(edit);
               continue;
             }
-            const counted = priorRecords.filter((m) => m.role !== 'system');
+            const counted = priorRecords.filter(isInConversation);
             const target = counted[edit.targetIndex];
             const given = nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length ?? 0;
             nativeSess.addContextEdit?.(target

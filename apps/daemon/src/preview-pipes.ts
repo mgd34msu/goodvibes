@@ -19,11 +19,11 @@ class Carried extends Duplex {
   /** Given to whoever reads here, who had enough for now. */
   private untold = 0;
 
-  constructor(private readonly pipe: Pipe) {
+  constructor(private readonly carrier: Pipe) {
     super({ allowHalfOpen: false });
-    pipe.events = {
+    carrier.events = {
       onData: (bytes) => {
-        if (this.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))) pipe.took(bytes.byteLength);
+        if (this.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))) carrier.took(bytes.byteLength);
         else this.untold += bytes.byteLength;
       },
       onEnd: () => { this.push(null); },
@@ -34,20 +34,20 @@ class Carried extends Duplex {
   override _read(): void {
     const { untold } = this;
     this.untold = 0;
-    this.pipe.took(untold);
+    this.carrier.took(untold);
   }
 
   override _write(part: Buffer, _encoding: BufferEncoding, done: (err?: Error) => void): void {
-    this.pipe.write(part).then(() => done(), done);
+    this.carrier.write(part).then(() => done(), done);
   }
 
   override _final(done: () => void): void {
-    this.pipe.end();
+    this.carrier.end();
     done();
   }
 
   override _destroy(err: Error | null, done: (err: Error | null) => void): void {
-    this.pipe.break();
+    this.carrier.break();
     done(err);
   }
 }

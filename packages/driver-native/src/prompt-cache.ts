@@ -872,7 +872,7 @@ export class GeminiExplicitCacheManager {
           }
           return undefined;
         }
-        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini cachedContents')) as {
+        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini')) as {
           name?: unknown;
           expireTime?: unknown;
         };

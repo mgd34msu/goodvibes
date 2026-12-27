@@ -1,5 +1,6 @@
 /** What several screens of pages of the terminal app have in common. */
-import { copyNotice } from './modals/notice.ts';
+import { openWithDesktop } from './full-table.ts';
+import { copyNotice, doneNotice, failedNotice } from './modals/notice.ts';
 import type { Row, View } from './pages.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -31,6 +32,12 @@ export const switchedOff = (about: string, run: () => void): View<unknown> => ({
   lines: [{ text: about }],
   rows: [{ id: 'on', label: 'Switch it on', decides: true, run }],
 });
+
+/** Opens a page of the web and says whether that worked. */
+export function openInBrowser({ deps, cwd }: TuiSessionState, url: string, say: (notice: string) => void): void {
+  const isOpen = /^https?:\/\//i.test(url) && (deps.openFile?.(url) ?? openWithDesktop(url, cwd));
+  say(isOpen ? doneNotice('It opens in the browser') : failedNotice(`No browser could be opened. The address is ${url}`));
+}
 
 /** Copies a text and says whether it worked. */
 export function copyText({ writeStdout, cwd }: TuiSessionState, text: string, what: string, say: (notice: string) => void): void {

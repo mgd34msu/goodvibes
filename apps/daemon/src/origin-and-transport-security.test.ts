@@ -5635,7 +5635,7 @@ describe('origin and transport security', () => {
         title: 'Blocked R33 Session',
       });
       expect(blockedSess.ok).toBe(false);
-      expect(blockedSess.message ?? '').toMatch(/denied by hook/i);
+      expect(blockedSess.message ?? '').toContain('Your hook "block-session" doesn\'t allow this.');
       expect((await callRpc(daemon.url, daemon.token, 'hooks.remove', { id: denyPreSessId })).ok).toBe(true);
 
       await regHook('pre-session', 'audit-pre-session', 'warn', '*');
@@ -5691,7 +5691,7 @@ describe('origin and transport security', () => {
         maxChars: 300,
       });
       expect(blockedCompact.ok).toBe(false);
-      expect(blockedCompact.message ?? '').toMatch(/Compaction denied by hook/i);
+      expect(blockedCompact.message ?? '').toContain('Your hook "block-compact" doesn\'t allow this.');
       expect((await callRpc(daemon.url, daemon.token, 'hooks.remove', { id: denyCompactId })).ok).toBe(true);
 
       const okCompact = await callRpc<{ ok: boolean; compacted: boolean }>(daemon.url, daemon.token, 'session.compact', {

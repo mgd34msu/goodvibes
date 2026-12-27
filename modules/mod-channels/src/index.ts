@@ -2264,9 +2264,9 @@ export class ChannelManager implements MessageTaker {
     }
     let rawBody: unknown;
     try {
-      rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram updates');
+      rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram');
     } catch (err) {
-      throw new Error(`What Telegram answered can't be read: ${shownError(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
+      throw new Error(shownError(errorText('Telegram', err), pollErrorSecrets));
     }
     const body = (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody))
       ? (rawBody as {
@@ -3474,7 +3474,7 @@ export class ChannelManager implements MessageTaker {
             stop,
           );
           if (!resp.ok) return sentOf(resp);
-          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API'));
+          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, service));
           if (ok) {
             if (ts !== undefined) this.noteSent(profile, messageId(ts));
             return {};

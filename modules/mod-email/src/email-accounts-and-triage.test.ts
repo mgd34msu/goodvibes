@@ -56,8 +56,8 @@ describe('mod-email', () => {
     expect(decodeRfc2047('=?UTF-8?Q?Caf=C3=A9_Receipt?=')).toBe('Café Receipt');
 
     // Transfer encoding decoding
-    expect(decodeMimeBody('SGVsbG8gR29vZFZpYmVz', 'base64', 'utf-8')).toBe('Hello GoodVibes');
-    expect(decodeMimeBody('Price =3D $10=\r\n next line', 'quoted-printable', 'utf-8')).toBe('Price = $10 next line');
+    expect(await decodeMimeBody('SGVsbG8gR29vZFZpYmVz', 'base64', 'utf-8')).toBe('Hello GoodVibes');
+    expect(await decodeMimeBody('Price =3D $10=\r\n next line', 'quoted-printable', 'utf-8')).toBe('Price = $10 next line');
     expect(stripHtmlToText('<div><script>alert(1)</script><p>Hello &amp; <b>world</b></p></div>')).toBe('Hello & world');
 
     // RFC 5322 composer with threading + attachment
@@ -472,7 +472,7 @@ describe('mod-email', () => {
       const cursor = svc.supervisor.getCursor('imap-acc', 'INBOX');
       expect(cursor?.uidValidity).toBe(7777);
       expect(cursor?.lastUid).toBe(500);
-      const inbox = svc.list('inbox', 10);
+      const inbox = await svc.list('inbox', 10);
       const imapMsg = inbox.find((m) => m.messageId === '<imap-1@example.test>');
       expect(imapMsg?.subject).toBe('Test Subject');
       expect(imapMsg?.body).toContain('Line 1 = ok');
@@ -521,7 +521,7 @@ describe('mod-email', () => {
         credentials: { accessToken: 'gm-tok', expiresAt: Date.now() + 600_000 },
       });
       await svc.syncAccount('gm-acc', 5);
-      const gmMsg = svc.list('inbox', 20).find((m) => m.subject === 'Full Body Test');
+      const gmMsg = (await svc.list('inbox', 20)).find((m) => m.subject === 'Full Body Test');
       expect(gmMsg?.body).toContain('Full decoded Gmail message body');
       await svc.send({ accountId: 'gm-acc', to: 'bob@example.test', subject: 'Via Gmail', body: 'Ship it!' });
 
@@ -534,7 +534,7 @@ describe('mod-email', () => {
       });
       const msSync = await svc.syncAccount('ms-acc', 5);
       expect(msSync.synced).toBe(1);
-      const msMsg = svc.list('inbox', 20).find((m) => m.subject === 'Quarterly Update');
+      const msMsg = (await svc.list('inbox', 20)).find((m) => m.subject === 'Quarterly Update');
       expect(msMsg?.body).toBe('Hello Team');
       await svc.send({ accountId: 'ms-acc', to: 'bob@example.test', subject: 'Via MS Graph', body: 'Done' });
 
@@ -712,7 +712,7 @@ describe('mod-email', () => {
       const leg = await svc.syncInbound(5);
       expect(leg.provider).toBe('gmail');
       expect(leg.synced).toBe(1);
-      const nestedMsg = svc.list('inbox', 20).find((m) => m.subject === 'Nested Multipart');
+      const nestedMsg = (await svc.list('inbox', 20)).find((m) => m.subject === 'Nested Multipart');
       expect(nestedMsg?.body).toBe('Deeply nested Gmail plain body');
 
       // IMAP sync 1 (uidValidity=9001, uid=500), then rollover to uidValidity=9002 with uid=12!
@@ -731,7 +731,7 @@ describe('mod-email', () => {
 
       // Verify multipart BODYSTRUCTURE triggered targeted BODY.PEEK[1] section fetch & base64 decode
       expect(fetchedImapCmds.some((c) => c.includes('BODY.PEEK[1]'))).toBe(true);
-      const mpMsg = svc.list('inbox', 20).find((m) => m.subject === 'Multipart IMAP');
+      const mpMsg = (await svc.list('inbox', 20)).find((m) => m.subject === 'Multipart IMAP');
       expect(mpMsg?.body).toBe('Decoded Section 1 Body!');
 
       // UIDVALIDITY rotates -> maxUid MUST reset from 500 to 12 (not stay stuck at 500!)
@@ -878,7 +878,7 @@ describe('mod-email', () => {
       expect(svc.supervisor.getCursor(cursorKey)?.uidValidity).toBe(7701);
       expect(svc.supervisor.getCursor(cursorKey)?.lastUid).toBe(105);
 
-      const storedNew = svc.list('inbox', 20).find((m) => m.subject === 'Re: Roadmap');
+      const storedNew = (await svc.list('inbox', 20)).find((m) => m.subject === 'Re: Roadmap');
       expect(storedNew?.uid).toBe(105);
       expect(storedNew?.flags).toEqual(['\\Seen', '\\Flagged']);
       expect(storedNew?.messageId).toBe('<new-105@example.test>');
@@ -1355,7 +1355,7 @@ describe('mod-email', () => {
       const synced = await svc.syncInbound(10);
       expect(synced.provider).toBe('gmail');
       expect(synced.synced).toBe(2);
-      const inbox = svc.list('inbox', 10);
+      const inbox = await svc.list('inbox', 10);
       expect(inbox.some((m) => m.subject === 'Receipt 123')).toBe(true);
       expect(inbox.some((m) => m.subject === 'Follow-up')).toBe(true);
 
@@ -1575,7 +1575,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('email taint ledger recordRead includes from_addr across read(), list(), and getThread()', () => {
+  test('email taint ledger recordRead includes from_addr across read(), list(), and getThread()', async () => {
     const db = new Database(':memory:');
     try {
       const taintLedger = new UntrustedContentLedger();
@@ -1591,7 +1591,7 @@ describe('mod-email', () => {
       svc.read(msg.id, 'sess-r14-read');
       expect(taintLedger.getSources('sess-r14-read')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
-      svc.list('inbox', 10, 'sess-r14-list');
+      await svc.list('inbox', 10, 'sess-r14-list');
       expect(taintLedger.getSources('sess-r14-list')[0]?.text).toContain('spoofed-vendor@attacker-r14.test');
 
       svc.getThread('thread-r14', 'sess-r14-thread');
@@ -3333,24 +3333,24 @@ describe('mod-email', () => {
         id: 'gm-drafts', label: 'Gmail', provider: 'gmail-oauth', emailAddress: 'me@gmail.test',
         credentials: { accessToken: 'tok', expiresAt: Date.now() + 600_000 },
       });
-      const subjects = (folder: 'inbox' | 'drafts' | 'archive'): string[] => svc.list(folder).map((m) => m.subject).sort();
+      const subjects = async (folder: 'inbox' | 'drafts' | 'archive'): Promise<string[]> => (await svc.list(folder)).map((m) => m.subject).sort();
       const own = svc.saveDraft({ toAddr: 'ann@example.test', subject: 'written here', body: 'x' });
       await svc.syncAccount('gm-drafts');
-      expect(subjects('drafts')).toEqual(['edited', 'untouched', 'written here']);
-      const edited = svc.list('drafts').find((m) => m.subject === 'edited')!;
+      expect(await subjects('drafts')).toEqual(['edited', 'untouched', 'written here']);
+      const edited = (await svc.list('drafts')).find((m) => m.subject === 'edited')!;
       svc.saveDraft({ id: edited.id, toAddr: 'ann@example.test', subject: 'edited here', body: 'my words' });
 
       deleted = ['received', 'untouched', 'edited'];
       for (const id of deleted) delete labels[id];
       await svc.syncAccount('gm-drafts');
-      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
-      expect(subjects('inbox')).toEqual(['received']);
+      expect(await subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(await subjects('inbox')).toEqual(['received']);
 
       // Gmail no longer knows what changed, so everything stored is compared with what it has now
       hasHistory = false;
       await svc.syncAccount('gm-drafts');
-      expect(subjects('drafts')).toEqual(['edited here', 'written here']);
-      expect(subjects('archive')).toEqual(['received']);
+      expect(await subjects('drafts')).toEqual(['edited here', 'written here']);
+      expect(await subjects('archive')).toEqual(['received']);
       expect(svc.read(own.id).body).toBe('x');
     } finally {
       svc.dispose();

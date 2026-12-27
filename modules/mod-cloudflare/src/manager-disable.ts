@@ -1,4 +1,5 @@
 import { redactLocalText } from '@goodvibes/redaction';
+import { type BegunKind, describeBegun, removeBegun } from './begun.ts';
 import { withCatchAllRule, type CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
@@ -11,13 +12,14 @@ import {
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
-import { cleanString, normalizeHostname } from './hostnames.ts';
+import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import {
   buildTokenResolverContext,
   createClientForToken,
   createClientWithSecrets,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { previewRecordId } from './preview-names.ts';
 import { describeDeployedResources } from './provisioned.ts';
 import { isOwnIngressRule } from './resources.ts';
 import { collectExtraCloudflareSecrets, extractVaultSecretKey } from './token-resolvers.ts';
@@ -42,7 +44,7 @@ export async function disableOperation(
 
   const config = ctx.state.readConfig();
   const provisioned = ctx.state.readProvisioned();
-  const accountId = cleanString(input.accountId) || provisioned?.accountId || config.accountId;
+  const accountId = cleanString(input.accountId) || provisioned?.accountId || config.accountId || ctx.state.readBegun()[0]?.accountId || '';
   const sameAccountProvisioned = provisioned && provisioned.accountId === accountId ? provisioned : null;
   const sameAccountConfig = config.accountId === accountId ? config : null;
 
@@ -120,7 +122,7 @@ export async function disableOperation(
   if (input.deleteDns && sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0) {
     const remainingDns: NonNullable<typeof sameAccountProvisioned.dns>[number][] = [];
     for (const entry of [...sameAccountProvisioned.dns].reverse()) {
-      if (!entry.id) {
+      if (!entry.id && !entry.preview) {
         remainingDns.unshift(entry);
         continue;
       }
@@ -150,7 +152,8 @@ export async function disableOperation(
       }
       try {
         const api = await ensureClient();
-        const dnsRes = await ignoreNotFound(() => api.deleteDnsRecord(entry.zoneId, entry.id!));
+        const id = await previewRecordId(api, entry);
+        const dnsRes = id ? await ignoreNotFound(() => api.deleteDnsRecord(entry.zoneId, id)) : 'already-missing';
         steps.push({
           name: 'delete-dns-record',
           status: 'ok',
@@ -211,6 +214,7 @@ export async function disableOperation(
   const retiredAppsBlockedByTunnel = new Set<string>();
 
   const hostsToStrip = new Set<string>();
+  const shownHostsToStrip = (): string => [...hostsToStrip].map(shownHostname).join(', ');
   const managedTunnelHost = normalizeHostname(
     sameAccountProvisioned?.tunnel?.hostname || sameAccountConfig?.daemonHostname || '',
   );
@@ -231,7 +235,7 @@ export async function disableOperation(
     const others = current.ingress.filter((r) => !isOwnIngressRule(r, hostsToStrip));
     if (others.length !== current.ingress.length) {
       await api.updateTunnelConfiguration(accountId, tunnelId, { ...current, ingress: withCatchAllRule(others) }, others);
-      onRemoved([...hostsToStrip].join(', '));
+      onRemoved(shownHostsToStrip());
     }
     return others;
   };
@@ -282,7 +286,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of your tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of your tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -315,7 +319,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
           }
@@ -372,7 +376,7 @@ export async function disableOperation(
             steps.push({
               name: 'delete-retired-tunnel-ingress',
               status: 'warning',
-              message: `${[...hostsToStrip].join(', ')} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
+              message: `${shownHostsToStrip()} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
               resourceId: retiredTid,
             });
           }
@@ -899,6 +903,37 @@ export async function disableOperation(
     }
   }
 
+  // What a set-up that broke off had begun goes too, whatever leads here before its sign-in. The value of a key that was
+  // only begun is lost, so that one is of no use to anybody.
+  const begun = ctx.state.begunIn(accountId);
+  const inUse = ctx.operationalTokens.readRecord()?.tokenId;
+  const begunKinds: readonly (readonly [BegunKind, boolean | undefined])[] = [
+    ['dns-record', input.deleteDns],
+    ['tunnel', input.deleteTunnel],
+    ['access-app', input.deleteAccess],
+    ['service-token', input.deleteAccess],
+    ['secrets-store', input.deleteSecretsStore],
+    ['r2', input.deleteR2],
+    ['kv', input.deleteKv],
+    ['queue', input.deleteQueues],
+    ['key', input.deleteTunnel || input.deleteAccess || input.revokeOperationalToken],
+  ];
+  for (const [kind, isDeleted] of begunKinds) {
+    if (!isDeleted) continue;
+    const leadsHere = dnsStillPresent || tunnelIngressStillLive || begun.all('dns-record').length > 0 || begun.all('tunnel').length > 0;
+    if (kind === 'access-app' && leadsHere) continue;
+    for (const thing of begun.all(kind)) {
+      const what = describeBegun(thing);
+      try {
+        await removeBegun(await ensureClient(), inUse ? { ...thing, others: [...thing.others ?? [], inUse] } : thing);
+        begun.drop(kind, thing.name);
+        steps.push({ name: 'delete-begun', status: 'ok', message: `${what} was not finished and is deleted.` });
+      } catch (err) {
+        steps.push({ name: 'delete-begun', status: 'warning', message: `${what} could not be deleted: ${await formatDisableErr(err)}` });
+      }
+    }
+  }
+
   let opTokenRevoked = false;
   if (input.revokeOperationalToken) {
     const opRecord = ctx.operationalTokens.readRecord();
@@ -1048,6 +1083,6 @@ export async function disableOperation(
   return {
     ok: true,
     steps,
-    remainingDeployed: describeDeployedResources(nextProvisioned),
+    remainingDeployed: describeDeployedResources(nextProvisioned, ctx.state.readBegun()),
   };
 }

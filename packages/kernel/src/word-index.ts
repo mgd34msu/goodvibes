@@ -1,6 +1,7 @@
 /** Looking up which rows of a table hold a word in their text, through an FTS5 index over the same rows. */
 import type { Database, Statement } from 'bun:sqlite';
 import { foldSearchText } from '@goodvibes/contracts';
+import type { TableQuery } from './table-reads.ts';
 
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_WORDS = 24;
@@ -104,38 +105,45 @@ export function matchOfWord(words: NextWord, word: string, mayGoOn = true): stri
   return `${asTyped} OR (${written.map((ways, i) => `(${anyOf(ways, i === written.length - 1)})`).join(' AND ')})`;
 }
 
-/** The rowid of a row that may hold a word, and its text when that has to be looked at. */
-export interface RowWithWord {
-  readonly r: number;
-  readonly text?: string;
-}
-
-/** What to ask for the rows in whose text a word begins like this one, and which of the rows that come then hold it. */
-export function queryForWord(db: Database, { table, index, text }: IndexedTexts, word: string): {
-  readonly sql: string;
-  readonly param: string;
-  readonly holdsIt: (row: RowWithWord) => boolean;
+/** What to ask for the rowids `r` of the texts in which a word begins like this one. */
+export function queriesForWord({ table, index, text }: IndexedTexts, word: string): {
+  readonly rows: TableQuery;
+  /** Set when not all of these rows have to hold it: what to ask about the texts of some of them. */
+  readonly holdingIt?: (rowids: readonly number[]) => TableQuery;
 } {
+  const ofThese = 'rowid IN (SELECT value FROM json_each(?))';
   // The index knows whole words of letters and digits: it has none for "++" and can't look inside
   // a sentence written without spaces.
   if (!/[\p{L}\p{N}]/u.test(word) || WRITTEN_WITHOUT_SPACES_RE.test(word)) {
-    return { sql: `SELECT rowid AS r FROM ${table} WHERE instr(${text}, ?) > 0`, param: word, holdsIt: () => true };
+    return {
+      rows: { sql: `SELECT rowid AS r FROM ${table}`, params: [] },
+      holdingIt: (rowids) => ({
+        sql: `SELECT rowid AS r FROM ${table} WHERE ${ofThese} AND instr(${text}, ?) > 0`,
+        params: [JSON.stringify(rowids), word],
+      }),
+    };
   }
-  const folded = foldSearchText(word);
-  const found = `SELECT rowid AS r FROM ${index} WHERE ${index} MATCH ?`;
-  // After a letter the word may go on; "c#" is looked up as the whole word "c"
-  const param = matchOfWord(wordsOf(db, index), word, /[\p{L}\p{N}]$/u.test(word));
-  if (/^[\p{L}\p{N}]+$/u.test(word)) return { sql: found, param, holdsIt: () => true };
+  const rows = {
+    sql: `SELECT rowid AS r FROM ${index} WHERE ${index} MATCH ?`,
+    // After a letter the word may go on; "c#" is looked up as the whole word "c"
+    match: { index, words: [word], mayGoOn: /[\p{L}\p{N}]$/u.test(word) },
+    params: [],
+  };
+  if (/^[\p{L}\p{N}]+$/u.test(word)) return { rows };
   // The index leaves symbols out, so the text itself has to show that they are there
+  const holding = foldSearchText(word);
   return {
-    sql: `SELECT rowid AS r, ${text} AS text FROM ${table} WHERE rowid IN (${found})`,
-    param,
-    holdsIt: (row) => foldSearchText(row.text ?? '').includes(folded),
+    rows,
+    holdingIt: (rowids) => ({
+      sql: `SELECT rowid AS r, ${text} AS text FROM ${table} WHERE ${ofThese}`,
+      params: [JSON.stringify(rowids)],
+      holding,
+    }),
   };
 }
 
-/** The rowids of the texts in which a word begins like this one. */
-export function rowsWithWord(db: Database, texts: IndexedTexts, word: string): ReadonlySet<number> {
-  const { sql, param, holdsIt } = queryForWord(db, texts, word);
-  return new Set(db.query<RowWithWord, [string]>(sql).all(param).filter(holdsIt).map(({ r }) => r));
+/** Whether a text holds a word that is already folded. */
+export function holdsWord(text: string, folded: string): boolean {
+  // Folding a long text takes several times as long, and most hold a word without accents as it is
+  return (/^[\x00-\x7f]*$/.test(folded) && text.toLowerCase().includes(folded)) || foldSearchText(text).includes(folded);
 }

@@ -29,6 +29,7 @@ import {
   runContained,
   spawnContainedProcess,
   stopChildGracefully,
+  TooLargeError,
   type ContainedProcessHandle,
   verifyHomeCustody,
   wrapContainedCommand,
@@ -134,7 +135,7 @@ describe('@goodvibes/sandbox', () => {
     expect(() => assertSafeServiceBaseUrl('https://example.com/?q=1', 'Jira')).toThrow(/Query parameters/);
 
     expect(await readBoundedJsonStrict(new Response('{"ok":true}'), 64, 'Test')).toEqual({ ok: true });
-    await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(/exceeded 4 byte limit/);
+    await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(TooLargeError);
 
     // Canonical workspace root validator (including usr-merged /bin -> /usr/bin), DNS metadata check, and (deny default) Seatbelt profile
     expect(() => assertSafeWorkspaceDir('/')).toThrow(/Refused to use system root/);

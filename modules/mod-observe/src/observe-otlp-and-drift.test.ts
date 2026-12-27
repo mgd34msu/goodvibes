@@ -637,7 +637,8 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       });
       redirectExporter.enqueue('metrics', { resourceMetrics: [] });
       const redirRes = await redirectExporter.flush();
-      expect(redirRes).toEqual({ exported: 0, failed: 1 });
+      expect(redirRes).toEqual({ exported: 0, failed: 0 });
+      expect(redirectExporter.status().queuedItems).toBe(1);
       expect(redirectExporter.status().lastError).toBe(`127.0.0.1:${server.port} sends to another address (HTTP 302). Enter that one instead.`);
       expect(redirectHits).toBe(1);
       expect(received.filter((r) => r.path === '/ok/v1/metrics')).toHaveLength(1);
@@ -664,12 +665,40 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       });
       rebindExporter.enqueue('metrics', { resourceMetrics: [] });
       const rebindRes = await rebindExporter.flush();
-      expect(rebindRes).toEqual({ exported: 0, failed: 1 });
+      expect(rebindRes).toEqual({ exported: 0, failed: 0 });
       expect(lookupCount).toBe(2);
       expect(rebindHits).toBe(1);
       expect(rebindExporter.status().lastError).toMatch(/metadata|blocked/i);
     } finally {
       server.stop(true);
+    }
+  });
+
+  test('what a receiver missed while it was away reaches it later, also after a restart', async () => {
+    const db = new Database(':memory:');
+    let isThere = false;
+    const arrived: string[] = [];
+    const fetchImpl = Object.assign(async (_: string | URL | Request, init?: RequestInit) => {
+      if (!isThere) throw new TypeError('fetch failed');
+      arrived.push(String(init?.body));
+      return new Response('{}');
+    }, { preconnect: fetch.preconnect });
+    try {
+      const before = new ObserveService(db, { fetchImpl });
+      before.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', maxRetries: 0 });
+      before.recordUsage({ sessionId: 's', driverId: 'native', model: 'm', inputTokens: 41, outputTokens: 1 });
+      before.recordSpan({ name: 'made-up-step', kind: 'tool', startTimeMs: 1, endTimeMs: 2 });
+      expect(await before.flushOtlp()).toMatchObject({ exported: 0, failed: 0, status: { queuedItems: 2 } });
+      before.dispose();
+
+      isThere = true;
+      const after = new ObserveService(db, { fetchImpl });
+      expect(await after.flushOtlp()).toMatchObject({ exported: 2, failed: 0, status: { queuedItems: 0 } });
+      after.dispose();
+      expect(arrived.join()).toContain('"asInt":"41"');
+      expect(arrived.join()).toContain('made-up-step');
+    } finally {
+      db.close();
     }
   });
 

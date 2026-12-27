@@ -167,7 +167,7 @@ export async function sendWithGmail(line: MailLine, mail: ComposedMail, threadId
   }
   if (!resp.ok) throw await refusal('Gmail', 'the mail', resp);
   // It is out, also when the rest of the answer gets lost.
-  return (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send').catch(() => ({}))) as Conversation & { id?: string };
+  return (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail').catch(() => ({}))) as Conversation & { id?: string };
 }
 
 function sendWhole(line: MailLine, mail: ComposedMail, conversation: Conversation): Promise<Response> {
@@ -233,7 +233,7 @@ async function largestMailOf(line: MailLine, address: string | undefined): Promi
   if (address === undefined) return undefined;
   try {
     const resp = await line.ask(`${OUTLOOK}/getMailTips`, post({ EmailAddresses: [address], MailTipsOptions: 'maxMessageSize' }, line.signal));
-    const { value } = (await readBoundedJsonStrict(resp, 256 * 1024, 'Outlook mail tips')) as { value?: ReadonlyArray<{ readonly maxMessageSize?: unknown }> };
+    const { value } = (await readBoundedJsonStrict(resp, 256 * 1024, 'Outlook')) as { value?: ReadonlyArray<{ readonly maxMessageSize?: unknown }> };
     const size = value?.[0]?.maxMessageSize;
     return typeof size === 'number' && size > 0 ? size : undefined;
   } catch {
@@ -259,7 +259,7 @@ export async function sendWithOutlook(line: MailLine, address: string | undefine
   // waited for, or it would stay there.
   const created = await line.ask(`${OUTLOOK}/messages`, post(message));
   if (!created.ok) throw await refusal('Outlook', 'the mail', created);
-  const { id } = (await readBoundedJsonStrict(created, 32 * 1024 * 1024, 'Outlook draft')) as { id?: unknown };
+  const { id } = (await readBoundedJsonStrict(created, 32 * 1024 * 1024, 'Outlook')) as { id?: unknown };
   if (typeof id !== 'string' || !id) throw new Error('Outlook did not say where the mail goes');
   const draft = `${OUTLOOK}/messages/${encodeURIComponent(id)}`;
   try {
@@ -300,7 +300,7 @@ async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile):
     AttachmentItem: { attachmentType: 'file', name: filename, contentType, size: total },
   }, line.signal));
   if (!start.ok) throw await refusal('Outlook', what, start);
-  const { uploadUrl } = (await readBoundedJsonStrict(start, 256 * 1024, 'Outlook upload')) as { uploadUrl?: unknown };
+  const { uploadUrl } = (await readBoundedJsonStrict(start, 256 * 1024, 'Outlook')) as { uploadUrl?: unknown };
   if (typeof uploadUrl !== 'string') throw new Error(`Outlook did not say where ${what} goes`);
   const last = await uploadInPieces({
     who: 'Outlook',
@@ -312,7 +312,7 @@ async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile):
     line,
     goesOnAt: async (resp, end) => {
       if (resp.status === 201) return undefined;
-      const { nextExpectedRanges } = (await readBoundedJsonStrict(resp, 256 * 1024, 'Outlook upload')) as { nextExpectedRanges?: readonly unknown[] };
+      const { nextExpectedRanges } = (await readBoundedJsonStrict(resp, 256 * 1024, 'Outlook')) as { nextExpectedRanges?: readonly unknown[] };
       const next = Number.parseInt(String(nextExpectedRanges?.[0]), 10);
       if (!Number.isNaN(next)) return next;
       return end === total ? undefined : end;

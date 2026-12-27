@@ -212,7 +212,7 @@ export interface MessageRowProps {
   /** What GoodVibes had to say about its turn. */
   readonly notes?: readonly SessionNote[] | undefined;
   readonly client: GoodVibesClient | null;
-  readonly trailingCompactionCard?: ReactNode | undefined;
+  readonly trailingCard?: ReactNode | undefined;
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
   readonly onToggleThinking: (messageId: string) => void;
   readonly onToggleTool: (callId: string) => void;
@@ -247,7 +247,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     turnInjection,
     notes,
     client,
-    trailingCompactionCard,
+    trailingCard,
     onRegisterRef,
     onToggleThinking,
     onToggleTool,
@@ -534,7 +534,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         </div>
       )}
       <ReplyNotes notes={notes} />
-      {trailingCompactionCard}
+      {trailingCard}
     </div>
   );
 });

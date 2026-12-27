@@ -180,7 +180,7 @@ async function ask(server: OpenCodeServer, method: Method, path: string, refused
     await discardBody(response);
     return undefined;
   }
-  return record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode answer'))['data'];
+  return record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'))['data'];
 }
 
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));

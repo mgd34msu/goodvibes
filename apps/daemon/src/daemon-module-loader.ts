@@ -8,6 +8,7 @@ import {
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
+  whyNotIdle,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
@@ -83,7 +84,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
-import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { createRepositoryFinder, forgeAddresses, serverOfToken, serverOfTokenAsync } from './forge-addresses.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -107,7 +108,6 @@ import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
-import { whyNotIdle } from './turn-driver.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -531,7 +531,7 @@ export function populateOptInCatalog(deps: {
     db: sink.db,
     writeLarge: (write) => sink.writeLarge(write),
     writeInSteps: (writes) => sink.writeInSteps(writes),
-    readApart: (sql, params, signal) => sink.readApart(sql, params, signal),
+    readApart: (query, signal) => sink.readApart(query, signal),
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
@@ -547,6 +547,7 @@ export function populateOptInCatalog(deps: {
     findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     forgeAddresses: () => forgeAddresses(secrets),
     serverOfToken: (key) => serverOfToken(secrets, key),
+    serverOfTokenAsync: (key) => serverOfTokenAsync(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -1088,6 +1089,10 @@ export function populateOptInCatalog(deps: {
     onSecretChanged: (listener) => {
       live.secretListeners.add(listener);
       return () => live.secretListeners.delete(listener);
+    },
+    onOutsideKeys: (listener) => {
+      live.outsideKeyListeners.add(listener);
+      return () => live.outsideKeyListeners.delete(listener);
     },
     messageSharing,
     onOccasionDue: (due, reminders) => {

@@ -190,7 +190,7 @@ export class DiscordGatewayClient {
         const refusal = await refusalOf('Discord', resp, {}, LISTEN_SENTENCES);
         throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, refusal.text) : listenRefused(refusal);
       }
-      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway');
+      const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Discord');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { url?: unknown })
         : {};

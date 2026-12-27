@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import {
+  afterAwake,
   assertWithinWorkspace,
   ContainmentUnavailableError,
   hasOsContainmentBackend,
@@ -301,7 +302,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
     script = buildPythonReplScript(expression, bindings);
   } else {
     const limit = new AbortController();
-    const timer = timeoutMs > 0 ? setTimeout(() => limit.abort(), Math.min(timeoutMs, 2 ** 31 - 1)) : undefined;
+    const callOff = timeoutMs > 0 ? afterAwake(timeoutMs, () => limit.abort()) : undefined;
     try {
       const schema = typeof bindings['schema'] === 'string' ? bindings['schema'] : undefined;
       const code = await prepare(
@@ -313,7 +314,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
     } catch (err) {
       return failed(req.signal?.aborted ? aborted : limit.signal.aborted ? timedOut : err instanceof Error ? err.message : String(err));
     } finally {
-      clearTimeout(timer);
+      callOff?.();
     }
   }
   const input = Buffer.byteLength(script, 'utf8') > LONGEST_ARGUMENT_BYTES ? Buffer.from(script) : undefined;

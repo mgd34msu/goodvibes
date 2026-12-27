@@ -2,13 +2,13 @@ import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
   awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, IMAP_SERVER_HELP, MAIL_PROVIDERS,
-  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
+  mailAccountAgain, mailAccountProblem, mailUserHelp, NEW_AWAITED_MAIL, passwordHelp, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
-import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { ChangeButton, ConnectedRow, toFormOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -27,8 +27,10 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   const [draft, setDraft] = useTypedPlace('typed.mail.account', EMPTY_MAIL_ACCOUNT, ({ provider }) => ({ ...EMPTY_MAIL_ACCOUNT, provider }));
   const [toRemove, setToRemove] = useState<MailAccount>();
   const formRef = useRef<HTMLDivElement>(null);
-  const problem = mailAccountProblem(draft);
-  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
+  const problem = mailAccountProblem(draft, accounts);
+  /** It is one that is connected already. */
+  const isChange = draft.id !== undefined;
+  const field = (part: Exclude<keyof MailAccountDraft, 'id' | 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
     <Field label={name} help={help}>
       <input
         {...(part === 'label' ? {} : AS_TYPED)}
@@ -43,33 +45,39 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   const connect = (): Promise<boolean> => run((c) => connectMailbox(c, draft), async () => {
     setDraft((now) => (now === draft ? EMPTY_MAIL_ACCOUNT : now));
     await onChanged();
-    onNotify(`Connected ${draft.label.trim()}`, 'success');
+    onNotify(`${isChange ? 'Saved' : 'Connected'} ${draft.label.trim()}`, 'success');
   });
   return (
     <>
       <div className="gv-section-label">Connected Email Accounts{countOf(accounts.length + (configuredSender ? 1 : 0))}</div>
       <div ref={formRef} style={{ display: 'contents' }}>
-        {field('label', 'Name of the account', 'Such as Work')}
-        <Field label="Kind of mailbox">
-          <select
-            className="gv-input"
-            value={draft.provider}
-            onChange={(e) => setDraft({ ...draft, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? draft.provider })}
-          >
-            {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </Field>
-        {field('address', 'Email address', 'me@example.com')}
+        {isChange ? <strong style={{ fontSize: 12 }}>{draft.label}, {draft.address}</strong> : (
+          <>
+            {field('label', 'Name of the account', 'Such as Work')}
+            <Field label="Kind of mailbox">
+              <select
+                className="gv-input"
+                value={draft.provider}
+                onChange={(e) => setDraft({ ...draft, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? draft.provider })}
+              >
+                {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </Field>
+            {field('address', 'Email address', 'me@example.com')}
+          </>
+        )}
         {draft.provider === 'imap-smtp' ? (
           <>
             {field('imapHost', 'IMAP server', 'imap.example.com', IMAP_SERVER_HELP)}
             {field('smtpHost', 'SMTP server, to send mails', 'smtp.example.com', SMTP_SERVER_HELP)}
-            {field('password', 'Password or app password')}
+            {field('user', 'User name', undefined, mailUserHelp(isChange))}
+            {field('password', 'Password or app password', undefined, passwordHelp(isChange))}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}
       </div>
       {problem && draft.label.trim() && <div className="gv-muted" style={{ fontSize: 12 }} role="status">{problem}.</div>}
-      <button type="button" className="gv-btn" disabled={problem !== undefined} onClick={() => void connect()}>Connect Email Account</button>
+      <button type="button" className="gv-btn" disabled={problem !== undefined} onClick={() => void connect()}>{isChange ? 'Save' : 'Connect Email Account'}</button>
+      {isChange && <button type="button" className="gv-btn" onClick={() => setDraft(EMPTY_MAIL_ACCOUNT)}>Cancel</button>}
       {configuredSender && (
         <ConnectedRow
           name={configuredSender.address ?? 'Mailbox'}
@@ -80,17 +88,14 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
       )}
       {accounts.map((acc) => (
         <ConnectedRow key={acc.id} name={acc.label} detail={`${acc.provider === 'imap-smtp' ? 'IMAP' : MAIL_PROVIDERS[acc.provider]} · ${acc.emailAddress}`} state={acc.problem} isProblem>
-          <button
-            type="button"
-            className="gv-btn"
-            aria-label={`Sign in again to ${acc.label}`}
+          <ChangeButton
+            name={acc.label}
+            hasServer={acc.provider === 'imap-smtp'}
             onClick={() => {
               setDraft(mailAccountAgain(acc));
-              toSecretOf(formRef.current);
+              toFormOf(formRef.current, acc.provider !== 'imap-smtp');
             }}
-          >
-            Sign In Again
-          </button>
+          />
           <button
             type="button"
             className="gv-icon-btn"
@@ -113,6 +118,7 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
           if (!toRemove) return;
           setToRemove(undefined);
           void run((c) => c.call('email.accounts.remove', { id: toRemove.id }), async () => {
+            setDraft((now) => (now.id === toRemove.id ? EMPTY_MAIL_ACCOUNT : now));
             await onChanged();
             onNotify(`Removed email account ${toRemove.label}`, 'info');
           });

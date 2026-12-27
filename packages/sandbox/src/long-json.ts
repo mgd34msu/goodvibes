@@ -80,11 +80,13 @@ function* decoded(pieces: readonly Uint8Array[], decoder: TextDecoder): Generato
  * Hands on the message in a line of a program, or the line itself when it is none. A short one is handed on at once;
  * a long one is read in steps, and what comes after it has to wait for the promise.
  */
-export function readJsonLine(line: string, onMessage: (message: unknown) => void, onText: (line: string) => void = () => {}): Promise<void> | undefined {
-  if (isLongJson(line)) return parseLongJson(line).then(onMessage, () => onText(line));
+export function readJsonLine(
+  line: string, onMessage: (message: unknown) => void, onText: (line: string) => void = () => {}, read: ReadJson = JSON.parse,
+): Promise<void> | undefined {
+  if (isLongJson(line)) return parseLongJson(line, read).then(onMessage, () => onText(line));
   let message: unknown;
   try {
-    message = JSON.parse(line);
+    message = read(line);
   } catch {
     onText(line);
     return undefined;

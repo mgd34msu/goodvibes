@@ -20,7 +20,16 @@ export function ConnectedRow({ name, detail, state, isProblem = false, children 
   );
 }
 
-/** Puts the cursor into the first secret of a form, once what was filled into it is drawn. */
-export function toSecretOf(form: HTMLElement | null): void {
-  requestAnimationFrame(() => form?.querySelector<HTMLInputElement>('input[type="password"]')?.focus());
+/** Takes a connected mailbox or calendar into the form: to change its server or password, or to sign in to it again. */
+export function ChangeButton({ name, hasServer, onClick }: { readonly name: string; readonly hasServer: boolean; readonly onClick: () => void }) {
+  return (
+    <button type="button" className="gv-btn" aria-label={hasServer ? `Change server or password of ${name}` : `Sign in again to ${name}`} onClick={onClick}>
+      {hasServer ? 'Change Server or Password' : 'Sign In Again'}
+    </button>
+  );
+}
+
+/** Puts the cursor into the first field of a form, or into its first secret, once what was filled into it is drawn. */
+export function toFormOf(form: HTMLElement | null, isToSecret: boolean): void {
+  requestAnimationFrame(() => form?.querySelector<HTMLInputElement>(isToSecret ? 'input[type="password"]' : 'input')?.focus());
 }

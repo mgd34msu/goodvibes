@@ -219,6 +219,23 @@ export function resolveOccasionCadenceStage(actionKind: OccasionActionKind, days
   return daysUntil <= 3 ? 'heads_up' : 'none';
 }
 
+/** Where the reminder of a date stands: the stage it is at, or why it has none now. */
+export type OccasionStanding = Exclude<OccasionCadenceStage, 'none'> | 'later' | 'never' | 'own' | 'acknowledged';
+
+const STANDING_FOR_AGENT: Readonly<Record<OccasionStanding, string>> = {
+  plan_gift: 'plan_gift, time to think of a gift',
+  order_gift: 'order_gift, time to get the gift',
+  final_reminder: 'final_reminder, the last days before it',
+  heads_up: 'heads_up, the last days before it',
+  day_of: 'day_of, it is today',
+  later: 'none yet, too early for a reminder',
+  never: 'none, set to have no reminder',
+  own: "none, it is the user's own date",
+  acknowledged: 'none any more, the user has acknowledged it',
+};
+
+const DAY_AND_MONTH = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+
 const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
 const DEFAULT_TICKER_INTERVAL_MS = 3_600_000;
 
@@ -656,6 +673,30 @@ export class OccasionStore {
     })();
   }
 
+  private standingOf(
+    { id, title, actionKind, subjectAttribution, targetYear, daysUntil }: OccasionRecord & { readonly targetYear: number; readonly daysUntil: number },
+    ownerNames: readonly string[],
+  ): OccasionStanding {
+    if (actionKind === 'neither') return 'never';
+    if (subjectAttribution === 'owner') return 'own';
+    if (subjectAttribution === 'unattributed' && inferSubjectAttribution(title, ownerNames) === 'owner') return 'own';
+    if (this.isAcknowledged(id, targetYear)) return 'acknowledged';
+    const stage = resolveOccasionCadenceStage(actionKind, daysUntil);
+    return stage === 'none' ? 'later' : stage;
+  }
+
+  /** The dates of the next days as the agent reads them, one line each. */
+  listForAgent(withinDays: number): { readonly output: string; readonly count: number } {
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    const dates = this.upcoming(withinDays);
+    const lines = dates.map((date) => {
+      const { id, title, kind, month, day, targetYear, daysUntil } = date;
+      const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
+      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date, ownerNames)]}`;
+    });
+    return { output: lines.join('\n') || `(no dates in the next ${withinDays} days)`, count: dates.length };
+  }
+
   /**
    * Sweep actionable upcoming occasions, suppressing:
    * - Owner's own milestones (`subjectAttribution === 'owner'` or matching `ownerNames`)
@@ -668,19 +709,12 @@ export class OccasionStore {
     timezone?: string,
   ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }> {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    return this.upcoming(withinDays, from, timezone)
-      .filter((occ) => {
-        if (occ.actionKind === 'neither') return false;
-        if (occ.subjectAttribution === 'owner') return false;
-        if (occ.subjectAttribution === 'unattributed' && inferSubjectAttribution(occ.title, ownerNames) === 'owner') return false;
-        if (this.isAcknowledged(occ.id, occ.targetYear)) return false;
-        return true;
-      })
-      .map((occ) => ({
-        ...occ,
-        cadenceStage: resolveOccasionCadenceStage(occ.actionKind, occ.daysUntil),
-      }))
-      .filter((occ) => occ.cadenceStage !== 'none');
+    return this.upcoming(withinDays, from, timezone).flatMap((occ) => {
+      const standing = this.standingOf(occ, ownerNames);
+      return standing === 'later' || standing === 'never' || standing === 'own' || standing === 'acknowledged'
+        ? []
+        : [{ ...occ, cadenceStage: standing }];
+    });
   }
 
   private markStagesDispatchedIfUnchanged(
@@ -1261,7 +1295,7 @@ export function createOccasionsModule(
       });
       ctx.registerTool?.({
         name: 'occasions_upcoming',
-        description: 'List upcoming actionable birthdays, anniversaries, and occasions with gift/remember cadence stages.',
+        description: 'List the birthdays, anniversaries, holidays and other dates of the next days (`withinDays`, 30 without it), each with the stage its reminder is at. Those without a reminder are listed too, with the reason.',
         riskClass: 'read',
         inputSchema: z.object({ withinDays: z.number().int().min(0).max(366).optional() }),
         activityLabel: () => 'Checking upcoming occasions',
@@ -1269,12 +1303,9 @@ export function createOccasionsModule(
           const active = assertActive();
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
-          const p = input as { withinDays?: number };
-          const due = active.sweepDue(p.withinDays ?? 14);
-          return {
-            output: due.map((d) => `- [${d.id}] ${d.title} (${d.month}/${d.day}, in ${d.daysUntil}d, stage: ${d.cadenceStage})`).join('\n') || '(no due occasions)',
-            detail: `${due.length} due occasions`,
-          };
+          const { withinDays = 30 } = input as { withinDays?: number };
+          const { output, count } = active.listForAgent(withinDays);
+          return { output, detail: count === 1 ? '1 date' : `${count} dates` };
         },
       });
       ctx.registerTool?.({

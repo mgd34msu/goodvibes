@@ -8,6 +8,7 @@ import {
   notAllowed,
   type AgentRunRecord,
   type ApprovalRecord,
+  type CheckpointRecord,
   type DriverStatusRecord,
   type EventDomain,
   type EventEnvelope,
@@ -656,10 +657,10 @@ export async function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): Promise<ShellSnapshot> {
-  const { secretPrompts: _secretPrompts, failedModules, endsAfter, computerName, ...rest } = snap;
+  const { secretPrompts: _secretPrompts, failedModules, copiedHome, endsAfter, computerName, ...rest } = snap;
   let out: typeof snap = isOwnerPrincipal(principal) ? snap : {
     ...rest,
-    ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}),
+    ...(isAdminPrincipal(principal) ? { failedModules, copiedHome, endsAfter } : {}),
     ...(mayKnowComputer(principal) ? { computerName } : {}),
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
@@ -883,6 +884,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'settings.program_servers':
     case 'settings.program_accounts':
     case 'settings.failed_modules':
+    case 'settings.copied_home':
     case 'service.ending':
       return null;
     case 'fleet.upserted': {
@@ -937,16 +939,12 @@ export function sanitizeEventEnvelopeForPrincipal(
       }
       break;
     }
-    case 'checkpoint.created': {
-      if (stripPaths && sanitizedEvent.checkpoint.repoPath !== undefined) {
-        const { repoPath: _rp, ...restCp } = sanitizedEvent.checkpoint;
-        sanitizedEvent = {
-          ...sanitizedEvent,
-          checkpoint: restCp,
-        };
-      }
+    case 'checkpoint.created':
+      if (stripPaths) sanitizedEvent = { ...sanitizedEvent, checkpoint: withoutFolder(sanitizedEvent.checkpoint) };
       break;
-    }
+    case 'checkpoints.updated':
+      if (stripPaths) sanitizedEvent = { ...sanitizedEvent, checkpoints: sanitizedEvent.checkpoints.map(withoutFolder) };
+      break;
     default:
       break;
   }
@@ -1031,13 +1029,25 @@ export function* sanitizeSessionDetailForPrincipal(
     session: cleanValue(stripPaths ? stripSessionHostPaths(session, principal) : session, ctx),
     messages: cleaned.messages,
     queued: cleaned.queued,
-    checkpoints: checkpoints.map((cp) => {
-      const { repoPath: _rp, ...restCp } = cp;
-      return cleanValue(stripPaths ? restCp : cp, ctx);
-    }),
+    checkpoints: cleanCheckpoints(checkpoints, principal, ctx),
     ...(agents ? { agents: cleaned.agents } : {}),
     ...(notes ? { notes: cleaned.notes } : {}),
   };
+}
+
+const withoutFolder = ({ repoPath: _repoPath, ...checkpoint }: CheckpointRecord): CheckpointRecord => checkpoint;
+
+function cleanCheckpoints(checkpoints: readonly CheckpointRecord[], principal: AuthPrincipal | undefined, context: ExportRedactionContext): CheckpointRecord[] {
+  const stripPaths = shouldStripHostPathsForPrincipal(principal);
+  return checkpoints.map((checkpoint) => cleanValue(stripPaths ? withoutFolder(checkpoint) : checkpoint, context));
+}
+
+export function sanitizeCheckpointsForPrincipal(
+  checkpoints: readonly CheckpointRecord[],
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): readonly CheckpointRecord[] {
+  return isRestrictedDevicePrincipal(principal) ? cleanCheckpoints(checkpoints, principal, getPrincipalRedactionContext(principal, redactionContext)) : checkpoints;
 }
 
 export function* sanitizeReplyForPrincipal(

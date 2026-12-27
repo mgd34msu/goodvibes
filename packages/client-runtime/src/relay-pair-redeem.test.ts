@@ -224,7 +224,6 @@ describe('redeemPairingCodeOverRelay', () => {
     expect(res.pairing.relayUrl).toBe(peer.relayUrl);
     expect(res.pairing.rendezvousId).toBe(peer.rendezvousId);
     expect(res.pairing.relayCode).toBe(peer.relayCode);
-    expect(res.tunnel).toBeUndefined();
     expect(peer.allSocketsClosed()).toBe(true);
 
     expect(peer.receivedRequests.length).toBe(1);
@@ -241,7 +240,7 @@ describe('redeemPairingCodeOverRelay', () => {
     });
   });
 
-  test('accepts flat { token, deviceId, scopes } response, parsed pairing input, and optional keepTunnelOpen', async () => {
+  test('accepts flat { token, deviceId, scopes } response and parsed pairing input', async () => {
     const peer = await createE2eeRelayPairingPeer(async () => ({
       status: 200,
       body: JSON.stringify({
@@ -257,17 +256,11 @@ describe('redeemPairingCodeOverRelay', () => {
       pairCode: 'GVP-FLAT-99',
       deviceName: 'Phone',
       socketFactory: peer.socketFactory,
-      keepTunnelOpen: true,
     });
 
     expect(res.token).toBe('gvdev_flat_token_99');
     expect(res.deviceId).toBe('dev_flat_99');
     expect(res.scopes).toEqual(['session:read']);
-    expect(res.tunnel).toBeDefined();
-    expect(res.tunnel?.isConnected).toBe(true);
-    expect(peer.allSocketsClosed()).toBe(false);
-
-    res.tunnel?.close('test-done');
     expect(peer.allSocketsClosed()).toBe(true);
   });
 
@@ -287,7 +280,6 @@ describe('redeemPairingCodeOverRelay', () => {
         pairCode: 'GVP-EXPIRED',
         deviceName: 'Phone',
         socketFactory: peer401.socketFactory,
-        keepTunnelOpen: true,
       }),
     ).rejects.toMatchObject({ status: 401, message: expect.stringContaining('This code is wrong, too old or was used already') });
     expect(peer401.allSocketsClosed()).toBe(true);

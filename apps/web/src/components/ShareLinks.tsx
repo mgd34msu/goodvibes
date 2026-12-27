@@ -11,6 +11,7 @@ import { useHoldPage, usePlaceState } from '../lib/page-place.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useLinkAddress } from '../lib/use-link-address.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -76,7 +77,8 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
   const isOff = isBusy || !isConnected;
   const maxUses = Number(uses);
   const isCount = Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= MOST_USES;
-  const { origin, posture } = assessPairingOrigin(typed ?? addressForLinks(client));
+  const known = useLinkAddress(client);
+  const { origin, posture } = assessPairingOrigin(typed ?? known);
   const isAddress = posture !== 'invalid';
   const linkOf = (secret: string): string => `${origin}/#/share/${encodeURIComponent(secret)}`;
   const madeUrl = token !== undefined && isAddress ? linkOf(token) : undefined;
@@ -93,7 +95,8 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
   const keepAddress = (): void => {
     if (typed === undefined) return;
     const isKept = isAddress && savePairingOrigin(typed, client) === addressForLinks(client);
-    if (isKept || typed.trim() === '') setTyped(undefined);
+    // In place of one that only this computer can open, a better one would be shown
+    if ((isKept && posture !== 'loopback-unreachable') || typed.trim() === '') setTyped(undefined);
   };
   const copy = async (url: string): Promise<void> => {
     const isDone = await safeCopyText(url);
@@ -131,7 +134,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
           {...AS_TYPED}
           className="gv-input gv-mono"
           placeholder="https://my-computer.example"
-          value={typed ?? addressForLinks(client)}
+          value={typed ?? known}
           onChange={(event) => setTyped(event.target.value)}
           onBlur={keepAddress}
         />

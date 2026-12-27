@@ -7,6 +7,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  ReasoningEffortSchema,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -25,6 +26,7 @@ import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import {
+  CHECKPOINTS_OF_CHAT_SQL,
   listAllSessionWorkspacesBySessionInDb,
   listSessionWorkspacesInDb,
   readMessagesInDb,
@@ -271,6 +273,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       storedAutonomy && (AUTONOMY_LEVELS as readonly string[]).includes(storedAutonomy)
         ? (storedAutonomy as AutonomyLevel)
         : permissionModeToAutonomyLevel(permissionMode);
+    const reasoningEffort = ReasoningEffortSchema.safeParse(getSetting<unknown>(db, 'model.reasoningEffort', undefined)).data;
     const defaultDriver = getSetting<DriverId>(db, 'drivers.default', 'native');
     const providerDrivers = getSetting<Record<string, DriverId>>(db, 'drivers.providers', {});
 
@@ -354,6 +357,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       cursor,
       permissionMode,
       autonomyLevel,
+      reasoningEffort,
       defaultDriver,
       providerDrivers,
       projects,
@@ -420,7 +424,7 @@ function executeSessionDetail(
 
     const checkpoints: CheckpointRecord[] = queryAllFinalize<RawCheckpointRowWithGroup>(
       db,
-      'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC',
+      CHECKPOINTS_OF_CHAT_SQL,
       [sessionId],
     ).map(rowToCheckpointWithGroup);
 

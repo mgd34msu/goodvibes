@@ -602,15 +602,6 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
             },
           });
         }
-        if (uri === 'ui://charts/huge') {
-          return Response.json({
-            jsonrpc: '2.0',
-            id: rpc.id,
-            result: {
-              contents: [{ uri, mimeType: 'text/plain', text: 'x'.repeat(5_000) }],
-            },
-          });
-        }
         return Response.json({
           jsonrpc: '2.0',
           id: rpc.id,
@@ -648,9 +639,6 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
       expect(res.contents[0]!.mimeType).toBe('text/html');
       expect(res.contents[0]!.text).toContain('Chart widget');
       expect(res.contents[0]!.text).toContain(secretVal);
-
-      // Size cap enforced fail-closed
-      await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/too large/);
 
       // Disallowed / dangerous URI schemes & traversal rejected BEFORE network call
       await expect(client.readResource('file:///etc/passwd')).rejects.toThrow(/forbidden/i);

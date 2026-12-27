@@ -9,6 +9,10 @@ export interface AccountTokens {
 
 export const NO_TOKENS: AccountTokens = { refreshToken: '', clientId: '', clientSecret: '', tenantId: '', accessToken: '' };
 
+/** Below the password of a mailbox or calendar with a server of its own. */
+export const passwordHelp = (isConnected: boolean): string =>
+  `${isConnected ? 'Leave it empty to keep the saved one. ' : ''}It can also be where it is kept, such as op://Private/Mail/password.`;
+
 export interface TokenField {
   readonly part: keyof AccountTokens;
   readonly name: string;

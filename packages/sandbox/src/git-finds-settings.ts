@@ -304,7 +304,8 @@ export function gitThatFindsSettings(home: string, settings: string, repository:
   const filesIn = (own: string, hooks: HooksThatFindGit): readonly OwnFile[] => [...hooks.files, ...lfsThatFindsGit(own), ['git', `#!/bin/sh
 # Git, for a command of GoodVibes.
 ${hooks.first}${find}gv_rest=$PATH:
-gv_git=
+gv_git=\${GV_GIT-}
+unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}

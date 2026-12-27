@@ -117,6 +117,17 @@ export interface ChannelInboundMessage extends Said {
   readonly receivedAt: number;
 }
 
+/** How it stands with a channel that GoodVibes listens to. */
+export interface ChannelListener {
+  readonly id: string;
+  /** The user has not stopped it. */
+  readonly isWanted: boolean;
+  /** It listens, connects, or is tried again. */
+  readonly isAtWork: boolean;
+  /** What it needs for that is being looked for. */
+  readonly isBeginning: boolean;
+}
+
 export type ChannelOutboundFn = (profile: ChannelProfile, text: string) => Promise<{ readonly delivered: boolean }>;
 
 /** What the service around the channels does with what arrives there. */
@@ -1585,6 +1596,33 @@ export class ChannelManager implements MessageTaker {
     const isListening = await Promise.all(rows.map(({ id }) => this.listen(id)));
     rows.forEach(({ id }, idx) => (isListening[idx] ? started : skipped).push(id));
     return { started, skipped };
+  }
+
+  /** The channels that are on and whose messages GoodVibes gets by listening to the service. */
+  listeners(): readonly ChannelListener[] {
+    if (this.disposed) return [];
+    return this.db.query<{ id: string }, []>(
+      "SELECT id FROM mod_channel_profiles WHERE enabled = 1 AND kind IN ('telegram', 'slack', 'discord', 'ntfy') ORDER BY created_at, id",
+    ).all().map(({ id }) => ({
+      id,
+      isWanted: this.isListenerWanted(id),
+      isAtWork: this.isListenerActive(id) || this.connectionOf(id) !== undefined || this.retries.has(id),
+      isBeginning: this.beginning.has(id),
+    }));
+  }
+
+  /** Stops listening to a channel until the user starts that again, or starts it. */
+  turnListener(id: string, isOn: boolean): void {
+    if (isOn) {
+      this.setListenerEnabledFlag(id, true);
+      if (this.isRunning) void this.listen(id);
+      return;
+    }
+    const kind = this.readProfileRow(id)?.kind;
+    if (kind === 'telegram') this.stopTelegramPolling(id);
+    else if (kind === 'slack') this.stopSlackSocketMode(id);
+    else if (kind === 'discord') this.stopDiscordGateway(id);
+    else if (kind === 'ntfy') this.stopNtfySubscriber(id);
   }
 
   /** A secret was saved, replaced or removed: what listens with it goes on with the new one, or ends when there is none. */

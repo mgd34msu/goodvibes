@@ -93,6 +93,7 @@ import {
   cleanRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeAgentRunsForPrincipal,
+  sanitizeCheckpointsForPrincipal,
   sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
@@ -121,7 +122,7 @@ import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
-import { checkpointsMadeWith } from './safety-checkpoints.ts';
+import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
@@ -153,6 +154,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programAccounts,
     programAdditions,
     leftCalls,
+    checkpointLists,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -899,6 +901,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.before === undefined) {
         programAdditions.lookLater(p.sessionId);
         leftCalls.lookLater(p.sessionId);
+        checkpointLists.lookLater(p.sessionId);
         if (p.stream && caller) auth.eventStreams.loads(caller, p.stream, detail);
       }
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
@@ -920,6 +923,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         buildExportRedactionContext(),
       ));
       return p.held?.length ? withoutHeldTexts(shown, p.held) : shown;
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.checkpoints',
+    riskClass: 'read',
+    description: 'List the checkpoints of a session that Git still has, the newest first',
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async ({ sessionId }) => {
+      assertSessionScope(sessionId);
+      if (!sink.getSession(sessionId)) throw noSuchChat();
+      await checkpointLists.look(sessionId);
+      return { checkpoints: sanitizeCheckpointsForPrincipal(sink.listCheckpoints(sessionId), requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });
 
@@ -1535,8 +1551,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return goBackInChat(daemon, p.sessionId, p, async () => {
         const primaryCwd = resolveSessionCwd(p.sessionId);
         if (!primaryCwd) throw new Error('The project of this chat is no longer in GoodVibes.');
-        const checkpoint = sink.listCheckpoints(p.sessionId).find((c) => c.id === p.checkpointId);
-        if (!checkpoint) throw new Error('This chat has no such checkpoint.');
+        await checkpointLists.look(p.sessionId);
+        const checkpoint = checkpointOf(sink, p.sessionId, ({ id }) => id === p.checkpointId);
 
         const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
         const sessionFolders = resolveSessionGitFolders(
@@ -1544,7 +1560,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         );
 
         const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
-        for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
+        const { checkpoints, gone } = p.singleRepoOnly === true ? { checkpoints: [checkpoint], gone: [] } : checkpointsMadeWith(sink, checkpoint);
+        for (const cp of checkpoints) {
           const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: () => policy.requiresOsContainment() });
           if (dirs.length === 0) {
             throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
@@ -1553,7 +1570,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
 
         const putBack = async (options: PutBackOptions) => {
-          if (entries.length === 1) return { ok: true, ...await restoreHiddenCheckpoint({ ...options, cwd: entries[0]!.cwd, checkpoint }) };
+          if (entries.length === 1) return { ok: true, gone, ...await restoreHiddenCheckpoint({ ...options, cwd: entries[0]!.cwd, checkpoint }) };
           const multiRes = await restoreMultiRepoCheckpointGroup({ ...options, groupId: checkpoint.groupId ?? checkpoint.id, entries });
           const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
           const primarySafety = multiRes.safetyCheckpoints[0];
@@ -1570,6 +1587,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               restoredCommitSha: r.result.restoredCommitSha,
             })),
             safetyCheckpoints: multiRes.safetyCheckpoints,
+            gone,
             leftAlone: multiRes.leftAlone,
             notRemoved: multiRes.notRemoved,
             unreadable: multiRes.unreadable,

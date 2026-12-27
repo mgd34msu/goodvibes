@@ -305,6 +305,7 @@ export function BranchCompareDrawer(props: {
               <button
                 type="button"
                 className={`gv-btn ${mode === 'chat' ? 'gv-btn-accent' : ''}`}
+                aria-pressed={mode === 'chat'}
                 onClick={() => setMode('chat')}
               >
                 Chats
@@ -313,6 +314,7 @@ export function BranchCompareDrawer(props: {
             <button
               type="button"
               className={`gv-btn ${mode === 'git' ? 'gv-btn-accent' : ''}`}
+              aria-pressed={mode === 'git'}
               onClick={() => setMode('git')}
             >
               Git Branches

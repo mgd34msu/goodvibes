@@ -148,9 +148,9 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
     });
     const p2 = client2.connect();
     expect(() => sockets2[0]!.emit('open')).not.toThrow();
-    await expect(p2).rejects.toThrow('sync-socket-reset');
+    await expect(p2).rejects.toMatchObject({ message: "GoodVibes can't be reached at the moment", cause: { message: 'sync-socket-reset' } });
     expect(client2.getState().connection).toBe('disconnected');
-    expect(client2.getState().lastError).toBe('sync-socket-reset');
+    expect(client2.getState().lastError?.message).toBe("GoodVibes can't be reached at the moment");
     expect(sockets2[0]!.closed).toBe(true);
     client2.dispose();
   });
@@ -183,19 +183,15 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
     client.dispose();
   });
 
-  test('MultiRouteSelector and MultiEnvironmentConnectionPool delete empty environment maps on removeEnvironment, setRoutes([]), and removeRoute', () => {
+  test('MultiRouteSelector and MultiEnvironmentConnectionPool delete empty environment maps on removeEnvironment and setRoutes([])', () => {
     const selector = new MultiRouteSelector();
-    selector.addRoute({ id: 'r1', kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }, 'env-a');
-    selector.addRoute({ id: 'r2', kind: 'loopback', url: 'ws://127.0.0.1:4879/ws' }, 'env-b');
+    selector.setRoutes([{ id: 'r1', kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }], 'env-a');
+    selector.setRoutes([{ id: 'r2', kind: 'loopback', url: 'ws://127.0.0.1:4879/ws' }], 'env-b');
     expect(selector.listEnvironments()).toEqual(['env-a', 'env-b']);
 
     // setRoutes([]) deletes empty env map
     selector.setRoutes([], 'env-a');
     expect(selector.listEnvironments()).toEqual(['env-b']);
-
-    // removeRoute deleting last route also removes empty env map
-    expect(selector.removeRoute('r2', 'env-b')).toBe(true);
-    expect(selector.listEnvironments()).toEqual([]);
 
     // Pool removeEnvironment cleans up routeSelector environment entry
     const poolSelector = new MultiRouteSelector();

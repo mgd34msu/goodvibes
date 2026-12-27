@@ -8,6 +8,7 @@
  * All that goes in or out goes through pipes that are made outside. In the sandbox they can be written to, but nothing can be
  * made there or put in their place: the shell opens them by their names.
  */
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
@@ -150,6 +151,14 @@ else
   # Git ends a filter that says something it doesn't understand, and waits for that. A shell hears it only while it waits itself.
   cat "$pipes.out" &
   out=$!
+  case $#$name in
+    0[fps]*)
+      # One that Git keeps for all files. Git hears that it has ended from the end of what it says. When Git needs it no more, it closes
+      # both ends and waits for it, but not for what it has left running with the same outputs.
+      exec >/dev/null
+      wait "$in" && kill "$out" 2>/dev/null
+      ;;
+  esac
   wait "$out"
   ran=1
 fi
@@ -161,6 +170,19 @@ kill "$in" 2>/dev/null
 [ -z "$ours" ] || [ "$code" -le 128 ] || rm -f "$base" "$ours" "$theirs"
 exit "$code"
 `;
+
+/**
+ * What a shell is that stands around Git. Git hands its outputs on to filters, hooks and programs that join files, and those to what they
+ * leave running, such as a server: it can keep them open for days after the end of Git. So once all is said, the shell writes a mark behind
+ * it, and nobody has to wait for the end of the outputs, see `readPieces`.
+ */
+export interface StartAround {
+  /** Goes before the command. */
+  readonly start: readonly string[];
+  readonly endMark: string;
+}
+
+const SAY_END = 'printf %s "$gv_mark"; printf %s "$gv_mark" >&2';
 
 /**
  * Runs Git and waits for its calls. Two sets of pipes are ready from the start, and there is a new one for each that is taken: a
@@ -176,8 +198,8 @@ exit "$code"
  * for the person.
  */
 const RELAY = `gv_pipes=$1 gv_own=$2 gv_filters=$3 gv_hooks=$4 gv_contents=$5 gv_programs=$6 gv_git_dir=$7 gv_common=$8 gv_top=$9 gv_joins=\${10} gv_fetches= gv_joiner=
-gv_sign_in=\${11} gv_secrets=\${12} gv_signs_in= gv_inside= gv_outside=
-shift 12
+gv_sign_in=\${11} gv_secrets=\${12} gv_mark=\${13} gv_signs_in= gv_inside= gv_outside=
+shift 13
 gv_had_all=\${LC_ALL+x} gv_all=\${LC_ALL-}
 exec 3<>"$gv_pipes/calls" 4<"$gv_pipes/calls" 5<&0 6<>"$gv_pipes/free"
 trap : HUP INT QUIT TERM
@@ -383,12 +405,13 @@ for gv_one in "$gv_pipes"/*.end; do
   case $gv_free in *" \${gv_one##*/} "*) ;; *) gv_let_go "$gv_one" ;; esac
 done
 if [ "$gv_joins" ]; then
-  # Nobody takes any more what a program that joins files is still working on. If its sandbox only begins now, it finds no pipes.
-  [ -z "$gv_joiner" ] || gv_end_below "$gv_joiner"
+  # Nobody takes any more what a program that joins files is still working on. If its sandbox only begins now, it finds no pipes. When Git
+  # has ended by itself, none of them is at work, and the shell in there ends without them. What they have left running goes on.
+  [ -z "$gv_joiner" ] || [ "$gv_code" -le 128 ] || gv_end_below "$gv_joiner"
   gv_let_go "$gv_joins"
-  [ -z "$gv_joiner" ] || wait "$gv_joiner"
 fi
 exec 3<&- 5<&- 6<&- 7<&- 8<&- 9<&-
+[ -z "$gv_joiner" ] || wait "$gv_joiner"
 # Nor what a filter is still working on, which can be waiting for a server. A program of the person is told to end, as in a terminal.
 if [ "$gv_code" -gt 128 ]; then
   for gv_one in $gv_outside; do gv_tell_below "$gv_one"; done
@@ -407,11 +430,12 @@ fi
 if [ "$gv_signs_in" ] && [ -e "\${gv_sign_in%/*}/asks" ]; then
   gv_end_below "$gv_signs_in"
 fi
+${SAY_END}
 exit "$gv_code"
 `;
 
 /** Git goes on when GoodVibes is killed, also in a sandbox that ends with the process that has started it: that is this shell then. */
-const STAY = 'trap : HUP INT QUIT TERM; "$@"; exit "$?"';
+const STAY = `gv_mark=$1; shift; trap : HUP INT QUIT TERM; "$@"; gv_code=$?; ${SAY_END}; exit "$gv_code"`;
 /** The same for files that are for nobody but their owner. */
 const STAY_PRIVATE = `umask 077; ${STAY}`;
 
@@ -437,7 +461,7 @@ export interface RelayPlaces {
   readonly joinsFiles?: boolean | undefined;
 }
 
-export interface GitRelay {
+export interface GitRelay extends StartAround {
   /** Git reaches this folder in its sandbox, but can't change it. */
   readonly folder: string;
   /** Folders in it: Git writes to what is in there. */
@@ -447,8 +471,6 @@ export interface GitRelay {
   readonly env: Readonly<Record<string, string>>;
   /** What has to be in the environment of `start` as well. Git doesn't get it. */
   readonly secrets: Readonly<Record<string, string>>;
-  /** What Git is started with. */
-  readonly start: readonly string[];
   /** Once it runs, this file has the number of the process that Git is below. What it has asked for is beside that one. */
   readonly number: string;
 }
@@ -495,13 +517,18 @@ export function makeRelay(
   for (const call of [...[1, 2].map((n) => join(pipes, String(1e14 + n))), ...(joins ? [joins.call] : [])]) {
     for (const part of ['told', 'in', 'out', 'end', ...(call === joins?.call ? ['ours', 'theirs'] : [])]) makePipe(`${call}.${part}`);
   }
+  const endMark = randomUUID();
   return {
-    folder, pipes: pipeFolders, joins, env: { [FOLDER]: folder }, secrets, number: join(filters, 'git'),
+    folder, pipes: pipeFolders, joins, env: { [FOLDER]: folder }, secrets, number: join(filters, 'git'), endMark,
     start: [
       '/bin/sh', '-c', RELAY, 'sh', pipes, own, filters, hooks, contents, programsOfGit(), gitDir, common, worktree, joins?.call ?? '', signIn, Object.keys(secrets).join(' '),
+      endMark,
     ],
   };
 }
 
 /** What Git is started with when it writes into a project, and calls nothing outside. */
-export const thatStays = (privately = false): readonly string[] => ['/bin/sh', '-c', privately ? STAY_PRIVATE : STAY, 'sh'];
+export function thatStays(privately = false): StartAround {
+  const endMark = randomUUID();
+  return { start: ['/bin/sh', '-c', privately ? STAY_PRIVATE : STAY, 'sh', endMark], endMark };
+}

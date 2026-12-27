@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   GoodVibesClient,
+  SignInRefusedError,
   applyEnvelope,
   applySessionDetail,
   applyShellSnapshot,
@@ -687,11 +688,11 @@ describe('client-runtime state reducer', () => {
         }) as unknown as typeof fetch,
         webSocketImpl: class {
           constructor() {
-            throw new Error('SecurityError: mixed content');
+            throw new DOMException('mixed content', 'SecurityError');
           }
         } as unknown as typeof WebSocket,
       });
-      await expect(throwingClient.connect()).rejects.toThrow(/SecurityError: mixed content/);
+      await expect(throwingClient.connect()).rejects.toThrow("This browser doesn't let this page connect to that address");
       expect(throwingClient.getState().connection).toBe('disconnected');
 
       // A-R7 #1: transport:'auto' + sync new WebSocket throw sets activeTransport='sse' so client.call() works over /api/rpc,
@@ -747,7 +748,7 @@ describe('client-runtime state reducer', () => {
           }
         } as unknown as typeof WebSocket,
       });
-      await expect(defaultWsClient.connect()).rejects.toThrow(/SecurityError: default ws fail/);
+      await expect(defaultWsClient.connect()).rejects.toThrow("GoodVibes can't be reached at the moment");
       expect(omittedTransportSseCalls).toBe(0);
 
       // G-R5 #4: malformed wsUrl in browser mode rejects connect() cleanly (no hang/unhandled rejection) and logout() still disconnects
@@ -1290,9 +1291,9 @@ describe('client-runtime state reducer', () => {
         return new Response('Unauthorized', { status: 401 });
       }) as typeof fetch,
     });
-    await expect(sse401Client.connect()).rejects.toThrow(/SSE connection failed \(401\)/);
+    await expect(sse401Client.connect()).rejects.toBeInstanceOf(SignInRefusedError);
     expect(sse401Client.getState().connection).toBe('disconnected');
-    expect(sse401Client.getState().lastError).toBe('SSE connection failed (401)');
+    expect(sse401Client.getState().lastError).toBeInstanceOf(SignInRefusedError);
     expect(capturedSseSignal).toBeInstanceOf(AbortSignal);
     // Non-OK SSE response aborts its own AbortController immediately and clears sseAbort
     expect(capturedSseSignal?.aborted).toBe(true);
@@ -1340,7 +1341,7 @@ describe('client-runtime state reducer', () => {
     autoSockets[0]!.emit('close', {});
     await expect(autoP).rejects.toThrow('GoodVibes can\'t be reached at the moment');
     expect(autoClient.getState().connection).toBe('disconnected');
-    expect(autoClient.getState().lastError).toBe('GoodVibes can\'t be reached at the moment');
+    expect(autoClient.getState().lastError?.message).toBe('GoodVibes can\'t be reached at the moment');
 
     // 3. Stale WS 'error' listener is ignored after socket replacement or disconnect
     const staleSockets: FakeWs[] = [];
@@ -1533,11 +1534,10 @@ describe('client-runtime state reducer', () => {
     expect(preLogout.approvals).toHaveLength(1);
     expect(preLogout.fleet).toHaveLength(1);
     expect(preLogout.previews).toHaveLength(1);
-    expect(preLogout.ptyOutputById['pty1']).toBeUndefined();
-    expect(client.getPtyBufferedOutput('pty1')).toBe('terminal secret\n');
     expect(preLogout.lastUsageBySession['s1']?.inputTokens).toBe(100);
     expect(preLogout.lastUsageBySession['s1']?.outputTokens).toBe(50);
-    expect(preLogout.lastError).toBe('E_WARN: prior error');
+    // Such a message says nothing about the connection
+    expect(preLogout.lastError).toBeUndefined();
 
     // Start an in-flight RPC before calling logout()
     const pendingRpc = client.call('daemon.ping', {});
@@ -1546,7 +1546,6 @@ describe('client-runtime state reducer', () => {
     expect(client.logout()).toMatchObject({ base: 'http://127.0.0.1:4878', token: 'secret-session-tok' });
     expect(activeSock.closed).toBe(true);
     expect(client.getState()).toEqual(createInitialClientState());
-    expect(client.getPtyBufferedOutput('pty1')).toBe('');
     await expect(pendingRpc).rejects.toThrow(/Client logged out/);
 
     // Late incoming WS frames on the torn-down socket must NOT mutate wiped state
@@ -1563,7 +1562,6 @@ describe('client-runtime state reducer', () => {
       }),
     });
     expect(client.getState()).toEqual(createInitialClientState());
-    expect(client.getPtyBufferedOutput('pty1')).toBe('');
 
     // SSE transport: logout() aborts SSE immediately and blocks an in-flight loadSessionDetail from re-hydrating state
     let sseStreamSignal: AbortSignal | undefined;

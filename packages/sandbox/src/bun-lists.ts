@@ -1,11 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, watch, type FSWatcher } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { startForAfterEnd } from './backends.ts';
 import forArm64 from './bun-lists-arm64.so' with { type: 'file' };
 import forX64 from './bun-lists-x64.so' with { type: 'file' };
 import { inShell } from './git-finds-settings.ts';
-import { folderWith, hashOf, keptFolder, keptIn } from './git-identity.ts';
-import { isPreloaded, libraryFor } from './preloaded.ts';
+import { folderWith, hashOf, keptIn } from './git-identity.ts';
+import { keptLibrary, libraryFor } from './preloaded.ts';
 import { removeWithContents, showWay } from './session-folder.ts';
 
 /**
@@ -108,31 +107,6 @@ function ifPossible(act: () => void): void {
 }
 
 const lists = new Map<string, FolderList>();
-const libraries = new Map<string, string | null>();
-
-/** The library, where programs can load it. Null if they can't. */
-function libraryIn(home: string): string | null {
-  const known = libraries.get(home);
-  if (known !== undefined) return known;
-  let library: string | null = null;
-  const file = libraryFor(forX64, forArm64);
-  if (file !== null) {
-    const content = readFileSync(file);
-    const folder = keptFolder(home, `bun-lists-${hashOf(content)}`, [['bun-lists.so', content]]);
-    if (folder !== null && isPreloaded(join(folder, 'bun-lists.so'))) library = join(folder, 'bun-lists.so');
-    else {
-      ifPossible(() => {
-        const own = mkdtempSync('/tmp/goodvibes-');
-        startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1"', 'sh', own]);
-        const other = join(own, 'bun-lists.so');
-        writeFileSync(other, content, { mode: 0o600 });
-        if (isPreloaded(other)) library = other;
-      });
-    }
-  }
-  libraries.set(home, library);
-  return library;
-}
 
 /** What each folder with the scripts is called, with 32 letters after it. A GoodVibes that runs in a command of another one has more of them on `PATH`. */
 const NAME = 'goodvibes-bun-';
@@ -177,7 +151,7 @@ function folderFor(own: string, project: string): string {
  */
 export function listsForBun(home: string, session: string | undefined, folders: readonly string[], projects: readonly string[]): BunLists | null {
   const kept = keptIn(home);
-  const library = kept === null ? null : libraryIn(home);
+  const library = kept === null ? null : keptLibrary(home, 'bun-lists', libraryFor(forX64, forArm64));
   if (kept === null || library === null) return null;
   const own = join(dirname(kept), 'bun-lists');
   const all = session ?? folderFor(own, projects[0] ?? home);

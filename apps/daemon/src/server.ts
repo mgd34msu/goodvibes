@@ -14,6 +14,7 @@ import {
   notAllowed,
   PLUGIN_LOGGED,
   PROGRAM_NAMES,
+  SCHEDULES_AND_WATCHERS,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
@@ -127,6 +128,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { CopiedHomeState } from './copied-home.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
@@ -170,6 +172,7 @@ import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
+import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
@@ -209,6 +212,7 @@ import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
+import { ALLOWED_ORIGINS_SETTING } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -760,6 +764,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
+        if (list === 'watchers') copiedHome.changed();
         const event = { type: 'list.updated', list };
         const named = list === 'machines' ? { ...event, computerName: sink.computerName() } : event;
         cleanupRefs.auth?.broadcastCustomEvent((principal) => (mayKnowComputer(principal) ? named : event));
@@ -843,6 +848,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink.setFailedModules(failedModules);
       auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
     });
+    const copiedHome = new CopiedHomeState(sink, (state) => {
+      if (live.daemonStopped) return;
+      sink.setCopiedHome(state);
+      auth.broadcastCustomEvent({ type: 'settings.copied_home', ...(state ? { copiedHome: state } : {}) }, { adminOnly: true });
+    });
     const activePreviewTunnels = new Set<PreviewTunnelSession>();
     cleanupRefs.activePreviewTunnels = activePreviewTunnels;
     const activeTurnPowerReasons = new Map<string, string>();
@@ -886,6 +896,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
+    const tailscaleOrigins = managedPolicy?.limits?.allowRemoteAccess === false ? undefined : new TailscaleOrigins(() => new Set(
+      // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
+      [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
+    ));
     const auth = createDaemonAuthManager({
       host,
       requestedPort,
@@ -901,12 +915,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
-      ...(managedPolicy?.limits?.allowRemoteAccess === false ? {} : {
-        // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
-        tailscaleOrigins: new TailscaleOrigins(() => new Set(
-          [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
-        )),
-      }),
+      tailscaleOrigins,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
       onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
@@ -1237,6 +1246,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
+      if (key === ALLOWED_ORIGINS_SETTING) registry.listChanged('allowedOrigins');
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1246,6 +1256,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     subscribeSetting('plugins.devHotReload', (newValue) => {
       pluginHost.setDevHotReload(newValue === true);
     });
+    subscribeSetting(SCHEDULES_AND_WATCHERS.key, copiedHome.changed);
 
     let fleetRef: FleetCoordinator | null = null;
     const sessionScopeLookup: SessionScopeLookup = {
@@ -1690,6 +1701,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1723,14 +1735,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pty,
       previewPipes,
       runningHooks,
+      copiedHome,
       exposure,
       pageContexts: new PageContexts(),
+      askedReplies: new Map(),
       formerSummaries,
       bootRollback,
       autoUpdater,
       updates,
       live,
       auth,
+      tailscaleOrigins,
       containment,
       activeDriverSessions,
       idleDriverSessions,
@@ -1746,6 +1761,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get leftCalls() {
         return (leftCalls ??= new LeftCalls(daemonCtx));
+      },
+      get checkpointLists() {
+        return (checkpointLists ??= new CheckpointLists(daemonCtx));
       },
       nextMessages,
       modelChoices,
@@ -2000,6 +2018,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       });
       // Not every module writes down the updates of its tables.
       keptDatabases?.takeOver(sink.db);
+      copiedHome.begin();
 
       // The packs hold rules, which count from the first call. Plugins run code of their own and MCP servers are
       // other programs, so the service comes up without them; whoever needs one of them waits for it.

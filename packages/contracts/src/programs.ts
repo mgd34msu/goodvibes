@@ -49,6 +49,10 @@ export const PROGRAM_NAMES: Record<DriverId, string> = {
 /** The thinking levels of GoodVibes' own agent. */
 export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max'] as const;
 
+/** What can be chosen for it: "auto" leaves the level to the model. */
+export const REASONING_CHOICES = ['auto', ...REASONING_EFFORTS] as const;
+export type ReasoningChoice = (typeof REASONING_CHOICES)[number];
+
 /** A program, and for an ACP agent which one: `claude-code`, `acp:gemini-cli`. */
 export function programKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'acp' && acpAgentId ? `acp:${acpAgentId}` : driverId;

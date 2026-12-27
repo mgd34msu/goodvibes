@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
@@ -32,7 +33,7 @@ import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
 import {
-  a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, refuseForcedTool, removeFiles, type ReadyMessage, type SentMessage,
+  a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, refuseForcedTool, removeFiles, type ReadyMessage, type SentMessage,
 } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -89,6 +90,8 @@ interface TurnCompletionOutcome {
   readonly content: string;
   readonly error?: string | undefined;
   readonly tokens?: ReplyTokens | undefined;
+  /** The answers of a whole reply, the one in the chat first. */
+  readonly answers?: readonly AskedAnswer[] | undefined;
 }
 
 const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
@@ -921,12 +924,13 @@ export class ExternalProtocolsHandler {
     readonly sessionId: string;
     readonly prompt: string;
     readonly attachments: readonly AttachmentRecord[];
+    readonly wishes?: ReplyWishes | undefined;
     readonly onChange?: OwnReplyListeners['onChange'];
   }): Promise<
     | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
   > {
-    const { req, helpers, liveAuth, sessionId, prompt, attachments, onChange } = input;
+    const { req, helpers, liveAuth, sessionId, prompt, attachments, wishes, onChange } = input;
     if (req.signal.aborted) {
       return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
@@ -989,7 +993,7 @@ export class ExternalProtocolsHandler {
     try {
       const prePrincipal = revalidate();
       if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
-      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { attachments, onChange });
+      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { attachments, wishes, onChange });
     } finally {
       cleanup();
     }
@@ -1007,7 +1011,10 @@ export class ExternalProtocolsHandler {
     sessionId: string,
     prompt: string,
     signal: AbortSignal,
-    { attachments, ...listeners }: OwnReplyListeners & { readonly attachments: readonly AttachmentRecord[] },
+    { attachments, wishes, ...listeners }: OwnReplyListeners & {
+      readonly attachments: readonly AttachmentRecord[];
+      readonly wishes?: ReplyWishes | undefined;
+    },
   ): Promise<TurnCompletionOutcome> {
     return new Promise<TurnCompletionOutcome>((resolvePromise) => {
       if (signal.aborted) {
@@ -1022,14 +1029,14 @@ export class ExternalProtocolsHandler {
       };
       const onChange = (changed: OwnReply): void => {
         listeners.onChange?.(changed);
-        const { status, content, error, tokens } = changed;
+        const { status, content, error, tokens, answers } = changed;
         if (status === 'queued' || status === 'running') return;
         signal.removeEventListener('abort', onAbort);
-        resolvePromise({ status, content, error, tokens });
+        resolvePromise({ status, content, error, tokens, answers });
       };
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, attachments, onChange });
+        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, attachments, wishes, onChange });
         if (!reply.isOver) listeners.onChange?.(reply);
       } catch (err) {
         signal.removeEventListener('abort', onAbort);
@@ -1139,6 +1146,14 @@ export class ExternalProtocolsHandler {
     const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const createdSec = Math.floor(this.daemon.clockNow() / 1000);
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
+    const wishes = openAiWishes(body);
+    /** One that is not in the form that was asked for says so where programs look for it. */
+    const messageOf = ({ text, wrong }: AskedAnswer, principal: AuthPrincipal): Record<string, string> => {
+      const message: Record<string, string> = { role: 'assistant', content: this.textFor(principal, text) };
+      if (wrong !== undefined) message['refusal'] = message['content'] ?? '';
+      return message;
+    };
+    const finishOf = ({ isCutOff }: AskedAnswer): string => (isCutOff ? 'length' : 'stop');
 
     if (streamRequested) {
       const streamOptions = body['stream_options'];
@@ -1152,9 +1167,11 @@ export class ExternalProtocolsHandler {
         choices,
         ...(asksForUsage ? { usage } : {}),
       });
-      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => (
-        pieceOf([{ index: 0, delta, finish_reason: finishReason }])
+      const chunkOf = (delta: Record<string, string>, index = 0, finishReason: string | null = null): Record<string, unknown> => (
+        pieceOf([{ index, delta, finish_reason: finishReason }])
       );
+      // Whether an answer has the form that was asked for shows only at its end.
+      const isLive = wishes.form === undefined;
       return this.createManagedSseResponse({
         req,
         httpCtx,
@@ -1165,10 +1182,13 @@ export class ExternalProtocolsHandler {
         refusalOf: (why) => ({ error: { message: why, type: 'authentication_error', param: null, code: 'signed_out' } }),
         run: ({ signal, sendText, send, closeNormal }) => {
           send(() => chunkOf({ role: 'assistant' }));
-          void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, onDelta: sendText }).then((outcome) => {
+          void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, wishes, ...(isLive ? { onDelta: sendText } : {}) }).then((outcome) => {
             if (outcome.status === 'completed') {
-              const { tokens } = outcome;
-              send(() => chunkOf({}, 'stop'));
+              const { tokens, answers = [] } = outcome;
+              for (const [index, given] of answers.entries()) {
+                if (index > 0 || !isLive) send((principal) => chunkOf(messageOf(given, principal), index));
+                send(() => chunkOf({}, index, finishOf(given)));
+              }
               if (asksForUsage && tokens) send(() => pieceOf([], chatUsage(tokens)));
               closeNormal('data: [DONE]\n\n');
               return;
@@ -1188,6 +1208,7 @@ export class ExternalProtocolsHandler {
       sessionId: session.id,
       prompt,
       attachments,
+      wishes,
     });
     if (!managed.ok) return managed.response;
     const { outcome, principal: activePrincipal } = managed;
@@ -1200,8 +1221,7 @@ export class ExternalProtocolsHandler {
         ),
       );
     }
-    const safeContent = this.textFor(activePrincipal, outcome.content);
-    const { tokens } = outcome;
+    const { tokens, answers = [] } = outcome;
     return helpers.withCors(
       Response.json(
         {
@@ -1210,13 +1230,7 @@ export class ExternalProtocolsHandler {
           created: createdSec,
           model: effectiveModel,
           session_id: session.id,
-          choices: [
-            {
-              index: 0,
-              message: { role: 'assistant', content: safeContent },
-              finish_reason: 'stop',
-            },
-          ],
+          choices: answers.map((given, index) => ({ index, message: messageOf(given, activePrincipal), finish_reason: finishOf(given) })),
           ...(tokens ? { usage: chatUsage(tokens) } : {}),
         },
         { status: 200, headers: { 'cache-control': 'no-store' } },

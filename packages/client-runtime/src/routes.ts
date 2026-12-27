@@ -1,5 +1,5 @@
 import { base64UrlDecode, base64UrlEncode, type RelayCipherSuite } from '@goodvibes/relay-protocol';
-import { isNotReached, NotReachedError, StillStartingError } from './not-reached.ts';
+import { mostTelling } from './not-reached.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 
 /**
@@ -17,15 +17,6 @@ export const ROUTE_KIND_RANK: Readonly<Record<RouteKind, number>> = {
   ssh: 4,
   relay: 5,
 };
-
-export const ROUTE_KINDS_BY_PRIORITY: readonly RouteKind[] = [
-  'loopback',
-  'lan',
-  'tailnet',
-  'public',
-  'ssh',
-  'relay',
-];
 
 export const DEFAULT_FLAKY_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DEAD_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
@@ -67,15 +58,11 @@ export interface RouteHealthRecord {
 }
 
 export interface MultiRouteSelectorOptions {
-  readonly flakyCooldownMs?: number | undefined;
-  readonly deadBackoffMs?: number | undefined;
-  readonly deadFailureThreshold?: number | undefined;
   readonly nowFn?: (() => number) | undefined;
 }
 
 export interface MarkRouteFailedOptions {
   readonly reason?: string | undefined;
-  readonly dead?: boolean | undefined;
   readonly environmentId?: string | undefined;
 }
 
@@ -104,12 +91,11 @@ export interface CandidateDialer<T> {
   readonly dispose?: ((connection: T) => void) | undefined;
 }
 
-export interface RaceResumeOptions<T> {
+export interface RaceResumeOptions {
   readonly resumeReplacementAfterMs?: number | undefined;
   readonly existingProbeTimeoutMs?: number | undefined;
   readonly timer?: ResumeRaceTimer | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly disposeConnection?: ((connection: T) => void) | undefined;
   readonly onCandidateSuccess?: ((route: ClientRoute) => void) | undefined;
   readonly onCandidateFailure?: ((route: ClientRoute, error: Error) => void) | undefined;
 }
@@ -295,15 +281,9 @@ function normalizeAbortError(reason: unknown): Error {
   return new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Operation aborted');
 }
 
-function safeDispose<T>(
-  connection: T,
-  dispose?: ((conn: T) => void) | undefined,
-  fallback?: ((conn: T) => void) | undefined,
-): void {
-  const fn = dispose ?? fallback;
-  if (!fn) return;
+function safeDispose<T>(connection: T, dispose: ((conn: T) => void) | undefined): void {
   try {
-    fn(connection);
+    dispose?.(connection);
   } catch {
     // Never let loser cleanup crash the winning path
   }
@@ -317,7 +297,7 @@ function safeDispose<T>(
 export function raceResumeConnection<T>(
   existingProbe: (signal: AbortSignal) => Promise<ResumeProbeResult<T>>,
   candidateDialers: readonly CandidateDialer<T>[],
-  options?: RaceResumeOptions<T>,
+  options?: RaceResumeOptions,
 ): Promise<RaceResumeResult<T>> {
   const replacementAfterMs = options?.resumeReplacementAfterMs ?? DEFAULT_RESUME_REPLACEMENT_AFTER_MS;
   const timer = options?.timer ?? createDefaultResumeRaceTimer();
@@ -346,10 +326,7 @@ export function raceResumeConnection<T>(
     let remainingCandidates = orderedDialers.length;
     let cancelTimer: (() => void) | null = null;
     let cancelProbeTimeout: (() => void) | null = null;
-    const errors: string[] = [];
-    /** One of the routes said something else than that nobody answers there. */
-    let hasOtherReason = false;
-    let starting: StillStartingError | undefined;
+    const failures: unknown[] = [];
 
     const existingController = new AbortController();
     const candidateControllers = new Map<CandidateDialer<T>, AbortController>();
@@ -412,7 +389,7 @@ export function raceResumeConnection<T>(
         if (!existingController.signal.aborted) {
           existingController.abort(new Error(`Existing connection probe timed out after ${effectiveProbeTimeoutMs}ms`));
         }
-        errors.push(`existing-probe: timed out after ${effectiveProbeTimeoutMs}ms`);
+        failures.push(existingController.signal.reason);
         if (!replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
         } else {
@@ -431,9 +408,7 @@ export function raceResumeConnection<T>(
         settled = true;
         clearAllTimers();
         cleanupOuterSignal();
-        const detail = errors.length > 0 ? `: ${errors.join('; ')}` : '';
-        const error = new Error(`All resume connection probes and replacement routes failed${detail}`);
-        reject(starting ?? (hasOtherReason ? error : new NotReachedError(error)));
+        reject(mostTelling(failures));
       }
     };
 
@@ -474,7 +449,7 @@ export function raceResumeConnection<T>(
           (connection) => {
             candidateControllers.delete(candidate);
             if (settled || ctrl.signal.aborted) {
-              safeDispose(connection, candidate.dispose, options?.disposeConnection);
+              safeDispose(connection, candidate.dispose);
               return;
             }
             settled = true;
@@ -499,9 +474,7 @@ export function raceResumeConnection<T>(
             const errorObj = err instanceof Error ? err : new Error(String(err));
             remainingCandidates -= 1;
             if (!settled && !ctrl.signal.aborted) {
-              errors.push(`${candidate.route.kind}(${candidate.route.url}): ${errorObj.message}`);
-              hasOtherReason ||= !isNotReached(errorObj);
-              if (errorObj instanceof StillStartingError) starting = errorObj;
+              failures.push(errorObj);
               try {
                 options?.onCandidateFailure?.(candidate.route, errorObj);
               } catch {
@@ -554,12 +527,7 @@ export function raceResumeConnection<T>(
           cancelProbeTimeout = null;
           fn();
         }
-        if (settled || wasAlreadyFinished || existingController.signal.aborted) {
-          if (probeResult.ok && probeResult.connection !== undefined) {
-            safeDispose(probeResult.connection, undefined, options?.disposeConnection);
-          }
-          return;
-        }
+        if (settled || wasAlreadyFinished || existingController.signal.aborted) return;
         if (probeResult.ok && probeResult.connection !== undefined) {
           settled = true;
           clearAllTimers();
@@ -573,7 +541,7 @@ export function raceResumeConnection<T>(
           });
           return;
         }
-        errors.push('existing-probe: socket unresponsive');
+        failures.push(new Error('The open connection does not answer'));
         if (!replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
         } else {
@@ -588,9 +556,8 @@ export function raceResumeConnection<T>(
           cancelProbeTimeout = null;
           fn();
         }
-        const msg = err instanceof Error ? err.message : String(err);
         if (!settled && !wasAlreadyFinished && !existingController.signal.aborted) {
-          errors.push(`existing-probe: ${msg}`);
+          failures.push(err);
         }
         if (!settled && !wasAlreadyFinished && !replacementRaceStarted && orderedDialers.length > 0) {
           startReplacementRace();
@@ -607,9 +574,6 @@ export function raceResumeConnection<T>(
  */
 export class MultiRouteSelector {
   private readonly environments = new Map<string, Map<string, InternalRouteEntry>>();
-  private readonly flakyCooldownMs: number;
-  private readonly deadBackoffMs: number;
-  private readonly deadFailureThreshold: number;
   private readonly nowFn: () => number;
   private orderCounter = 0;
 
@@ -617,26 +581,14 @@ export class MultiRouteSelector {
     initialRoutes?: readonly ClientRoute[],
     options?: MultiRouteSelectorOptions,
   ) {
-    this.flakyCooldownMs = Math.max(1, options?.flakyCooldownMs ?? DEFAULT_FLAKY_COOLDOWN_MS);
-    this.deadBackoffMs = Math.max(this.flakyCooldownMs, options?.deadBackoffMs ?? DEFAULT_DEAD_BACKOFF_MS);
-    this.deadFailureThreshold = Math.max(1, options?.deadFailureThreshold ?? DEFAULT_DEAD_FAILURE_THRESHOLD);
     this.nowFn = options?.nowFn ?? (() => Date.now());
     if (initialRoutes && initialRoutes.length > 0) {
       this.setRoutes(initialRoutes, DEFAULT_ROUTE_ENVIRONMENT);
     }
   }
 
-  private getEnvMap(environmentId = DEFAULT_ROUTE_ENVIRONMENT, create = false): Map<string, InternalRouteEntry> | undefined {
-    let map = this.environments.get(environmentId);
-    if (!map && create) {
-      map = new Map<string, InternalRouteEntry>();
-      this.environments.set(environmentId, map);
-    }
-    return map;
-  }
-
   private findEntry(routeIdOrUrl: string, environmentId = DEFAULT_ROUTE_ENVIRONMENT): InternalRouteEntry | undefined {
-    const env = this.getEnvMap(environmentId, false);
+    const env = this.environments.get(environmentId);
     if (!env) return undefined;
     const direct = env.get(routeIdOrUrl);
     if (direct) return direct;
@@ -654,7 +606,7 @@ export class MultiRouteSelector {
   }
 
   setRoutes(routes: readonly ClientRoute[], environmentId = DEFAULT_ROUTE_ENVIRONMENT): void {
-    const prev = this.getEnvMap(environmentId, false);
+    const prev = this.environments.get(environmentId);
     const next = new Map<string, InternalRouteEntry>();
     for (const route of dedupeClientRoutes(routes)) {
       const key = getRouteKey(route);
@@ -678,41 +630,12 @@ export class MultiRouteSelector {
     this.environments.set(environmentId, next);
   }
 
-  addRoute(route: ClientRoute, environmentId = DEFAULT_ROUTE_ENVIRONMENT): void {
-    const env = this.getEnvMap(environmentId, true)!;
-    const key = getRouteKey(route);
-    const existing = env.get(key);
-    env.set(key, {
-      key,
-      route,
-      order: existing?.order ?? (this.orderCounter++),
-      status: existing?.status ?? 'healthy',
-      consecutiveFailures: existing?.consecutiveFailures ?? 0,
-      cooldownUntil: existing?.cooldownUntil ?? 0,
-      ...(existing?.lastHealthyAt !== undefined ? { lastHealthyAt: existing.lastHealthyAt } : {}),
-      ...(existing?.lastFailedAt !== undefined ? { lastFailedAt: existing.lastFailedAt } : {}),
-      ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
-    });
-  }
-
-  removeRoute(routeIdOrUrl: string, environmentId = DEFAULT_ROUTE_ENVIRONMENT): boolean {
-    const env = this.getEnvMap(environmentId, false);
-    if (!env) return false;
-    const entry = this.findEntry(routeIdOrUrl, environmentId);
-    if (!entry) return false;
-    const deleted = env.delete(entry.key);
-    if (deleted && env.size === 0) {
-      this.environments.delete(environmentId);
-    }
-    return deleted;
-  }
-
   removeEnvironment(environmentId: string): boolean {
     return this.environments.delete(environmentId);
   }
 
   getRoutes(environmentId = DEFAULT_ROUTE_ENVIRONMENT): readonly ClientRoute[] {
-    const env = this.getEnvMap(environmentId, false);
+    const env = this.environments.get(environmentId);
     if (!env) return [];
     return [...env.values()].map((e) => e.route);
   }
@@ -743,13 +666,12 @@ export class MultiRouteSelector {
     if (options?.reason !== undefined) {
       entry.lastError = options.reason;
     }
-    const isDead = options?.dead === true || entry.consecutiveFailures >= this.deadFailureThreshold;
-    if (isDead) {
+    if (entry.consecutiveFailures >= DEFAULT_DEAD_FAILURE_THRESHOLD) {
       entry.status = 'dead';
-      entry.cooldownUntil = now + this.deadBackoffMs;
+      entry.cooldownUntil = now + DEFAULT_DEAD_BACKOFF_MS;
     } else {
       entry.status = 'flaky';
-      entry.cooldownUntil = now + this.flakyCooldownMs;
+      entry.cooldownUntil = now + DEFAULT_FLAKY_COOLDOWN_MS;
     }
     return this.toHealthRecord(entry, now);
   }
@@ -763,7 +685,7 @@ export class MultiRouteSelector {
   listOrderedCandidates(options?: ListCandidatesOptions): readonly ClientRoute[] {
     const envId = options?.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
     const includeInCooldown = options?.includeInCooldown ?? false;
-    const env = this.getEnvMap(envId, false);
+    const env = this.environments.get(envId);
     if (!env || env.size === 0) return [];
     const now = this.nowFn();
 
@@ -817,10 +739,7 @@ export class MultiRouteSelector {
   raceResumeConnection<T>(
     existingProbe: (signal: AbortSignal) => Promise<ResumeProbeResult<T>>,
     candidateDialers: readonly CandidateDialer<T>[],
-    options?: RaceResumeOptions<T> & {
-      readonly environmentId?: string | undefined;
-      readonly allowCooldownFallback?: boolean | undefined;
-    },
+    options?: RaceResumeOptions & { readonly environmentId?: string | undefined },
   ): Promise<RaceResumeResult<T>> {
     const envId = options?.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
     const orderedHealthy = this.listOrderedCandidates({ environmentId: envId, includeInCooldown: false });
@@ -846,7 +765,7 @@ export class MultiRouteSelector {
       rankIndex,
     );
 
-    if (eligibleDialers.length === 0 && candidateDialers.length > 0 && options?.allowCooldownFallback !== false) {
+    if (eligibleDialers.length === 0 && candidateDialers.length > 0) {
       const allOrdered = this.listOrderedCandidates({ environmentId: envId, includeInCooldown: true });
       const fallbackRankIndex = new Map<string, number>();
       allOrdered.forEach((route, idx) => fallbackRankIndex.set(getRouteKey(route), idx));

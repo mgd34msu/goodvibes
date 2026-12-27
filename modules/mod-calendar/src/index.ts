@@ -1070,7 +1070,7 @@ export class CalendarStore {
       name,
       isOnAtFirst: isAsked || !isOneAsked,
       ...(isAsked && isSamePlace(url, config.baseUrl)
-        ? { calendarId: FIRST_CALENDAR.caldav, address: '' }
+        ? { calendarId: FIRST_CALENDAR.caldav, address: '', at: url.endsWith('/') ? url : `${url}/` }
         : { calendarId: known.find(({ address }) => address === url)?.calendarId ?? url, address: url }),
     }));
   }
@@ -1092,6 +1092,13 @@ export class CalendarStore {
         if (asSyncError(err).kind === 'refused') throw err;
       });
       this.assertNotDisposed();
+    }
+    const id = input.id?.trim();
+    const before = id ? this.accounts.getAccount(id) : null;
+    if (id && before && before.provider !== provider && credentials) {
+      // It becomes another kind of calendar, which does not have the events of the former one.
+      this.marks.forgetAllOf(id);
+      await this.notice.after(() => this.removeAll('account_id = ? AND untrusted_external = 1', [id]));
     }
     return this.accounts.registerAccount(input);
   }

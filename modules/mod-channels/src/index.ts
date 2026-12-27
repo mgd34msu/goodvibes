@@ -438,6 +438,10 @@ function maskChannelTarget(target: string, ownSecrets: readonly string[] = []): 
     .replace(/(?<![A-Za-z0-9])\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, '[REDACTED_BOT_TOKEN]');
 }
 
+/** An error of a channel as a person reads it: what is hidden in it is left out. */
+const shownError = (text: string, ownSecrets: readonly string[] = []): string =>
+  maskChannelTarget(text, ownSecrets).replace(/\[REDACTED(?:_[A-Z]+)*\]/g, '…');
+
 function isMaskedChannelTarget(raw: string): boolean {
   return /\[REDACTED(?:_WEBHOOK|_BOT_TOKEN)?\]/.test(raw);
 }
@@ -2248,7 +2252,7 @@ export class ChannelManager implements MessageTaker {
       }
     } catch (err) {
       if (stopped.aborted || !isCurrent()) return undefined;
-      throw new Error(maskChannelTarget(errorText('Telegram', err), pollErrorSecrets));
+      throw new Error(shownError(errorText('Telegram', err), pollErrorSecrets));
     }
     if (!isCurrent()) {
       await resp.body?.cancel().catch(() => {});
@@ -2256,13 +2260,13 @@ export class ChannelManager implements MessageTaker {
     }
     if (!resp.ok) {
       const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES, LISTEN_SENTENCES);
-      throw new TelegramPollHttpError(resp.status, maskChannelTarget(text, pollErrorSecrets), waitMs);
+      throw new TelegramPollHttpError(resp.status, shownError(text, pollErrorSecrets), waitMs);
     }
     let rawBody: unknown;
     try {
       rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram updates');
     } catch (err) {
-      throw new Error(`What Telegram answered can't be read: ${maskChannelTarget(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
+      throw new Error(`What Telegram answered can't be read: ${shownError(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
     }
     const body = (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody))
       ? (rawBody as {
@@ -2595,7 +2599,7 @@ export class ChannelManager implements MessageTaker {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             this.earlierFetches.looked(true);
             consecutiveFailures += 1;
-            const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
+            const safeMsg = shownError(err instanceof Error ? err.message : String(err));
             const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             const isRefused = err instanceof TelegramPollHttpError
@@ -2824,7 +2828,7 @@ export class ChannelManager implements MessageTaker {
       await connection.start();
     } catch (err) {
       giveUp();
-      const why = maskChannelTarget(errorText(serviceName(kind), err), [...secrets]);
+      const why = shownError(errorText(serviceName(kind), err), [...secrets]);
       if (this.disposed || starts.get(id) !== start) throw new Error(why);
       if (!this.beginning.has(id) && mayPass(serviceName(kind), err)) {
         this.setListenerEnabledFlag(id, true);
@@ -2903,8 +2907,8 @@ export class ChannelManager implements MessageTaker {
       },
       onStateChange: (state, why = '') => {
         if (state === 'disconnected') missed.interrupted(client.aliveAt);
-        else if (state === 'fatal') this.refused(this.slackSockets, channelId, client, maskChannelTarget(why, secrets));
-        else if (state === 'error') this.noteTrouble(channelId, maskChannelTarget(why, secrets), true);
+        else if (state === 'fatal') this.refused(this.slackSockets, channelId, client, shownError(why, secrets));
+        else if (state === 'error') this.noteTrouble(channelId, shownError(why, secrets), true);
       },
       onEvent: (ev) => {
         // Explicit event-type allowlist: only ingest user message / app_mention events
@@ -2984,8 +2988,8 @@ export class ChannelManager implements MessageTaker {
       dnsLookupFn: this.options?.dnsLookupFn,
       webSocketFactory: this.options?.webSocketFactory,
       onStateChange: (state, why = '') => {
-        if (state === 'fatal') this.refused(this.discordGateways, channelId, gw, maskChannelTarget(why, secrets));
-        else if (state === 'error') this.noteTrouble(channelId, maskChannelTarget(why, secrets), true);
+        if (state === 'fatal') this.refused(this.discordGateways, channelId, gw, shownError(why, secrets));
+        else if (state === 'error') this.noteTrouble(channelId, shownError(why, secrets), true);
         else if (state === 'disconnected') missed.interrupted();
         else {
           this.noteTrouble(channelId);
@@ -3190,8 +3194,8 @@ export class ChannelManager implements MessageTaker {
         this.noteTrouble(channelId);
         intake.onOpen?.(time);
       },
-      onRefused: (why) => this.refused(this.ntfySubscribers, channelId, sub, maskChannelTarget(why, secrets)),
-      onTrouble: (why) => this.noteTrouble(channelId, maskChannelTarget(why, secrets), true),
+      onRefused: (why) => this.refused(this.ntfySubscribers, channelId, sub, shownError(why, secrets)),
+      onTrouble: (why) => this.noteTrouble(channelId, shownError(why, secrets), true),
     });
     await this.connect(this.ntfySubscribers, this.ntfyStartGen, profile, sub, secrets);
   }
@@ -3284,7 +3288,7 @@ export class ChannelManager implements MessageTaker {
         signal.throwIfAborted();
         const isPassing = err instanceof FileLaterError || noAnswerOf(service, err) !== undefined;
         const wait = Math.max(FILE_AGAIN_MS[attempt] ?? Infinity, err instanceof FileLaterError ? err.waitMs ?? 0 : 0);
-        if (!isPassing || wait > FILE_WAIT_MS) throw new Error(maskChannelTarget(errorText(service, err), [...secrets]));
+        if (!isPassing || wait > FILE_WAIT_MS) throw new Error(shownError(errorText(service, err), [...secrets]));
         await pause(wait, [signal]);
         signal.throwIfAborted();
       }
@@ -3361,7 +3365,7 @@ export class ChannelManager implements MessageTaker {
         if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         return delivery;
       }
-      const error = delivery.error ? maskChannelTarget(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
+      const error = delivery.error ? shownError(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
       const { rest = text, triedAt, isStopped, isCutShort } = delivery;
       const undelivered = { ...delivery, error };
       if (isStopped) return undelivered;

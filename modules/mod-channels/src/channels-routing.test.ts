@@ -2179,7 +2179,7 @@ describe('mod-channels', () => {
       } catch (err) {
         thrownMsg = err instanceof Error ? err.message : String(err);
       }
-      expect(thrownMsg).toContain('https://hooks.example.test/[REDACTED]?[REDACTED]');
+      expect(thrownMsg).toContain('https://hooks.example.test/…?…');
       expect(thrownMsg).not.toContain(pathSecret);
       expect(thrownMsg).not.toContain(querySecret);
       const dlqItems = (await rpcs.get('channels.dlq.list')!({})) as { items: Array<{ errorReason: string }> };

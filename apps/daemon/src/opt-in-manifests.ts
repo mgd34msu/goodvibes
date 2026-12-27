@@ -393,7 +393,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run',
       'contracts.amend', 'contracts.delete', 'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add',
-      'contracts.tasks.update', 'contracts.tasks.delete','contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
+      'contracts.tasks.update', 'contracts.tasks.delete', 'contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
       'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
       'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
       'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move', 'kanban.cards.edit', 'kanban.cards.delete',

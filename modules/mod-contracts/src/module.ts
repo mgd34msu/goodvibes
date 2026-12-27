@@ -378,7 +378,7 @@ export function createContractsModule(
           if (p.sessionId !== undefined && options?.getSessionProjectId) {
             const contract = eng.getContract(p.contractId);
             if (!contract) throw noSuchContract();
-            const sessProjectId =options.getSessionProjectId(p.sessionId)?.trim();
+            const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
             if (!sessProjectId || sessProjectId !== contract.projectId) throw new Error(CHAT_OF_OTHER_PROJECT);
           }
           return eng.addTask(p);

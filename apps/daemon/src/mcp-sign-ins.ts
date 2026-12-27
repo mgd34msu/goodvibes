@@ -441,7 +441,7 @@ async function signInOnPage(daemon: DaemonContext, id: string, isRemote: boolean
 }
 
 export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const flows = new SignInFlows();
+  const flows = new SignInFlows(daemon.mcpServersChanged);
   daemon.daemonShutdownAbort.signal.addEventListener('abort', () => { void flows.dispose(); }, { once: true });
 
   ctx.registerRpc({
@@ -506,6 +506,7 @@ export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext)
     inputSchema: z.object({ id: SERVER_ID }),
     handler: async ({ id }) => {
       await daemon.harnessProviderService.signIns.drop(mcpSignInKey(id));
+      daemon.mcpServersChanged();
       return { signedOut: true, ...await daemon.signOutOfMcpServer(id) };
     },
   });

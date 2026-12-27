@@ -87,7 +87,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           </div>
         )}
       </div>
-      <Tab id="mcp" shown={tab}><McpServers {...part} projects={projects} activeCwd={activeCwd} /></Tab>
+      <Tab id="mcp" shown={tab}><McpServers {...part} changes={state.listChanges?.mcpServers} projects={projects} activeCwd={activeCwd} /></Tab>
       <Tab id="secrets" shown={tab}><SavedKeys {...part} changes={state.listChanges?.savedKeys} /></Tab>
       <Tab id="schedules" shown={tab}>
         {areSchedulesOff ? (

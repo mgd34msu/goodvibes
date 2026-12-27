@@ -1,8 +1,11 @@
 /** The form that adds or changes an MCP server: its fields, what is typed in them, and what of it is to be saved. */
 import {
+  mcpServerRemovedText,
   NEW_VARIABLE,
   variableChanges,
   variableDrafts,
+  variableDraftsAfter,
+  variableDraftsAnew,
   type McpServerKey,
   type McpServerVariable,
   type McpVariableDraft,
@@ -23,6 +26,15 @@ export interface McpForm {
   } | undefined;
   /** The variables of a program. A new one is typed as NAME=value, all of it in `name`. */
   readonly variables?: readonly McpVariableDraft[] | undefined;
+}
+
+/** The server that is changed in the form. */
+export interface EditedMcpServer {
+  readonly id: string;
+  /** What the form holds when nothing is typed. */
+  readonly saved: McpForm;
+  /** Says that it was removed elsewhere meanwhile. What is filled in is saved as a new one then. */
+  readonly removedText?: string | undefined;
 }
 
 /** How GoodVibes reaches a server, as a person says it. */
@@ -48,17 +60,78 @@ export function mcpFormFields(form: McpForm): readonly McpFormField[] {
 
 export const NEW_MCP_FORM: McpForm = { name: '', scope: 'project', transport: 'stdio', target: '' };
 
-export function mcpFormOf(server: Omit<McpForm, 'name' | 'key' | 'variables'> & {
+type SavedMcpServer = Omit<McpForm, 'name' | 'key' | 'variables'> & {
   readonly id: string;
   readonly key?: McpServerKey | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
-}): McpForm {
+};
+
+export function mcpFormOf(server: SavedMcpServer): McpForm {
   const { id, scope, otherProject, transport, target, key, variables } = server;
   return {
     name: id, scope, otherProject, transport, target,
     key: { value: '', header: key?.header ?? '', saved: key },
     variables: variableDrafts(variables),
   };
+}
+
+const nameOf = (draft: McpVariableDraft | undefined): string | undefined => (draft?.saved ?? draft?.was)?.name;
+
+/** A variable that was removed elsewhere stands in one line as every new one, and for a comparison in two parts. */
+const inOneLine = (draft: McpVariableDraft): McpVariableDraft => (draft.was ? { ...draft, name: `${draft.name}=${draft.value}`, value: '' } : draft);
+function inTwoParts(draft: McpVariableDraft): McpVariableDraft {
+  if (!draft.was) return draft;
+  const [name = ''] = draft.name.split('=', 1);
+  return { ...draft, name, value: draft.name.slice(name.length + 1) };
+}
+
+/**
+ * The open form once its server was changed elsewhere, or removed when there is none: what was typed stays, and the rest
+ * is as it is now.
+ */
+export function mcpFormAfter(form: McpForm, editing: EditedMcpServer, server: SavedMcpServer | undefined): { readonly form: McpForm; readonly editing: EditedMcpServer } {
+  const { id, saved: before, removedText } = editing;
+  const variables = (form.variables ?? []).map(inTwoParts);
+  const { value, header } = form.key ?? NO_KEY;
+  if (!server) {
+    if (removedText !== undefined) return { form, editing };
+    return {
+      form: { ...form, key: { value, header }, variables: variableDraftsAnew(variables).map(inOneLine) },
+      editing: { ...editing, removedText: mcpServerRemovedText({ id, key: before.key?.saved, variables: before.variables?.flatMap(({ saved }) => saved ?? []) }) },
+    };
+  }
+  const now = mcpFormOf(server);
+  const isProjectTyped = form.scope !== before.scope || form.otherProject !== before.otherProject;
+  return {
+    form: {
+      name: form.name,
+      ...(isProjectTyped ? { scope: form.scope, otherProject: form.otherProject } : { scope: now.scope, otherProject: now.otherProject }),
+      transport: form.transport === before.transport ? now.transport : form.transport,
+      target: form.target === before.target ? now.target : form.target,
+      key: {
+        value,
+        header: header === (before.key?.header ?? '') ? now.key?.header ?? '' : header,
+        saved: server.key,
+        isRemoved: form.key?.isRemoved && server.key !== undefined,
+      },
+      variables: variableDraftsAfter(variables, server.variables).map(inOneLine),
+    },
+    editing: { id, saved: now },
+  };
+}
+
+/** The place of a field in the form after such a change, which can bring variables or take some away. */
+export function mcpPlaceAfter(before: McpForm, place: number, after: McpForm): number {
+  const field = mcpFormFields(before)[place];
+  const fields = mcpFormFields(after);
+  if (typeof field !== 'number') return field !== undefined && fields.includes(field) ? fields.indexOf(field) : fields.length - 1;
+  const [rows, rowsAfter] = [variableRows(before), variableRows(after)];
+  const name = nameOf(rows[field]);
+  const same = rowsAfter.flatMap((draft, at) => (nameOf(draft) === name ? [at] : []));
+  const nth = name === undefined ? rows.slice(0, field).filter((draft) => nameOf(draft) === undefined).length : 0;
+  const at = same[nth];
+  // One that is gone leaves the empty one at the end
+  return at === undefined ? fields.length - 1 : fields.indexOf(at);
 }
 
 function withVariable(form: McpForm, at: number, change: (draft: McpVariableDraft) => McpVariableDraft): McpForm {

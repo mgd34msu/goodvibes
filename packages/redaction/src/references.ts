@@ -97,6 +97,11 @@ function namesCredential(name: string): boolean {
 const WORDS_ONLY_RE =
   /^(?:base(?:16|32|58|64)|b64|sha\d{1,3}|md5|utf\d{1,2}|x509|s3|ec2|k8s|auth2|v[1-9]|hs256|rs256|pbkdf2|argon2|r2|d1|[A-Za-z_$])+$/i;
 
+/** One name that says that a value or credential is kept under it: `header`, `apiKey`. */
+function isValueName(code: string): boolean {
+  return WORDS_ONLY_RE.test(code) && (VALUE_NAMES.has(code.toLowerCase()) || namesCredential(code));
+}
+
 /** Text in quotes that is a name and not a value: `"DB_PASSWORD"`, `'x-api-key'`, `"hex"`, `"/run/secrets/db"`. */
 function isNameLiteral(literal: string): boolean {
   const s = literal.trim();
@@ -130,7 +135,7 @@ const BRACED_VARIABLE_RE = /[$#]\{([^{}\n]{1,200})\}/y;
 const SHELL_DEFAULT_RE = /^\w+(?::?[-=+?])(.*)$/;
 const SHELL_COMMAND_RE = /\$\([\w./~-]+(?=[\s)])/y;
 const PLAIN_VARIABLE_RE =
-  /\$(?:env:\w+|[A-Z_][A-Z0-9_]+(?![\w])|[0-9@*#?!](?![\w]))|%\([A-Za-z_]\w*\)[sdr]|%[sdvqr](?![\w])|%[A-Z_]{2,}%|%\{[\w.]+\}|\\\([\w.]+\)/y;
+  /\$(?:env:\w+|[A-Z_][A-Z0-9_]*(?![\w])|[0-9@*#?!](?![\w]))|%\([A-Za-z_]\w*\)[sdr]|%[sdvqr](?![\w])|%[A-Z_]{2,}%|%\{[\w.]+\}|\\\([\w.]+\)/y;
 const SMALL_VARIABLE_RE = /\$([a-z_]\w*)(?![\w])/y;
 const ANGLE_FIELD_RE = /<(?:[A-Za-z][A-Za-z _.:|/-]{0,60})>|&lt;[A-Za-z][A-Za-z _.:|/-]{0,60}&gt;/y;
 const FORMAT_FIELD_RE = /\{([\w.]*)(?:![rsa])?(?::[^{}\n]{0,12})?\}/y;
@@ -231,6 +236,8 @@ interface Chain {
   readonly parts: readonly string[];
   readonly called: boolean;
   readonly emptyCall: boolean;
+  /** One of the calls is given a placeholder or the name of a value and nothing else: `read($NAME)`, `bearer(header)`. */
+  readonly filledIn: boolean;
   readonly indexed: boolean;
   /** Where the chain ends; `code.length` when a bracket was still open. */
   readonly end: number;
@@ -247,6 +254,7 @@ function readChain(code: string, start: number): Chain | undefined {
   let at = IDENT_RE.lastIndex;
   let called = false;
   let emptyCall = false;
+  let filledIn = false;
   let indexed = false;
   while (at < code.length) {
     if (matchAt(LINK_RE, code, at)) {
@@ -271,10 +279,14 @@ function readChain(code: string, start: number): Chain | undefined {
         if (depth === 0) break;
       }
     }
-    if (open === '(' && code.slice(at + optional + 1, i).trim() === '') emptyCall = true;
+    if (open === '(') {
+      const given = code.slice(at + optional + 1, i).trim();
+      if (given === '') emptyCall = true;
+      else if (placeholderEnd(given, 0) === given.length || isValueName(given)) filledIn = true;
+    }
     at = Math.min(code.length, i + 1);
   }
-  return { parts, called, emptyCall, indexed, end: at };
+  return { parts, called, emptyCall, filledIn, indexed, end: at };
 }
 
 const CODE_START_RE =
@@ -306,7 +318,7 @@ function codeAround(site: ValueSite, valueEnd: number): 0 | 1 | 2 {
     if (end > 0 && /[,{([;]/.test(text[end - 1]!)) return next === ',' ? 2 : 1;
   }
   if (next === ',' || next === ';') return 1;
-  if (value.endsWith('`') || (next === '}' && /[({][^(){}]*$/.test(left))) return 1;
+  if (value.endsWith('`') || (/^ {0,2}\}/.test(text.slice(valueEnd, valueEnd + 3)) && /[({][^(){}]*$/.test(left))) return 1;
   return 0;
 }
 
@@ -391,7 +403,7 @@ function isKnownChain(site: ValueSite, chain: Chain, end: number, settings: bool
     if (rootKnown && parts.length > 1) return wordsOnly || namesCredential(last);
     if (!wordsOnly) return false;
     if (chain.called) {
-      if (chain.emptyCall || parts.length > 1) return true;
+      if (chain.emptyCall || chain.filledIn || parts.length > 1) return true;
       const name = parts[0]!;
       return KNOWN_CALLS.has(name.toLowerCase()) || splitNameWords(name).length > 1 || /\d/.test(name) || codeAround(site, end) === 2;
     }

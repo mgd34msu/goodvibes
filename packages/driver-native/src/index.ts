@@ -415,7 +415,7 @@ export class NativeAgentDriver implements AgentDriver {
       modelsDevUrl: options.modelsDevUrl,
       listProviders: () => listProvidersWithStatus(this.discoveryContext()),
       listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
-      discoverProviderModels: (pid) => this.discoverProviderModels(pid),
+      discoverProviderModels: (pid, signal) => this.discoverProviderModels(pid, signal),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
@@ -639,8 +639,8 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
-  async discoverProviderModels(providerId: string): Promise<string[]> {
-    return discoverProviderModelsLive(this.discoveryContext(), providerId);
+  async discoverProviderModels(providerId: string, signal?: AbortSignal): Promise<string[]> {
+    return discoverProviderModelsLive({ ...this.discoveryContext(), signal }, providerId);
   }
 
   /** How an address is asked that is no provider yet. */

@@ -1,10 +1,11 @@
 /** The MCP servers: a new one, and those there are, with how each one stands and what can be done with it. */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState, type ComponentProps } from 'react';
 import { Upload } from 'lucide-react';
 import {
   isMcpServerConnected,
   isMcpServerLeaving,
   isSigningIn,
+  MCP_LOOK_EVERY_MS,
   mcpLeftOutToolsLine,
   mcpNotKeptLine,
   mcpServerAfterCallsLine,
@@ -27,6 +28,7 @@ import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerForm, McpVariableFields } from './McpServerForm.tsx';
@@ -60,16 +62,55 @@ interface NewServer {
 const NOTHING_TYPED: NewServer = { id: '', command: '', url: '', project: '', key: '', keyHeader: '', variables: [] };
 const SMALL = { fontSize: 11 } as const;
 
-export function McpServers({ client, call, isConnected, projects, activeCwd, onNotify }: {
+interface Listed {
+  readonly servers: readonly McpServer[];
+  /** The servers with something typed in their form. */
+  readonly typedIn: ReadonlySet<string>;
+  /** Those of them that were removed elsewhere, as they were and where they stood. Their form stays until it is closed. */
+  readonly gone: ReadonlyArray<{ readonly server: McpServer; readonly at: number }>;
+}
+
+const NOTHING_LISTED: Listed = { servers: [], typedIn: new Set(), gone: [] };
+
+const serverIn = (servers: readonly McpServer[], id: string): McpServer | undefined => servers.find((one) => one.id === id && !isMcpServerLeaving(one));
+const goneIn = (gone: Listed['gone'], id: string): McpServer | undefined => gone.find(({ server }) => server.id === id)?.server;
+
+function rowsOf({ servers, gone }: Listed): readonly McpServer[] {
+  const rows = servers.filter(({ id }) => !goneIn(gone, id));
+  for (const { server, at } of gone) rows.splice(at, 0, servers.find(({ id }) => id === server.id) ?? server);
+  return rows;
+}
+
+function withServers(before: Listed, servers: readonly McpServer[]): Listed {
+  const { typedIn } = before;
+  const gone = rowsOf(before).flatMap(({ id }, at) => {
+    const server = typedIn.has(id) && !serverIn(servers, id) ? goneIn(before.gone, id) ?? serverIn(before.servers, id) : undefined;
+    return server ? [{ server, at }] : [];
+  });
+  return { servers, typedIn, gone };
+}
+
+function withTyped(now: Listed, id: string, isTyped: boolean): Listed {
+  if (now.typedIn.has(id) === isTyped) return now;
+  const typedIn = new Set(now.typedIn);
+  if (isTyped) typedIn.add(id);
+  else typedIn.delete(id);
+  return { ...now, typedIn, gone: now.gone.filter(({ server }) => typedIn.has(server.id)) };
+}
+
+export function McpServers({ client, call, isConnected, changes, projects, activeCwd, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Another number whenever a server was added, changed or removed, or stands differently. */
+  readonly changes: number | undefined;
   readonly projects: readonly ProjectRecord[];
   readonly activeCwd?: string | undefined;
   readonly onNotify: Notify;
 }) {
-  const [servers, setServers] = useState<readonly McpServer[]>([]);
+  const [listed, setListed] = useState(NOTHING_LISTED);
+  const { servers, typedIn, gone } = listed;
   const [typed, setTyped] = useState(NOTHING_TYPED);
   /** The server that is being changed. */
   const [openId, setOpenId] = usePlaceState<string | undefined>('places.mcp', undefined);
@@ -78,26 +119,20 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
   const [isAskingForProject, setAskingForProject] = useState(false);
   const { readings, read } = useReadings(client);
   const reading = readings['servers'];
-  const { act, isBusy } = useAct(client, onNotify);
+  const { act, isBusy } = useAct(client, onNotify, () => setListed(NOTHING_LISTED));
   const isOff = isBusy || !isConnected;
 
   const readServers = (why: WhyRead): Promise<void> => (
-    read<{ readonly servers: readonly McpServer[] }>('servers', 'mcp.servers.list', {}, ({ servers: all }) => setServers(all), why)
+    read<{ readonly servers: readonly McpServer[] }>('servers', 'mcp.servers.list', {}, ({ servers: all }) => setListed((now) => withServers(now, all)), why)
   );
-  useReadingByItself(client, isConnected, undefined, (why) => void readServers(why));
-
-  // A server can end or come back at any time. One that is being started is up or has failed any moment.
-  const isReading = useRef(false);
-  const again = servers.some(({ isStarting }) => isStarting) ? 1_000 : 5_000;
+  useReadingByItself(client, isConnected, changes, (why) => void readServers(why));
   useEffect(() => {
     if (!isConnected) return undefined;
-    const timer = setInterval(() => {
-      if (isReading.current) return;
-      isReading.current = true;
-      void readServers({}).finally(() => { isReading.current = false; });
-    }, again);
+    const timer = setInterval(() => void readServers({}), MCP_LOOK_EVERY_MS);
     return () => clearInterval(timer);
-  }, [client, isConnected, again]);
+  }, [client, isConnected]);
+  // It can have been removed elsewhere while it is asked about here
+  useOnChange([servers], () => setRemoving((asked) => asked && serverIn(servers, asked.id)));
 
   /** Does it, and reads the servers again however it went. */
   const change = (work: () => Promise<string>): Promise<boolean> => act(async () => {
@@ -179,6 +214,31 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
     const { notKept } = await call('mcp.servers.add', { id, replace: true, waitForStart: false, ...what }) as { readonly notKept?: readonly McpNotKept[] };
     return `Saved. "${id}" is being started with it. ${mcpNotKeptLine(notKept) ?? ''}`.trim();
   });
+  /** Saves one that was removed elsewhere while it was being changed here. */
+  const addAgain = ({ id, transport, project = '' }: McpServer, what: Readonly<Record<string, unknown>>): Promise<boolean> => change(async () => {
+    await call('mcp.servers.add', {
+      id, transport, project, waitForStart: false,
+      ...(project && transport === 'stdio' ? { cwd: project } : {}),
+      ...what,
+    });
+    return `"${id}" is saved and is being started.`;
+  });
+  const setTypedIn = (id: string, isTyped: boolean): void => setListed((now) => withTyped(now, id, isTyped));
+  const closeForm = (id: string): void => {
+    setOpenId((now) => (now === id ? undefined : now));
+    setTypedIn(id, false);
+  };
+  const formOf = (server: McpServer, about: Pick<ComponentProps<typeof McpServerForm>, 'isRemoved' | 'isWanted' | 'takesKey' | 'save'>) => (
+    <McpServerForm
+      // Another one when it became a program or an address: what is typed for the one is nothing for the other
+      key={server.transport === 'stdio' ? 'program' : 'address'}
+      server={server}
+      onProblem={(problem) => onNotify(problem, 'error')}
+      onTyped={(isTyped) => setTypedIn(server.id, isTyped)}
+      onClose={() => closeForm(server.id)}
+      {...about}
+    />
+  );
 
   const isAddable = typed.id.trim() !== '' && (typed.command.trim() !== '' || typed.url.trim() !== '');
   return (
@@ -221,14 +281,19 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
         <strong>MCP Servers{reading?.isShown ? ` (${servers.length})` : ''}</strong>
         <ReadingLine reading={reading} what="The MCP servers" onLoad={() => void readServers({ isByPerson: true })} />
         {isRead(reading) && servers.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>None is added yet.</div>}
-        {servers.map((server) => {
+        {rowsOf(listed).map((server) => {
           const { id, changedTools, lastError } = server;
           const nextLine = mcpServerNextLine(server);
-          if (isMcpServerLeaving(server)) {
+          const was = goneIn(gone, id);
+          const isLeaving = isMcpServerLeaving(server);
+          if (was || isLeaving) {
             return (
-              <div key={id}>
-                <strong>{id}</strong> <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(server)}</span>
-                <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>
+              <div key={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div>
+                  <strong>{id}</strong> {isLeaving && <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(server)}</span>}
+                  {isLeaving && <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>}
+                </div>
+                {was && formOf(was, { isRemoved: true, takesKey: true, save: (what) => addAgain(was, what) })}
               </div>
             );
           }
@@ -240,7 +305,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
           /** The field is there by itself when the server wants a key, and otherwise on demand. */
           const showsKey = server.needsKey !== undefined && !isSigningIn(server);
           const takesKey = !isSigningIn(server) && !server.signedIn;
-          const close = (): void => setOpenId((now) => (now === id ? undefined : now));
+          const isOpen = openId === id || typedIn.has(id);
           return (
             <div key={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
@@ -264,7 +329,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
                   <McpProjectSelect label={`Projects that get the tools of ${id}`} projects={projects} value={server.project ?? ''} onChange={(project) => void giveToProject(id, project)} />
                   {changedTools && <button type="button" className="gv-btn" disabled={isOff} onClick={() => void useTools(id)}>Use these tools</button>}
                   {!showsKey && (
-                    <button type="button" className="gv-btn" aria-expanded={openId === id} onClick={() => setOpenId((now) => (now === id ? undefined : id))}>Change</button>
+                    <button type="button" className="gv-btn" aria-expanded={isOpen} onClick={() => (isOpen ? closeForm(id) : setOpenId(id))}>Change</button>
                   )}
                   {!isStarting && (
                     <button type="button" className="gv-btn" disabled={isOff} onClick={() => void reconnect(id)}>
@@ -280,15 +345,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
                 </span>
               )}
               {client && <McpServerSignIn client={client} server={server} onChanged={() => void readServers({ isChanged: true })} onNotify={onNotify} />}
-              {(showsKey || openId === id) && (
-                <McpServerForm
-                  server={server}
-                  takesKey={takesKey}
-                  save={(what) => save(id, what)}
-                  onProblem={(problem) => onNotify(problem, 'error')}
-                  {...(showsKey ? {} : { onClose: close })}
-                />
-              )}
+              {(showsKey || isOpen) && formOf(server, { isWanted: showsKey, takesKey, save: (what) => save(id, what) })}
             </div>
           );
         })}
@@ -301,11 +358,17 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
         danger
         onCancel={() => setRemoving(undefined)}
         onConfirm={() => {
-          const id = removing?.id;
+          if (!removing) return;
+          const { id } = removing;
           setRemoving(undefined);
+          // Its form goes with it, and stays as it is when that fails
+          setTypedIn(id, false);
           void change(async () => {
             const { afterCalls } = await call('mcp.servers.remove', { id }) as { readonly afterCalls?: boolean };
             return afterCalls ? `"${id}": ${mcpServerAfterCallsLine('remove')}` : `"${id}" is removed.`;
+          }).then((isRemoved) => {
+            if (isRemoved) closeForm(id);
+            else if (typedIn.has(id)) setTypedIn(id, true);
           });
         }}
       />

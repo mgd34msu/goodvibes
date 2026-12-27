@@ -1061,6 +1061,8 @@ export interface WsConnectionAdapter {
   close?: ((why?: 'failed') => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
+  /** The client said that it keeps the texts it gets piece by piece (`texts=once`). It gets long pieces in parts. */
+  readonly keepsTexts?: boolean | undefined;
   readonly deviceId?: string | undefined;
   /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
   readonly sessionId?: string | undefined;
@@ -1142,10 +1144,14 @@ export class KernelWsHub {
   }
 
   /** Gives a client an event that it wants. */
-  private giveEvent(client: ClientSubState, envelope: EventEnvelope): void {
-    if (!this.wants(client, envelope)) return;
-    const sent = client.liveDeltas.inPlaceOf(envelope);
-    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(envelope);
+  /** False when only a part of it went out, and the event is to be given once more for the rest. */
+  private giveEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
+    if (!this.wants(client, envelope)) return true;
+    const { sent, isLast } = client.adapter.keepsTexts
+      ? client.liveDeltas.partInPlaceOf(envelope)
+      : { sent: client.liveDeltas.inPlaceOf(envelope), isLast: true };
+    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(isLast ? envelope : sent);
+    return isLast;
   }
 
   /**
@@ -1281,6 +1287,8 @@ export class KernelWsHub {
     readonly onMessage: (raw: string) => Promise<void>;
     /** Call it when `hasRoom` of the adapter is true again. */
     readonly onRoom: () => void;
+    /** Call it when the client is given a session as it is after the event `cursor`, to keep in place of what it has of it. */
+    readonly onLoads: (sessionId: string, cursor: number) => void;
     readonly onClose: () => void;
   } {
     const state: ClientSubState = {
@@ -1323,6 +1331,7 @@ export class KernelWsHub {
     return {
       onMessage,
       onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state, 'failed')); },
+      onLoads: (sessionId, cursor) => state.liveDeltas.loads(sessionId, cursor),
       onClose: () => this.forget(state),
     };
   }

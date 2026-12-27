@@ -11,10 +11,10 @@ import {
 } from './imap-protocol.ts';
 import { signIn, type ImapSession } from './imap-session.ts';
 import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
-import { decodeFile, joinPieces } from './large-answers.ts';
+import { joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { MAX_TEXT_BYTES } from './mail-text.ts';
-import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
+import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
 import type { FoundMail, MailAnswer } from './old-mails.ts';
 import type { ImapResponseChunk } from './pinned-transport.ts';
 import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
@@ -193,7 +193,7 @@ export async function fetchImapFile(
 ): Promise<Buffer | undefined> {
   const { found, refused, lost } = await readKnownMails(mailbox, [mail], async (connection, uid) => {
     const raw = await readSection(connection, uid, place.section);
-    return raw && decodeFile(raw, place.encoding);
+    return raw && decodeTransferEncoding(raw, place.encoding);
   });
   if (lost) throw lost.why;
   const reason = refused.get(mail);

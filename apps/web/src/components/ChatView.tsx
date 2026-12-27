@@ -102,7 +102,7 @@ import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
-import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
+import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
   builtinSlashSuggestions,
@@ -655,14 +655,9 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!searchOpen || !q) return [];
-    return messages
-      .filter((m) => typeof m.content === 'string' && shownText(m).toLowerCase().includes(q))
-      .map((m) => m.id);
-  }, [messages, searchOpen, searchQuery]);
-
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
+  const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 

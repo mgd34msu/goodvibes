@@ -9,7 +9,7 @@ import {
 } from './tokenizer.ts';
 
 /**
- * Bounded POSIX shell AST parser lifted from `main@0793f5bee:runtime/permissions/normalization/parser.ts`.
+ * Bounded POSIX shell AST parser.
  * Produces a typed AST (`list`, `pipeline`, `command`, `subshell`, `brace-group`, `compound`)
  * with strict node & nesting caps so adversarial deeply-nested shell scripts fail closed cleanly.
  */

@@ -13,8 +13,7 @@ import { firstChars, foldSearchText, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Shared 384-dim embedding provider registry with deterministic hashed fallback and HTTP batch
- * providers (OpenAI, OpenAI-compatible/LM Studio, Gemini, Mistral, Ollama),
- * lifted from `main@0793f5bee:platform/state/memory-embeddings.ts`.
+ * providers (OpenAI, OpenAI-compatible/LM Studio, Gemini, Mistral, Ollama).
  */
 
 /** So often a request is made that fails without a reason that would hold the next time too. */

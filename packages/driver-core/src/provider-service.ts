@@ -20,7 +20,7 @@ import { ProgramSignIns } from './program-sign-ins.ts';
 import { SharedQuestion } from './shared-question.ts';
 
 /**
- * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
+ * Harness Provider Service:
  * - Generation-guarded usage cache of each program (5m TTL) and the programs' own model lists
  * - In-flight probe coalescing so concurrent UI/RPC callers never stampede vendor CLIs
  * - Never negative-caches transient `probeFailed` or `unauthenticated` usage snapshots

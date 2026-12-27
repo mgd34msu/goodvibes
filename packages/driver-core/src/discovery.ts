@@ -5,7 +5,7 @@ import type { DriverId } from '@goodvibes/contracts';
 
 /**
  * Read-only binary discovery across `$PATH` + 16 known toolchain/install directories
- * (zero execution, zero credential file reads), lifted from `main@0793f5bee:harnesses/discovery.ts`.
+ * (zero execution, zero credential file reads).
  * Probes hosted harnesses including Antigravity (`agy`) and first-class ACP presets.
  */
 

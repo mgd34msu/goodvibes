@@ -11,8 +11,7 @@ import {
 } from './compaction.ts';
 
 /**
- * Native LLM Routing & Model Readiness System One decision batteries lifted from
- * Provider routing batteries and context compaction batteries.
+ * What the decision model is asked about which model answers and whether it is ready.
  */
 
 export const modelReadinessBattery = defineBattery({

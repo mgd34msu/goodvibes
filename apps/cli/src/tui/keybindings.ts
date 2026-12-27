@@ -17,7 +17,7 @@ export {
 /**
  * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
  * conflict detection, atomic `keybindings.json` persistence) and Emacs `KillRing` with Unicode
- * word boundaries, lifted from `main@0793f5bee:terminal-shell/src/{keybindings,kill-ring}.ts`.
+ * word boundaries.
  */
 
 export interface KeyCombo {

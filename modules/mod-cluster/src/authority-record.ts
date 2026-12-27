@@ -21,8 +21,7 @@ import {
 import { canonicalJson } from './protocol-envelope.ts';
 
 /**
- * 13-Kind Order-Free CRDT Authority Record + Ed25519 Identity-Class Sync lifted from
- * v3 `platform/cluster/{authority-record,authority-sync}.ts`.
+ * 13-Kind Order-Free CRDT Authority Record + Ed25519 Identity-Class Sync.
  *
  * CRDT INVARIANTS:
  * - Merge is commutative, associative, and idempotent under arbitrary network reordering.

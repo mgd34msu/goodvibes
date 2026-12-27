@@ -1,5 +1,5 @@
 /**
- * Exact integer minor-unit currency arithmetic lifted from v3 `platform/payments/money.ts`.
+ * Exact integer minor-unit currency arithmetic.
  * Eliminates floating-point drift on checkout totals, taxes, discounts, and spend caps.
  */
 
@@ -144,7 +144,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   // Reject any remaining currency symbol, sign, or non-numeric ornament
   if (!s || s.startsWith('-') || s.startsWith('−') || /\p{Sc}/u.test(s)) return null;
 
-  // 7. Strict Unicode space-group and comma/dot grouping grammar (matching v3 `money-parsing.ts`; never blindly strips separators)
+  // 7. Strict Unicode space-group and comma/dot grouping grammar (never blindly strips separators)
   const hasSpaceGroup = GROUP_WS_RE.test(s);
   const hasComma = s.includes(',');
   const hasDot = s.includes('.');
@@ -191,7 +191,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   } else if (hasDot) {
     // Dot only (no comma):
     // - Multi-dot EU thousands (`1.234.567`) for any currency
-    // - Dot-grouped thousands (`1.000`, `1.234`, `500.000`) when `digits !== 3` (matching v3 `money-parsing.ts` and `hasComma`)
+    // - Dot-grouped thousands (`1.000`, `1.234`, `500.000`) when `digits !== 3` (as `hasComma` does)
     // - Standard decimal (`19.99`, `1.000 KWD`, `12.345 KWD`) otherwise
     const multiDotThousands = /^([1-9]\d{0,2}(?:\.\d{3}){2,})$/.exec(s);
     const dotThousands = digits !== 3 ? /^([1-9]\d{0,2}(?:\.\d{3})+)$/.exec(s) : null;

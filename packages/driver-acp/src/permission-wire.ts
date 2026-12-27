@@ -1,8 +1,7 @@
 import type { AcpPermissionResponseResult } from './protocol.ts';
 
 /**
- * Synchronous pre-write fence for ACP `session/request_permission` responses,
- * lifted directly from `main@0793f5bee:platform/acp/permission-wire.ts`:
+ * Synchronous pre-write fence for ACP `session/request_permission` responses:
  * - Intercepts raw incoming `session/request_permission` asks BEFORE handler dispatch.
  * - Enforces a hard capacity cap (`MAX_PENDING_PERMISSION_ASKS = 1024`).
  * - A JSON-RPC `id` reused while pending aborts & invalidates the prior incarnation. Two requests

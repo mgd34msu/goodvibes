@@ -250,7 +250,7 @@ async function cloudVoicePost(
 }
 
 /**
- * ElevenLabs TTS synthesis provider lifted from v3 `platform/voice/providers/elevenlabs.ts`.
+ * ElevenLabs TTS synthesis provider.
  */
 export async function synthesizeElevenLabs(params: {
   readonly apiKey: string;
@@ -281,7 +281,7 @@ export async function synthesizeElevenLabs(params: {
 }
 
 /**
- * Deepgram Nova-2/3 STT transcription provider lifted from v3 `platform/voice/providers/deepgram.ts`.
+ * Deepgram Nova-2/3 STT transcription provider.
  */
 export async function transcribeDeepgram(params: {
   readonly apiKey: string;

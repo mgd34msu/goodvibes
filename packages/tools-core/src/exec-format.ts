@@ -1,7 +1,6 @@
 /**
  * 4-level `exec` stream shaping (`count_only | minimal | standard | verbose`) with exact
- * `stdout_dropped_lines` / `stderr_dropped_lines` and non-silent omission/overflow markers,
- * lifted from `main@0793f5bee:platform/tools/exec/result-format.ts`.
+ * `stdout_dropped_lines` / `stderr_dropped_lines` and non-silent omission/overflow markers.
  */
 import type { WholeOutput } from '@goodvibes/sandbox';
 

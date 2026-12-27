@@ -8,7 +8,7 @@ export const NOT_MORE_THAN_IT_HAS = 'A device can\'t give more rights than it ha
 /**
  * Pairing Authority Sync (versioned device & revocation snapshots with integrity digest &
  * monotonic revocation-wins CRDT merge), Companion Operator Tokens, and Native Continuation
- * Handoffs lifted from v3 `platform/pairing/{pairing-authority-sync,pairing-snapshot-store,companion-token,pairing-native-continuations}.ts`.
+ * Handoffs.
  */
 
 export interface AuthorityDeviceEntry {
@@ -650,7 +650,7 @@ export class PairingAuthorityStore {
 }
 
 /**
- * Companion operator token manager (`gv_...`) lifted from v3 `platform/pairing/companion-token.ts`.
+ * Companion operator token manager (`gv_...`).
  * Stores ONLY SHA-256 hashes, supports atomic rotation & revocation, and verifies in constant time.
  */
 export class CompanionTokenManager {
@@ -837,7 +837,7 @@ function intersectScopesWithEffectiveSet(
 }
 
 /**
- * Native Continuation Handoff store lifted from v3 `platform/pairing/pairing-native-continuations.ts`.
+ * Native Continuation Handoff store.
  * Mints short-lived, single-use, scope-narrowed continuation tokens (`gvcont_...`) bound to a
  * paired device or local owner, automatically invalidated when the parent device is revoked.
  */

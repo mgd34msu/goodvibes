@@ -39,7 +39,7 @@ function throwIfCompactionAborted(signal?: AbortSignal): void {
 /**
  * Full multi-strategy CompactionManager state machine, boundary commits with lineage,
  * atomic pre-compaction snapshots, LLM distiller compaction, oversized turn splitting,
- * quality scoring, and System One compaction batteries lifted from `main`.
+ * quality scoring, and what the decision model is asked about it.
  */
 
 export interface CompactableMessage {

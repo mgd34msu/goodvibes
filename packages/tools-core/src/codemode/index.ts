@@ -61,8 +61,7 @@ export {
 };
 
 /**
- * QuickJS-WASM `codemode` tool + nested `codemode_classify` / `codemode_generate_images` tools,
- * lifted from `main@0793f5bee:platform/tools/codemode/**`.
+ * QuickJS-WASM `codemode` tool + nested `codemode_classify` / `codemode_generate_images` tools.
  */
 
 export interface CodemodeSettings {

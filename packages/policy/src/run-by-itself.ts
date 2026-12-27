@@ -7,7 +7,6 @@ import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
 import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
- * `run-by-itself.ts` lifted from `main@0793f5bee:packages/engine/platform/src/platform/gate/run-by-itself.ts`:
  * Detects files that a shell, OS, git repository, Python runtime, or agent host executes automatically later
  * (shell start-up files, direnv configs, git/husky hooks, agent MCP/hook configs, `.pth` site hooks,
  * systemd/cron/LaunchAgents/LaunchDaemons units, `.goodvibes` state, and executables placed on `$PATH`).

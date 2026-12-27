@@ -50,7 +50,7 @@ export interface TokenizedPaymentProfile {
 }
 
 /**
- * Payment containment store lifted from v3:
+ * Payment containment store:
  * - Strictly refuses to store raw PANs (13-19 digit card numbers) or CVV/CVC codes in SQLite.
  * - Stores ONLY tokenized last4, brand, expiry, and operator spend cap.
  */

@@ -14,8 +14,7 @@ import type { AcpRunnerCeilingTask } from './runner-ceiling.ts';
 import { AcpAgentDriver, type AcpDriverOptions } from './index.ts';
 
 /**
- * ACP Subagent Manager (`AcpManager`) & Long-Lived Hosted ACP Service (`AcpHostService`)
- * lifted from `main@0793f5bee:platform/acp/manager.ts` & `platform/acp/host.ts`:
+ * ACP Subagent Manager (`AcpManager`) & Long-Lived Hosted ACP Service (`AcpHostService`):
  * - `parseAcpAgentCommandEnv`: JSON array -> existing file path -> whitespace split
  * - `registerSelfAcpAgentCommand` / `getDefaultAcpAgentCommand`
  * - `HOSTED_ACP_STATES` & `ACP_HOST_ERROR_STAGES` structured error stages

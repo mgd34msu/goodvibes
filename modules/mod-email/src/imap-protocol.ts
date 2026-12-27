@@ -1,5 +1,5 @@
 /**
- * RFC 3501 / RFC 6154 / RFC 2177 IMAP protocol helpers lifted from v3 `platform/email/imap-*.ts`:
+ * RFC 3501 / RFC 6154 / RFC 2177 IMAP protocol helpers:
  * - Special-use mailbox discovery (`\Drafts`, `\Archive`, `\Trash`, `\Sent`)
  * - `SELECT` metadata (`UIDVALIDITY`, `UIDNEXT`, `EXISTS`)
  * - `UID FETCH` flags + envelope + BODYSTRUCTURE parsing

@@ -2,8 +2,7 @@ import { defineBattery, oneOf, rated, STAKES_BANDS, yesNo } from '@goodvibes/jud
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Knowledge Graph & Retrieval System One decision batteries lifted from
- * `main@0793f5bee:platform/knowledge/batteries/**`.
+ * What the decision model is asked about knowledge entries.
  */
 
 export const entityAliasBattery = defineBattery({

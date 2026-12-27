@@ -2,8 +2,7 @@ import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Browser Automation, DOM Safety, Control Identity & Chromium Diagnostics System One
- * decision batteries lifted from `main@0793f5bee:platform/browser/**`.
+ * What the decision model is asked about web pages and their controls, and about Chromium's own errors.
  */
 
 export const pageContentBattery = defineBattery({

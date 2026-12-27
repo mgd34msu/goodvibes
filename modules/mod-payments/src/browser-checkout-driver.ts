@@ -40,7 +40,7 @@ export interface SubmitOrderResult {
 const readAnswer = (title: string, text: string): Promise<OrderReading | null> => readPage('readOrderAnswer', title, text).catch(() => null);
 
 /**
- * Browser checkout automation driver lifted from v3 `platform/payments/browser-checkout-driver.ts`.
+ * Browser checkout automation driver.
  * Couples to `mod-browser` ONLY through the structural `CheckoutBrowserEngine` port and enforces:
  * - Dual guard identity + armed check (`engine.cardFieldGuard() === redactor && redactor.hasLiveMaterial(sid, pid)`).
  * - Visible approved-terms verification (`pageShowsApprovedTerms`) before final submission.

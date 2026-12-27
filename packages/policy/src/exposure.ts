@@ -1,6 +1,5 @@
 /**
- * Untrusted-content exposure & turn-boundary tracking lifted from v3
- * (`security/conversation-exposure.ts` + `security/turn-boundary.ts`).
+ * Which outside text a session has read, and where a turn begins.
  *
  * Lists the places a session has read outside text from (web page, inbound email, external
  * webhook, MCP tool result), across restarts when backed by SQLite `ExposurePersistenceStore`,

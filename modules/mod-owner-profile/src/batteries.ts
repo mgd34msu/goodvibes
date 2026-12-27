@@ -2,7 +2,7 @@ import { defineBattery, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Owner Profile System One batteries lifted from `main@0793f5bee:platform/owner-profile/batteries/**`.
+ * What the decision model is asked about your profile.
  */
 
 export const profilePersonLineBattery = defineBattery({

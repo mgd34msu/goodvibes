@@ -4,8 +4,7 @@ import type { DriverTurnUsage } from '@goodvibes/driver-core';
 
 /**
  * Core ACP JSON-RPC 2.0 protocol constants, option validation, permission outcome
- * selection, chunk decoding, and usage mapping
- * lifted from `main@0793f5bee:platform/acp/protocol.ts`.
+ * selection, chunk decoding, and usage mapping.
  */
 
 /** What GoodVibes speaks when it is the agent itself. */

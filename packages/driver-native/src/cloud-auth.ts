@@ -18,7 +18,7 @@ import { refusedSignIn, sentElsewhere, unreadableAnswer } from './provider-error
 import { ProviderHttpError } from './retry.ts';
 
 /**
- * Real Cloud & Subscription Auth implementations lifted from `main`:
+ * Signing in at clouds and subscriptions:
  * 1. AWS SigV4 HMAC-SHA256 signing + Amazon Bedrock control-plane model & inference-profile listing
  * 2. Google ADC (authorized_user refresh token + service_account RS256 JWT) & Vertex Anthropic transform/listing
  * 3. OpenAI ChatGPT / Codex OAuth subscription auto-refresh (60s skew + 401/403 retry backstop + JWT account ID)
@@ -865,7 +865,7 @@ function toBase64Url(buf: Uint8Array): string {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-/** Build a PKCE S256 OpenAI ChatGPT / Codex OAuth authorization flow matching GoodVibes v3. */
+/** Build a PKCE S256 OpenAI ChatGPT / Codex OAuth authorization flow. */
 export function createOpenAiCodexPkceFlow(options?: {
   readonly redirectUri?: string | undefined;
   readonly clientId?: string | undefined;

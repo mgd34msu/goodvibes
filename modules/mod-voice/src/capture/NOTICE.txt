@@ -20,7 +20,7 @@ Upstream component
   https://gitlab.xiph.org/xiph/speexdsp
   Source archive: https://github.com/xiph/speexdsp/archive/refs/tags/SpeexDSP-1.2.1.tar.gz
   Archive sha256: d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
-  License: BSD 3-clause (see SpeexDSP-1.2.1-COPYING.txt, reproduced verbatim)
+  License: BSD 3-clause (its text stands below)
 
   Files compiled into the module:
     libspeexdsp/preprocess.c   the noise suppressor itself
@@ -75,12 +75,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Written for this project
 ------------------------
 
-  native/speexdsp-wasm/gv-speex-preprocess.c   the WebAssembly entry points
-  native/speexdsp-wasm/os_support_custom.h     SpeexDSP's OS hooks, minus stdio
-  native/speexdsp-wasm/speexdsp_config_types.h the fixed-width typedefs its
-                                               configure script would generate
+  The WebAssembly entry points, SpeexDSP's OS hooks without stdio, and the
+  fixed-width typedefs that its configure script would generate.
 
-These carry the engine's own MIT license.
+These carry GoodVibes' own MIT license.
 
 
 C runtime linked into the module

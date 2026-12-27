@@ -8,8 +8,7 @@ import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepN
 export { AST_GREP_LANG_BY_EXTENSION } from './code-scopes.ts';
 
 /**
- * Fuzzy, whitespace-normalized, regex, AST-symbol, and `@ast-grep/napi` structural edit engine
- * lifted from `main@0793f5bee:platform/tools/edit/{match,edit-text,core}.ts`.
+ * Fuzzy, whitespace-normalized, regex, AST-symbol, and `@ast-grep/napi` structural edit engine.
  */
 
 export type EditMatchMode = 'exact' | 'fuzzy' | 'regex' | 'ast' | 'ast_pattern';

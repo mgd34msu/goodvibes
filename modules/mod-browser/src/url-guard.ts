@@ -302,7 +302,7 @@ export const DESCRIBE_DOM_ACTIVATION_HELPER = `
 
 export type BrowserFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-/** Network guard lifted from v3: blocks non-HTTP(S) schemes, embedded credentials, and loopback/private/metadata SSRF targets. */
+/** Blocks non-HTTP(S) schemes, embedded credentials, and loopback/private/metadata SSRF targets. */
 export function assertSafeBrowserUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {

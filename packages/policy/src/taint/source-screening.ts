@@ -6,8 +6,7 @@ import { exportPrivacyBattery } from '../batteries/redaction.ts';
 import { researchReferenceParameterRoleBattery } from '../batteries/security.ts';
 
 /**
- * Protected Source Screening lifted from `main@0793f5bee:platform/security/source-screening/*`.
- * Enforces:
+ * Protected Source Screening enforces:
  * - Process-local opaque branded handles (`ProtectedSource`, `SourceScreeningReceipt`,
  *   `ProtectedResearchReference`, `ResearchReferenceScreeningReceipt`)
  * - Strict anti-proxy operation validation (`captureScreeningOperation`, `assertScreeningOperation`)
@@ -732,7 +731,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
           }
         } else {
           // Semantic mode: screen unique parameter names ONLY (NEVER sending host, path, URL, or values off-host)
-          // in a single batched `askEach` request, matching `main@0793f5bee:source-screening/reference.ts`.
+          // in a single batched `askEach` request.
           const roles = new Map<string, ParamRole>();
           const toScreen: string[] = [];
           for (const paramName of uniqueNames) {

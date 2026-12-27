@@ -215,7 +215,7 @@ export function channelAccountLines(channel: MessagingChannel): string[] {
     ...(code
       ? [
           `Send this code once in the channel from your own account: ${code}`,
-          ...(listener && !channel.listenerActive && !channel.missingSecrets?.length
+          ...(listener && !channel.listenerBegun && !channel.missingSecrets?.length
             ? [`Start listening first, so that it can arrive${channel.kind === 'slack' ? ', unless Slack sends messages here by webhook' : ''}.`]
             : []),
           'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it.',

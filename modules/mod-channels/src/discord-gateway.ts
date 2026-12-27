@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { discordSaid, type Said } from './arrived-files.ts';
-import { asSentence, errorText, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf } from './refusals.ts';
+import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -89,7 +89,7 @@ export function discordMessageOf(raw: unknown): DiscordInboundMessage | undefine
 }
 
 /**
- * Discord Gateway v10 WebSocket client lifted from v3 `platform/channels/discord-gateway.ts`:
+ * Discord Gateway v10 WebSocket client:
  * - Fetches `/gateway/bot` URL
  * - Handles op 10 Hello -> jittered Heartbeat (op 1) + HeartbeatAck (op 11) watchdog
  * - Sends op 2 Identify on fresh connect or op 6 Resume when `sessionId` + `resumeGatewayUrl` exist
@@ -187,8 +187,8 @@ export class DiscordGatewayClient {
         throw new Error(movedText('Discord', resp.status));
       }
       if (!resp.ok) {
-        const { text } = await refusalOf('Discord', resp, {}, LISTEN_SENTENCES);
-        throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, text) : new Error(text);
+        const refusal = await refusalOf('Discord', resp, {}, LISTEN_SENTENCES);
+        throw resp.status === 401 || resp.status === 403 ? new DiscordFatalAuthError(resp.status, refusal.text) : listenRefused(refusal);
       }
       const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))

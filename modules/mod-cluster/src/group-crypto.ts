@@ -15,7 +15,7 @@ import {
 } from 'node:crypto';
 
 /**
- * Cluster Group Cryptography lifted from v3 `platform/cluster/group-crypto.ts`:
+ * Cluster Group Cryptography:
  * - Crockford base32 `groupId` (`g` + 16 chars, 80 random bits)
  * - `gvj1-XXXX-...` join keys (160 random bits) + normalization preserving arbitrary passphrase entropy
  * - Async `scrypt` (`N=32768, r=8, p=1`) join-key verifier so event loop never stalls

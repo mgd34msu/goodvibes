@@ -266,7 +266,7 @@ interface WatchedChannel {
 const HEALTH_ALERT_REPEAT_MS = 6 * 60 * 60_000;
 
 /**
- * Per-channel health tracker lifted from v3:
+ * Per-channel health tracker:
  * - Announces degradation ONLY over a DIFFERENT healthy channel (never shouting into the broken channel).
  * - Announces recovery once a previously failing channel succeeds again.
  * - Suppresses repeat alerts for 6 hours per degraded channel.

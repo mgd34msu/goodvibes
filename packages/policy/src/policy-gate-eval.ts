@@ -918,7 +918,7 @@ async function decide(
   const hasSecondaryDifferingCommand =
     allRawCommands.length > 1 && new Set(allRawCommands.map((c) => c.trim())).size > 1;
 
-  // 1b. Run-by-itself auto-execution file write rail (`main@0793f5bee:gate/run-by-itself.ts`):
+  // 1b. Run-by-itself auto-execution file write rail:
   //     writing shell startup files, git/husky hooks, direnv configs, MCP/hook configs, `.pth` site hooks,
   //     cron/systemd/LaunchAgents units, or files on `$PATH` installs code that runs automatically outside the gate.
   //     Enforced as a hardBoundary rail in `just-vibes`, `jev-decides`, and `ask` (and `deny` in `plan`);

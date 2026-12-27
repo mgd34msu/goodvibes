@@ -1,8 +1,7 @@
 import { extname } from 'node:path';
 
 /**
- * Symbol-based + 60-line sliding-window code chunker lifted from
- * `main@0793f5bee:platform/state/code-index-chunking.ts`.
+ * Symbol-based + 60-line sliding-window code chunker.
  */
 
 import { firstChars } from '@goodvibes/contracts';

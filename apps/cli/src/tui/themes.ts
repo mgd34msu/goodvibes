@@ -5,7 +5,7 @@ import { interpolateHexRgb } from './splash.ts';
 import { segmentGraphemes } from './width.ts';
 
 /**
- * Full resolved truecolor design tokens matching GoodVibes v3 (`main:GOODVIBES_THEME`).
+ * The colors of the terminal app, all resolved to true color.
  *
  * The canvas background stays transparent (inherits the user's terminal background),
  * while opaque elevated surfaces use `backgroundPanel` (modals/overlays) and
@@ -53,7 +53,7 @@ const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
 const ITALIC = '\x1b[3m';
 
-/** Default dark design tokens lifted directly from `main:GOODVIBES_THEME`. */
+/** The dark colors. */
 export const DEFAULT_DARK_TOKENS: TuiThemeTokens = Object.freeze({
   primary: '#5ee0e6',
   secondary: '#d18cf5',
@@ -77,7 +77,7 @@ export const DEFAULT_DARK_TOKENS: TuiThemeTokens = Object.freeze({
   reasoning: '#c08af0',
 });
 
-/** Default light design tokens lifted directly from `main:GOODVIBES_THEME`. */
+/** The light colors. */
 export const DEFAULT_LIGHT_TOKENS: TuiThemeTokens = Object.freeze({
   primary: '#007079',
   secondary: '#9832c2',

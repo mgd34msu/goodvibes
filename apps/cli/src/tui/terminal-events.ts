@@ -873,7 +873,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       }
     }
 
-    // Handle clickable status bar regions (`main:footer-targets.ts`)
+    // Handle clickable status bar regions
     if (ev.kind === 'mouse_down' && ev.button === 0 && frame.footerTargets) {
       const fHit = frame.footerTargets.find((t) =>
         ev.row === t.row && ev.col >= t.startCol && ev.col <= t.endCol,

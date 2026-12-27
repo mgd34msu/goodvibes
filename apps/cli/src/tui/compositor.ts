@@ -1634,7 +1634,7 @@ export function buildScreenFrame(
 
   if (state.waiting) pushRunningRow('▸', state.waiting.text, '', state.waiting.key);
 
-  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`), or work goes on after it
+  // Live Throbber Row directly above composer when a turn is active, or work goes on after it
   if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
     // The spinner only moves while a reply runs.
     const glyph = state.header.turnRunning ? SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]! : '▸';
@@ -2260,7 +2260,7 @@ export function buildScreenFrame(
     });
   }
 
-  // Compute clickable status-bar regions (`main:footer-targets.ts`) on row `height - 1` using display columns
+  // Compute clickable status-bar regions on row `height - 1` using display columns
   const statusRowIdx = height - 1;
   const plainStatus = stripAnsi(hintRow);
   const footerTargets: FooterHitTarget[] = [];

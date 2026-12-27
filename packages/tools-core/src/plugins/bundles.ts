@@ -43,8 +43,7 @@ export {
 
 /**
  * Signed/SHA-256 pinned capability bundles, safe USTAR tar unpacker, quarantine planner,
- * runtime bundle capability guard, and governed marketplace index parser, lifted from
- * `main@0793f5bee:platform/runtime/ecosystem/bundle-*.ts` & `marketplace-index.ts`.
+ * runtime bundle capability guard, and governed marketplace index parser.
  */
 
 export { BundlePinRefusal, fetchAndVerifyBundle, SHA256_HEX_RE } from './bundle-download.ts';

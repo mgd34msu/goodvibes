@@ -1,6 +1,5 @@
 /**
- * Zero-Knowledge Rendezvous Relay Server + Real Bun.serve WebSocket Adapter + Daemon Registration Client + Stream Pump
- * lifted from v3 `daemon-api/src/{relay-server,relay-registration}.ts`.
+ * Zero-Knowledge Rendezvous Relay Server + Real Bun.serve WebSocket Adapter + Daemon Registration Client + Stream Pump.
  *
  * Thin compatibility facade re-exporting all relay runtime primitives from `./relay/*`.
  */

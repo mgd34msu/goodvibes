@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { errorText, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, refusalSaid } from './refusals.ts';
+import { errorText, listenRefused, LISTEN_SENTENCES, movedText, NotNowError, notOpenedText, refusalOf, refusalSaid, SLACK_FOR_NOW } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {
@@ -93,7 +93,7 @@ export function verifySlackWebhookSignature(params: {
 }
 
 /**
- * Slack Socket Mode WebSocket client lifted from v3 `platform/channels/slack-socket.ts`:
+ * Slack Socket Mode WebSocket client:
  * - Calls `apps.connections.open` using the app-level token (`SLACK_APP_TOKEN`)
  * - Immediately ACKs every `envelope_id` over WebSocket
  * - Reconnects cleanly on `disconnect` envelopes or socket drops until `stop()` is called
@@ -167,8 +167,8 @@ export class SlackSocketModeClient {
         throw new Error(movedText('Slack', resp.status));
       }
       if (!resp.ok) {
-        const { text } = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
-        throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(text) : new Error(text);
+        const refusal = await refusalOf('Slack', resp, {}, LISTEN_SENTENCES);
+        throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(refusal.text) : listenRefused(refusal);
       }
       const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open');
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
@@ -176,8 +176,9 @@ export class SlackSocketModeClient {
         : {};
       if (!data.ok || typeof data.url !== 'string' || !data.url) {
         const said = typeof data.error === 'string' ? data.error : undefined;
-        const { text } = refusalSaid('Slack', said, LISTEN_SENTENCES);
-        throw said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said) ? new SlackFatalAuthError(text) : new Error(text);
+        const refusal = refusalSaid('Slack', said, LISTEN_SENTENCES);
+        if (said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said)) throw new SlackFatalAuthError(refusal.text);
+        throw SLACK_FOR_NOW.test(said ?? '') ? new NotNowError(refusal.text) : listenRefused(refusal);
       }
       const parsed = socketAddress('Slack', data.url, ['slack-msgs.com', 'slack.com']);
       if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {

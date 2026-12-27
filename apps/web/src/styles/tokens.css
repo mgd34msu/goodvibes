@@ -1,5 +1,5 @@
 /*
- * GoodVibes WebUI design tokens — ported directly from GoodVibes v3 and adapted for v4.
+ * The colors, sizes and fonts of the web app.
  * Themes (data-theme on <html>):
  *   (none) / "dark" ...... Slate Dark (default)
  *   "light" .............. Slate Light
@@ -176,7 +176,7 @@
   }
 }
 
-/* GoodVibes Neon — opt-in vaporwave midnight palette from v3 */
+/* GoodVibes Neon — opt-in vaporwave midnight palette */
 :root[data-theme='neon'] {
   color-scheme: dark;
 

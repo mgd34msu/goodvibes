@@ -174,6 +174,15 @@ export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined 
   return err instanceof Error && err.name === 'TimeoutError' ? { text: `${err.message}.`, isEndUnknown: true } : undefined;
 }
 
+/** The service can't do it now, and may do it a moment later. */
+export class NotNowError extends Error {}
+
+/** Why a service gave GoodVibes nothing to listen to. */
+export const listenRefused = ({ text, reason }: Refusal): Error => (reason === 'tooMany' || reason === 'fault' ? new NotNowError(text) : new Error(text));
+
+/** Whether the same may work a moment later. A service that refuses something goes on refusing it. */
+export const mayPass = (service: string, err: unknown): boolean => err instanceof NotNowError || noAnswerOf(service, err) !== undefined;
+
 /** The error when no answer came, or the message of any other error as it is. */
 export const errorText = (service: string, err: unknown): string => noAnswerOf(service, err)?.text ?? (err instanceof Error ? err.message : String(err));
 

@@ -1,5 +1,5 @@
 /**
- * Isolated encrypted card material store lifted from v3 `platform/payments/card-material.ts`.
+ * Isolated encrypted card material store.
  *
  * SECURITY INVARIANTS:
  * - Raw PAN and CVV are NEVER stored in SQLite payment profile rows, NEVER echoed in RPC responses,

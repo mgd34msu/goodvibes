@@ -42,7 +42,7 @@ import { getDisplayWidth } from './width.ts';
 /**
  * Git-graph multi-lane Work Tree layout, Unicode/ASCII glyph sets, foldable bead rows,
  * keyboard focus navigation (`Alt+Up`, `Up/Down`, `Left/Right`, `Enter`, `y`, `Esc`),
- * and atomic fold-state sidecar store, lifted from `main@0793f5bee:terminal-shell/src/{renderer/lane-graph-*,work-tree-*}`.
+ * and atomic fold-state sidecar store.
  */
 
 export type LaneGlyphMode = 'rounded' | 'square' | 'ascii';

@@ -1,7 +1,8 @@
 import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
+import { NotConnectedError } from './not-reached.ts';
 
 /** The GoodVibes this device was paired with has removed it. */
-export class DeviceRemovedError extends Error {
+export class DeviceRemovedError extends NotConnectedError {
   constructor(
     /** Which service that was, as far as it is known. */
     readonly serviceId: string | undefined,

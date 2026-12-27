@@ -69,6 +69,7 @@ import { callOfRequest, readCall, rpcParts, type ReadCall } from './rpc-parts.ts
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
+  NOT_ITS_ADDRESS,
   readRequestPieces,
   type HttpRequestHelpers,
   type HttpRouterState,
@@ -639,15 +640,16 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const finishSseRequest = (authRes: ReturnType<typeof auth.resolveRequestAuth>): Response => {
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+      const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
       if (!isAllowedForRequest(authRes.viaCookie, true)) {
-        return withCors(new Response('Forbidden Origin', { status: 403 }));
+        return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
       const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
       const principal = authRes.principal;
       const denied = auth.authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
-      if (denied) return withCors(new Response(denied, { status: 403 }));
+      if (denied) return refused('FORBIDDEN', denied);
 
       const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
@@ -1171,7 +1173,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       if (!isAllowedForRequest(authRes.viaCookie)) {
-        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
@@ -1350,7 +1352,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

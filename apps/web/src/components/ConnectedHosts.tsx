@@ -46,7 +46,7 @@ export function ConnectedHosts({ hosts, currentId, onSwitch, onDisconnect }: {
                 </span>
               )}
             </div>
-            {lastError && !connected && <div style={WARNING}>{lastError}</div>}
+            {lastError && !connected && <div style={WARNING}>{lastError.message}</div>}
           </Fragment>
         );
       })}

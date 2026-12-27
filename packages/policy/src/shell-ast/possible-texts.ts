@@ -339,6 +339,8 @@ export class PossibleTexts {
   private readonly shapes = new Map<string, number>();
   private readonly widened = new Map<string, { readonly text: string; readonly isCut: boolean }>();
   private readonly placesFor = new Map<string, string>();
+  /** The places that `eachOf` has made: each of their options is one text. */
+  private readonly ofEach = new Set<string>();
   /** For a text that stands for the words of several, which these are, and for one that stands for a few texts, which those are. */
   private readonly gatheredIn = new Map<string, Gathered>();
   private readonly fewIn = new Map<string, ReadonlySet<string>>();
@@ -1051,18 +1053,35 @@ export class PossibleTexts {
     return text;
   }
 
-  /** One text that stands for every text that one of these can come to, and is always the same for the same ones. */
+  /**
+   * One text that stands for every text that one of these can come to, and is always the same for the same ones. With as many as there
+   * can be, the first one stays as it is, whatever else comes.
+   */
   eachOf(given: readonly string[]): string {
-    const all = new Set<string>();
-    for (const text of new Set(given)) {
-      for (const [each] of this.alternatives(text, ALL_WAYS)) {
-        all.add(each);
-        if (all.size <= MOST_TRIED) continue;
-        this.isCut = true;
-        break;
+    const texts = new Set(given);
+    const [first = '', ...others] = texts;
+    if (this.ofEach.has(first) && !others.some(hasPlaces)) {
+      const { options } = this.placeOf(first);
+      this.spend(options.length);
+      const isMore = others.some((other) => !options.includes(other));
+      if (!isMore || options.length >= MOST_TRIED) {
+        this.isCut ||= isMore;
+        return first;
       }
     }
-    return this.oneOf([...all].sort(), false);
+    const all = new Set<string>();
+    for (const text of texts) {
+      for (const [each] of this.alternatives(text, ALL_WAYS)) {
+        if (all.size < MOST_TRIED) all.add(each);
+        else if (!all.has(each)) {
+          this.isCut = true;
+          break;
+        }
+      }
+    }
+    const text = this.oneOf([...all].sort(), false);
+    if (all.size > 1) this.ofEach.add(text);
+    return text;
   }
 
   /** What is in one of these lists, each only once: it is there, or it can be there. */

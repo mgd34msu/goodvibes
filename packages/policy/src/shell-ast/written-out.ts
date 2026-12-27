@@ -1656,8 +1656,8 @@ class Reader {
   private bodyNumber(body: ShellNode): string {
     const known = this.bodyNumbers.get(body);
     if (known !== undefined) return known;
-    // Two that are written the same are the same, wherever they come from.
-    const written = JSON.stringify(body);
+    // Two that are written the same are the same, wherever they come from and wherever their words stand.
+    const written = JSON.stringify(body).replace(/,"at":\d+/g, '');
     this.spend(0, written.length / 4);
     const number = this.sameBodies.get(written) ?? String(this.bodies.push(body) - 1);
     this.sameBodies.set(written, number);

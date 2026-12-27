@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { MessageSquare, Plus, Users } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, notAskedByReason, type DriverId, type NotAsked, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -165,14 +165,18 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
     const isPosted = await act(async () => {
       const { triggeredAgents, notAsked } = await call('rooms.postMessage', { roomId, content: text.trim() }) as {
         readonly triggeredAgents: ReadonlyArray<{ readonly agentId: string }>;
-        readonly notAsked: ReadonlyArray<{ readonly displayName: string; readonly reason: string }>;
+        readonly notAsked: readonly NotAsked[];
       };
       void load();
       const names = triggeredAgents.map(({ agentId }) => agents.find(({ id }) => id === agentId)?.displayName ?? 'an agent');
-      for (const { displayName, reason } of notAsked) onNotify(`${displayName} did not get the message: ${reason}`, 'error');
-      if (names.length > 0) return `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`;
-      if (notAsked.length > 0) return 'Written down.';
-      return agents.length > 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
+      const said = names.length > 0
+        ? `Sent. ${names.join(', ')} ${names.length === 1 ? 'answers in its own chat' : 'answer in their own chats'}.`
+        : agents.length > 0 && notAsked.length === 0 ? 'Written down. No agent was asked: write @ and its name for that.' : 'Written down.';
+      // All in one notice: only the last few of them stay, and on a phone the first would stand out of sight above the others
+      return {
+        said: [said, ...notAskedByReason(notAsked).map(({ who, reason }) => `${who} did not get the message: ${reason}`)].join(' '),
+        isPartly: notAsked.length > 0,
+      };
     });
     if (isPosted) setText(emptied(text));
   };

@@ -742,9 +742,10 @@ export class OccasionStore implements OutsideReminders {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
     const dates = this.upcoming(withinDays);
     const lines = dates.map((date) => {
-      const { id, title, kind, month, day, targetYear, daysUntil } = date;
+      const { id, title, kind, month, day, notes, targetYear, daysUntil } = date;
+      const noted = notes?.trim() ? `\n  Notes: ${notes.trim().replaceAll('\n', '\n  ')}` : '';
       const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
-      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date, ownerNames)]}`;
+      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date, ownerNames)]}${noted}`;
     });
     return { output: lines.join('\n') || `(no dates in the next ${withinDays} days)`, count: dates.length };
   }
@@ -1295,7 +1296,7 @@ export function createOccasionsModule(
       });
       ctx.registerTool?.({
         name: 'occasions_upcoming',
-        description: 'List the birthdays, anniversaries, holidays and other dates of the next days (`withinDays`, 30 without it), each with the stage its reminder is at. Those without a reminder are listed too, with the reason.',
+        description: 'List the birthdays, anniversaries, holidays and other dates of the next days (`withinDays`, 30 without it), each with the stage its reminder is at and the notes saved for it. Those without a reminder are listed too, with the reason.',
         riskClass: 'read',
         inputSchema: z.object({ withinDays: z.number().int().min(0).max(366).optional() }),
         activityLabel: () => 'Checking upcoming occasions',

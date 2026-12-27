@@ -227,6 +227,7 @@ describe('System One AbortSignal threading across tools-core batteries', () => {
       const ws = join(dir, 'ws');
       mkdirSync(ws, { recursive: true });
       writeFileSync(join(ws, 'auth.ts'), 'export function verifySessionToken(tok: string) { return tok.length > 0; }\n');
+      writeFileSync(join(ws, 'login.ts'), 'export function login(tok: string) { return verifySessionToken(tok); }\n');
       const rerankPort = makeLiveSystemOnePort(() => ({ type: 'noul', noul: 0.95 }));
       const store = new CodeIndexStore({
         workspaceRoot: ws,

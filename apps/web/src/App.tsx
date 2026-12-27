@@ -41,8 +41,7 @@ import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge
 import { performSignOutReset, type SignOutResetHooks } from './app/signout-reset.ts';
 import type { AppPaletteContext, AppSlashCommandContext } from './app/commands-and-palette.ts';
 import {
-  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
-  readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
+  buildClientRoutes, normalizeHttpBaseUrl, readHashDestination, type Destination,
 } from './app/routes-and-cluster.ts';
 import { useChatPlaces } from './app/use-chat-places.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
@@ -234,8 +233,7 @@ export function formatSessionDeleteOutcome(
 }
 
 export {
-  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl, performSignOutReset,
-  resolveClusterPeerEnvironmentId, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
+  buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));

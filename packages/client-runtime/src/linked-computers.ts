@@ -9,6 +9,8 @@ export interface LinkedComputer {
   readonly label: string;
   readonly url: string;
   readonly modeCeiling: PermissionMode;
+  /** The newest is the first in the list. */
+  readonly createdAt: number;
 }
 
 export interface TypedLink {
@@ -30,8 +32,11 @@ export const LINK_WORDS = {
   token: 'Token of that computer',
   aboutToken: 'It is shown there when this computer is linked. You can enter it later.',
   aboutEnding: 'It can no longer reach this computer. Chats that moved stay where they are.',
+  ended: 'This link is ended.',
   example: 'https://laptop.example.ts.net',
 } as const;
+
+export const noLongerLinked = (label: string): string => `${label} is no longer linked.`;
 
 export const aboutOwnToken = (label: string): string =>
   `This is the token of this computer. Enter it on ${label}, at the link to this computer: in the app under Places, Machines, in the terminal under Linked Computers. It is not shown again.`;
@@ -49,8 +54,16 @@ export async function readLinkedComputers(call: ProgramRpcCall): Promise<readonl
   return links;
 }
 
+/** The computer that was chosen, as it stands in the list now. One that was linked anew at its address is still the same. */
+export const linkedNow = (links: readonly LinkedComputer[], chosen: LinkedComputer | null | undefined): LinkedComputer | undefined => (
+  chosen ? links.find(({ id }) => id === chosen.id) ?? links.find(({ url }) => url === chosen.url) : undefined
+);
+
 /** Links a computer. The token is the one that is to be entered there; it is not shown a second time. */
-export async function linkComputer(call: ProgramRpcCall, typed: TypedLink): Promise<{ readonly token: string; readonly said: string }> {
+export async function linkComputer(
+  call: ProgramRpcCall,
+  typed: TypedLink,
+): Promise<{ readonly link: LinkedComputer; readonly token: string; readonly said: string }> {
   const label = typed.label.trim();
   const { link, bearerToken } = await call('peers.createLink', {
     label,
@@ -61,6 +74,7 @@ export async function linkComputer(call: ProgramRpcCall, typed: TypedLink): Prom
     ...(typed.token.trim() ? { outboundBearerToken: typedSecret(typed.token) } : {}),
   }) as { readonly link: LinkedComputer; readonly bearerToken: string };
   return {
+    link,
     token: bearerToken,
     said: link.modeCeiling === typed.level
       ? `${label} is linked.`
@@ -73,7 +87,8 @@ export async function storeTokenOfLink(call: ProgramRpcCall, { id, label }: Link
   return `The token of ${label} is stored.`;
 }
 
-export async function endLink(call: ProgramRpcCall, { id, label }: LinkedComputer): Promise<string> {
-  await call('peers.revokeLink', { linkId: id });
-  return `The link to ${label} is ended.`;
+/** `wasLinked` is false when it was ended already, in another window. */
+export async function endLink(call: ProgramRpcCall, { id, label }: LinkedComputer): Promise<{ readonly wasLinked: boolean; readonly said: string }> {
+  const { revoked } = await call('peers.revokeLink', { linkId: id }) as { readonly revoked: boolean };
+  return { wasLinked: revoked, said: `The link to ${label} is ended.` };
 }

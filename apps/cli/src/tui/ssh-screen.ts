@@ -23,20 +23,27 @@ import {
   EMPTY_SSH_HOST,
   SSH_FORGET_KEY_HELP,
   SSH_HOST_FIELDS,
+  sshHostDraftAfter,
   sshHostDraftOf,
   sshHostKeyHelp,
   sshHostKeyText,
   sshHostOf,
+  sshHostRemovedText,
+  sshSignInText,
   sshStillRunning,
+  withShownSshKey,
+  withSshHost,
+  withSshKey,
   type SshHost,
   type SshHostDraft,
+  type SshHostInList,
   type SshHostKey,
   type SshRun,
 } from '@goodvibes/contracts/ssh-runs';
 import { callAutoEnableRpc } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { longestPageScroll } from './modals/pages.ts';
-import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, stillDoing, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -63,7 +70,9 @@ const GONE: View = { title: 'SSH host', lines: [{ text: 'This host is not in the
 
 class SshScreen extends PagesScreen<SshPage> {
   readonly name = 'SSH Hosts';
-  private hosts: readonly SshHost[] | undefined;
+  private hosts: readonly SshHostInList[] | undefined;
+  /** Counts how often they were read: only the newest answer is shown. */
+  private readings = 0;
   private runs: readonly SshRun[] = [];
   private problem: string | undefined;
   private output: ShownOutput | undefined;
@@ -71,10 +80,11 @@ class SshScreen extends PagesScreen<SshPage> {
   /** What is filled in about a host, and what it was before. */
   private draft = EMPTY_SSH_HOST;
   private draftBefore = EMPTY_SSH_HOST;
+  /** The host that is changed there, as it is now or was when it was removed. */
+  private changing: SshHost | undefined;
   private isSaving = false;
-  /** Keys that hosts have shown here and nobody has trusted. */
-  private readonly keys = new Map<string, SshHostKey>();
-  private looking: AbortController | undefined;
+  /** Counts how often a host was connected to for its key: only what came of the last time is said. */
+  private looks = 0;
 
   constructor(tui: TuiSessionState, private readonly actions: Pick<TuiSessionActions, 'renderNow' | 'closeModal'>) {
     super(tui, actions.renderNow, { at: 'hosts' });
@@ -87,7 +97,6 @@ class SshScreen extends PagesScreen<SshPage> {
       if (this.isOver()) {
         clearInterval(timer);
         this.unfollow?.();
-        this.looking?.abort();
       } else if (this.runs.some(({ state }) => state !== 'ended')) {
         this.renderNow();
       }
@@ -99,24 +108,34 @@ class SshScreen extends PagesScreen<SshPage> {
     this.actions.closeModal(null);
   }
 
-  override onChanges(kind?: string): void {
-    if (kind !== undefined) return;
+  override onChanges(kind?: ChangeKind): void {
+    if (kind !== undefined && kind !== 'sshHosts') return;
     void this.load();
-    if (this.output?.problem !== undefined) this.showOutput(this.output.id);
+    if (kind === undefined && this.output?.problem !== undefined) this.showOutput(this.output.id);
   }
 
   private async load(): Promise<void> {
+    const reading = this.readings += 1;
     const fail = (err: unknown): void => this.keepingRows(() => { this.problem = whyNotLoaded(err); });
     try {
-      const { hosts } = await callAutoEnableRpc<{ hosts: readonly SshHost[] }>(this.tui, 'mod-ssh', 'ssh.hosts.list', {});
-      this.keepingRows(() => {
-        this.hosts = hosts;
-        this.problem = undefined;
-      });
+      const { hosts } = await callAutoEnableRpc<{ hosts: readonly SshHostInList[] }>(this.tui, 'mod-ssh', 'ssh.hosts.list', {});
+      if (reading === this.readings) this.keepingRows(() => this.put(hosts));
       if (!this.isOver()) this.unfollow ??= followSshRuns(this.client, (runs) => this.keepingRows(() => { this.runs = runs; }), fail);
     } catch (err) {
-      fail(err);
+      if (reading === this.readings) fail(err);
     }
+  }
+
+  /** Shows what was read. What was changed elsewhere stands in an open form too, but for the fields with something typed. */
+  private put(hosts: readonly SshHostInList[]): void {
+    this.hosts = hosts;
+    this.problem = undefined;
+    const now = hosts.find(({ id }) => id === this.changing?.id);
+    if (!now) return;
+    const { draftBefore } = this;
+    this.changing = now;
+    this.draftBefore = sshHostDraftOf(now);
+    this.draft = sshHostDraftAfter(this.draft, draftBefore, this.draftBefore);
   }
 
   private isOn(at: SshPage['at'], id: string): boolean {
@@ -183,8 +202,9 @@ class SshScreen extends PagesScreen<SshPage> {
     return scroll === Infinity || scroll >= longestPageScroll({ ...this.onScreen(), ...this.tui.getSize() });
   }
 
-  private openForm(draft: SshHostDraft, page: SshPage): void {
+  private openForm(draft: SshHostDraft, page: SshPage, host?: SshHost): void {
     this.draft = this.draftBefore = draft;
+    this.changing = host;
     this.open(page);
   }
 
@@ -206,13 +226,9 @@ class SshScreen extends PagesScreen<SshPage> {
     this.say('Saving…');
     this.attempt(async () => {
       try {
-        const host = await this.client.call<SshHost>('ssh.hosts.upsert', { ...input, id });
+        const host = await this.client.call<SshHostInList>('ssh.hosts.upsert', { ...input, id });
         const isOnForm = id === undefined ? !this.isOver() && this.page.at === 'new' : this.isOn('change', id);
-        this.keepingRows(() => {
-          const { hosts = [] } = this;
-          this.hosts = id === undefined ? [host, ...hosts] : hosts.map((one) => (one.id === id ? host : one));
-          this.keys.delete(host.id);
-        });
+        this.keepingRows(() => { this.hosts = withSshHost(this.hosts ?? [], host); });
         if (!isOnForm) return;
         this.back();
         if (id === undefined) this.open({ at: 'host', id: host.id });
@@ -224,21 +240,27 @@ class SshScreen extends PagesScreen<SshPage> {
   }
 
   /** Connects to a host to see whether its key is known, so that the first command there works. */
-  private look({ id, label }: SshHost, saved: string): void {
-    this.looking?.abort();
-    const { signal } = this.looking = new AbortController();
+  private look(host: SshHost, saved: string): void {
+    const { id, label } = host;
+    const look = this.looks += 1;
     this.say(`${saved} Connecting to ${label}…`);
-    checkSshHost(this.client, id, signal).then((key) => {
-      if (key) this.keepingRows(() => this.keys.set(id, key));
+    // It goes on when this screen is closed meanwhile, and every window shows what comes of it
+    checkSshHost(this.client, id).then((key) => {
+      this.keepingRows(() => { this.hosts = withShownSshKey(this.hosts ?? [], host, key); });
       return key ? saved : `${saved} It can be reached, and its key is known.`;
     }, (err: unknown) => `${saved} ${err instanceof Error ? err.message : String(err)}`).then((said) => {
-      if (!signal.aborted && this.isOn('host', id)) this.say(doneNotice(said));
+      if (look === this.looks && this.isOn('host', id)) this.say(doneNotice(said));
     });
   }
 
   /** The key that keeps commands from running on a host. */
   private keyOf(hostId: string): SshHostKey | undefined {
-    return this.keys.get(hostId) ?? this.runs.find((run) => run.hostId === hostId && run.hostKey)?.hostKey;
+    return this.hosts?.find(({ id }) => id === hostId)?.hostKey ?? this.runs.find((run) => run.hostId === hostId && run.hostKey)?.hostKey;
+  }
+
+  /** The key that is shown under this name was trusted, or the old one there was forgotten. */
+  private putKey(name: string, key: SshHostKey | undefined): void {
+    this.keepingRows(() => { this.hosts = withSshKey(this.hosts ?? [], name, key); });
   }
 
   private keyRows(hostId: string, key: SshHostKey, trust: Pick<Row, 'label' | 'run'>): Row[] {
@@ -251,10 +273,11 @@ class SshScreen extends PagesScreen<SshPage> {
     if (page.at === 'new') return this.formView();
     if (page.at === 'run') return this.runView(this.runs.find(({ id }) => id === page.id));
     const host = this.hosts?.find(({ id }) => id === page.id);
+    // What was typed about it is not lost with it
+    if (page.at === 'change') return this.formView(this.changing, !host);
     if (!host) return GONE;
     switch (page.at) {
       case 'host': return this.hostView(host);
-      case 'change': return this.formView(host);
       case 'remove': return this.removeView(host);
       case 'forget': return this.forgetView(host);
     }
@@ -273,7 +296,7 @@ class SshScreen extends PagesScreen<SshPage> {
         ...headed('Hosts', (hosts ?? []).map((host) => ({
           id: `host:${host.id}`,
           label: host.label || host.id,
-          detail: `${host.username}@${host.host}:${host.port}`,
+          detail: sshSignInText(host),
           run: () => this.open({ at: 'host', id: host.id }),
         }))),
         ...(hosts ? [{ id: 'new', label: 'Add a host…', run: () => this.openForm(EMPTY_SSH_HOST, { at: 'new' }) }] : []),
@@ -289,27 +312,27 @@ class SshScreen extends PagesScreen<SshPage> {
   }
 
   private hostView(host: SshHost): View {
-    const { id, label, username, port, identityFile } = host;
+    const { id, label, identityFile } = host;
     const key = this.keyOf(id);
     return {
       title: label,
       lines: [
-        { text: `${username}@${host.host}:${port}${identityFile === undefined ? '' : ` · ${collapseHome(identityFile)}`}` },
+        { text: `${sshSignInText(host)}${identityFile === undefined ? '' : ` · ${collapseHome(identityFile)}`}` },
         ...(key ? [{ text: sshHostKeyText(label, key), isWarning: true }, { text: sshHostKeyHelp(label, key) }] : []),
       ],
       rows: [
         ...(key ? this.keyRows(id, key, { label: 'Trust this key', run: () => this.trust(host, key) }) : []),
         { id: 'command', label: 'Run a command…', run: () => this.runOn(host) },
-        { id: 'change', label: 'Change…', run: () => this.openForm(sshHostDraftOf(host), { at: 'change', id }) },
+        { id: 'change', label: 'Change…', run: () => this.openForm(sshHostDraftOf(host), { at: 'change', id }, host) },
         { id: 'remove', label: 'Remove…', isDanger: true, run: () => this.open({ at: 'remove', id }) },
       ],
     };
   }
 
-  private formView(host?: SshHost): View {
+  private formView(host?: SshHost, isRemoved = false): View {
     return {
       title: host ? `Change ${host.label}` : 'New SSH host',
-      lines: [],
+      lines: host && isRemoved ? [{ text: sshHostRemovedText(host.label), isWarning: true }] : [],
       rows: [
         ...SSH_HOST_FIELDS.map((field) => this.field({ ...field, value: this.draft[field.id] }, (text) => { this.draft = { ...this.draft, [field.id]: text }; })),
         { id: 'save', label: host ? 'Save' : 'Add it', decides: true, run: () => this.saveHost(host?.id) },
@@ -342,9 +365,12 @@ class SshScreen extends PagesScreen<SshPage> {
 
   private forgetView({ id, label }: SshHost): View {
     const key = this.keyOf(id);
+    const title = `Forget the old key of ${label}?`;
+    // The one that is known now can be the new one, which was trusted elsewhere meanwhile
+    if (!key || !canForgetSshKey(key)) return { title, lines: [{ text: 'The old key is forgotten already.' }], rows: [] };
     return {
-      title: `Forget the old key of ${label}?`,
-      lines: [...(key ? [{ text: sshHostKeyText(label, key), isWarning: true }] : []), { text: SSH_FORGET_KEY_HELP }],
+      title,
+      lines: [{ text: sshHostKeyText(label, key), isWarning: true }, { text: SSH_FORGET_KEY_HELP }],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         {
@@ -354,9 +380,8 @@ class SshScreen extends PagesScreen<SshPage> {
           decides: true,
           run: () => this.attempt(async () => {
             await forgetSshKey(this.client, id);
-            const shown = this.keys.get(id);
-            if (shown) this.keys.set(id, { ...shown, known: [] });
             if (this.isOn('forget', id)) this.back();
+            this.putKey(key.name, { ...key, known: [] });
           }),
         },
       ],
@@ -366,7 +391,7 @@ class SshScreen extends PagesScreen<SshPage> {
   private trust({ id, label }: SshHost, key: SshHostKey): void {
     this.attempt(async () => {
       await trustSshKey(this.client, id, key);
-      this.keepingRows(() => this.keys.delete(id));
+      this.putKey(key.name, undefined);
     }, `${label} is known by this key now`);
   }
 
@@ -399,7 +424,7 @@ class SshScreen extends PagesScreen<SshPage> {
   private trustAndRun(run: SshRun): void {
     this.attempt(async () => {
       const next = await trustKeyAndRun(this.client, run);
-      this.keys.delete(run.hostId);
+      if (run.hostKey) this.putKey(run.hostKey.name, undefined);
       if (!this.isOn('run', run.id)) return;
       if (next) {
         this.back();

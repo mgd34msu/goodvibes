@@ -3,6 +3,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import { paceProgress } from '../mcp/progress.ts';
 import { resolveWorkspaceRoots, type MultiWorkspaceContextLike } from '../multi-workspace.ts';
+import { hitOf, inDecidedOrder, type FoundText } from './found-pieces.ts';
 import { MOST_NAMES, type FoundFiles } from './index-search.ts';
 import type { CodeIndexBuildReport, CodeIndexSearchHit, CodeIndexStatus, CodeIndexStore } from './store.ts';
 
@@ -54,7 +55,7 @@ export async function searchCodeIndexAcrossRoots(
   const limit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 10)));
   const warnings: string[] = [];
   const retrievalModes = new Set<'semantic' | 'lexical'>();
-  const mergedHits: MultiRootCodeIndexSearchHit[] = [];
+  const merged: (FoundText & { readonly root: string; readonly place: number })[] = [];
   const named: { readonly place: number; readonly path: string }[] = [];
   let namedInAll = 0;
 
@@ -62,11 +63,7 @@ export async function searchCodeIndexAcrossRoots(
     uniqueRoots.map(async (root) => {
       const store = resolveStore(root);
       try {
-        const res = await store.search(query, {
-          limit,
-          judgmentPort: options?.judgmentPort,
-          signal: options?.signal,
-        });
+        const res = await store.find(query, limit, options?.judgmentPort !== undefined, options?.signal);
         return { ok: true as const, root, res };
       } catch (err) {
         if (options?.signal?.aborted) {
@@ -88,23 +85,25 @@ export async function searchCodeIndexAcrossRoots(
     }
     namedInAll += item.res.files?.total ?? 0;
     item.res.files?.paths.forEach((path, place) => named.push({ place, path: join(item.root, path) }));
-    const label = basename(item.root);
-    for (const hit of item.res.hits) {
-      mergedHits.push({
-        ...hit,
-        workspaceRoot: item.root,
-        workspaceLabel: label,
-        fullPath: join(item.root, hit.path),
-      });
-    }
+    item.res.pieces.forEach((piece, place) => merged.push({ ...piece, root: item.root, place }));
   }
 
-  mergedHits.sort((a, b) => b.score - a.score);
+  merged.sort((a, b) => b.score - a.score);
+  // The decision model is asked once about all roots, since only what it was asked together can be compared: the best of each
+  // root before the second best of any.
+  const isAsked = results.some((item) => item.ok && item.res.byWordsOnly);
+  const { pieces, problem } = await inDecidedOrder(
+    isAsked ? options?.judgmentPort : undefined, query, merged, limit, options?.signal, merged.toSorted((a, b) => a.place - b.place),
+  );
+  if (problem) warnings.push(problem);
   const retrieval: 'semantic' | 'lexical' | 'mixed' =
     retrievalModes.size > 1 ? 'mixed' : retrievalModes.has('semantic') ? 'semantic' : 'lexical';
 
   return {
-    hits: mergedHits.slice(0, limit),
+    hits: pieces.slice(0, limit).map((piece) => {
+      const hit = hitOf(piece, query);
+      return { ...hit, workspaceRoot: piece.root, workspaceLabel: basename(piece.root), fullPath: join(piece.root, hit.path) };
+    }),
     retrieval,
     searchedRoots: uniqueRoots,
     // The best of each root before the second best of any.

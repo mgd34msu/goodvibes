@@ -526,7 +526,7 @@ describe('tar security and dns pinning', () => {
         const [codemodeTool] = createCodemodeTools({ registry: reg, settings: { timeoutMs: 1_000 } });
         const parentController = new AbortController();
         const res = await codemodeTool!.execute(
-          { code: 'await tools.slow_wait({}); return "unreachable";', timeout_ms: 1_000 },
+          { code: 'const call = tools.slow_wait({}); while (true) await null;', timeout_ms: 1_000 },
           { sessionId: 'cm-abort-1', workspaceRoot: ws, signal: parentController.signal },
         );
 

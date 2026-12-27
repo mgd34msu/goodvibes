@@ -29,6 +29,7 @@ import { useNewNames, type NewNames, type Renamed } from '../lib/new-names.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
@@ -386,7 +387,7 @@ export function AppSidebar(props: AppSidebarProps) {
               <button
                 type="button"
                 className="gv-icon-btn"
-                title="Collapse sidebar (Ctrl+B)"
+                title={`Collapse sidebar (${MOD_KEY}+B)`}
                 aria-label="Collapse sidebar"
                 onClick={onToggleSidebar}
               >
@@ -402,11 +403,11 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-nav-item"
-              title="Search and actions (Ctrl+K)"
+              title={`Search and actions (${MOD_KEY}+K)`}
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>
-              <kbd className="gv-kbd">Ctrl K</kbd>
+              <kbd className="gv-kbd">{MOD_KEY} K</kbd>
             </button>
           </div>
 
@@ -548,7 +549,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title="Expand sidebar (Ctrl+B)"
+              title={`Expand sidebar (${MOD_KEY}+B)`}
               aria-label="Expand sidebar"
               onClick={onToggleSidebar}
             >
@@ -556,10 +557,10 @@ export function AppSidebar(props: AppSidebarProps) {
             </button>
           </div>
           <div className="gv-dest-nav">
-            <button type="button" className="gv-nav-item" title="New Chat (Alt+N)" aria-label="New Chat" onClick={onNewChat}>
+            <button type="button" className="gv-nav-item" title={`New Chat (${ALT_KEY}+N)`} aria-label="New Chat" onClick={onNewChat}>
               <Plus size={16} />
             </button>
-            <button type="button" className="gv-nav-item" title="Search (Ctrl+K)" aria-label="Search" onClick={onOpenPalette}>
+            <button type="button" className="gv-nav-item" title={`Search (${MOD_KEY}+K)`} aria-label="Search" onClick={onOpenPalette}>
               <Search size={16} />
             </button>
           </div>
@@ -630,7 +631,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title="Settings (Ctrl+,)"
+              title={`Settings (${MOD_KEY}+,)`}
               aria-label="Settings"
               onClick={() => onOpenSettingsTab()}
             >

@@ -545,7 +545,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(daemonCtxRef?.execution?.getAllSecretValues() ?? []),
     ];
     sink.setSecretValuesProvider(secretValuesProvider);
-    hideInLogs(() => secrets.withServersShown(secretValuesProvider()));
+    hideInLogs(() => secrets.withServersShown([...secretValuesProvider(), ...(live.activePaymentsHandle?.typedAtBank() ?? [])]));
     applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
@@ -680,8 +680,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     };
     if (dbPath !== ':memory:') {
       try {
-        const calWatcher = watch(dataDir, (_eventType, filename) => {
+        let keysLook: ReturnType<typeof setTimeout> | undefined;
+        const calWatcher = watch(dataDir, (eventType, filename) => {
           if (live.daemonStopped || sink.isClosed()) return;
+          // The terminal app stores and deletes keys of its own, and moves the file into its place. Of what is moved within
+          // a millisecond only the first is told, mostly under another name, so the look comes shortly after the last.
+          if (eventType === 'rename') {
+            clearTimeout(keysLook);
+            keysLook = setTimeout(() => { if (!live.daemonStopped) secrets.noticeOthers(); }, 50);
+            unrefTimer(keysLook);
+          }
           const name = typeof filename === 'string' ? filename : '';
           if (!name || name === 'calibration.json' || name === 'gate-calibration.json') {
             void reloadCalibrationIfDiskChanged().catch(() => {});
@@ -1509,7 +1517,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const previewGates = new PreviewGates({
-      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow,
+      host, sink, auth, managedPolicy, computer, getBoundPort, clockNow, webDir: options.webDistDir,
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
       cloudflare: () => live.cloudflareService?.manager,
     });

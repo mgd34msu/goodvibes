@@ -5,6 +5,7 @@ import {
   acpSelection,
   ApprovalAnswerSchema,
   ApprovalScopeSchema,
+  asOneMessage,
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
@@ -176,6 +177,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   /** What the user writes may answer a purchase that waits in the session. Others who write there don't answer it. */
   const offerToPurchase = (sessionId: string, text: string): void => {
     if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.userWrote(sessionId, text);
+  };
+  /** The same for a change of a message that waits, and for what the user writes in answer to a question of the agent. */
+  const noteForBank = (sessionId: string, text: string | undefined): void => {
+    if (text && isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(sessionId, text);
   };
 
   const assertSessionScope = (sessionId: string): void => {
@@ -1166,11 +1171,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'write',
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
       + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
-      + 'session that ends before it. Without attachments it takes the files of the earlier one along',
+      + 'session that ends before it. Without attachments it takes the files of the earlier one along. Without content the earlier one goes out again, as one '
+      + 'message with those that were sent into its reply',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
-      content: z.string().min(1),
+      content: z.string().min(1).optional(),
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
       restoreWorkspace: z.boolean().optional(),
@@ -1182,13 +1188,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
-      const at = messages.findIndex(({ id }) => id === p.messageId);
-      const earlier = messages[at];
-      if (!earlier) throw new Error('That message is not in this chat any more');
+      const named = messages.find(({ id }) => id === p.messageId);
+      if (!named) throw new Error('That message is not in this chat any more');
+      const asked = p.content === undefined && named.turnId !== undefined
+        ? messages.filter(({ role, ownTurn, turnId }) => role === 'user' && !ownTurn && turnId === named.turnId)
+        : [];
+      const earlier = asked[0] ?? named;
+      const { content, attachments } = asked.length > 1 ? asOneMessage(asked) : earlier;
       const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
-      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[at - 1];
+      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
-      const send = await readyToSend(session, { content: p.content, attachments: p.attachments ?? earlier.attachments });
+      const send = await readyToSend(session, { content: p.content ?? content, attachments: p.attachments ?? attachments });
       if (p.inCopy) {
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
@@ -1382,6 +1392,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
       if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(NO_LONGER_WAITS);
+      noteForBank(p.sessionId, p.content);
       return { ok: true };
     }),
   });
@@ -1436,6 +1447,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (approval.status !== 'pending') {
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
+      for (const { text } of p.answers ?? []) noteForBank(approval.sessionId, text);
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
         ...(p.reason !== undefined ? { reason: p.reason } : {}),

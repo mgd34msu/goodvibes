@@ -479,7 +479,7 @@ export class SshCommands {
         '-o', 'ServerAliveInterval=15',
         '-o', 'ServerAliveCountMax=4',
         '-o', 'ControlMaster=yes',
-        '-o', `ControlPath="${inOption(socket)}"`,
+        '-o', `ControlPath=${inOption(socket)}`,
         // What ssh itself says goes here, and not into the output of the command.
         '-o', 'LogLevel=VERBOSE',
         '-E', log,
@@ -538,7 +538,7 @@ export class SshCommands {
       await this.run([
         ...target.options,
         '-o', 'ControlMaster=no',
-        '-o', `ControlPath="${inOption(way.socket)}"`,
+        '-o', `ControlPath=${inOption(way.socket)}`,
         // Never over a connection of its own, where it would find nothing.
         '-o', 'ProxyCommand=false',
         '--', way.to, 'exec sh',
@@ -580,8 +580,8 @@ function nextNews({ waiting }: OwnRun, ms: number, signal: AbortSignal | undefin
   });
 }
 
-/** In a path that ssh is given as an option, % stands for something. */
-export const inOption = (path: string): string => path.replaceAll('%', '%%');
+/** A path as the value of an option of ssh, where % stands for something. */
+export const inOption = (path: string): string => `"${path.replace(/["\\]/g, '\\$&').replaceAll('%', '%%')}"`;
 
 export function takeText(path: string): string {
   try {

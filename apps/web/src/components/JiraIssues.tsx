@@ -4,9 +4,9 @@ import {
   createJiraIssue,
   JIRA_SIGN_IN,
   jiraProjectsOf,
+  jiraSearchFor,
   jiraSignInOf,
   jiraTypeOf,
-  jqlFor,
   MY_OPEN_JIRA_ISSUES,
   readJiraIssues,
   type GoodVibesClient,
@@ -38,7 +38,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const [typed, type] = useKeptForm(hostId, 'jira');
   const [search, setSearch] = useState('');
   /** What is shown; `presses` counts how often the person asked. */
-  const [asked, setAsked] = useState({ jql: MY_OPEN_JIRA_ISSUES, presses: 0 });
+  const [asked, setAsked] = useState({ ...jiraSearchFor(''), presses: 0 });
   const answered = useRef(0);
   /** What an issue can be in the projects that were asked, by their keys. */
   const [typesOf, setTypesOf] = useState<Readonly<Record<string, JiraIssueTypes | undefined>>>({});
@@ -50,7 +50,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const { jql, presses } = asked;
   const issues = useForgeList<JiraIssue>(issueId, client, `jira ${jql}`);
   const load = (why: WhyRead): Promise<void> => (
-    issues.load((from, cursor) => readJiraIssues((method, params) => from.call(method, params), jql, cursor), why)
+    issues.load((from, cursor) => readJiraIssues((method, params) => from.call(method, params), asked, cursor), why)
   );
   useReadingByItself(client, isConnected, undefined, (why) => {
     const isByPerson = answered.current !== presses;
@@ -110,7 +110,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           className="gv-row"
           onSubmit={(event) => {
             event.preventDefault();
-            setAsked({ jql: jqlFor(search), presses: presses + 1 });
+            setAsked({ ...jiraSearchFor(search), presses: presses + 1 });
           }}
         >
           <input

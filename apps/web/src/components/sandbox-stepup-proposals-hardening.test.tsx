@@ -7,15 +7,12 @@ import {
   type ActiveClientTransport,
   type ClientRoute,
   type ClientRuntimeState,
-  type RelayTunnelConnection,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
-import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
-  SandboxedHtmlHardeningError,
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
   inspectSandboxedHtmlDocument,
@@ -23,7 +20,6 @@ import {
 import { createStepUpAwareClientProxy } from '../lib/step-up-rpc.ts';
 import { ChatView } from './ChatView.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
-import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
@@ -56,7 +52,6 @@ class StepUpTestClient extends GoodVibesClient {
   private readonly stubRoute: ClientRoute;
   private readonly stubToken?: string | undefined;
   private readonly stubTransport: ActiveClientTransport;
-  private readonly stubRelayTunnel: RelayTunnelConnection | null;
 
   constructor(
     handlers: Record<
@@ -67,7 +62,6 @@ class StepUpTestClient extends GoodVibesClient {
       readonly route?: ClientRoute | undefined;
       readonly token?: string | undefined;
       readonly transport?: ActiveClientTransport | undefined;
-      readonly relayTunnel?: RelayTunnelConnection | null | undefined;
     },
   ) {
     super({ wsUrl: opts?.route?.url ?? 'ws://127.0.0.1:4878/ws', token: opts?.token });
@@ -80,13 +74,11 @@ class StepUpTestClient extends GoodVibesClient {
     };
     this.stubToken = opts?.token;
     this.stubTransport = opts?.transport ?? (opts?.route?.kind === 'relay' ? 'relay' : 'ws');
-    this.stubRelayTunnel = opts?.relayTunnel ?? null;
   }
 
   override getState(): ClientRuntimeState { return this.stubState; }
   override getActiveRoute(): ClientRoute { return this.stubRoute; }
   override getActiveTransport(): ActiveClientTransport { return this.stubTransport; }
-  override getRelayTunnel(): RelayTunnelConnection | null { return this.stubRelayTunnel; }
   override getAuthToken(): string | undefined { return this.stubToken; }
   override subscribeEvents(): () => void { return () => {}; }
   override subscribeState(): () => void { return () => {}; }
@@ -564,8 +556,6 @@ const origHTMLElement = (globalThis as Record<string, unknown>)['HTMLElement'];
 const origNode = (globalThis as Record<string, unknown>)['Node'];
 const origNavigator = (globalThis as Record<string, unknown>)['navigator'];
 const origActEnv = (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'];
-const origRequestFrame = globalThis.requestAnimationFrame;
-const origCancelFrame = globalThis.cancelAnimationFrame;
 
 function installMiniDom(): { readonly win: MiniWindow; readonly rootEl: MiniElement } {
   const win = new MiniWindow();
@@ -609,8 +599,6 @@ afterEach(() => {
   (globalThis as Record<string, unknown>)['Node'] = origNode;
   (globalThis as Record<string, unknown>)['navigator'] = origNavigator;
   (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = origActEnv;
-  globalThis.requestAnimationFrame = origRequestFrame;
-  globalThis.cancelAnimationFrame = origCancelFrame;
 });
 
 describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & WASM URL Hardening', () => {
@@ -1355,159 +1343,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('fetchRelayedPreviewDocument hardens relayed HTML of any size, enforces the convergence cap, and InspectorPanels tears down relayed preview iframe when its page is left', async () => {
-    const makeRelayTunnel = (responder: (path: string) => Response): RelayTunnelConnection => ({
-      isConnected: true,
-      activePipeId: 'pipe_prev_1',
-      transcriptHash: null,
-      verificationCode: null,
-      ping: async () => 1,
-      request: async () => ({ status: 200, headers: {}, body: new Uint8Array() }),
-      cancelRequest: async () => {},
-      close: () => {},
-      onClose: () => () => {},
-      fetch: async (input: string | URL) => responder(String(input)),
-    });
-
-    // 1. Hardens relayed HTML with allowForms: true and strips HTML5 insertion-mode / refresh / base vectors
-    const hostileHtml =
-      '<!DOCTYPE html><select><style></select><a title="</style><script>"><meta http-equiv="refresh" content="0;url=https://evil.com"></script><base href="https://evil.com/"><p>Preview OK</p>';
-    const relayClient = new StepUpTestClient(
-      {},
-      {
-        route: { id: 'r1', kind: 'relay', url: 'wss://relay.example.test/ws' },
-        transport: 'relay',
-        relayTunnel: makeRelayTunnel(
-          () => new Response(hostileHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }),
-        ),
-      },
-    );
-
-    const hardenedDoc = await fetchRelayedPreviewDocument(relayClient, '/api/preview/http?port=5173&host=127.0.0.1');
-    expect(hardenedDoc.ok).toBe(true);
-    expect(hardenedDoc.html).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-    expect(hardenedDoc.html).toContain("form-action 'self'");
-    expect(hardenedDoc.html).toContain("connect-src 'none'");
-    expect(hardenedDoc.html).toContain('<p>Preview OK</p>');
-    expect(hardenedDoc.html).not.toContain('evil.com');
-    expect(hardenedDoc.html?.toLowerCase()).not.toContain('<base');
-    for (const scriptingEnabled of [true, false]) {
-      const inspected = inspectSandboxedHtmlDocument(hardenedDoc.html ?? '', { scriptingEnabled });
-      expect(inspected.baseElementCount).toBe(0);
-      expect(inspected.nonCspHttpEquivMetaCount).toBe(0);
-      expect(inspected.firstHeadChildIsCspMeta).toBe(true);
-    }
-
-    // 2. A page over the size other sandboxed pages may have arrives whole, and hardened as well
-    const largeClient = new StepUpTestClient(
-      {},
-      {
-        route: { id: 'r3', kind: 'relay', url: 'wss://relay.example.test/ws' },
-        transport: 'relay',
-        relayTunnel: makeRelayTunnel(
-          () => new Response(`${'€'.repeat(700_000)}<p>The end</p><base href="https://evil.com/">`, {
-            status: 200,
-            headers: { 'content-type': 'text/html' },
-          }),
-        ),
-      },
-    );
-    const large = await fetchRelayedPreviewDocument(largeClient, '/api/preview/http?port=5173&host=127.0.0.1');
-    expect(large.ok).toBe(true);
-    expect(large.html).toContain('<p>The end</p>');
-    expect(large.html).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-    expect(large.html).not.toContain('evil.com');
-
-    // 3. Rejects hardening failure cleanly with 422
-    const unhardenedClient = new StepUpTestClient(
-      {},
-      {
-        route: { id: 'r4', kind: 'relay', url: 'wss://relay.example.test/ws' },
-        transport: 'relay',
-        relayTunnel: makeRelayTunnel(
-          () => new Response('<p>unconverged</p>', {
-            status: 200,
-            headers: { 'content-type': 'text/html' },
-          }),
-        ),
-      },
-    );
-    const hardErrRes = await fetchRelayedPreviewDocument(unhardenedClient, '/api/preview/http?port=5173&host=127.0.0.1', {
-      hardenHtml: () => {
-        throw new SandboxedHtmlHardeningError();
-      },
-    });
-    expect(hardErrRes.ok).toBe(false);
-    expect(hardErrRes.status).toBe(422);
-
-    // 4. InspectorPanels relayed preview iframe renders the hardened page and tears down when it goes elsewhere
-    const { win, rootEl } = installMiniDom();
-    // The browser draws nothing before the whole page is there.
-    globalThis.requestAnimationFrame = () => 1;
-    globalThis.cancelAnimationFrame = () => {};
-    const state: ClientRuntimeState = {
-      ...createInitialClientState(),
-      connection: 'connected',
-      previews: [
-        {
-          id: 'prev_relay_1',
-          projectId: 'proj_1',
-          port: 5173,
-          url: 'http://127.0.0.1:5173',
-          title: 'Relayed Vite',
-          alive: true,
-          detectedAt: 1000,
-        },
-      ],
-    };
-
-    const root = createRoot(toDomContainer(rootEl));
-    await act(async () => {
-      root.render(
-        <InspectorPanels
-          client={relayClient}
-          state={state}
-          activeTab="preview"
-          onSelectTab={() => {}}
-          activeCwd="/tmp/repo"
-          onClose={() => {}}
-          onNotify={() => {}}
-        />,
-      );
-      await flushMessagePorts();
-    });
-
-    const previewFrame = rootEl.querySelector('iframe')!;
-    expect(previewFrame).not.toBeNull();
-    expect(previewFrame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
-    await takeFramePage(win, previewFrame);
-    expect(previewFrame.framePage).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
-    expect(previewFrame.framePage).not.toContain('evil.com');
-
-    // The load of the page itself stays mounted
-    await act(async () => {
-      triggerLoad(previewFrame);
-      await flushMicrotasks();
-    });
-    expect(rootEl.querySelector('iframe')).not.toBeNull();
-
-    // Leaving the page triggers teardown and renders alert banner
-    await leaveFramePage(previewFrame);
-    expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('The page tried to go to another address.');
-
-    // Reload button bumps previewNonce and remounts hardened preview
-    const reloadBtn = rootEl.querySelector('button[title="Load the page again"]')!;
-    expect(reloadBtn).not.toBeNull();
-    await act(async () => {
-      clickElement(reloadBtn);
-      await flushMessagePorts();
-    });
-    expect(rootEl.querySelector('iframe')).not.toBeNull();
-
-    await act(async () => { root.unmount(); });
-  });
-
   test('ChatView handles 428 STEP_UP_REQUIRED on queue.edit, queue.delete, and turn.resend with a raw unproxied client', async () => {
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
@@ -1661,7 +1496,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     const resendCalls = rawClient.calls.filter((c) => c.method === 'turn.resend');
     expect(resendCalls).toHaveLength(2);
-    expect(resendCalls[1]?.params).toEqual({ sessionId: session.id, messageId: 'msg_u1', content: 'Run deployment check', inCopy: false });
+    expect(resendCalls[1]?.params).toEqual({ sessionId: session.id, messageId: 'msg_u1', inCopy: false });
     expect(resendCalls[1]?.options?.stepUpAssertion).toBeTruthy();
     expect(notices.some((n) => n.tone === 'error')).toBe(false);
 

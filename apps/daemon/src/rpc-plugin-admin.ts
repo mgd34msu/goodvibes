@@ -11,6 +11,7 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
+  isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -526,7 +527,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (!loc || !sha || !SHA256_HEX_RE.test(sha)) {
           throw new Error('plugins.bundles.install requires a pinned source with location and 64-hex sha256 (or a verified catalogIndex + bundleId).');
         }
-        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
+        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref || isAddressForSsh(loc) ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
         resolvedSource = {
           kind: inferredKind,
           location: loc,

@@ -1,4 +1,4 @@
-import { GoodVibesClient, nameOfProgram, type ClientAccess } from '@goodvibes/client-runtime';
+import { GoodVibesClient, isRefused, nameOfProgram, type ClientAccess } from '@goodvibes/client-runtime';
 import { connectOrFail } from '@goodvibes/client-runtime/hosts';
 import type {
   AutonomyLevel,
@@ -275,22 +275,23 @@ export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, 
   }
   lifecycle.overrideSessionToRestore = null;
   if (overrideSessionToRestore) {
-    const ownSettings = `the permission mode, effort and system prompt of the chat ${overrideSessionToRestore.sessionId}`;
+    const { sessionId } = overrideSessionToRestore;
+    const noteStays = (err: unknown): void => {
+      // Nothing counts any more in a chat that was deleted, or closed since it moved to another computer.
+      if (isRefused(err, 'SESSION_NOT_FOUND') || client.getState().sessions.some(({ id, status }) => id === sessionId && status === 'closed')) return;
+      failures.push(`the permission mode, effort and system prompt of the chat ${sessionId}`);
+    };
     if (overrideSessionToRestore.previous) {
       await client.call('session.setOverrides', {
-        sessionId: overrideSessionToRestore.sessionId,
+        sessionId,
         replace: true,
         ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
         ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
         ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
         ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
-      }).catch(() => {
-        failures.push(ownSettings);
-      });
+      }).catch(noteStays);
     } else {
-      await client.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {
-        failures.push(ownSettings);
-      });
+      await client.call('session.setOverrides', { sessionId, clear: true }).catch(noteStays);
     }
   }
   return failures;

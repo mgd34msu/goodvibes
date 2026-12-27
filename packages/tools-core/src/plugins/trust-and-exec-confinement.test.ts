@@ -254,7 +254,7 @@ describe('Plugin trust confirmation & read-only exec confinement', () => {
     }
   });
 
-  test('normalizeAndValidatePluginExecRequest requires fail-closed OS containment whenever filesystem.write is NOT declared', () => {
+  test('normalizeAndValidatePluginExecRequest requires fail-closed OS containment whenever filesystem.write is NOT declared', async () => {
     const ws = makeTempDir('gv-plug-exec-ro-');
     try {
       const ctx: HostConfinementContext = {
@@ -271,7 +271,7 @@ describe('Plugin trust confirmation & read-only exec confinement', () => {
         configDomains: [],
         channels: [],
       });
-      const noWriteReq = normalizeAndValidatePluginExecRequest(ctx, 'net-shell-only', noWriteGuard, 'echo', ['hi']);
+      const noWriteReq = await normalizeAndValidatePluginExecRequest(ctx, 'net-shell-only', noWriteGuard, 'echo', ['hi']);
       expect(noWriteReq.normalizedOpts.readOnlyCwd).toBe(true);
       expect(noWriteReq.normalizedOpts.isolateNetwork).toBe(false);
       // MUST fail closed (`requireOsContainment: true` -> `boundary: 'required'`) so no OS sandbox never grants undeclared write access
@@ -285,7 +285,7 @@ describe('Plugin trust confirmation & read-only exec confinement', () => {
         configDomains: [],
         channels: [],
       });
-      const fullReq = normalizeAndValidatePluginExecRequest(ctx, 'full-caps', fullGuard, 'echo', ['hi']);
+      const fullReq = await normalizeAndValidatePluginExecRequest(ctx, 'full-caps', fullGuard, 'echo', ['hi']);
       expect(fullReq.normalizedOpts.readOnlyCwd).toBe(false);
       expect(fullReq.normalizedOpts.isolateNetwork).toBe(false);
       expect(fullReq.normalizedOpts.requireOsContainment).toBe(false);

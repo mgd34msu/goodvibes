@@ -18,7 +18,7 @@ export const WITH_HOOKS = 'with-hooks';
 
 type OwnFile = readonly [path: string, content: string | Uint8Array, mode?: number];
 
-const inShell = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
+export const inShell = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
 /**
  * Lines for such a script. `settings` are the ones for the command, and `open` those of the person's files that it can read.

@@ -3,12 +3,12 @@ import {
   unlinkSync, writeFileSync, writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { runBackendSyncProbe } from './backends.ts';
 import forArm64 from './git-steps-arm64.so' with { type: 'file' };
 import forX64 from './git-steps-x64.so' with { type: 'file' };
 import { makePipe, openPlace } from './held-folder.ts';
 import { Pace } from './pace.ts';
 import { isPathAtOrInside } from './paths.ts';
+import { isPreloaded, libraryFor } from './preloaded.ts';
 
 /**
  * Landlock alone knows folders and no names. Where something in a folder is closed, such as `.git` in the top folder of a
@@ -183,21 +183,15 @@ function canBeHelped(program: string): boolean {
   }
 }
 
-/**
- * Puts the library into the first of these folders that it can be loaded from: no program may be started from some drives, and
- * its path can't have certain letters. Null if there is none.
- */
+/** Puts the library into the first of these folders that it can be loaded from. Null if there is none. */
 export function writeStepsLibrary(folders: readonly string[]): string | null {
-  const library = process.platform !== 'linux' ? undefined : process.arch === 'x64' ? forX64 : process.arch === 'arm64' ? forArm64 : undefined;
-  if (library === undefined) return null;
+  const library = libraryFor(forX64, forArm64);
+  if (library === null) return null;
   for (const folder of folders) {
     const path = join(folder, 'git-steps.so');
-    if (/[\s:$]/.test(path)) continue;
     try {
-      // In a compiled GoodVibes it lies in the program itself.
       writeFileSync(path, readFileSync(library), { mode: 0o600 });
-      const shown = runBackendSyncProbe(['env', `LD_PRELOAD=${path}`, 'cat', '/proc/self/maps'], { stdout: 'pipe', stderr: 'ignore' }).stdout;
-      if (Buffer.from(shown).includes(path)) return path;
+      if (isPreloaded(path)) return path;
     } catch {
       // The next one.
     }

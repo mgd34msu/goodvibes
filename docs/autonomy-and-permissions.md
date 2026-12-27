@@ -57,7 +57,7 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - When the shop asks for more in the end than you were asked about, or another payment service than the one named gets the card, you are asked again.
 - The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
 - Runs nobody is watching ask you in the same way and wait.
-- When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.
+- When your bank checks the payment, you are told in the chat, by a notification and in your Telegram chat, with the shop and the address the bank asks at. Confirm it in your banking app, or write what the bank asks for in the chat, such as the code it sent you, a password or a date. The agent types only what you wrote there after the bank asked, only on the bank's page, and never the card's number, expiry date or CVV. It presses buttons there such as "Continue" and picks how to confirm by itself. A code the bank doesn't take isn't typed again; you are told what the bank says. The bank's page stays open for as long as the bank waits. When GoodVibes is restarted meanwhile, the page is gone, and the order counts as one of which it isn't known whether the shop took it.
 - When an order was sent and it isn't known whether the shop took it, for example because GoodVibes ended before the shop answered, you are told in the chat, and the order counts toward the limit. The agent looks in the shop before it does anything else about it: an order the shop has is recorded as bought, and one it doesn't have no longer counts.
 - The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed.
 
@@ -106,7 +106,7 @@ The other computers of your group take over the decision model and its fallbacks
 GoodVibes asks it the same fixed questions each time, never in words of the moment:
 
 - **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for.
-- **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export still holds something private.
+- **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export, or a pull request or an issue put on the board, holds something private.
 - **About replies and chats**: What a message from a chat channel means and what it answers, whether a reply is finished, what has to stay when a long chat is shortened, and which place in a file or in the code is meant.
 - **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, and what your notes say about people and dates.
 

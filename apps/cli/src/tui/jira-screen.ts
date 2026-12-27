@@ -3,9 +3,9 @@ import {
   createJiraIssue,
   JIRA_SIGN_IN,
   jiraProjectsOf,
+  jiraSearchFor,
   jiraSignInOf,
   jiraTypeOf,
-  jqlFor,
   keyFieldHelp,
   loadsByItself,
   readJiraIssues,
@@ -68,10 +68,10 @@ class JiraScreen extends PagesScreen<Page> {
   );
 
   private readList(): ServiceList<JiraIssue> {
-    const jql = jqlFor(this.searched);
+    const search = jiraSearchFor(this.searched);
     return new ServiceList(
       this.searched ? 'Issues found' : 'Your open issues',
-      (cursor) => readJiraIssues(this.ask, jql, cursor),
+      (cursor) => readJiraIssues(this.ask, search, cursor),
       (change) => this.keepingRows(change),
     );
   }

@@ -956,6 +956,9 @@ export function ChatView(props: {
 
   const handleSend = async (steer = false): Promise<void> => {
     if (!client) return;
+    // What is sent shows at the end of the chat. A command only opens something.
+    const isCommand = !steer && composer.trimStart().startsWith('/');
+    if (!isCommand && (composer.trim() !== '' || attachments.length > 0)) scroll.toEnd();
     // Taken before the session is made, so that a second Enter makes no second one.
     let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
     /** Where it goes, and all that is sent off meanwhile. */
@@ -1013,6 +1016,7 @@ export function ChatView(props: {
           failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : 'Ctrl+K'} finds every action.`;
           return sid;
         }
+        if (isHere()) scroll.toEnd();
       }
       if (latestRef.current.connection !== 'connected' && isHere()) onNotify('No connection. Your message goes out once it is back.', 'info');
       if (!sid) {

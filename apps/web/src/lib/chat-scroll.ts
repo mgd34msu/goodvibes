@@ -31,6 +31,8 @@ export interface ChatScroll {
   readonly onClick: () => void;
   /** Goes to a message, and in it to the place where `text` stands. With `top` it stands that far below the upper edge. */
   readonly goTo: (id: string, text: string, top?: number) => void;
+  /** Goes to the end, and stays there. */
+  readonly toEnd: () => void;
   /** The topmost message in sight, for `goTo`. None at the end of the chat. */
   readonly place: () => { readonly id: string; readonly top: number } | undefined;
 }
@@ -296,6 +298,15 @@ export function useChatScroll(params: {
       draw(at >= drawn.start && at < drawn.end ? drawn : { start, end: Math.min(messages.length, start + DRAWN_ROWS) });
       standsRef.current = 'away';
       wantedRef.current = { id, text, top };
+      settle();
+    },
+    toEnd: () => {
+      if (standsRef.current === 'end') return;
+      const { messages } = shownRef.current;
+      draw({ start: Math.max(0, messages.length - DRAWN_ROWS), end: messages.length });
+      standsRef.current = 'end';
+      wantedRef.current = null;
+      clickedRef.current = null;
       settle();
     },
   };

@@ -621,6 +621,12 @@ export class MuseAgentDriver implements AgentDriver {
       ownReplies.leftEnded(id);
     };
 
+    const endWithMuse = (callIds: readonly string[]): void => {
+      for (const callId of callIds) {
+        safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId, status: 'cancelled', detail: ENDED_WITH_MUSE }); });
+      }
+    };
+
     const recordItemDelta = (key: string, delta: string): void => {
       const prevLen = itemEmittedLen.get(key) ?? 0;
       setBoundedMap(itemEmittedLen, key, prevLen + delta.length);
@@ -1681,9 +1687,7 @@ export class MuseAgentDriver implements AgentDriver {
         }
         pending.clear();
         shell.endAll();
-        for (const callId of left) {
-          safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId, status: 'cancelled', detail: ENDED_WITH_MUSE }); });
-        }
+        endWithMuse([...left]);
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
@@ -1758,6 +1762,8 @@ export class MuseAgentDriver implements AgentDriver {
           permissionProfile,
           ...(mcpConfig !== undefined ? { config: mcpConfig } : {}),
         }));
+        // Nobody can be asked about these any more.
+        endWithMuse((sessionOpts.resumeOpenCalls ?? []).map(({ callId }) => callId));
       } else {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
         handoffPrefix = '';

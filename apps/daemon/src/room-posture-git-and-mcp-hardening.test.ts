@@ -519,6 +519,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     const nativeDriver = new TrackingNativeDriver({
       tools: new ToolRegistry(),
       env: { OPENAI_API_KEY: 'test-key-posture' },
+      dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
       fetchImpl: async () =>
         Response.json({
           object: 'response',
@@ -926,7 +927,8 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       id: 'm_sum_1',
       sessionId: sess.id,
       role: 'user',
-      content: `hello ${hostPrivatePath} and ${secretVal}`,
+      // The summary keeps only the beginning, and how long the path is depends on the temp folder.
+      content: `${secretVal} and ${hostPrivatePath}`,
       deliveryState: 'sent',
     });
     const sumRes = await callRpc<{ ok: boolean; summary: { summary: string } }>(daemon.url, edAuth, 'session.branch.summarize', {

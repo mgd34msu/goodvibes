@@ -17,7 +17,7 @@ export function inspectSessionFile(folder: string, path: string, label: string):
     const root = realPath(folder);
     const fullPath = resolve(root, `./${path}`);
     if (!isPathAtOrInside(fullPath, root)) return refused('missing', 'is outside the folder for temporary files.');
-    if (realPath(fullPath) !== fullPath)return refused('symlink', 'is a symbolic link or lies behind one; refusing to read through symlinks.');
+    if (realPath(fullPath) !== fullPath) return refused('symlink', 'is a symbolic link or lies behind one; refusing to read through symlinks.');
     const stat = lstatSync(fullPath);
     if (stat.isDirectory()) return refused('directory', 'is a directory, not a file.');
     if (!stat.isFile()) return refused('not-regular-file', 'is not a regular file.');

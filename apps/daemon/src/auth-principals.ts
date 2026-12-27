@@ -692,6 +692,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.setOverrides',
   'session.tightenCeiling',
   'session.toolOutputs',
+  'turn.outcome',
   'turn.send',
   'turn.resend',
   'turn.cancel',

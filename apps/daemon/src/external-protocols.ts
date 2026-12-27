@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
@@ -230,13 +230,31 @@ export class ExternalProtocolsHandler {
       this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId });
       return;
     }
-    const found = sink.db.query<{ id: string }, [string, string]>(
-      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    ).get(session.id, run.turnId);
-    const reply = found ? sink.getMessage(found.id) : undefined;
+    const reply = sink.replyOfTurn(session.id, run.turnId);
     if (reply?.content) run.output = reply.content;
-    if (reply?.deliveryState === 'sent') this.endRun(run, 'completed');
-    else this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+    if (reply?.deliveryState === 'sent') {
+      this.endRun(run, 'completed');
+    } else if (reply?.deliveryState === 'cancelled') {
+      // Whether the reply goes on is known once GoodVibes has started. Until then the run is at work.
+      run.status = 'running';
+      run.unsub = () => {};
+      this.runsById.set(run.id, run);
+      void this.goOnAfterRestart(run, run.turnId, reply);
+    } else {
+      this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+    }
+  }
+
+  private async goOnAfterRestart(run: TrackedExternalRun, cutOff: string, before: MessageRecord): Promise<void> {
+    const turnId = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
+    const isCancelled = run.status === 'canceled';
+    if (turnId === undefined) {
+      if (!isCancelled) this.endRun(run, 'failed', RESTARTED);
+    } else if (isCancelled) {
+      OwnReply.follow(this.daemon, run.sessionId, { messageId: '', turnId }).stop();
+    } else {
+      this.followReply(run, { messageId: '', turnId, before });
+    }
   }
 
   private endRun(run: TrackedExternalRun, status: 'completed' | 'failed' | 'canceled', error?: string): void {
@@ -279,7 +297,7 @@ export class ExternalProtocolsHandler {
     }
   }
 
-  private followReply(run: TrackedExternalRun, sent: { readonly messageId: string; readonly turnId?: string | undefined }): void {
+  private followReply(run: TrackedExternalRun, sent: Parameters<typeof OwnReply.follow>[2]): void {
     this.detachRunTracker(run);
     run.wait = undefined;
     const reply = OwnReply.follow(this.daemon, run.sessionId, sent, { onChange: (changed) => this.updateRun(run, changed) });

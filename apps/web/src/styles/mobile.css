@@ -243,6 +243,7 @@
   .gv-palette-item,
   .gv-slash-item,
   .gv-mention-item,
+  .gv-toast .gv-btn,
   .gv-toast .gv-icon-btn {
     min-width: 44px;
     min-height: 44px;

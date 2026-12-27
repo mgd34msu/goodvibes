@@ -245,6 +245,7 @@ const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
+const NoticeRoom = lazy(() => import('./components/NoticeRoom.tsx').then((m) => ({ default: m.NoticeRoom })));
 const ChatView = lazy(() => import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })));
 const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
 const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
@@ -1555,7 +1556,7 @@ export function App() {
           )}
         </Suspense>
 
-        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+        <ToastStack toasts={toasts} onDismiss={dismissToast}><Suspense fallback={null}><NoticeRoom /></Suspense></ToastStack>
       </ErrorBoundary>
     );
   }

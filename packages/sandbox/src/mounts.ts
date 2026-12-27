@@ -432,13 +432,31 @@ export function helperList(
       aboveOthers.add(above);
     }
   }
-  const fields = mounts.flatMap(({ kind, source, path }) => {
-    if (kind === 'symlink') return [kind, source, path];
-    if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
-    if (kind !== 'tmpfs') return [kind.replace('ro-bind', 'ro'), real(source), path];
+  // What goes into a folder of the command's own is told by name, and all of it together: the helper opens that folder and the real
+  // one only once. The mounts come by depth, so the folder itself is there by then. Not among them are others of these folders.
+  const own = new Map(watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [[seenAt, { target, entries: [] as string[] }] as const] : [])));
+  const standIns = new Set(watched.flatMap(({ standIn }) => standIn?.path ?? []));
+  const steps: (string | readonly string[])[] = [];
+  for (const { kind, source, path } of mounts) {
+    if (kind === 'symlink') {
+      steps.push(`${kind}\0${source}\0${path}\0`);
+      continue;
+    }
     // A `tmpfs` takes five times as long as a bind, so all folders that stay empty are the same one.
-    return !aboveOthers.has(path) && toClose.delete(path) ? ['bind', EMPTY_FOLDER, path] : [kind, source, path];
-  });
+    const isEmpty = kind === 'tmpfs' && !aboveOthers.has(path) && toClose.delete(path);
+    const how = isEmpty || source === '/dev/null' ? 'bind' : kind.replace('ro-bind', 'ro');
+    const from = isEmpty ? EMPTY_FOLDER : source === '/dev/null' ? CLOSED_FILE : kind === 'tmpfs' ? source : real(source);
+    const above = path.slice(0, path.lastIndexOf('/'));
+    const folder = own.get(above);
+    if (folder === undefined || how === 'tmpfs' || how === 'link' || standIns.has(source)) {
+      steps.push(`${how}\0${from}\0${path}\0`);
+      continue;
+    }
+    const name = path.slice(above.length + 1);
+    const { target, entries } = folder;
+    if (entries.length === 0) steps.push(`in\0${real(target)}\0${above}\0`, entries);
+    entries.push(`${how}\0${source === `${target}/${name}` ? '' : from}\0${name}\0`);
+  }
   const system = ['/opt', '/etc'].flatMap((path) => {
     const source = realPathOf(path);
     return source === null ? [] : ['ro', real(source), path];
@@ -449,8 +467,8 @@ export function helperList(
     ...later.named.flatMap(({ path, root }) => ['later', root, path]),
     ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
   ]);
-  const rest = listText(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
-  return { text: first + rest, watching: Buffer.byteLength(first) };
+  const last = listText([...toClose].flatMap((path) => ['closed', '', path]));
+  return { text: `${first}${listText(['devices', '', '', ...system])}${steps.flat().join('')}${last}`, watching: Buffer.byteLength(first) };
 }
 
 /**
@@ -477,13 +495,53 @@ ${hasOwnTerminal ? JOB : '"$@"\ncode=$?'}
 [ -z "$waits" ] || kill -s STOP $$
 exit "$code"`, 'sh', ...argv];
 
-/** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
-export const helperArgs = (
-  { args }: MountHelper,
-  { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
+/** Bubblewrap's arguments that give a command these variables. */
+export const variableArgs = (variables: Readonly<Record<string, string>>): readonly string[] =>
+  Object.entries(variables).flatMap(([name, value]) => ['--setenv', name, value]);
+
+/** Up to the helper's own mounts, every sandbox is the same. So it can be started before there is a command for it. */
+export interface EarlyStart {
+  /** What starts it. */
+  readonly cmd: readonly string[];
+  /** What to write to its input then: what this command has had, for the next one to find the same ready. */
+  readonly begin: Uint8Array;
+  /** The same once there is a command, which gets these variables. The command itself has no input. */
+  readonly tell: (env: Readonly<Record<string, string>>) => Uint8Array;
+}
+
+/** What the helper in Perl reads from its input: how long it is, and then all of it. */
+function told(parts: readonly string[]): Uint8Array {
+  const text = Buffer.from(listText(parts));
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(text.length);
+  return Buffer.concat([length, text]);
+}
+
+/**
+ * Bubblewrap's last arguments for a command whose mounts the helper makes, and the same for an early start, which the helper in
+ * Bun doesn't know. `before` are its first ones, and `variables` go to the command. `file` is where the list is.
+ */
+export function helperStart(
+  { language, args }: MountHelper,
+  { before, variables, file, list, watched, cwd }: {
+    readonly before: readonly string[]; readonly variables: Readonly<Record<string, string>>;
+    readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string;
+  },
   argv: readonly string[],
-): string[] => {
+): { readonly cmd: string[]; readonly early: EarlyStart | undefined } {
   const isMaking = watched.some(({ standIn, isInProject }) => !standIn || isInProject);
   const kind = watched.some(({ questions }) => questions !== undefined) ? 'writing' : !isMaking ? 'moving' : watched.some(({ standIn }) => standIn) ? 'linking' : 'making';
-  return [...args.before, real(file), String(list.watching), HOST_FOLDER, cwd, ...args.after[kind], ...argv];
-};
+  const [numbers = '', filter = '', program = ''] = args.after[kind];
+  const [listed, watching] = [real(file), String(list.watching)];
+  return {
+    cmd: [...before, ...variableArgs(variables), ...args.before, listed, watching, HOST_FOLDER, cwd, numbers, filter, program, ...argv],
+    early: language === 'bun' ? undefined : {
+      cmd: [...before, ...args.before, '', '0', HOST_FOLDER, '/', numbers, '', program],
+      begin: told([listed]),
+      tell: (env) => {
+        const all = Object.entries({ ...env, ...variables });
+        return told([listed, watching, cwd, filter, String(all.length), ...all.flat(), ...argv]);
+      },
+    },
+  };
+}

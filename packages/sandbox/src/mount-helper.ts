@@ -46,7 +46,8 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * - `own`, `of`, `project`, `git`, `never`: the folders to watch over. `fixed`, `hidden`: what is protected in other folders.
  *   `later`: what has to be hidden as soon as it is there. `found`: each folder that the command sees, and the file with
  *   further ones that have to be hidden, to which the service adds.
- * - What to mount.
+ * - What to mount. `in`: a folder of the command's own is next, with the entries of a real one. What goes into it is there with
+ *   its name only, and without what it comes from if that is the entry of this name.
  *
  * The first process of the sandbox watches. It keeps the mounts it was started with, in which nothing is mounted on the
  * entries of a watched folder, so it can delete and rename them, and what is mounted on them goes along. The command
@@ -67,24 +68,39 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * The first process keeps the rights it needs for that. The command has none, and can't look into it.
  *
  * Other commands may be at work in the same folders while the mounts are made. So what is mounted, and what it is mounted on,
- * are opened first, and not if there is a link on the way: the list has only real paths.
+ * are opened first, and not if there is a link on the way: the list has only real paths. For the entries of an open folder, that
+ * isn't needed: if one has become a link by now, that is mounted itself, and the first process shows what is there instead.
  */
 export const PERL_HELPER = String.raw`# ${HELPER}
-my ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
-my %n;
+# With "our", what is read later can use it too.
+our ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
+our %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
 # In a terminal, the shell below gives the command a group of its own. It can only do that from the group the terminal has.
 setpgrp 0, 0 unless ioctl STDIN, 0x540F, my $group = "\0" x 4;
-my ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
+our ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
+# Without a list: started before there is a command. What it needs comes later, over STDIN.
+my $is_early = $list eq '';
 pipe(my $said, my $say) && pipe(my $told, my $tell) or failed('pipe');
 # CHLD, and PWR: GoodVibes ends, and everything in the sandbox has its time to do that too, not only the command.
 my ($ends, $before) = (pack('Q', 1 << 16 | 1 << 29), "\0" x 8);
 syscall($n{rt_sigprocmask}, 0, $ends, $before, 8);
-my $command = fork;
+our $command = fork;
 defined $command or failed('fork');
 if (!$command) {
   close $said;
   close $tell;
+  begin_mounts();
+  if ($is_early) {
+    make_devices();
+    get_ready(told(\*STDIN));
+    my $count;
+    ($list, $watching, $cwd, $filter, $count, @ARGV) = told(\*STDIN);
+    %ENV = splice @ARGV, 0, 2 * $count;
+    open STDIN, '<', '/dev/null';
+    my $about = join "\0", $list, $watching, $cwd, '';
+    syswrite $say, pack('L', length $about) . $about;
+  }
   make_mounts(fields($watching));
   my $start = open_in_place($cwd);
   $start >= 0 && chdir "/proc/self/fd/$start" or failed($cwd);
@@ -110,12 +126,17 @@ close $say;
 close $told;
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-my ($listener, $changes, $must_look) = (-1, -1, 0);
+our ($listener, $changes, $must_look) = (-1, -1, 0);
+# Read here, because this process has nothing else to do while the other one makes the mounts.
+if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
+if ($is_early) {
+  ($list, $watching, $cwd) = told($said);
+  open STDIN, '<', '/dev/null';
+}
 if ($watching) {
-  # Read here, because this process has nothing else to do while the other one makes the mounts.
-  eval "$watcher; 1" or failed($@);
-  my $number;
-  $listener = unpack 'l', $number if sysread($said, $number, 4) == 4;
+  begin_to_watch();
+  my $number = take($said, 4);
+  $listener = unpack 'l', $number if defined $number;
   watch() or failed('watching') if $listener >= 0;
 }
 syswrite $tell, 'x';
@@ -160,6 +181,21 @@ sub failed {
   exit 126;
 }
 ${PERL_OPEN}
+# So many bytes, or nothing when the other end is closed.
+sub take {
+  my ($from, $count) = @_;
+  my $text = '';
+  while (length $text < $count) { return unless sysread $from, $text, $count - length $text, length $text }
+  return $text;
+}
+# The texts that somebody says at once, with a zero byte after each. If he has ended without a word, nobody has needed this.
+sub told {
+  my ($from) = @_;
+  my $length = take($from, 4) // exit 126;
+  my $text = take($from, unpack 'L', $length) // exit 126;
+  chop $text;
+  return split /\0/, $text, -1;
+}
 # The texts of the list from one place to another. For the first try on a computer, the list itself is given.
 sub fields {
   my ($from, $length) = @_;
@@ -171,7 +207,7 @@ sub fields {
     open my $in, '<', $list or failed($list);
     seek $in, $from, 0;
     local $/;
-    if (defined $length) { read $in, $text, $length } else { $text = <$in> }
+    if (defined $length) { read $in, $text, $length } else { $text = use_ready(<$in>) }
   }
   chop $text;
   return split /\0/, $text, -1;
@@ -276,8 +312,157 @@ sub make_devices {
   syscall($n{mount}, $type, $pts, $type, 10, $how) == 0 or failed($pts);
   syscall($n{mount}, $new, $dev, 0, 8192, 0) == 0 or failed($dev);
 }
-sub make_mounts {
-  my @mounts = @_;
+# Mounts something in the open folder $in, from there in $of or from $source: one call for what, and one for where.
+my %sources;
+sub attach_in {
+  my ($of, $in, $kind, $source, $name) = @_;
+  my $tree = $source eq '' ? syscall($n{open_tree}, $of, $name, 0x88101) : syscall($n{open_tree}, $sources{$source} //= open_exactly($source), $itself, 0x89001);
+  return 0 if $tree < 0;
+  my $closed = pack 'Q4', 1, 0, 0, 0;
+  my $is_done = ($kind !~ /^ro/ || syscall($n{mount_setattr}, $tree, $itself, 0x9000, $closed, 32) == 0) && syscall($n{move_mount}, $tree, $itself, $in, $name, 4) == 0;
+  syscall($n{close}, $tree);
+  return $is_done;
+}
+# Most of the mounts are the entries of the person's folders, and the same for one command after the other. So a sandbox without
+# a command gets those of the last one ready, each folder with all that goes into it. A command only gets the ones that would
+# be the same if they were made now: its list says the same about the folder, and nothing about what they come from and what
+# they are on has changed since before they were made. Even a file that was replaced changes the folder it is in.
+# What the list begins with is in the top folder and the same for every command of a session, such as "/etc", and its "/tmp". That is
+# in its place already.
+my (@first, @ready, %ready);
+sub get_ready {
+  my ($list) = @_;
+  my $changes = syscall($n{inotify_init1}, 0x80000);
+  return if $changes < 0;
+  open my $in, '<', $list or return;
+  open my $mounted, '<', '/proc/self/mountinfo' or return;
+  my %mounts = map { my $at = (split ' ')[4]; $at =~ s/\\(\d{3})/chr oct $1/ge; $at => 1 } <$mounted>;
+  local $/;
+  my $text = <$in>;
+  chop $text;
+  my @all = split /\0/, $text, -1;
+  my (%own, %is_own, @groups, $of_own, $is_first);
+  my $on = sub { my ($path) = @_; $path =~ s{/[^/]*\z}{} until $mounts{$path} || $path eq ''; return $path };
+  # What is on a disk of its own waits for the command: here it would keep that disk busy after the person has unmounted it.
+  # The top one stays, and GoodVibes itself keeps the one that its folders are on.
+  my $stays = sub {
+    return 1 if index($_[0], "$host/real/") != 0;
+    my $mount = $on->($_[0]);
+    return $mount eq "$host/real" || $mount eq $of_own;
+  };
+  while (@all) {
+    my ($kind, $first, $second) = splice @all, 0, 3;
+    if ($kind eq 'own') { ($own{$second}, $is_own{$first}) = ($first, 1); $of_own //= $on->($first) }
+    elsif ($kind eq 'devices') { $is_first = 1 }
+    elsif ($is_first &&= $kind =~ /\A(?:bind|ro)\z/ && $second =~ m{\A/[^/]+\z} && !$is_own{$first} && $stays->($first)) {
+      mount_all("$kind-try", $first, $second);
+      my $which = which_one($second);
+      if ($which ne '' && $which eq which_one($first)) { push @first, { said => "$kind\0$first\0$second\0", source => $first, path => $second, which => $which } }
+      else { take_away($second); $is_first = 0 }
+    }
+    elsif ($kind eq 'in') { push @groups, { of => $first, seen => $second, own => $own{$second}, said => "\0in\0$first\0$second", all => [], apart => [] } }
+    elsif (@groups && $second ne '' && ord $second != 47) {
+      my $group = $groups[-1];
+      push @{$group->{$stays->($first eq '' ? "$group->{of}/$second" : $first) ? 'all' : 'apart'}}, [$kind, $first, $second];
+      $group->{said} .= "\0$kind\0$first\0$second";
+    }
+  }
+  my %of_change;
+  # When anything is made, renamed or deleted there.
+  for (@groups) { $of_change{syscall($n{inotify_add_watch}, $changes, $_->{of}, 0x83000fc0)} = $_ }
+  open my $now, '>', "$host/now";
+  my @now = split / /, last_change("$host/now");
+  for my $group (grep { @{$_->{all}} } @groups) {
+    my %from = map { $_->[1] => 1 } @{$group->{all}};
+    my @paths = (@$group{'own', 'of'}, grep { $_ ne '' && $_ ne "$host/null" && $_ ne "$host/empty" } keys %from);
+    my @changes = map { last_change($_) } @paths;
+    # The clock of the kernel goes on in steps. In the same one, a later change could look like the last.
+    # The real folder may be missing, and then it has to be missing still.
+    next if grep { my @last = split / /; @last && ($last[4] > $now[4] || $last[4] == $now[4] && $last[5] >= $now[5]) } @changes;
+    my $at = "$host/ready-" . @ready;
+    mkdir $at, 0755;
+    next if attach('bind', $group->{own}, $at) != 0;
+    @$group{'at', 'paths', 'changes'} = ($at, \@paths, \@changes);
+    my ($of, $to) = (open_exactly($group->{of}), open_exactly($at));
+    if (grep { !attach_in($of, $to, @$_) } @{$group->{all}}) { drop_ready($group) } else { push @ready, $group }
+    for ($of, $to) { syscall($n{close}, $_) if $_ >= 0 }
+  }
+  syscall($n{close}, $_) for grep { $_ >= 0 } values %sources;
+  %sources = ();
+  # Until there is a command. A folder that changes isn't ready any more, and what was deleted there must not take up room.
+  my $both = '';
+  vec($both, $_, 1) = 1 for 0, $changes;
+  while (@ready) {
+    my $which = $both;
+    next if select($which, undef, undef, undef) <= 0;
+    if (vec $which, $changes, 1) {
+      my $events = "\0" x 16384;
+      my $got = syscall($n{read}, $changes, $events, 16384);
+      for (my $at = 0; $at < $got;) {
+        my ($number, undef, undef, $length) = unpack 'l L3', substr $events, $at, 16;
+        $at += 16 + $length;
+        drop_ready($of_change{$number}) if $of_change{$number};
+      }
+    }
+    last if vec $which, 0, 1;
+  }
+  syscall($n{close}, $changes);
+}
+sub drop_ready {
+  my ($group) = @_;
+  my $at = delete $group->{at} // return;
+  syscall($n{umount2}, $at, 2);
+  @ready = grep { $_ != $group } @ready;
+}
+# With what was made to mount it on, as the top folder is the sandbox's own.
+sub take_away {
+  my ($path) = @_;
+  syscall($n{umount2}, $path, 2);
+  rmdir $path or unlink $path;
+}
+# Whatever is mounted keeps its number for as long.
+sub which_one { return join ' ', (split / /, last_change($_[0]))[0, 1] }
+# Which file or folder it is, and when it was changed, in itself or in what is known of it. Nobody can set the last of these.
+sub last_change {
+  my ($path) = @_;
+  my $all = "\0" x 256;
+  return syscall($n{newfstatat}, -100, $path, $all, 0x100) == 0 ? join ' ', unpack 'Q2 x72 q4', $all : '';
+}
+# Takes out of the list what is ready for it.
+sub use_ready {
+  my ($text) = @_;
+  my $devices = "devices\0\0\0";
+  my ($same, @others) = (index($text, $devices) == 0 ? length $devices : -1);
+  for (@first) {
+    $same = -1 if $same >= 0 && (substr($text, $same, length $_->{said}) ne $_->{said} || which_one($_->{source}) ne $_->{which});
+    if ($same < 0) { unshift @others, $_->{path} } else { substr($text, $same, length $_->{said}) = '' }
+  }
+  take_away($_) for @others;
+  my ($from, %now) = (0);
+  for my $group (@ready) {
+    # They are in the same order. Two commands at once have different folders of their own for the same real one.
+    my $begin = index $text, $group->{said}, $from;
+    next if $begin < 0 || index($text, "\0bind\0$group->{own}\0$group->{seen}\0") < 0;
+    # More may go into the folder now.
+    pos($text) = $begin + length $group->{said};
+    next if $text !~ m{\G\0(?:\z|[^\0]*\0[^\0]*\0/)};
+    my @paths = @{$group->{paths}};
+    next if grep { ($now{$paths[$_]} //= last_change($paths[$_])) ne $group->{changes}[$_] } 0 .. $#paths;
+    substr($text, $begin, length $group->{said}) = '';
+    $from = $begin;
+    $ready{$group->{own}} = $group;
+  }
+  return $text;
+}
+# Puts such a folder in its place.
+sub put_ready {
+  my ($group, $path) = @_;
+  my ($at, $to) = ($group->{at}, folder_at($path));
+  my $is_done = $to >= 0 && syscall($n{move_mount}, -100, $at, $to, $itself, 0x40) == 0;
+  syscall($n{close}, $to) if $to >= 0;
+  return $is_done;
+}
+sub begin_mounts {
   syscall($n{unshare}, 0x20000) == 0 or failed('unshare');
   my ($empty, $null, $nothing) = ("$host/empty", "$host/null", "$host/real/dev/null");
   mkdir $empty, 0755;
@@ -286,8 +471,28 @@ sub make_mounts {
   close $file;
   attach('bind', $nothing, $null) == 0 or failed($null);
   close_mount($null);
+}
+sub make_mounts {
+  mount_all(@_);
+  syscall($n{mount}, $tmpfs, $host, $tmpfs, 7, $mode) == 0 or failed($host);
+}
+sub mount_all {
+  my @mounts = @_;
+  my ($of, $in, $of_path, $in_path) = (-1, -1);
   while (@mounts) {
     my ($kind, $source, $path) = splice @mounts, 0, 3;
+    if ($kind eq 'in') {
+      for ($of, $in) { syscall($n{close}, $_) if $_ >= 0 }
+      ($of_path, $in_path) = ($source, $path);
+      ($of, $in) = (open_exactly($of_path), open_exactly($in_path));
+      next;
+    }
+    if ($path ne '' && ord $path != 47) {
+      next if attach_in($of, $in, $kind, $source, $path);
+      # Older kernels, and what is missing.
+      $source = "$of_path/$path" if $source eq '';
+      $path = "$in_path/$path";
+    }
     if ($kind eq 'symlink') {
       my ($above, $name) = cut($path);
       my $in = folder_at($above);
@@ -297,7 +502,14 @@ sub make_mounts {
       next;
     }
     if ($kind eq 'closed') { close_mount($path); next }
-    if ($kind eq 'devices') { make_devices(); next }
+    if ($kind eq 'devices') { make_devices() unless $is_early; next }
+    if ($kind eq 'bind' && $ready{$source}) {
+      my $group = delete $ready{$source};
+      my $is_done = put_ready($group, $path);
+      # The rest of it, or all.
+      unshift @mounts, $is_done ? ('in', $group->{of}, $path, map { @$_ } @{$group->{apart}}) : split /\0/, substr($group->{said}, 1), -1;
+      next if $is_done;
+    }
     if ($kind eq 'link') {
       my ($made, $to) = (syscall($n{open_tree}, -100, $source, 0x80101), open_in_place($path));
       my $is_done = $made >= 0 && $to >= 0 && syscall($n{move_mount}, $made, $itself, $to, $itself, 0x44) == 0;
@@ -322,7 +534,6 @@ sub make_mounts {
       }
     }
   }
-  syscall($n{mount}, $tmpfs, $host, $tmpfs, 7, $mode) == 0 or failed($host);
 }
 `;
 
@@ -438,17 +649,21 @@ sub answered {
 }
 `;
 
-/** The part of the helper in Perl that watches. */
+/**
+ * The part of the helper in Perl that watches. All of it takes 5 ms to read, which is more than the mounts take. So only what
+ * every command needs is read at the start: that, and what finds out whether something a command does is about a watched
+ * folder. The rest is read when one of its parts is first called.
+ */
 export const PERL_WATCHER = String.raw`
-my ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, %closed, @asked);
-my (@later, $found, $found_in, @shown_roots);
-my $without_links = qr{${IS_WITHOUT_LINKS}};
+our ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, %closed, @asked);
+our (@later, $found, $found_in, @shown_roots);
+our $without_links = qr{${IS_WITHOUT_LINKS}};
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
 
-# Gets the other end of the filter from the process that has set it. Until then, that one waits.
-sub watch {
-  my (@folders, @covers);
+# What can be done while the mounts are made.
+my (@folders, @covers);
+sub begin_to_watch {
   my @all = fields(0, $watching);
   while (@all) {
     my ($kind, $first, $second) = splice @all, 0, 3;
@@ -462,6 +677,14 @@ sub watch {
   syscall($n{prlimit64}, 0, 7, 0, $most);
   substr($most, 0, 8) = substr $most, 8;
   syscall($n{prlimit64}, 0, 7, $most, 0);
+  my $real = "$host/real";
+  $whole = syscall($n{openat}, -100, $real, 0x280000, 0) if @with_trees || $has_own;
+  for (@folders) { know($_) if hold($_) || !$_->{git} }
+  $changes = syscall($n{inotify_init1}, 0x80800);
+  for (grep { !$_->{git} } @folders) { watch_real($_) }
+}
+# Gets the other end of the filter from the process that has set it. Until then, that one waits.
+sub watch {
   my $process = syscall($n{pidfd_open}, $command, 0);
   $listener = $process < 0 ? -1 : syscall($n{pidfd_getfd}, $process, $listener, 0);
   return 0 if $listener < 0;
@@ -473,16 +696,11 @@ sub watch {
   return 0 if $open < 0;
   $view = "/proc/self/fd/$open";
   @top = stat $view;
-  my $real = "$host/real";
-  $whole = syscall($n{openat}, -100, $real, 0x280000, 0) if @with_trees || $has_own;
   open $space, '<', "/proc/$command/ns/mnt" or return 0;
   open $own_space, '<', '/proc/self/ns/mnt' or return 0;
-  for (@folders) { know($_) if hold($_) || !$_->{git} }
-  $changes = syscall($n{inotify_init1}, 0x80800);
   for (grep { !$_->{git} } @folders) {
     # Where the folders of all running commands are.
     ($_->{commands} = substr $_->{at}, length "$host/real") =~ s{[^/]+/[^/]+\z}{};
-    watch_real($_);
     my $added = syscall($n{inotify_add_watch}, $changes, $_->{at}, 0x10003c4);
     $made_in{$added} = $_ if $added >= 0;
     $must_look = 1 if $added < 0;
@@ -584,7 +802,7 @@ sub cover_again {
     syscall($n{close}, $open) if $open >= 0;
     $open = -1;
   }
-  return close_way(\%way) if $open < 0;
+  if ($open < 0) { close_way(\%way) if %way; return }
   my @s = stat "/proc/self/fd/$open";
   my $is_folder = -d _;
   my $seen = "$view$path";
@@ -598,54 +816,10 @@ sub cover_again {
   show($c->{fixed} ? $open : $is_folder ? "$host/empty" : "$host/real/dev/null", $path, 1, $is_apart) unless $is_covered;
   # Under another name it stays out of reach, as it may get its old one back. It is held, so that nothing else has its number.
   syscall($n{close}, $open) unless $is_apart && !$closed{"$s[0] $s[1]"}++;
-  close_way(\%way);
-}
-# The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
-# again. Returns how many have been, and notes in $way for each what it had, and what it has now.
-sub open_way {
-  my ($c, $way) = @_;
-  my ($at, $done) = ("$host/real$c->{root}", 0);
-  for (split m{/}, substr $c->{path}, 1 + length $c->{root}) {
-    my $open = open_exactly($at);
-    last if $open < 0;
-    my $mode = (stat "/proc/self/fd/$open")[2] & 07777;
-    my $more = ($c->{was_open}{$at} ? 0500 : 0100) & ~$mode;
-    if ($more && chmod $mode | $more, "/proc/self/fd/$open") { $way->{$at} = [$mode, $mode | $more]; $done += 1 }
-    syscall($n{close}, $open);
-    $at .= "/$_";
-  }
-  return $done;
-}
-# Closes these again as the command had, unless it has changed them since. What is in a folder comes first.
-sub close_way {
-  my ($way) = @_;
-  for my $at (sort { length $b <=> length $a } keys %$way) {
-    my $open = open_exactly($at);
-    next if $open < 0;
-    my ($before, $opened) = @{$way->{$at}};
-    chmod $before, "/proc/self/fd/$open" if ((stat "/proc/self/fd/$open")[2] & 07777) == $opened;
-    syscall($n{close}, $open);
-  }
-}
-# The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
-sub open_project {
-  my $done = 0;
-  for my $f (grep { $_->{project} } values %known) {
-    my ($own, $real) = map { (stat $_)[2] } $f->{at}, $f->{real};
-    $done += chmod $own & 07777, $f->{real} if defined $own && defined $real && ($own & 0300) == 0300 && ($real & 0300) != 0300;
-  }
-  return $done;
+  close_way(\%way) if %way;
 }
 
 ${PERL_ANSWERS}
-sub act_more {
-  my ($number, @given) = @_;
-  my $here = 0xffffff9c;
-  return change_mode($here, @given) if $number == $n{chmod};
-  return put_link($here, $given[0], $here, $given[1]) if $number == $n{link};
-  return $number == $n{linkat} ? put_link(@given[0 .. 3]) : change_mode(@given);
-}
-
 # With $is_target, something is to be renamed to that: also to new settings for Git.
 sub place_of {
   my ($folder, $at, $is_target) = @_;
@@ -695,6 +869,88 @@ sub place_of {
   # that they are somewhere else.
   return ($found->{copy}, $name) if $has_copy && ($name eq 'config.lock' || $is_target && $name eq 'config');
   return ($found, $name, $found->{never}{$name});
+}
+# Opens a path to refer to it, from the top folder of the command or of the whole computer.
+sub open_in {
+  my ($top, $path) = @_;
+  my $how = pack 'Q3', 0x280000, 0, 0x10;
+  my $open = syscall($n{openat2}, $top =~ /(\d+)\z/ ? $1 + 0 : -1, $path, $how, 24);
+  return if $open < 0;
+  push @opened, $open;
+  return $open;
+}
+sub remove {
+  my ($folder, $at, $flags) = @_;
+  my ($f, $name) = place_of($folder, $at) or return;
+  return remove_there($f, $name, $flags);
+}
+sub make_file {
+  my ($id, $folder, $at, $flags, $mode) = @_;
+  # Openings that make no file come here as well where there are submodules.
+  return unless $flags & 0100 || @with_modules && $flags & 3;
+  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  return make_file_there($id, $f, $name, $is_closed, $flags, $mode);
+}
+sub make_folder {
+  my ($folder, $at, $mode) = @_;
+  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  return make_folder_there($f, $name, $is_closed, $mode);
+}
+sub read_changes {
+  my $events = "\0" x 16384;
+  my $got = syscall($n{read}, $changes, $events, 16384);
+  return 0 if $got <= 0;
+  note_changes($events, $got);
+  return 1;
+}
+
+my $has_rest;
+sub AUTOLOAD {
+  my $called = our $AUTOLOAD;
+  $has_rest++ or eval <<'END_OF_REST' . '; 1' or print STDERR $@;
+# The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
+# again. Returns how many have been, and notes in $way for each what it had, and what it has now.
+sub open_way {
+  my ($c, $way) = @_;
+  my ($at, $done) = ("$host/real$c->{root}", 0);
+  for (split m{/}, substr $c->{path}, 1 + length $c->{root}) {
+    my $open = open_exactly($at);
+    last if $open < 0;
+    my $mode = (stat "/proc/self/fd/$open")[2] & 07777;
+    my $more = ($c->{was_open}{$at} ? 0500 : 0100) & ~$mode;
+    if ($more && chmod $mode | $more, "/proc/self/fd/$open") { $way->{$at} = [$mode, $mode | $more]; $done += 1 }
+    syscall($n{close}, $open);
+    $at .= "/$_";
+  }
+  return $done;
+}
+# Closes these again as the command had, unless it has changed them since. What is in a folder comes first.
+sub close_way {
+  my ($way) = @_;
+  for my $at (sort { length $b <=> length $a } keys %$way) {
+    my $open = open_exactly($at);
+    next if $open < 0;
+    my ($before, $opened) = @{$way->{$at}};
+    chmod $before, "/proc/self/fd/$open" if ((stat "/proc/self/fd/$open")[2] & 07777) == $opened;
+    syscall($n{close}, $open);
+  }
+}
+# The command has opened a folder of the project that was closed: so is the real one, before anything is made there.
+sub open_project {
+  my $done = 0;
+  for my $f (grep { $_->{project} } values %known) {
+    my ($own, $real) = map { (stat $_)[2] } $f->{at}, $f->{real};
+    $done += chmod $own & 07777, $f->{real} if defined $own && defined $real && ($own & 0300) == 0300 && ($real & 0300) != 0300;
+  }
+  return $done;
+}
+
+sub act_more {
+  my ($number, @given) = @_;
+  my $here = 0xffffff9c;
+  return change_mode($here, @given) if $number == $n{chmod};
+  return put_link($here, $given[0], $here, $given[1]) if $number == $n{link};
+  return $number == $n{linkat} ? put_link(@given[0 .. 3]) : change_mode(@given);
 }
 
 # The submodules of a repository: which of their Git folders this is, or a folder in one. There can be thousands of them, so
@@ -825,15 +1081,6 @@ sub begin_tree {
   hold_in($t, $t->{above}, $t->{tree}) && $t->{number} eq $number or return 0;
   return show_folders($t, sub { return is_closed_to($t, "/$_[0]") });
 }
-# Opens a path to refer to it, from the top folder of the command or of the whole computer.
-sub open_in {
-  my ($top, $path) = @_;
-  my $how = pack 'Q3', 0x280000, 0, 0x10;
-  my $open = syscall($n{openat2}, $top =~ /(\d+)\z/ ? $1 + 0 : -1, $path, $how, 24);
-  return if $open < 0;
-  push @opened, $open;
-  return $open;
-}
 sub real_at { my $open = open_in($whole, $_[0]) // return; return "/proc/self/fd/$open" }
 sub may_change {
   my ($path) = @_;
@@ -922,9 +1169,8 @@ sub drop_other {
   unlink $real if defined $link ? -l _ && readlink($real) eq $link : $s[0] == $disk && $s[1] == $number;
 }
 
-sub remove {
-  my ($folder, $at, $flags) = @_;
-  my ($f, $name) = place_of($folder, $at) or return;
+sub remove_there {
+  my ($f, $name, $flags) = @_;
   if ($f->{in_trees}) { my $error = remove_in_tree($f, $name, $flags & 0x200); return $error if defined $error }
   my ($path, $here) = ("$f->{real}/$name", "$f->{at}/$name");
   my $is_real = $f->{git} || shown($f, $name);
@@ -1135,13 +1381,9 @@ sub replace {
   return $done;
 }
 
-sub make_file {
-  my ($id, $folder, $at, $flags, $mode) = @_;
-  # Openings that make no file come here as well where there are submodules.
-  my $may_make = $flags & 0100;
-  return unless $may_make || @with_modules && $flags & 3;
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
-  return unless $f->{project} ? $may_make && !defined shown($f, $name) : $f->{git} && !defined $f->{trees};
+sub make_file_there {
+  my ($id, $f, $name, $is_closed, $flags, $mode) = @_;
+  return unless $f->{project} ? $flags & 0100 && !defined shown($f, $name) : $f->{git} && !defined $f->{trees};
   return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
   return if is_only_its_own($f, $name);
   my $path = "$f->{real}/$name";
@@ -1160,9 +1402,8 @@ sub make_file {
   return;
 }
 
-sub make_folder {
-  my ($folder, $at, $mode) = @_;
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+sub make_folder_there {
+  my ($f, $name, $is_closed, $mode) = @_;
   return unless $f->{project} ? !defined shown($f, $name) : $f->{git};
   return make_tree($f, $name, $mode) if defined $f->{trees};
   return if $f->{in_trees} && ($is_closed || is_shut($f));
@@ -1302,9 +1543,8 @@ sub renew_all {
 sub look { for (grep { !$_->{git} } values %known) { follow($_); renew_all($_) } }
 sub is_open { my $mode = (stat $_[0]{at})[2] // 0; return ($mode & 0300) == 0300 }
 
-sub read_changes {
-  my $events = "\0" x 16384;
-  my $got = syscall($n{read}, $changes, $events, 16384);
+sub note_changes {
+  my ($events, $got) = @_;
   my (%which, @done, %covers, %written, %again, $is_found);
   for (my $at = 0; $at < $got;) {
     my ($number, $what, undef, $length) = unpack 'l L3', substr $events, $at, 16;
@@ -1341,7 +1581,10 @@ sub read_changes {
   # Last, because the command may only just have been shown the folder that it is in.
   cover_again($_, 1) for grep { !defined $_->{fixed} } values %covers;
   close_found() if $is_found;
-  return $got > 0;
+}
+END_OF_REST
+  defined &$called or failed($called);
+  goto &$called;
 }
 `;
 
@@ -1724,7 +1967,18 @@ const makeDevices = () => {
   if (!does("mount", "devpts", made + "/pts", "devpts", 10, "newinstance,ptmxmode=0666,mode=620")) failed(made + "/pts");
   if (!does("mount", made, "/dev", 0, 8192, 0)) failed("/dev");
 };
+// Mounts something in an open folder, from there in another one or from a source: one call for what, and one for where.
+const sources = new Map();
+const attachIn = (from, folder, kind, source, name) => {
+  if (source && !sources.has(source)) sources.set(source, openExactly(source));
+  const tree = source ? call("open_tree", sources.get(source), "", 0x89001) : call("open_tree", from, name, 0x88101);
+  if (tree < 0) return false;
+  const isDone = (!kind.startsWith("ro") || does("mount_setattr", tree, "", 0x9000, CLOSED(), 32)) && does("move_mount", tree, "", folder, name, 4);
+  call("close", tree);
+  return isDone;
+};
 const makeMounts = (mounts) => {
+  let [from, folder, fromPath, folderPath] = [-1, -1];
   if (!does("unshare", 0x20000)) failed("unshare");
   const [empty, nothing] = [host + "/empty", host + "/null"];
   call("mkdir", empty, 0o755);
@@ -1734,6 +1988,18 @@ const makeMounts = (mounts) => {
   closeMount(nothing);
   for (let i = 0; i + 2 < mounts.length; i += 3) {
     let [kind, source, path] = mounts.slice(i, i + 3);
+    if (kind === "in") {
+      for (const open of [from, folder]) if (open >= 0) call("close", open);
+      [fromPath, folderPath] = [source, path];
+      [from, folder] = [openExactly(source), openExactly(path)];
+      continue;
+    }
+    if (path && !path.startsWith("/")) {
+      if (attachIn(from, folder, kind, source, path)) continue;
+      // Older kernels, and what is missing.
+      source ||= fromPath + "/" + path;
+      path = folderPath + "/" + path;
+    }
     if (kind === "symlink") {
       const [above, name] = cut(path);
       const folder = folderAt(above);
@@ -1806,9 +2072,9 @@ const WITHOUT_LINKS = /${IS_WITHOUT_LINKS}/;
 // Told when somebody opens a file whose writers are just being looked for: SIGIO.
 call("rt_sigaction", 29, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
 
-// Gets the other end of the filter from the process that has set it. Until then, that one waits.
-const watch = () => {
-  const [folders, covers] = [[], []];
+// What can be done while the mounts are made.
+const [folders, covers] = [[], []];
+const beginToWatch = () => {
   const parts = fields(0, watching);
   for (let i = 0; i + 2 < parts.length; i += 3) {
     const [kind, first, second] = parts.slice(i, i + 3);
@@ -1821,6 +2087,13 @@ const watch = () => {
   const most = new BigUint64Array(2);
   call("prlimit64", 0, 7, 0, most);
   call("prlimit64", 0, 7, most.fill(most[1]), 0);
+  if (withTrees.length || hasOwn) whole = call("openat", -100, host + "/real", 0x280000, 0);
+  for (const f of folders) if (hold(f) || !f.isGit) know(f);
+  changes = call("inotify_init1", 0x80800);
+  for (const f of folders) if (!f.isGit) watchReal(f);
+};
+// Gets the other end of the filter from the process that has set it. Until then, that one waits.
+const watch = () => {
   const process = call("pidfd_open", command, 0);
   listener = process < 0 ? -1 : call("pidfd_getfd", process, listener, 0);
   if (listener < 0) return false;
@@ -1830,16 +2103,12 @@ const watch = () => {
   if (root < 0) return false;
   view = "/proc/self/fd/" + root;
   top = stat(view);
-  if (withTrees.length || hasOwn) whole = call("openat", -100, host + "/real", 0x280000, 0);
   space = call("open", "/proc/" + command + "/ns/mnt", 0x80000, 0);
   ownSpace = call("open", "/proc/self/ns/mnt", 0x80000, 0);
   if (space < 0 || ownSpace < 0) return false;
-  for (const f of folders) if (hold(f) || !f.isGit) know(f);
-  changes = call("inotify_init1", 0x80800);
   for (const f of folders.filter(({ isGit }) => !isGit)) {
     // Where the folders of all running commands are.
     f.commands = f.at.slice((host + "/real").length).replace(/[^/]+\/[^/]+$/, "");
-    watchReal(f);
     const added = call("inotify_add_watch", changes, f.at, 0x10003c4);
     if (added >= 0) madeIn.set(added, f);
     else mustLook = true;
@@ -2654,6 +2923,7 @@ const readChanges = () => {
 };
 const isOpen = (f) => (stat(f.at)?.permissions & 0o300) === 0o300;
 
+if (watching) beginToWatch();
 let listener = readNumber(said[0]) ?? -1;
 if (watching && listener >= 0 && !watch()) failed("watching");
 call("write", told[1], new Int32Array([1]), 4);

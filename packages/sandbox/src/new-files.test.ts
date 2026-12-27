@@ -94,6 +94,35 @@ describe('new files of a command whose folder is the home folder', () => {
     expect(['second.txt', 'taken.txt', '.config/set', 'n', '.bashrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.bashrc', 'key']);
   });
 
+  test('a command sees what has changed since the last one, whose mounts are ready for it, also when two start at once', async () => {
+    if (!hasBubblewrap) return;
+    const run = (command: string) => runContained(['sh', '-c', command], {
+      cwd: join(home, 'project'), useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
+    });
+    await run('true');
+    const names = ['first', 'second', 'third', 'fourth'];
+    for (const [i, name] of names.entries()) {
+      // The next sandbox is started right after a command.
+      await new Promise((done) => { setImmediate(done); });
+      writeFileSync(join(home, 'beside'), name);
+      renameSync(join(home, 'beside'), join(home, 'taken.txt'));
+      mkdirSync(join(home, '.config', name));
+      writeFileSync(join(home, '.config', name, 'x'), name);
+      // All that is there of these names, and nothing of what is protected.
+      const before = names.slice(0, i).sort().map((one) => `was-${one}/x ${one}`);
+      const seen = [`taken.txt ${name}`, `.config/${name}/x ${name}`, ...(before.length > 0 ? before : ['was-*/x ']), '.ssh/id ', ''].join('\n');
+      // The second one ends first. So the next sandbox has its mounts, and is used by a command with the folders of the other one.
+      const look = 'cd ~ && for one in taken.txt .config/*/x was-*/x .ssh/id; do echo "$one $(cat "$one")"; done';
+      for (let time = 0; time < 2; time += 1) {
+        const both = await Promise.all([`${look}; until [ -e /tmp/${name}-${time} ]; do :; done`, `${look}; : > /tmp/${name}-${time}`].map(run));
+        expect(both.map(({ stdout }) => stdout)).toEqual([seen, seen]);
+        await new Promise((done) => { setImmediate(done); });
+      }
+      renameSync(join(home, '.config', name), join(home, `was-${name}`));
+      await run('true');
+    }
+  });
+
   test('what is protected stays closed while another program replaces it, and what is made beside it is there for everybody at once', async () => {
     const bwrap = detectBubblewrapPath();
     if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;

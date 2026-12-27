@@ -11,7 +11,6 @@ import {
 import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
-  NotReachedError,
   SignInRefusedError,
   createInitialClientState,
   isWithCookie,
@@ -230,7 +229,7 @@ function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: reado
       // A first connection is tried once. One that is resumed is tried until it is there.
       const client = pool.getClient(envId);
       const { connection, lastError } = client?.getState() ?? {};
-      if (connection === 'disconnected' && lastError instanceof NotReachedError && !client?.isClosed) await client?.resume();
+      if (connection === 'disconnected' && lastError && !(lastError instanceof SignInRefusedError) && !client?.isClosed) await client?.resume();
     })
     .catch(() => {});
 }

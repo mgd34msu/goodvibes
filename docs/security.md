@@ -36,7 +36,7 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 ### Passwords & Keys: Readable in Your Work, Hidden in Logs (`@goodvibes/redaction`)
 
 - **The agent reads and writes what is there**: A password, key or card number in a file, a command's output, a web page, a mail or your message reaches the agent as it is, and it can use it like any other text. The conversation, exported sessions, shared links and hand-offs to another machine hold the same text.
-- **Logs are cleaned**: The service's log output, telemetry and traces, and support bundles have passwords, keys, tokens and payment card numbers replaced by `[REDACTED]`.
+- **Logs are cleaned**: The service's log output, telemetry and traces, and support bundles have passwords, keys, tokens and payment card numbers replaced by `[REDACTED]`. Of the address of a server you entered, such as your own GitLab, they show its name and port only.
 - **Deterministic tiers**:
   - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal text to `[REDACTED]`.
   - `export`: Takes out the home folder, the user name and the owner profile (used for exported sessions, shared links, and every device or sign-in without full rights, also while a reply is still being written; you and what has full rights get it as it was written, a program that uses `/v1`, `/v1/runs` or A2A too). Passwords stay readable, so treat an export as you treat the session itself.

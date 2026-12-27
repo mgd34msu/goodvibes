@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isAtServerOf, placesOfOlderKeys, signInFor, whyNotSent } from '@goodvibes/contracts';
+import { redactLogText } from '@goodvibes/redaction';
 import {
   decryptSecretEntryValue,
   EncryptedSecretsStore,
@@ -139,6 +140,22 @@ describe('@goodvibes/secrets', () => {
         GITLAB_TOKEN: 'https://gitlab.com',
         BITBUCKET_TOKEN: '',
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('of a stored address a log shows the server alone, and of the address of a webhook nothing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const [login, path, query] = ['login', 'path', 'query'].map((what) => ['made', 'up', what, '13579'].join('-'));
+      const hook = ['https://hooks.example.test', 'services', path].join('/');
+      store.setAll({ SEARXNG_URL: `https://ana:${login}@search.example.test:8443/${path}/?token=${query}`, IMAP_HOST: 'mail.example.test', 'hooks.url.one': hook });
+      const line = `https://ana:${login}@search.example.test:8443/${path}/?token=${query} https://search.example.test:8443/${path}/?token=${query} ${query} mail.example.test ${hook}/more`;
+      expect(redactLogText(line, { secretValues: store.allSecretValuesForRedaction() })).toBe(
+        'https://[REDACTED]@search.example.test:8443/[REDACTED] https://search.example.test:8443/[REDACTED] [REDACTED] mail.example.test [REDACTED]/more',
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

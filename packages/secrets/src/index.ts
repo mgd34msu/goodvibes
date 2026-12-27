@@ -28,6 +28,7 @@ import {
   KEYS_FOR_SERVERS,
   type ListedKeys,
   noteAfter,
+  savedServerAddress,
   type SecretChanges,
   type StoredKeys,
   unrefTimer,
@@ -38,6 +39,7 @@ import {
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
+import { knownValuesOfAddress } from '@goodvibes/redaction';
 import { asTyped } from '@goodvibes/sandbox';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
@@ -2444,13 +2446,19 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Return all stored plaintext values AND extracted sensitive leaf fields from JSON-serialized
    * vault blobs (`payments.card.*`, `email.account.*`, `calendar.account.*`, `mcp.*`) so redaction
-   * guarantees zero leakage across all surfaces.
+   * guarantees zero leakage across all surfaces. The name of the server in an address entered for one stays readable.
    */
   allSecretValuesForRedaction(): string[] {
     this.syncFromDiskIfChanged();
     const out = new Set<string>();
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (!classifyCredentialScope(key)?.isOpen) collectRedactionStringsFromValue(entry.value, out);
+      if (classifyCredentialScope(key)?.isOpen) continue;
+      const address = savedServerAddress(key, entry.value);
+      if (address === undefined) collectRedactionStringsFromValue(entry.value, out);
+      else for (const known of knownValuesOfAddress(address)) out.add(known);
+      // The address may be kept in another program, such as 1Password.
+      const kept = savedServerAddress(key, this.externalRefCache.get(entry.value.trim())?.value ?? '');
+      if (kept !== undefined) for (const known of knownValuesOfAddress(kept)) this.externalRedactionValues.add(known);
     }
     const now = this.nowFn();
     for (const [ref, cached] of this.externalRefCache.entries()) {

@@ -98,6 +98,7 @@ export {
   noteAfter,
   placesOfOlderKeys,
   readEntered,
+  savedServerAddress,
   signInFor,
   usableKey,
   whyNotSent,

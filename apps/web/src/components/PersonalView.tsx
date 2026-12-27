@@ -267,8 +267,15 @@ export function PersonalView(props: {
   const readTab = async (from: Asker, targetTab: PersonalTab): Promise<() => void> => {
     if (targetTab === 'calendar') {
       // The events load beside this, a month at a time
-      const loaded = await loadCalendars(from);
-      return () => setCalendars(loaded);
+      const [loaded, owner] = await Promise.all([
+        loadCalendars(from),
+        // The own address counts for answering invitations. The profile may be switched off.
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}).catch(insteadOf(undefined)),
+      ]);
+      return () => {
+        setCalendars(loaded);
+        if (owner) showOwner(owner.profile ?? {});
+      };
     }
     if (targetTab === 'payments') {
       const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
@@ -288,7 +295,7 @@ export function PersonalView(props: {
     }
     if (targetTab === 'profile') {
       const [res, notesRes] = await Promise.all([
-        from.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
+        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}),
         from.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}),
       ]);
       return () => {
@@ -960,7 +967,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
-            ownerEmail={ownerEmail}
+            ownerEmail={storedOwner.email ?? ''}
             onNotify={onNotify}
           />
         </div>

@@ -5,8 +5,10 @@ import {
   type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
 } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { AttemptTotal } from './ConversationTotal.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
@@ -80,36 +82,32 @@ export function AttemptComparison(props: {
 }) {
   const { client, contractId, status, criteria, attempts, onWinnerPicked, onNotify } = props;
   /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
-  const [clickedId, setClickedId] = useState('');
-  const [leftId, setLeftId] = useState<string>('');
-  const [rightId, setRightId] = useState<string>('');
-  const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  const [clickedId, setClickedId] = usePlaceState(`attempts.clicked ${contractId}`, '');
+  const [leftId, setLeftId] = usePlaceState(`attempts.left ${contractId}`, '');
+  const [rightId, setRightId] = usePlaceState(`attempts.right ${contractId}`, '');
+  const [expandedDiffId, setExpandedDiffId] = usePlaceState<string | null>(`attempts.changes ${contractId}`, null);
   /** The attempt whose text is shown whole, not only its start. */
-  const [wholeId, setWholeId] = useState<string | null>(null);
+  const [wholeId, setWholeId] = usePlaceState<string | null>(`attempts.whole ${contractId}`, null);
   const [confirmPick, setConfirmPick] = useState<ContractAttemptView | null>(null);
   const [promoting, setPromoting] = useState(false);
   const promotingRef = useRef(false);
   const promoteGenRef = useRef(0);
   const [judgingIds, setJudgingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [verdicts, setVerdicts] = useState<Readonly<Record<string, JudgeVerdict & { readonly work: string }>>>({});
-  const mountedRef = useRef(true);
+  const isThere = useIsThere();
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeContractIdRef = useRef<string>(contractId);
   activeContractIdRef.current = contractId;
   const isCurrentContext = (reqClient: GoodVibesClient | null, reqContractId: string): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && activeContractIdRef.current === reqContractId;
+    isThere.current && activeClientRef.current === reqClient && activeContractIdRef.current === reqContractId;
 
+  const shownFor = useRef({ client, contractId });
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      promoteGenRef.current += 1;
-      promotingRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
+    const before = shownFor.current;
+    shownFor.current = { client, contractId };
+    // Its tab is opened again, or the page has only now found its computer
+    if (before.contractId === contractId && (before.client === client || !before.client)) return;
     promoteGenRef.current += 1;
     promotingRef.current = false;
     setPromoting(false);

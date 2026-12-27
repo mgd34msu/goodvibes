@@ -828,7 +828,7 @@ export function WorkView(props: {
         </div>
       )}</Tab>
 
-      {subTab === 'fleet' && (
+      <Tab id="fleet" shown={subTab}>{subTab === 'fleet' && (
         <div className="gv-dest-grid">
           <div className="gv-card">
             <strong>Chats ({state.sessions.length})</strong>
@@ -847,7 +847,7 @@ export function WorkView(props: {
             ))}
           </div>
         </div>
-      )}
+      )}</Tab>
 
       <Tab id="usage" shown={subTab}>{subTab === 'usage' && (
         <>

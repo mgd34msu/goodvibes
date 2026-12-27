@@ -5,6 +5,7 @@
 import { APPROVAL_HOTKEY_GRACE_MS } from './approval-hotkey-guard.ts';
 import { controlOf, FIELD, isForAnother, watchPlaces } from './click-place.ts';
 import { NOTICES_ID } from './modal-portal.ts';
+import { messageField } from './notice-place.ts';
 
 let movedAt = -Infinity;
 let pressedIn: EventTarget | null = null;
@@ -64,10 +65,46 @@ const isWriting = (target: EventTarget | null, key: string): boolean =>
   || (target instanceof HTMLElement && target.isContentEditable)
   || (key === ' ' && target instanceof HTMLInputElement && !/^(?:checkbox|radio|button|submit|reset|file|color|range)$/.test(target.type));
 
+/** What stood where a letter was begun since the last key. */
+let beganOver: string | undefined;
+/** The same for the key that is just being pressed: Safari can begin the letter before it tells of the key. */
+let beganBefore: string | undefined;
+let mark = '';
+let isWithoutKeys: HTMLElement | null = null;
+
+/**
+ * Option+N on a Mac also begins a letter, with the mark `˜` in the field. When it is a shortcut here, the field loses the
+ * keyboard until the next key goes down or up: then no mark gets into it, and the system forgets the letter.
+ */
+export function dropBegunLetter(): void {
+  const field = document.activeElement;
+  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return;
+  mark = '';
+  field.blur();
+  isWithoutKeys = field;
+  const end = field.selectionStart;
+  if (beganBefore === undefined || end === null || !field.value.slice(0, end).endsWith(mark)) return;
+  field.setRangeText(beganBefore, end - mark.length, end, 'select');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function giveKeysBack(): void {
+  if (!isWithoutKeys) return;
+  // The field can have gone with its page.
+  const field = isWithoutKeys.isConnected ? isWithoutKeys : messageField();
+  isWithoutKeys = null;
+  if (document.activeElement === document.body) field?.focus({ preventScroll: true });
+}
+
 function onKeyDown(event: KeyboardEvent): void {
   const { key, repeat, target } = event;
   lastKey = key;
-  if (!repeat) countPress(false);
+  beganBefore = beganOver;
+  beganOver = undefined;
+  if (!repeat) {
+    countPress(false);
+    giveKeysBack();
+  }
   if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
   const isNew = performance.now() - movedAt < APPROVAL_HOTKEY_GRACE_MS;
   isTaken = repeat
@@ -104,8 +141,12 @@ export function onePress(): void {
     changesAt(target).count += 1;
     if (target) typedAt.set(target, performance.now());
   }, true);
+  window.addEventListener('compositionstart', ({ data }) => { beganOver = data; }, true);
+  window.addEventListener('compositionend', ({ data }) => { mark = data; }, true);
   // The space bar presses a button when it is let go.
   window.addEventListener('keyup', (event) => {
+    beganOver = undefined;
+    giveKeysBack();
     if (event.key === ' ' && isTaken) event.preventDefault();
   }, true);
 }

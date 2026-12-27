@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
+import { isInConversation } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -111,7 +112,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
     if (isConnected) void loadMessages();
   }, [client, isConnected, sessionId, activeLeafId, messagesAsOf(session)]);
 
-  const messages = tree ? branchesOf(tree).shown.filter(({ role }) => role !== 'system') : [];
+  const messages = tree ? branchesOf(tree).shown.filter(isInConversation) : [];
   const target = messages.some(({ id }) => id === chosen) ? chosen : '';
   const add = async (): Promise<void> => {
     const emptied = emptiedSince();

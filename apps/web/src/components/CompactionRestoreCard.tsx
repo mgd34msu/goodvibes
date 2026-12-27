@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -47,7 +47,10 @@ export function CompactionRestoreCard(props: {
   readonly isConnected: boolean;
   readonly messageCount: number;
   readonly disabled?: boolean | undefined;
+  /** The summary the chat has, when this stands in its place. */
   readonly handoffText?: string | undefined;
+  /** What can be done from that place. */
+  readonly actions?: ReactNode | undefined;
   readonly snapshotsOverride?: readonly CompactionSnapshotSummary[] | undefined;
   readonly onRestored: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -59,6 +62,7 @@ export function CompactionRestoreCard(props: {
     messageCount,
     disabled = false,
     handoffText,
+    actions,
     snapshotsOverride,
     onRestored,
     onNotify,
@@ -115,70 +119,77 @@ export function CompactionRestoreCard(props: {
   useEffect(() => setSnapshots(snapshotsOverride ? [...snapshotsOverride] : []), [client, sessionId, snapshotsOverride]);
   useReadingByItself(client, isConnected, messageCount, load, sessionId);
 
-  const latest = snapshots[0];
+  // The summary in the chat is the newest made by hand: one the agent made by itself changes nothing there. A copy of a chat has none of its own.
+  const shown = handoffText === undefined ? snapshots[0] : snapshots.find(({ trigger }) => trigger === 'manual');
+  const others = snapshots.filter((snap) => snap !== shown);
   const reading = readings[sessionId ?? ''];
   const problem = reading?.problem === undefined
     ? null
     : <ReadingLine reading={reading} what="The times this chat was shortened" onLoad={() => load({ isByPerson: true })} />;
-  if (!latest) return problem;
-  const { compactedCount, savedTokens, savedPercent } = computeCompactionSavings(latest);
-  const effectiveHandoff = (handoffText ?? latest.handoffText ?? '').trim();
+  if (!shown && handoffText === undefined) return problem;
+  const { compactedCount, savedTokens, savedPercent } = shown ? computeCompactionSavings(shown) : { compactedCount: 0, savedTokens: 0, savedPercent: 0 };
+  const effectiveHandoff = (handoffText ?? shown?.handoffText ?? '').trim();
   const restoreBlocked = disabled || restoring;
 
   return (
     <>
       {problem}
       <div className="gv-compaction-card gv-compaction-restore-card" role="region" aria-label="How the chat was shortened">
-        <div className="gv-row-between">
+        <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
           <button
             type="button"
             className="gv-icon-btn"
-            style={{ padding: 0, color: 'var(--text-primary)' }}
+            style={{ padding: 0, color: 'var(--text-primary)', textAlign: 'left' }}
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             <History size={13} />
             <strong>
-              Shortened for the model{compactedCount > 0 ? `: ${latest.messagesBefore} messages became ${latest.messagesAfter}` : ''}
+              Shortened for the model{shown && compactedCount > 0 ? `: ${shown.messagesBefore} messages became ${shown.messagesAfter}` : ''}
             </strong>
           </button>
-          <div className="gv-row">
+          <div className="gv-row" style={{ flexWrap: 'wrap' }}>
             {savedTokens > 0 && (
               <span className="gv-pill gv-pill-ok">
                 about {savedTokens.toLocaleString()} tokens less{savedPercent > 0 ? ` (${savedPercent}%)` : ''}
               </span>
             )}
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={restoreBlocked}
-              title={disabled ? WAIT : undefined}
-              onClick={() => setConfirmSnap(latest)}
-            >
-              <RotateCcw size={12} /> Undo the shortening…
-            </button>
+            {shown && (
+              <button
+                type="button"
+                className="gv-btn"
+                disabled={restoreBlocked}
+                title={disabled ? WAIT : undefined}
+                onClick={() => setConfirmSnap(shown)}
+              >
+                <RotateCcw size={12} /> Undo the shortening…
+              </button>
+            )}
+            {actions}
           </div>
         </div>
         {expanded && (
           <div className="gv-dest-stack" style={{ marginTop: 4 }}>
-            <div className="gv-muted">
-              {new Date(latest.timestamp).toLocaleString()}, {latest.trigger === 'manual' ? 'by you' : 'by itself, because the chat was getting too long for the model'}.
-              {' '}Before about {latest.tokensBeforeEstimate.toLocaleString()} tokens, after it about {latest.tokensAfterEstimate.toLocaleString()}.
-            </div>
-            {effectiveHandoff && (
-              <div className="gv-compaction-handoff">
-                <div className="gv-section-label">What the model reads instead</div>
-                <pre className="gv-code" style={{ whiteSpace: 'pre-wrap' }}>{effectiveHandoff}</pre>
+            {shown && (
+              <div className="gv-muted">
+                {new Date(shown.timestamp).toLocaleString()}, {shown.trigger === 'manual' ? 'by you' : 'by itself, because the chat was getting too long for the model'}.
+                {' '}Before about {shown.tokensBeforeEstimate.toLocaleString()} tokens, after it about {shown.tokensAfterEstimate.toLocaleString()}.
               </div>
             )}
-            {snapshots.length > 1 && (
+            {effectiveHandoff && (
+              <div className="gv-compaction-handoff">
+                <div className="gv-section-label">The summary for the model</div>
+                <pre className="gv-code" style={{ maxHeight: 360, overflow: 'auto', overflowWrap: 'anywhere' }}>{effectiveHandoff}</pre>
+              </div>
+            )}
+            {others.length > 0 && (
               <div className="gv-dest-stack">
-                <div className="gv-section-label">Shortened earlier</div>
-                {snapshots.slice(1).map((snap) => {
+                <div className="gv-section-label">Also shortened</div>
+                {others.map((snap) => {
                   const s = computeCompactionSavings(snap);
                   return (
-                    <div key={snap.snapshotId} className="gv-row-between">
+                    <div key={snap.snapshotId} className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                       <span>
                         {new Date(snap.timestamp).toLocaleString()}: {snap.messagesBefore} messages became {snap.messagesAfter}
                         {s.savedPercent > 0 ? `, ${s.savedPercent}% fewer tokens` : ''}

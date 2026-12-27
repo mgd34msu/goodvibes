@@ -14,6 +14,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  isInConversation,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -54,6 +55,7 @@ import {
   createContextEdit,
   describeSummary,
   estimateConversationTokens,
+  messageCount,
   NothingToCompactError,
   withoutStopped,
   type CompactableMessage,
@@ -1723,7 +1725,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       await rest();
       const maxChars = p.maxChars ?? 16_000;
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
-      const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
+      const counted = stored.filter((m) => isInConversation(m) && (m.content.trim() || m.tools?.length || m.attachments?.length));
       const resolvedEdits = (pendingContextEdits.get(p.sessionId) ?? []).flatMap((edit): ContextEditEntry[] => {
         if (edit.targetMessageId !== undefined) return [edit];
         const target = edit.targetIndex === undefined ? undefined : counted[edit.targetIndex];
@@ -1830,13 +1832,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           compactedTokens = estimateConversationTokens(compacted);
         }
       }
+      const messagesBefore = messageCount(sourceMsgs);
+      const messagesAfter = didCompact ? messageCount(compacted) : messagesBefore;
       if (didCompact) {
         made ??= describeSummary({
           sessionId: p.sessionId,
           timestamp: Date.now(),
           trigger: 'manual',
           strategy: 'autocompact',
-          messagesAfter: compacted.length,
+          messagesAfter,
           tokensBeforeEstimate: projectedTokens,
           tokensAfterEstimate: compactedTokens,
         }, sourceMsgs);
@@ -1851,12 +1855,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
             cwd,
             sessionId: p.sessionId,
-            summary: `Manual compaction finished (${sourceMsgs.length} -> ${compacted.length} messages)`,
+            summary: `Manual compaction finished (${messagesBefore} -> ${messagesAfter} messages)`,
             input: {
               strategy: strategyUsed,
               trigger: 'manual',
-              messagesBefore: sourceMsgs.length,
-              messagesAfter: compacted.length,
+              messagesBefore,
+              messagesAfter,
               snapshotId,
             },
             eventPath: 'post:compact:manual',
@@ -1869,15 +1873,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           sessionId: p.sessionId,
           strategy: strategyUsed,
           trigger: 'manual',
-          messagesBefore: sourceMsgs.length,
-          messagesAfter: compacted.length,
+          messagesBefore,
+          messagesAfter,
           snapshotId,
         }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
         ok: true,
-        messagesBefore: sourceMsgs.length,
-        messagesAfter: didCompact ? compacted.length : sourceMsgs.length,
+        messagesBefore,
+        messagesAfter,
         compacted: didCompact,
         strategy: strategyUsed,
         ...(made ? { snapshotId: made.snapshotId } : {}),
@@ -1966,9 +1970,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         resolvedTargetMessageId = trimmedTargetId;
         const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
-        const matchesStoredSystem = storedMessages.some(
-          (m) => m.id === trimmedTargetId && m.role === 'system',
-        );
+        const matchesStoredSystem = storedMessages.some((m) => m.id === trimmedTargetId && !isInConversation(m));
         const matchesLiveSystem = Boolean(
           liveNative?.getHistoryMessageIds?.().some(
             (m) => m.id === trimmedTargetId && m.role === 'system',
@@ -1980,7 +1982,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const hydratedNonSystemMessages = storedMessages.filter(
         (m) =>
-          m.role !== 'system'
+          isInConversation(m)
           && (
             m.content.trim().length > 0
             || (m.tools !== undefined && m.tools.length > 0)

@@ -58,6 +58,7 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
 /** What of a message can be read on the screen, and so be searched. */
 function shownText(message: MessageRecord): string {
   if (message.role === 'assistant') return wordsOf(message);
+  if (message.isSummary) return message.content;
   const detail = message.ownTurn && ownTurnDetail(message.ownTurn);
   return detail === undefined ? shownMessage(message) : `${shownMessage(message)}\n${detail}`;
 }

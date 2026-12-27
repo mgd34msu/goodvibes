@@ -1,8 +1,17 @@
 import {
+  CLIENT_RELAY_PAIRING_PREFIX,
   inferRouteKindFromUrl,
+  relayBase64UrlDecode,
+  type ClientRelayRouteConfig,
+  type ClientRoute,
+  type EnvironmentMembershipNode,
+  type EnvironmentPowerState,
   type GoodVibesClient,
+  type MultiEnvironmentConnectionPool,
   type RouteKind,
 } from '@goodvibes/client-runtime';
+import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
+import { parseSafeDaemonUrl, validateDaemonWsUrl } from './desktop-bridge.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
 
 export interface ClusterNodeRouteEntry {
@@ -217,4 +226,219 @@ export async function fetchClusterNodeRoutes(
     }
     throw err;
   }
+}
+
+function extractRelayClusterRouteConfig(
+  route: ClusterNodeRouteEntry,
+): { readonly url: string; readonly relay: ClientRelayRouteConfig } | null {
+  if (typeof route.relayPayload === 'string' && route.relayPayload.trim().startsWith(CLIENT_RELAY_PAIRING_PREFIX)) {
+    try {
+      const encoded = route.relayPayload.trim().slice(CLIENT_RELAY_PAIRING_PREFIX.length);
+      const jsonBytes = relayBase64UrlDecode(encoded);
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(jsonBytes));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        const u = typeof rec['u'] === 'string' ? rec['u'].trim() : '';
+        const r = typeof rec['r'] === 'string' ? rec['r'].trim() : '';
+        const k = typeof rec['k'] === 'string' ? rec['k'].trim() : '';
+        const c = typeof rec['c'] === 'string' ? rec['c'].trim() : '';
+        if (rec['p'] === 1 && u && r && k && c && relayBase64UrlDecode(k).byteLength > 0) {
+          return {
+            url: u,
+            relay: {
+              rendezvousId: r,
+              daemonStaticPub: k,
+              relayCode: c,
+            },
+          };
+        }
+      }
+    } catch {
+      // Fall through to direct credential fields if present
+    }
+  }
+  const rendezvousId = route.rendezvousId?.trim();
+  const daemonStaticPub = route.daemonStaticPub?.trim();
+  if (rendezvousId && daemonStaticPub) {
+    try {
+      if (relayBase64UrlDecode(daemonStaticPub).byteLength > 0) {
+        const relayCode = route.relayCode?.trim();
+        return {
+          url: route.url.trim(),
+          relay: {
+            rendezvousId,
+            daemonStaticPub,
+            ...(relayCode ? { relayCode } : {}),
+          },
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const RESERVED_LOCAL_ENV_ID = 'default';
+
+/**
+ * Resolve a safe non-colliding pool environment ID for a cluster peer route.
+ * Rejects blank IDs and any attempt to collide with the reserved local `'default'` environment
+ * (which holds the local daemon's owner bearer token).
+ */
+function resolveClusterPeerEnvironmentId(
+  nodeId: string,
+  fallbackId?: string,
+): string | null {
+  const candidate = nodeId.trim() || fallbackId?.trim() || '';
+  if (!candidate || candidate.toLowerCase() === RESERVED_LOCAL_ENV_ID) {
+    return null;
+  }
+  return candidate;
+}
+
+/**
+ * Convert `cluster.routes` entries into `EnvironmentMembershipNode` records for
+ * `MultiEnvironmentConnectionPool.updateClusterMembership(...)`.
+ */
+export function buildClusterMembershipNodes(
+  routes: readonly ClusterNodeRouteEntry[],
+): EnvironmentMembershipNode[] {
+  const byEnv = new Map<string, {
+    label: string;
+    powerState: EnvironmentPowerState;
+    routes: ClientRoute[];
+  }>();
+  for (const r of routes) {
+    const envId = resolveClusterPeerEnvironmentId(r.nodeId, r.id);
+    if (!envId) {
+      continue;
+    }
+    const powerState: EnvironmentPowerState = !r.online
+      ? (r.awake === false || r.powerState === 'asleep' || r.powerState === 'sleeping' ? 'sleeping' : 'offline')
+      : r.awake === false || r.powerState === 'asleep' || r.powerState === 'sleeping'
+        ? 'sleeping'
+        : 'online';
+
+    let routeObj: ClientRoute;
+    if (r.kind === 'relay') {
+      const relayConfig = extractRelayClusterRouteConfig(r);
+      // Skip relay routes that lack E2EE dial credentials so the pool never attempts an invalid dial.
+      if (!relayConfig || !relayConfig.url) {
+        continue;
+      }
+      // Enforce TLS / loopback / safe-URL policy before registering any relay route into the pool.
+      const validatedRelay = validateDaemonWsUrl(relayConfig.url);
+      if (!validatedRelay.ok) {
+        continue;
+      }
+      // Preserve relay URL pathname verbatim (NEVER rewrite `/` to `/ws`).
+      const parsedRelay = parseSafeDaemonUrl(relayConfig.url);
+      if (!parsedRelay) {
+        continue;
+      }
+      if (parsedRelay.protocol === 'http:') parsedRelay.protocol = 'ws:';
+      else if (parsedRelay.protocol === 'https:') parsedRelay.protocol = 'wss:';
+      routeObj = {
+        id: r.id,
+        kind: 'relay',
+        url: parsedRelay.toString(),
+        httpBaseUrl: normalizeHttpBaseUrl(relayConfig.url),
+        relay: relayConfig.relay,
+      };
+    } else {
+      // Reject plaintext non-loopback `http://`/`ws://` and invalid URLs before pool registration.
+      const validatedRoute = validateDaemonWsUrl(r.url);
+      if (!validatedRoute.ok) {
+        continue;
+      }
+      routeObj = {
+        id: r.id,
+        kind: r.kind,
+        url: validatedRoute.wsUrl,
+        httpBaseUrl: normalizeHttpBaseUrl(r.url),
+      };
+    }
+    const existing = byEnv.get(envId);
+    if (existing) {
+      if (
+        !existing.routes.some(
+          (x) =>
+            x.url === routeObj.url
+            && x.kind === routeObj.kind
+            && x.relay?.rendezvousId === routeObj.relay?.rendezvousId,
+        )
+      ) {
+        existing.routes.push(routeObj);
+      }
+      if (powerState === 'online') existing.powerState = 'online';
+    } else {
+      byEnv.set(envId, {
+        label: r.label,
+        powerState,
+        routes: [routeObj],
+      });
+    }
+  }
+  const out: EnvironmentMembershipNode[] = [];
+  for (const [environmentId, entry] of byEnv.entries()) {
+    out.push({
+      environmentId,
+      label: entry.label,
+      powerState: entry.powerState,
+      routes: entry.routes,
+    });
+  }
+  return out;
+}
+
+/** By pool, the computers that are in it only because a service listed them, each with the one that did so last. */
+const listedIn = new WeakMap<MultiEnvironmentConnectionPool, Map<string, string>>();
+
+/**
+ * Brings the computers that the service of `askedId` lists into the pool, without connecting to them. Those it listed before
+ * and lists no more, because a link was ended or a machine left the group, are taken out again unless they are in use here.
+ */
+export async function putIntoPool(pool: MultiEnvironmentConnectionPool, askedId: string, routes: readonly ClusterNodeRouteEntry[]): Promise<void> {
+  // The computer that was asked stands in the list already, and its own address leads nowhere from elsewhere
+  const told = buildClusterMembershipNodes(routes.filter(({ isAsked }) => !isAsked));
+  const existingByEnv = new Map(pool.listEnvironments().map((env) => [env.environmentId, env]));
+  const listed = listedIn.get(pool) ?? new Map<string, string>();
+  listedIn.set(pool, listed);
+  for (const { environmentId } of told) if (listed.has(environmentId) || !existingByEnv.has(environmentId)) listed.set(environmentId, askedId);
+  for (const [environmentId, by] of [...listed]) {
+    if (by !== askedId || told.some((node) => node.environmentId === environmentId)) continue;
+    const existing = existingByEnv.get(environmentId);
+    if (existing && (existing.connection !== 'disconnected' || pool.getToken(environmentId))) continue;
+    listed.delete(environmentId);
+    pool.removeEnvironment(environmentId);
+  }
+  // Preserve already-bound active/existing routes for registered environments in the pool
+  // so background cluster membership refreshes never trigger spurious token wipes or
+  // disconnect/orphan active or authenticated standby host connections.
+  const nodes = told.map((node): EnvironmentMembershipNode => {
+    const existing = existingByEnv.get(node.environmentId);
+    if (!existing) return node;
+    const mergedRoutes: ClientRoute[] = [...node.routes];
+    const existingRoutesToKeep: readonly ClientRoute[] = existing.activeRoute
+      ? [existing.activeRoute, ...existing.routes]
+      : existing.routes;
+    for (const prevRoute of existingRoutesToKeep) {
+      if (
+        !mergedRoutes.some(
+          (r) =>
+            r.url === prevRoute.url
+            && r.kind === prevRoute.kind
+            && r.relay?.rendezvousId === prevRoute.relay?.rendezvousId,
+        )
+      ) {
+        mergedRoutes.push(prevRoute);
+      }
+    }
+    return {
+      ...node,
+      routes: mergedRoutes,
+    };
+  });
+  if (nodes.length > 0) await pool.updateClusterMembership(nodes, { pruneMissing: false, autoConnect: false });
 }

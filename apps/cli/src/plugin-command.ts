@@ -16,6 +16,7 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
+  isAddressForSsh,
   leftOutLines,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -928,7 +929,7 @@ export async function handlePluginSubcommand(input: {
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
-      const source: PinnedBundleSource = gitRef
+      const source: PinnedBundleSource = gitRef || isAddressForSsh(refLoc)
         ? { kind: 'git', location: refLoc, sha256, ref: gitRef }
         : /^https?:\/\//i.test(refLoc)
           ? { kind: 'url', location: refLoc, sha256 }

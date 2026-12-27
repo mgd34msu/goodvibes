@@ -4,7 +4,7 @@
  * that they trust.
  */
 import {
-  everyGitSetting, forgetGitSettings, isTrustedFolder, noSignIn, ONLY_WHERE_TRUSTED, personIn, refusedSignIn, type AsPerson, type GitFilterPlan, type SignInSource,
+  everyGitSetting, forgetGitSettings, isTrustedFolder, noSignIn, ONLY_WHERE_TRUSTED, personIn, readServerAddress, refusedSignIn, type AsPerson, type GitFilterPlan, type SignInSource,
 } from '@goodvibes/sandbox';
 import { explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type RepositoryFilters, type WayToServer } from './hardening.ts';
 
@@ -28,6 +28,15 @@ export function signInFor(folder: string, layout: DiscoveredRepoLayout, addresse
     ...['https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'].flatMap((name) => process.env[name] ?? []),
   ];
   return { ...person, servers: [...new Set([...addresses, ...proxies].flatMap(serverIn))] };
+}
+
+export const isOverSsh = (address: string): boolean => readServerAddress(address)?.protocol === 'ssh';
+
+/** What Git says when SSH got nowhere, without the lines that help nobody. `reasons` stand in place of what SSH said about the same. */
+export function explainSsh(stderr: string, reasons: readonly string[]): string {
+  const lines = stderr.split(/\r?\n/);
+  if (reasons.length > 0) return [...lines.filter((line) => /^remote: ./.test(line)), ...reasons].join('\n');
+  return lines.filter((line) => !/^(?:Please make sure you have the correct access rights|and the repository exists\.)$/.test(line)).join('\n').trim();
 }
 
 const NOT_SIGNED_IN = /^fatal: (?:Authentication failed|could not read (?:Username|Password)) /m;

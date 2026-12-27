@@ -483,6 +483,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const sessionId = state.activeSessionId;
     const text = typed.trim();
     return {
+      onPaused: () => writeInline('\nThis chat is paused. Your message goes out when you resume the chat in Fleet.\n'),
       onWaiting: () => {
         if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
       },

@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn, endedProgram } from '@goodvibes/contracts/programs';
 
@@ -22,6 +22,14 @@ export interface ClassifiedTurnFailure {
   readonly canSignIn: boolean;
   /** The settings that have to do with it: where the model is reached, or what is allowed. */
   readonly settings?: 'connection' | 'permissions' | undefined;
+}
+
+/** The reply a chat ends with, when it failed. Messages that were sent into it while it was written can stand behind it. */
+export function failedAtTheEnd(messages: readonly MessageRecord[]): MessageRecord | undefined {
+  const at = messages.findLastIndex(({ role }) => role === 'assistant');
+  const reply = messages[at];
+  if (reply?.deliveryState !== 'failed') return undefined;
+  return messages.slice(at + 1).every(({ turnId }) => turnId !== undefined && turnId === reply.turnId) ? reply : undefined;
 }
 
 const MAX_CLASSIFY_CHARS = 8192;

@@ -13,6 +13,7 @@ import { pathMatchesSensitivePattern, resolveCandidateWorkingDirs } from './comm
 import type { PolicyRequest } from './policy-types.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
 import { pathRunsByItself } from './run-by-itself.ts';
+import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
@@ -220,7 +221,7 @@ function learn(word: ShellWord, stays: boolean, r: Reading): void {
 }
 
 /** One piece of a word: plain characters, an escaped one, a `$'…'` text, a variable, or a single character. */
-const PIECE_RE = /[^\\'"$]+|\\[\s\S]|\$'(?:\\[\s\S]|[^'\\])*'|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|[\s\S]/y;
+const PIECE_RE = /[^\\'"$]+|\\[\s\S]|\$'[^'\\]*(?:\\[\s\S][^'\\]*)*'|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|[\s\S]/y;
 
 /** A word with what is known about its variables and lookups put in. */
 function fill(raw: string, r: Reading, valueOf: (name: string) => string | undefined): string {
@@ -349,7 +350,7 @@ function setAside(word: ShellWord, r: Reading, option = ''): void {
   const text = now(word, r);
   const read = parseShellWord(text);
   // The shell makes several words of an unquoted value or pattern, and one of them could be an option.
-  const unquoted = text.replace(/"(?:\\[\s\S]|[^"\\])*"|'[^']*'/g, '');
+  const unquoted = text.replace(/"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^']*'/g, '');
   if (read.hasUnquotedGlob || read.hasUnquotedBrace || read.currentShellSubstitutions?.length || (read.built && /[$`]/.test(unquoted))) {
     return;
   }
@@ -492,7 +493,7 @@ function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
   const ordinary = (word: ShellWord): boolean => {
     const value = word.value.replace(/^\.\//, '');
     return !word.built && /^[\w@%+*?{][\w@%+=:,./*?[\]{}-]*$/.test(value) && !/(?:^|[/{,])\.|\.\.\/|[{,]\//.test(value)
-      && !pathMatchesSensitivePattern(value) && !pathRunsByItself(value);
+      && !braceValues(value).isUnclear && !pathMatchesSensitivePattern(value) && !pathRunsByItself(value);
   };
   if (words.every(ordinary)) standsFor(name.raw, first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
 }

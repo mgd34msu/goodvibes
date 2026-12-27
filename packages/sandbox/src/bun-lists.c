@@ -24,12 +24,6 @@ static const char *place, *temporary;
 /* Whether the `node` of this Bun lies in the second one. */
 static int is_moved;
 
-static const char *value_of(char *const variables[], const char *start) {
-  const char *value = 0;
-  for (; variables && *variables && !value; variables++) value = after(*variables, start);
-  return value;
-}
-
 __attribute__((constructor)) static void begin(int unused, char **unused_too, char **given) {
   (void)unused;
   (void)unused_too;
@@ -103,17 +97,6 @@ SHOWN int symlink(const char *to, const char *path) {
   return moved(result, call(SYMLINKAT, (long)to, HERE, (long)other, 0, 0));
 }
 
-static char *name_of(const char *path) {
-  const char *name = path;
-  for (const char *at = path; *at; at++) if (*at == '/') name = at + 1;
-  return (char *)name;
-}
-
-static int contains(const char *text, const char *part) {
-  for (; *text; text++) if (after((char *)text, part)) return 1;
-  return 0;
-}
-
 /* `names` has a space before and after each one. */
 static int is_one_of(const char *name, const char *names) {
   for (; *names; names++) {
@@ -153,18 +136,8 @@ static enum kind kind_at(const char *path) {
   return kind_of(name_of(line + from));
 }
 
-/* The first program with this name on a PATH, past the scripts that start Bun: also those of a GoodVibes that this one runs in. */
-static int is_on(const char *all, const char *name, char *to) {
-  while (all && *all) {
-    size at = 0;
-    for (; *all && *all != ':'; all++) if (at < MOST) to[at++] = *all;
-    if (*all) all++;
-    if (!at) at = add(to, 0, ".");
-    if (end(to, add(to, add(to, at, "/"), name)) >= MOST || contains(to, "/goodvibes-bun-")) continue;
-    if (call(FACCESSAT, HERE, (long)to, 1, 0, 0) == 0) return 1;
-  }
-  return 0;
-}
+/* The scripts that start Bun, also those of a GoodVibes that this one runs in. */
+static const char scripts[] = "/goodvibes-bun-";
 
 /* `file` is what it was called, if it was looked for on PATH. */
 static int start(const char *path, const char *file, char *const arguments[], char *const variables[]) {
@@ -181,7 +154,7 @@ static int start(const char *path, const char *file, char *const arguments[], ch
     else if (after(variables[n], "GV_BUN=")) is_seen_to = 1;
   }
   if (is_seen_to) return finish(call(EXECVE, (long)path, (long)arguments, (long)variables, 0, 0));
-  if (contains(path, "/goodvibes-bun-") && is_on(search, name_of(path), found)) path = found;
+  if (contains(path, scripts) && is_on(search, name_of(path), found, scripts)) path = found;
   enum kind kind = is_as_bun ? BUN : kind_at(path);
   const char *rest = is_moved ? after_tmp(search) : 0;
   if (search && kind < SHELL) {
@@ -189,7 +162,7 @@ static int start(const char *path, const char *file, char *const arguments[], ch
     char *others = after((char *)search, place);
     script = has_node ? "/node:" : "/bin:";
     /* None comes first where there is no Bun. */
-    if ((others && after(others, script)) || !(has_node || is_on(search, "bun", preload))) script = 0;
+    if ((others && after(others, script)) || !(has_node || is_on(search, "bun", preload, scripts))) script = 0;
   }
   if (rest) search = rest;
   while ((rest || script) && search[length]) length++;
@@ -232,6 +205,12 @@ SHOWN int execvp(const char *file, char *const arguments[]) {
   char path[MOST];
   if (contains(file, "/")) return start(file, file, arguments, environ);
   const char *search = value_of(environ, "PATH=");
-  if (is_on(search ? search : "/bin:/usr/bin", file, path)) return start(path, file, arguments, environ);
+  if (is_on(search ? search : "/bin:/usr/bin", file, path, scripts)) return start(path, file, arguments, environ);
   return execvpe ? execvpe(file, arguments, environ) : finish(-MISSING);
 }
+
+ALSO(gv_next_openat, openat);
+ALSO(gv_next_mkdir, mkdir);
+ALSO(gv_next_symlink, symlink);
+ALSO(gv_next_execve, execve);
+ALSO(gv_next_execvp, execvp);

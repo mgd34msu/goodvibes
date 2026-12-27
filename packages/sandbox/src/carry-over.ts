@@ -97,6 +97,8 @@ interface FileCalls {
   readonly setTimes: (file: number, read: bigint, changed: bigint) => boolean;
   /** The same for a link. The name is in an opened folder, or a whole path. */
   readonly setLinkTimes: (folder: number, name: Buffer, read: bigint, changed: bigint) => boolean;
+  /** Now, by the clock of the system for these. */
+  readonly touch: (path: string) => boolean;
   readonly setMode: (file: number | string, mode: number) => boolean;
   /** Has an empty file share what is in another one, until one of them changes: with that, it takes no time and no room. */
   readonly share: (from: number, to: number) => boolean;
@@ -126,6 +128,7 @@ function fileCallsOf(library: string): FileCalls {
   return {
     setTimes: (file, read, changed) => symbols.futimens(file, both(read, changed)) === 0,
     setLinkTimes: (folder, name, read, changed) => symbols.utimensat(folder, name, both(read, changed), notThroughLink) === 0,
+    touch: (path) => symbols.utimensat(NO_FOLDER, named(path), null, 0) === 0,
     setMode: (file, mode) => (typeof file === 'number' ? symbols.fchmod(file, mode) : symbols.chmod(named(file), mode)) === 0,
     share: (from, to) => process.platform === 'linux' && symbols.ioctl(to, cloning, from) === 0,
     nextContent: (fd, from) => Number(symbols.lseek(fd, from, content)),
@@ -267,6 +270,11 @@ export function carryWhole(from: number, to: number, st: BigIntStats): void {
 /** Says of a new link when the one that it is a copy of was read and changed. `folder`: an opened one, for a name in it instead of a whole path. */
 export function giveLinkTimes(name: string | Buffer, st: BigIntStats, folder = NO_FOLDER): void {
   fileCalls()?.setLinkTimes(folder, Buffer.concat([Buffer.from(name), Buffer.alloc(1)]), st.atimeNs, st.mtimeNs);
+}
+
+/** Says of a file or a folder that it was read and changed just now, as the system says it of what it makes. This process has a clock that is a little ahead of that. */
+export function touch(path: string): void {
+  fileCalls()?.touch(path);
 }
 
 const COPIED_AT_ONCE = 1024 * 1024;

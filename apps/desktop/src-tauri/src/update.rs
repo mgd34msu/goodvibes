@@ -182,8 +182,6 @@ pub struct KeptWindow {
     pub route: Option<String>,
     #[serde(default)]
     pub state: Option<WindowState>,
-    #[serde(default)]
-    pub zoom: Option<f64>,
 }
 
 /// What a window shows, for a new one. None for a computer that isn't in the list: nobody could find it again.
@@ -305,8 +303,8 @@ mod tests {
         assert_eq!(route_of(&shown(None, "session/a-1")), None, "a computer that isn't in the list");
         assert_eq!(route_of(&shown(Some("local"), "../x")).as_deref(), Some("#/host/local/chat"));
 
-        let state = WindowState { width: 900, height: 700, x: Some(5), y: None, maximized: false };
-        let kept = KeptWindow { route: route_of(&shown(Some("local"), "session/a-1")), state: Some(state), zoom: Some(1.2) };
+        let state = WindowState { width: 900, height: 700, x: Some(5), y: None, maximized: false, zoom: Some(1.2) };
+        let kept = KeptWindow { route: route_of(&shown(Some("local"), "session/a-1")), state: Some(state) };
         let said = serde_json::to_string(&[&kept, &KeptWindow { route: Some("file:///etc".to_string()), ..kept.clone() }]).expect("json");
         let windows = windows_in(["goodvibes://chat".to_string(), format!("{WINDOWS_ARG}{said}")]);
         assert_eq!(windows, [kept.clone(), KeptWindow { route: None, ..kept }]);

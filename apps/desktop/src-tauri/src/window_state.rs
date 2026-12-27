@@ -20,6 +20,10 @@ const WINDOW_ZOOM_STEP: f64 = 0.1;
 
 pub(crate) struct WindowZoomState(pub(crate) Mutex<HashMap<String, f64>>);
 
+/// Each window the way it was last while it was neither maximised nor full screen.
+#[derive(Default)]
+pub(crate) struct PlainWindows(Mutex<HashMap<String, WindowState>>);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorBounds {
     pub x: i32,
@@ -30,7 +34,7 @@ pub struct MonitorBounds {
     pub is_primary: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowState {
     pub width: u32,
@@ -38,6 +42,8 @@ pub struct WindowState {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub maximized: bool,
+    #[serde(default)]
+    pub zoom: Option<f64>,
 }
 
 /// Clamp saved window geometry to sane desktop display bounds.
@@ -47,7 +53,7 @@ pub fn clamp_window_state(state: WindowState) -> WindowState {
         height: state.height.clamp(560, 4320),
         x: state.x.map(|v| v.clamp(-4096, 15360)),
         y: state.y.map(|v| v.clamp(-2160, 8640)),
-        maximized: state.maximized,
+        ..state
     }
 }
 
@@ -135,7 +141,7 @@ pub fn clamp_window_state_to_monitors(
         height,
         x: Some(centered_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
         y: Some(centered_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-        maximized: clamped.maximized,
+        ..clamped
     }
 }
 
@@ -172,7 +178,7 @@ fn collect_window_monitors(win: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
         .collect()
 }
 
-/// Gives a window the place and the size it had, as far as the monitors are still there.
+/// Gives a window the place, the size and the zoom it had, as far as the monitors are still there.
 pub(crate) fn apply_window_state(win: &tauri::WebviewWindow, state: WindowState) {
     let validated = clamp_window_state_to_monitors(state, &collect_window_monitors(win));
     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
@@ -185,31 +191,94 @@ pub(crate) fn apply_window_state(win: &tauri::WebviewWindow, state: WindowState)
     if validated.maximized {
         let _ = win.maximize();
     }
+    if let Some(zoom) = validated.zoom {
+        set_window_zoom(win.app_handle(), win, zoom);
+    }
+    if let Ok(mut plain) = win.state::<PlainWindows>().0.lock() {
+        plain.insert(win.label().to_string(), WindowState { maximized: false, ..validated });
+    }
+}
+
+/// The size that `set_size` takes to make the window as large as it is now.
+#[cfg(not(target_os = "linux"))]
+fn inner_size(win: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    let size = win.inner_size().ok()?;
+    let scale = normalized_scale(win.scale_factor().unwrap_or(1.0));
+    Some((((size.width as f64) / scale).round() as u32, ((size.height as f64) / scale).round() as u32))
+}
+
+/// The size that `set_size` takes to make the window as large as it is now. What Tauri gives has the title bar and the shadow in
+/// it where the window draws them itself, with which it would grow at each start.
+#[cfg(target_os = "linux")]
+fn inner_size(win: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    use gtk::prelude::GtkWindowExt;
+    let (tell, told) = std::sync::mpsc::channel();
+    let window = win.clone();
+    win.run_on_main_thread(move || {
+        let _ = tell.send(window.gtk_window().map(|window| window.size()));
+    })
+    .ok()?;
+    let (width, height) = told.recv().ok()?.ok()?;
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
 }
 
 pub(crate) fn capture_window_state(win: &tauri::WebviewWindow) -> Option<WindowState> {
+    let maximized = win.is_maximized().unwrap_or(false);
+    let zoom = window_zoom(win.app_handle(), win.label());
+    let plain = win.state::<PlainWindows>();
+    if maximized || win.is_fullscreen().unwrap_or(false) {
+        // Its size now is that of the screen, with which it couldn't be made smaller after the next start
+        let before = plain.0.lock().ok().and_then(|plain| plain.get(win.label()).cloned());
+        let before = before.unwrap_or(WindowState { width: 1280, height: 820, x: None, y: None, maximized, zoom });
+        return Some(WindowState { maximized, zoom, ..before });
+    }
     if win.is_minimized().unwrap_or(false) {
         return None;
     }
-    let size = win.inner_size().ok()?;
-    if size.width == 0 || size.height == 0 {
+    let (width, height) = inner_size(win)?;
+    if width == 0 || height == 0 {
         return None;
     }
-    let scale = normalized_scale(win.scale_factor().unwrap_or(1.0));
-    let maximized = win.is_maximized().unwrap_or(false);
     let pos = win.outer_position().ok();
-    Some(WindowState {
-        width: ((size.width as f64) / scale).round() as u32,
-        height: ((size.height as f64) / scale).round() as u32,
+    let state = WindowState {
+        width,
+        height,
         x: pos.map(|p| p.x),
         y: pos.map(|p| p.y),
         maximized,
-    })
+        zoom,
+    };
+    if let Ok(mut plain) = plain.0.lock() {
+        plain.insert(win.label().to_string(), state.clone());
+    }
+    Some(state)
 }
 
 pub(crate) fn persist_window_state_now(win: &tauri::WebviewWindow) {
     if let Some(state) = capture_window_state(win) {
         let _ = save_window_state_to(&resolve_v4_home(), state);
+    }
+}
+
+/// Keeps in mind how a window looks. The first one looks like that again when the app is started the next time.
+pub(crate) fn follow_window(win: &tauri::WebviewWindow) {
+    let debouncer = Arc::new(WindowStateDebouncer::new());
+    let window = win.clone();
+    win.on_window_event(move |event| match event {
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => debouncer.schedule(&window),
+        tauri::WindowEvent::CloseRequested { .. } => {
+            debouncer.cancel_pending();
+            note_window(&window);
+        }
+        _ => {}
+    });
+}
+
+fn note_window(win: &tauri::WebviewWindow) {
+    if win.label() == "main" {
+        persist_window_state_now(win);
+    } else {
+        capture_window_state(win);
     }
 }
 
@@ -254,7 +323,7 @@ impl WindowStateDebouncer {
                 {
                     continue;
                 }
-                persist_window_state_now(&win_clone);
+                note_window(&win_clone);
                 break;
             }
         });
@@ -333,9 +402,12 @@ pub fn step_zoom_level(current: f64, action: ZoomAction) -> f64 {
     (clamped * 100.0).round() / 100.0
 }
 
-pub(crate) fn cleanup_window_zoom_state(app: &tauri::AppHandle, label: &str) {
+pub(crate) fn forget_window(app: &tauri::AppHandle, label: &str) {
     if let Ok(mut map) = app.state::<WindowZoomState>().0.lock() {
         map.remove(label);
+    }
+    if let Ok(mut plain) = app.state::<PlainWindows>().0.lock() {
+        plain.remove(label);
     }
 }
 
@@ -362,4 +434,5 @@ pub(crate) fn apply_window_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWind
         step_zoom_level(1.0, action)
     };
     let _ = win.set_zoom(next_zoom);
+    note_window(win);
 }

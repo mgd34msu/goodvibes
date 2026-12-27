@@ -71,7 +71,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
@@ -100,8 +100,8 @@ use update::{
     windows_in, AppOnDisk, KeptWindow,
 };
 use window_state::{
-    apply_window_state, apply_window_zoom, capture_window_state, cleanup_window_zoom_state,
-    persist_window_state_now, set_window_zoom, window_zoom, WindowStateDebouncer, WindowZoomState,
+    apply_window_state, apply_window_zoom, capture_window_state, follow_window, forget_window,
+    persist_window_state_now, PlainWindows, WindowZoomState,
 };
 
 struct PendingDeepLink(Mutex<Option<String>>);
@@ -396,7 +396,7 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
     let url = WebviewUrl::App(PathBuf::from(safe_route));
-    WebviewWindowBuilder::new(app, &label, url)
+    let win = WebviewWindowBuilder::new(app, &label, url)
         .title("GoodVibes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
@@ -405,6 +405,7 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
         .initialization_script(nth.map(|nth| format!("window.goodvibesWindow = {nth};")).unwrap_or_default())
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
+    follow_window(&win);
     Ok(label)
 }
 
@@ -627,7 +628,6 @@ fn windows_now(app: &tauri::AppHandle) -> Vec<KeptWindow> {
         .map(|(label, win)| KeptWindow {
             route: shown.get(label).and_then(route_of),
             state: capture_window_state(win),
-            zoom: window_zoom(app, label),
         })
         .collect()
 }
@@ -900,6 +900,7 @@ pub fn run() {
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
+        .manage(PlainWindows::default())
         .manage(WindowHosts(Mutex::default()))
         // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
@@ -910,7 +911,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed => {
-                cleanup_window_zoom_state(window.app_handle(), window.label());
+                forget_window(window.app_handle(), window.label());
                 if window.label() == PREVIEW_WINDOW_LABEL {
                     tell_of_preview_window(window.app_handle(), false);
                     return;
@@ -1064,39 +1065,19 @@ pub fn run() {
                 if let Some(state) = main_window.state.or_else(|| load_window_state_from(&resolve_v4_home())) {
                     apply_window_state(&win, state);
                 }
-                if let Some(zoom) = main_window.zoom {
-                    set_window_zoom(app.handle(), &win, zoom);
-                }
                 // Reveal window only after geometry is validated and positioned (eliminates startup flash)
                 let _ = win.show();
                 let _ = win.set_focus();
-
-                let win_clone = win.clone();
-                let debouncer = Arc::new(WindowStateDebouncer::new());
-                win.on_window_event(move |ev| match ev {
-                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                        debouncer.schedule(&win_clone);
-                    }
-                    tauri::WindowEvent::CloseRequested { .. } => {
-                        debouncer.cancel_pending();
-                        persist_window_state_now(&win_clone);
-                    }
-                    _ => {}
-                });
+                follow_window(&win);
             }
             if kept_windows.len() > 0 {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    for (KeptWindow { route, state, zoom }, nth) in kept_windows.zip(1..) {
+                    for (KeptWindow { route, state }, nth) in kept_windows.zip(1..) {
                         let label = build_window(&handle, route.as_deref(), Some(nth));
-                        let Some(win) = label.ok().and_then(|label| handle.get_webview_window(&label)) else {
-                            continue;
-                        };
-                        if let Some(state) = state {
+                        let win = label.ok().and_then(|label| handle.get_webview_window(&label));
+                        if let Some((win, state)) = win.zip(state) {
                             apply_window_state(&win, state);
-                        }
-                        if let Some(zoom) = zoom {
-                            set_window_zoom(&handle, &win, zoom);
                         }
                     }
                 });

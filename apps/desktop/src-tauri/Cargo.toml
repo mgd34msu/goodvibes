@@ -23,3 +23,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# For the size of a window without its frame, which Tauri does not give here.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"

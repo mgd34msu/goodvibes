@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { lockLimitsOf, NO_LIMIT, setLockLimits } from './lock-limit.ts';
-import { darwinOpenFiles, darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
+import { darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
 
 /**
  * Tells the user's own programs from everything the service has started: commands, outside programs, extensions, the agent's
@@ -83,16 +83,14 @@ export interface Part {
   readonly of: number;
 }
 
-const WHOLE: Part = { at: 0, of: 1 };
-
-const linuxProcesses = (): string[] => readdirSync('/proc').filter((name) => /^\d+$/.test(name));
-
 /**
- * Goes through all that these processes have open. What it can't look into doesn't count. The part goes by the number of the
- * process, so that each belongs to one, whichever moment a thread lists them.
+ * For each of the sockets every process of this user that has it open, and how many processes there are. What it can't look into
+ * doesn't count. The part goes by the number of the process, so that each belongs to one, whichever moment a thread lists them.
  */
-function eachLinuxFile(pids: readonly string[], part: Part, take: (pid: number, target: string) => void): void {
-  for (const pid of pids) {
+function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holders: ReadonlyMap<string, ReadonlySet<number>>; readonly processes: number } {
+  const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
+  const pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  for (const pid of holders.size === 0 ? [] : pids) {
     if (Number(pid) % part.of !== part.at) continue;
     let files: string[];
     try {
@@ -107,18 +105,9 @@ function eachLinuxFile(pids: readonly string[], part: Part, take: (pid: number, 
       } catch {
         continue;
       }
-      take(Number(pid), target);
+      if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(Number(pid));
     }
   }
-}
-
-/** For each of the sockets every process of this user that has it open, and how many processes there are. */
-function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holders: ReadonlyMap<string, ReadonlySet<number>>; readonly processes: number } {
-  const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
-  const pids = linuxProcesses();
-  eachLinuxFile(holders.size === 0 ? [] : pids, part, (pid, target) => {
-    if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(pid);
-  });
   return { holders, processes: pids.length };
 }
 
@@ -187,18 +176,6 @@ function isUsersProgram(pid: number, terminals: readonly number[], options: Hold
   return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, isInTerminal, service, options.marking);
 }
 
-/** The files with such a name that programs of the user have open. */
-export function openInUsersPrograms(pattern: RegExp, terminals: readonly number[], options: HolderOptions): string[] {
-  const found: Array<{ readonly pid: number; readonly path: string }> = [];
-  if (isOnDarwin(options)) found.push(...darwinOpenFiles(pattern));
-  else {
-    eachLinuxFile(linuxProcesses(), options.part ?? WHOLE, (pid, path) => {
-      if (pattern.test(path)) found.push({ pid, path });
-    });
-  }
-  return [...new Set(found.filter(({ pid }) => isUsersProgram(pid, terminals, options)).map(({ path }) => path))];
-}
-
 /**
  * For each connection who holds its other end. It goes through the processes once, however many connections there are.
  * Linux: also how many processes there are.
@@ -212,7 +189,7 @@ export function holdersOf(connections: readonly HeldConnection[], options: Holde
     return { holders: connections.map(({ sockets, terminals }) => whose(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals)), processes: 0 };
   }
   const asked = connections.map(({ sockets, terminals }) => ({ inodes: sockets.flatMap(({ inode }) => inode ?? []), terminals }));
-  const { holders, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? WHOLE);
+  const { holders, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? { at: 0, of: 1 });
   return {
     holders: asked.map(({ inodes, terminals }) => whose(new Set(inodes.flatMap((inode) => [...holders.get(inode) ?? []])), terminals)),
     processes,

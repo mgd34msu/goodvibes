@@ -6,10 +6,8 @@
  */
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { otherBrowserFolders } from './browser-profiles.ts';
 import {
-  browsersToCome,
-  closedInHome,
+  CLOSED_HOME_SUBPATHS,
   collectRelocatedSensitiveEnvPaths,
   HARNESS_PROFILES,
   isPathAtOrInside,
@@ -61,9 +59,9 @@ const alsoReal = (paths: readonly string[]): readonly string[] => [...new Set([.
 /** `butProfiles`: see `canCommandsWriteTo`. */
 function closedPlaces(realHome: string, butProfiles = false): readonly string[] {
   return alsoReal([
-    ...(realHome ? closedInHome(realHome).filter((sub) => !butProfiles || sub !== HARNESS_PROFILES).map((sub) => join(realHome, sub)) : []),
+    ...(realHome ? CLOSED_HOME_SUBPATHS.filter((sub) => !butProfiles || sub !== HARNESS_PROFILES).map((sub) => join(realHome, sub)) : []),
     ...listGoodVibesProductHomes(realHome),
-    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...(butProfiles ? [] : movedProfiles(realHome)), ...otherBrowserFolders(realHome, [])].map(({ path }) => path),
+    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...(butProfiles ? [] : movedProfiles(realHome))].map(({ path }) => path),
   ]);
 }
 
@@ -79,8 +77,7 @@ export function placesClosedToCommands(realHome = realHomeFolder()): readonly st
 export function canCommandsWriteTo(folder: string, { butProfiles = false }: { readonly butProfiles?: boolean } = {}): boolean {
   const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
-  const closed = [...closedPlaces(realHome, butProfiles), ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux')];
-  return !closed.some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder));
+  return !closedPlaces(realHome, butProfiles).some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder));
 }
 
 /** The folder of the user's that this one is or lies in, and where it led when it was added. Without `added`: a worktree. */

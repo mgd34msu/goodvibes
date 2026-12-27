@@ -10,8 +10,6 @@ import { openFolder } from './held-folder.ts';
  * GoodVibes puts right after a command, it could then neither read nor write. So it notes the permissions of the folders and
  * files concerned before the command starts, and gives them back where any of the owner's are missing: whole, so that others
  * can use them as before, and never through a link. What was closed before is only opened for as long as GoodVibes looks at it.
- *
- * What a command can't change in any other way gets its permissions back as well: see `kept-rights.ts`.
  */
 
 export const OWNER = 0o700;

@@ -2451,14 +2451,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       writeInline(`You are on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)}) now.\n`);
       printStatus();
     };
-    input.onRemovedByHost(({ said, wasOpen, canGoBack, isForgotten }) => {
+    input.onRemovedByHost(({ said, wasOpen, wasAsked, canGoBack, isForgotten }) => {
       const say = (err: unknown): void => {
         if (rlClosed) return;
         writeInlineErr(`${failureText(err)}\n`);
         safePrompt();
       };
       isForgotten.catch(say);
-      if (!wasOpen || rlClosed) return;
+      if (!(wasOpen || wasAsked) || rlClosed) return;
       writeInline(`\n${said}\n`);
       if (canGoBack) lineChain = leaveHost().catch(say).then(safePrompt);
       else safePrompt();

@@ -89,9 +89,15 @@ export interface KeyPlaces {
 
 export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
 
-export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;
+/** A name that somebody chose, such as `site.shop.password`, stands there only once. */
+function saidOf(key: string, what: string): string {
+  const name = nameOf(key);
+  return name === key ? `${key} ${what}.` : `The ${name} ${what} (${key}).`;
+}
+
+export const notEntered = (key: string): string => saidOf(key, 'is not entered yet');
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
-export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
+export const cantBeRead = (key: string): string => saidOf(key, "can't be read from where it is kept");
 
 /** The same with what the password manager said that keeps it, or that this one has not answered yet. */
 export function whyNotRead(key: string, kept: OutsideKey | undefined): string {

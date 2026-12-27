@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import {
+  DeviceRemovedError,
   GoodVibesClient,
   inferRouteKindFromUrl,
   isUnknownMethod,
@@ -43,6 +44,8 @@ export interface SavedHostProfile {
   readonly isDefault?: boolean | undefined;
   /** Vault or env reference key (`vault:...` or `env:...`) — NEVER a raw plaintext secret token. */
   readonly tokenRef?: string | undefined;
+  /** Which service answered there last, until it removes this computer. Two saved hosts can lead to the same one. */
+  readonly serviceId?: string | undefined;
   readonly updatedAt?: number | undefined;
 }
 
@@ -206,6 +209,7 @@ export function validateSavedHostProfile(raw: {
   readonly routeTier?: string | undefined;
   readonly isDefault?: boolean | undefined;
   readonly tokenRef?: string | undefined;
+  readonly serviceId?: string | undefined;
   readonly updatedAt?: number | undefined;
 }): SavedHostProfile {
   const id = raw.id.trim();
@@ -252,6 +256,7 @@ export function validateSavedHostProfile(raw: {
     routeTier,
     ...(raw.isDefault === true ? { isDefault: true } : {}),
     ...(cleanTokenRef ? { tokenRef: cleanTokenRef } : {}),
+    ...(raw.serviceId ? { serviceId: raw.serviceId } : {}),
     updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
   };
 }
@@ -282,6 +287,7 @@ export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
         routeTier: typeof rec['routeTier'] === 'string' ? rec['routeTier'] : undefined,
         isDefault: rec['isDefault'] === true,
         tokenRef: typeof rec['tokenRef'] === 'string' ? rec['tokenRef'] : undefined,
+        serviceId: typeof rec['serviceId'] === 'string' ? rec['serviceId'] : undefined,
         updatedAt: typeof rec['updatedAt'] === 'number' ? rec['updatedAt'] : undefined,
       });
       if (!seen.has(validated.id)) {
@@ -355,10 +361,14 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
   return saveHostProfiles(dataDir, filtered);
 }
 
-/** A host that was called after its relay so far is stored under the name of its computer once that has told it. */
-export function keepOwnName(dataDir: string, host: SavedHostProfile, { computerName }: Pick<ShellSnapshot, 'computerName'>): SavedHostProfile {
-  const named = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
-  if (!named) return host;
+/**
+ * Stores with a host which service has answered there. One that was called after its relay so far gets the name of its
+ * computer.
+ */
+export function keepWhoAnswered(dataDir: string, host: SavedHostProfile, { computerName, serviceId }: Pick<ShellSnapshot, 'computerName' | 'serviceId'>): SavedHostProfile {
+  const own = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
+  if (!own && serviceId === host.serviceId) return host;
+  const named = { ...(own ?? host), serviceId };
   try {
     return upsertSavedHostProfile(dataDir, { ...named, updatedAt: Date.now() }).find(({ id }) => id === host.id) ?? named;
   } catch {
@@ -375,17 +385,23 @@ export async function forgetRemovedHost(dataDir: string, id: string, token: stri
   // Another window may have paired with it again meanwhile.
   if (!host || !token || key?.token !== token) return;
   await deleteHostKey(dataDir, host);
-  const { tokenRef, ...left } = host;
-  if (tokenRef?.startsWith('vault:')) upsertSavedHostProfile(dataDir, { ...left, updatedAt: Date.now() });
+  const { tokenRef, serviceId: _left, ...left } = host;
+  upsertSavedHostProfile(dataDir, { ...left, ...(isFromVariable(host) ? { tokenRef } : {}), updatedAt: Date.now() });
 }
+
+/** Such a key can't be deleted here, so it stays with the host when that has removed this computer. */
+const isFromVariable = ({ tokenRef }: SavedHostProfile): boolean => tokenRef?.startsWith('env:') === true;
 
 /** A host has removed this computer. */
 export interface RemovalByHost {
+  /** Whose chats are forgotten. Nothing when another saved host leads there too. */
   readonly serviceId: string | undefined;
   /** What is said about it. */
   readonly said: string;
   /** The terminal was working on it. */
   readonly wasOpen: boolean;
+  /** The terminal has asked it by itself, so that nobody else says what there is to say. */
+  readonly wasAsked: boolean;
   /** There is the host the terminal began with, to go on there. */
   readonly canGoBack: boolean;
   /** Fails when something that is kept here of it can't be deleted. */
@@ -1009,10 +1025,59 @@ export class CliMultiHostController {
     await this.forgetRemoved(host, this.tokenByEnv.get(id)?.token, this.client.getState().serviceId, true);
   }
 
-  private async forgetRemoved(host: Pick<SavedHostProfile, 'id' | 'label'>, token: string | undefined, serviceId: string | undefined, wasOpen: boolean): Promise<void> {
+  /**
+   * Asks the saved hosts that aren't open, once, whether they have removed this computer. Otherwise only going there tells it,
+   * and what is kept here of their chats would stay until then.
+   * @param exceptDefault the window goes to the default host by itself, and hears it then
+   */
+  async askSavedHosts(exceptDefault: boolean): Promise<void> {
+    const { dataDir } = this;
+    if (!dataDir) return;
+    const hosts = loadSavedHostProfiles(dataDir).filter((host) =>
+      host.tokenRef !== undefined && host.id !== this.activeHostId && !(exceptDefault && host.isDefault)
+      // Nothing is kept of it since it was removed, and it would say so at every start
+      && !(isFromVariable(host) && host.serviceId === undefined));
+    if (hosts.length === 0) return;
+    const { askIfRemoved } = await import('@goodvibes/client-runtime/ask-removed');
+    /** One after the other: of two hosts that lead to the same computer, the second one is the last way to it. */
+    let leaving = Promise.resolve();
+    await Promise.all(hosts.map(async (host) => {
+      const access = await readHostAccess(dataDir, host).catch(() => undefined);
+      const said = access?.token && await askIfRemoved(access.routes, access.token);
+      if (!(said instanceof DeviceRemovedError)) return;
+      leaving = leaving.then(() => this.leaveAsked(dataDir, host.id, access?.token, said.serviceId)).catch(() => {});
+      await leaving;
+    }));
+  }
+
+  private async leaveAsked(dataDir: string, id: string, token: string | undefined, serviceId: string | undefined): Promise<void> {
+    const saved = loadSavedHostProfiles(dataDir);
+    const host = saved.find((one) => one.id === id);
+    // Opened meanwhile, its connection says it. Another window may also have paired with it again.
+    if (!host || id === this.activeHostId || (await readHostKey(dataDir, host))?.token !== token) return;
+    const isThereToo = (one: SavedHostProfile): boolean => one !== host && one.serviceId === serviceId && one.tokenRef !== undefined;
+    const hasOtherWay = serviceId !== undefined && (this.client.getState().serviceId === serviceId || saved.some(isThereToo));
+    await this.forgetRemoved(host, token, serviceId, false, { hasOtherWay });
+  }
+
+  private async forgetRemoved(
+    host: Pick<SavedHostProfile, 'id' | 'label'>,
+    token: string | undefined,
+    serviceId: string | undefined,
+    wasOpen: boolean,
+    asked?: { readonly hasOtherWay: boolean },
+  ): Promise<void> {
     this.tokenByEnv.delete(host.id);
-    const isForgotten = this.dataDir ? forgetRemovedHost(this.dataDir, host.id, token, serviceId) : Promise.resolve();
-    this.onRemoved?.({ serviceId, said: removedBy(host), wasOpen, canGoBack: wasOpen && !this.isOnInitialHost(), isForgotten });
+    const left = asked?.hasOtherWay ? undefined : serviceId;
+    const isForgotten = this.dataDir ? forgetRemovedHost(this.dataDir, host.id, token, left) : Promise.resolve();
+    this.onRemoved?.({
+      serviceId: left,
+      said: removedBy(host, asked?.hasOtherWay),
+      wasOpen,
+      wasAsked: asked !== undefined,
+      canGoBack: wasOpen && !this.isOnInitialHost(),
+      isForgotten,
+    });
     await isForgotten.catch(() => {});
   }
 
@@ -1195,8 +1260,9 @@ export class CliMultiHostController {
       } else {
         const saved = savedAccess && this.savedProfiles.get(targetEnvId);
         if (saved && this.dataDir) {
-          targetLabel = keepOwnName(this.dataDir, saved, snapshot).label;
-          if (targetLabel !== saved.label) this.readSavedHosts();
+          const kept = keepWhoAnswered(this.dataDir, saved, snapshot);
+          targetLabel = kept.label;
+          if (kept !== saved) this.readSavedHosts();
         }
         this.pool.setRoutes(targetEnvId, targetRoutes);
         this.pool.setPowerState(targetEnvId, 'online');

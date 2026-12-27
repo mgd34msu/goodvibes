@@ -77,7 +77,7 @@ function isLoopbackOrigin() {
   }
 }
 
-/** The page that plugin panels, app pages and relayed previews are shown in (`PageFrame.tsx`). */
+/** The page that plugin panels and app pages are shown in (`PageFrame.tsx`). */
 function getFramePageUrl() {
   return `${getScopeBasePath()}/frame.htm`;
 }
@@ -254,9 +254,9 @@ function networkFirstShell(req, url) {
 /**
  * The page comes from the cache, so that a panel opens without a direct connection too. A frame that asks here has no
  * `sandbox` attribute yet (one that has it is never answered by a service worker), so what the attribute would do is
- * sent along: no access to the app's origin, only scripts, and forms where they are asked for.
+ * sent along: no access to the app's origin, only scripts.
  */
-function framePage(url) {
+function framePage() {
   const pageUrl = getFramePageUrl();
   const fresh = fetch(pageUrl, { cache: 'no-cache', redirect: 'manual' }).catch(() => undefined);
   const cachePromise = caches.open(SHELL_CACHE);
@@ -267,10 +267,7 @@ function framePage(url) {
     const page = (await (await cachePromise).match(pageUrl)) || (await background.then(() => fresh));
     if (!page || !page.ok) return page || offlineDocument(false);
     const headers = new Headers(page.headers);
-    headers.append(
-      'content-security-policy',
-      url.searchParams.has('forms') ? 'sandbox allow-scripts allow-forms' : 'sandbox allow-scripts',
-    );
+    headers.append('content-security-policy', 'sandbox allow-scripts');
     return new Response(page.body, { status: page.status, headers });
   })();
   return { response, background };
@@ -431,7 +428,7 @@ self.addEventListener('fetch', (event) => {
   if (shouldNeverCache(url, req)) return;
 
   if (req.mode === 'navigate') {
-    const { response, background } = url.pathname === getFramePageUrl() ? framePage(url) : networkFirstShell(req, url);
+    const { response, background } = url.pathname === getFramePageUrl() ? framePage() : networkFirstShell(req, url);
     event.respondWith(response);
     event.waitUntil(background);
     return;

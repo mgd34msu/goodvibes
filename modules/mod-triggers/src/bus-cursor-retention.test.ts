@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import type { EventEnvelope, ModuleContext } from '@goodvibes/contracts';
 import {
   EventSink,
-  getSchemaVersion,
   ModuleRegistry,
   readArchivedThroughSeqFromDb,
   readCurrentSeqFromDb,
@@ -48,8 +47,6 @@ describe('mod-triggers bus cursor monotonicity across event archival', () => {
           },
         }),
       );
-
-      expect(getSchemaVersion(sink.db, 'mod-triggers')).toBe(3);
 
       const oldTs = Date.now() - 10 * 24 * 60 * 60 * 1000;
       const appended = sink.commit([

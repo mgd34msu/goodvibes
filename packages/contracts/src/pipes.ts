@@ -9,6 +9,9 @@ export const PIPES_PATH = '/api/preview/pipes';
 /** A POST without the name of a line is answered with a name for one WebSocket, which goes into its protocol after this. */
 export const PIPES_NAME_PREFIX = 'gv-line.';
 
+/** Stands in the answer of a preview to a browser, or an app, that it doesn't let in or not any more. */
+export const PREVIEW_CLOSED_HEADER = 'x-goodvibes-preview-closed';
+
 /** How often the service says something when there is nothing to say. An app that hears nothing for longer has lost its line. */
 export const PIPES_SILENT_MS = 20_000;
 

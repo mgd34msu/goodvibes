@@ -27,6 +27,7 @@ import {
   sshHostKeyHelp,
   sshHostKeyText,
   sshHostOf,
+  sshSignInText,
   sshStillRunning,
   type SshHost,
   type SshHostDraft,
@@ -273,7 +274,7 @@ class SshScreen extends PagesScreen<SshPage> {
         ...headed('Hosts', (hosts ?? []).map((host) => ({
           id: `host:${host.id}`,
           label: host.label || host.id,
-          detail: `${host.username}@${host.host}:${host.port}`,
+          detail: sshSignInText(host),
           run: () => this.open({ at: 'host', id: host.id }),
         }))),
         ...(hosts ? [{ id: 'new', label: 'Add a host…', run: () => this.openForm(EMPTY_SSH_HOST, { at: 'new' }) }] : []),
@@ -289,12 +290,12 @@ class SshScreen extends PagesScreen<SshPage> {
   }
 
   private hostView(host: SshHost): View {
-    const { id, label, username, port, identityFile } = host;
+    const { id, label, identityFile } = host;
     const key = this.keyOf(id);
     return {
       title: label,
       lines: [
-        { text: `${username}@${host.host}:${port}${identityFile === undefined ? '' : ` · ${collapseHome(identityFile)}`}` },
+        { text: `${sshSignInText(host)}${identityFile === undefined ? '' : ` · ${collapseHome(identityFile)}`}` },
         ...(key ? [{ text: sshHostKeyText(label, key), isWarning: true }, { text: sshHostKeyHelp(label, key) }] : []),
       ],
       rows: [

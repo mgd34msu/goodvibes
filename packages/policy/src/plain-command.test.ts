@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PolicyGate } from './index.ts';
 
 const decideAtMedium = async (command: string): Promise<string> => {
@@ -51,6 +54,26 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'rm -rf build\nls /',
   ]) {
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
+  }
+});
+
+test('a long script is looked through to its end for what is never run, and again once it is another one', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'gv-long-script-'));
+  try {
+    const script = join(folder, 'install.sh');
+    const lines = Array.from({ length: 1_500 }, (_, i) => `[ -n "$given${i}" ] && name${i}=value`);
+    const write = (last: string): void => writeFileSync(script, `#!/bin/sh\n${'# What this is for.\n'.repeat(14_000)}${lines.join('\n')}\n${last}\n`);
+    const gate = new PolicyGate();
+    write('rm -rf "$1"');
+    expect(await gate.checkNeverRunAside(`sh ${script} /`, folder)).toContain('deleting the whole system');
+    expect(await gate.checkNeverRunAside(`sh ${script} build`, folder)).toBeUndefined();
+    write('rm -rf "$HOME"');
+    expect(await gate.checkNeverRunAside(`sh ${script} build`, folder)).toContain('deleting the whole system');
+    write('rm -rf build');
+    expect(await gate.checkNeverRunAside(`sh ${script} build`, folder, AbortSignal.abort())).toContain('It was stopped');
+    expect(await gate.checkNeverRunAside(`sh ${script} build`, folder)).toBeUndefined();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 });
 

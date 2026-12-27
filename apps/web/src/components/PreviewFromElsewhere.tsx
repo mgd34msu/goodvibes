@@ -1,7 +1,10 @@
 /** The page of a dev server on another computer, from the address GoodVibes gives it there. */
 import { useEffect, useRef, useState } from 'react';
 import { isRefused, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isLoopbackHostName } from '../lib/desktop-bridge.ts';
 import { CloudflareAsksError, closedAt, letIn, nameOf, PreviewNotReachedError, type OpenedPreview } from '../lib/preview-from-elsewhere.ts';
+import type { FrameSays, PlacedPreview } from '../lib/preview-places.ts';
+import type { ResolvedPreviewUrl } from '../lib/preview-tunnel-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isPasskeyMissing, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -16,17 +19,20 @@ interface Page {
   readonly address: string;
   readonly path: string;
   readonly nth: number;
+  /** Where this app brings what the page asks for. */
+  readonly place?: PlacedPreview | undefined;
 }
 
 interface Trouble {
-  readonly why: 'passkey' | 'no-cookies' | PreviewNotReachedError | Error;
+  readonly why: 'passkey' | 'no-cookies' | 'taken' | PreviewNotReachedError | Error;
   /** Whether the page that was there is still worth looking at. */
   readonly isPageKept: boolean;
 }
 
-export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isConnected, reloads, onShown, onOpenWayIn }: {
+export function PreviewFromElsewhere({ client, mode, at, url, title, viewportMode, isConnected, reloads, onShown, onOpenWayIn }: {
   readonly client: GoodVibesClient;
-  /** Where the app reaches GoodVibes. The desktop app doesn't say it: there the page comes to a port of this computer. */
+  readonly mode: Exclude<ResolvedPreviewUrl['mode'], 'direct'>;
+  /** Where the app reaches GoodVibes, for a page that gets its address there. */
   readonly at?: string | undefined;
   /** The page as the other computer names it. */
   readonly url: string;
@@ -64,15 +70,16 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
     const failed = !isNewConnection && trouble?.why instanceof PreviewNotReachedError ? trouble.why : undefined;
     const from = isPressed ? client : unwrapStepUpRawClient(client);
     const { signal: end } = shows.current!;
-    const letting = at !== undefined ? letIn(client, from, server, { at }, failed, isPressed, signal)
-      : import('../lib/preview-ports.ts').then(({ letInHere }) => letInHere(client, from, server, failed, isPressed, signal, end));
+    const letting: Promise<OpenedPreview & { readonly place?: PlacedPreview }> = at !== undefined ? letIn(client, from, server, { at }, failed, isPressed, signal)
+      : mode === 'own-port' ? import('../lib/preview-ports.ts').then(({ letInHere }) => letInHere(client, from, server, failed, isPressed, signal, end))
+        : import('../lib/preview-places.ts').then(({ letInAtPlace }) => letInAtPlace(client, from, server, failed, isPressed, signal, end, open));
     letting.then((opened) => {
-      const { address } = opened;
+      const { address, place } = opened;
       noteName(opened);
       letInAt.current = performance.now();
       setTrouble(undefined);
-      setPage((shown) => (shown?.address === address && path === undefined && !trouble ? shown : { address, path: path ?? shown?.path ?? first, nth: (shown?.nth ?? 0) + 1 }));
-      onShown(address + first);
+      setPage((shown) => (shown?.address === address && path === undefined && !trouble ? shown : { address, path: path ?? shown?.path ?? first, nth: (shown?.nth ?? 0) + 1, place }));
+      onShown(place ? undefined : address + first);
     }, (err: unknown) => {
       if (signal.aborted) return;
       if (err instanceof PreviewNotReachedError) noteName(err.opened);
@@ -87,7 +94,8 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
     return () => end.abort();
   }, [client]);
   useEffect(() => {
-    if (isConnected) open(undefined, false, true);
+    // What another window has is given back only when the person asks for it.
+    if (isConnected && trouble?.why !== 'taken') open(undefined, false, true);
   }, [client, at, isConnected]);
   useEffect(() => () => {
     work.current?.abort();
@@ -108,9 +116,22 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
   }, [trouble, isBusy]);
 
   useEffect(() => {
+    page?.place?.show(page.path);
+    const hearFrame = ({ kind, at: path, why }: FrameSays): void => {
+      if (kind === 'taken') setTrouble({ why: 'taken', isPageKept: false });
+      if (kind === 'failed') setTrouble({ why: new Error(`This browser can’t show the preview: ${why ?? ''}`), isPageKept: false });
+      // The browser has got a newer version of what stands around the page.
+      if (kind === 'again') setPage((shown) => shown && { ...shown, path: path ?? shown.path, nth: shown.nth + 1 });
+    };
     const hear = ({ source, origin, data }: MessageEvent): void => {
+      if (!page || source !== frame.current?.contentWindow || origin !== page.address) return;
+      if (page.place) {
+        const { goodvibesFrame } = (data ?? {}) as { readonly goodvibesFrame?: FrameSays };
+        if (goodvibesFrame) hearFrame(goodvibesFrame);
+        return;
+      }
       const path = closedAt(data);
-      if (path === undefined || !page || source !== frame.current?.contentWindow || origin !== page.address) return;
+      if (path === undefined) return;
       if (performance.now() - letInAt.current < JUST_LET_IN_MS) setTrouble({ why: 'no-cookies', isPageKept: false });
       else open(path);
     };
@@ -129,7 +150,7 @@ export function PreviewFromElsewhere({ client, at, url, title, viewportMode, isC
         <PreviewTrouble why={trouble.why} address={page?.address} isOff={isBusy || !isConnected} onTryAgain={() => open(trouble.isPageKept ? undefined : page?.path, true)} onOpenWayIn={onOpenWayIn} />
       ) : !page && <div className="gv-card gv-muted" role="status">{isConnected ? 'Opening the preview…' : 'The preview opens as soon as the connection is there.'}</div>}
       {page && (!trouble || trouble.isPageKept) && (
-        <FramedPreview key={`${page.address}-${page.nth}`} ref={frame} url={page.address + page.path} isFromService={false} title={title} viewportMode={viewportMode} />
+        <FramedPreview key={`${page.address}-${page.nth}`} ref={frame} url={page.place?.frameAt ?? page.address + page.path} title={title} viewportMode={viewportMode} />
       )}
     </>
   );
@@ -147,11 +168,14 @@ function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {
   const isOverName = notReached?.atCloudflare !== undefined;
   const isWithoutHttps = isRefused(why, 'NEEDS_HTTPS');
   const isOverApp = notReached?.pipe !== undefined;
+  /** The other computer names itself. One that this page is from has only the name of its address. */
+  const isThroughTunnel = notReached !== undefined && isLoopbackHostName(nameOf(notReached)) && notReached.computer !== nameOf(notReached);
   const canUseTailscale = isWithoutHttps || (notReached && !isOverName && !isOverApp);
   const canUseCloudflare = isWithoutHttps || isRefused(why, 'NO_NAME_AT_CLOUDFLARE') || (isOverName && !asks);
   return (
     <div className="gv-card" role="status" style={{ display: 'grid', gap: 8 }}>
       {why === 'passkey' ? <div>GoodVibes wants your passkey before it shows this preview here.</div>
+        : why === 'taken' ? <div>Another window shows another preview at this address now, and only one can be there. “Try Again” brings this one back.</div>
         : why === 'no-cookies' ? <div>This browser keeps no cookies for {address ? new URL(address).hostname : 'the preview'}, and without one the preview stays closed. Allow cookies for that address, then try again.</div>
           : asks ? (
             <>
@@ -167,6 +191,12 @@ function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {
             <>
               <strong>{errMsg(why)}</strong>
               <div>The preview comes over the same connection as the chats, and opens by itself as soon as that one works again.</div>
+            </>
+          ) : notReached && isThroughTunnel ? (
+            <>
+              <strong>{errMsg(why)}</strong>
+              <div>GoodVibes of {notReached.computer} comes to this browser through a tunnel, and the preview has a port of its own. Lead port {notReached.port} of {notReached.computer} to port {notReached.port} here in the same way. Over the address that Tailscale can give GoodVibes, no tunnel is needed.</div>
+              <div className="gv-muted">It opens by itself as soon as the port can be reached.</div>
             </>
           ) : notReached ? (
             <>

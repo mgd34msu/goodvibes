@@ -103,7 +103,7 @@ import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
-import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
+import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
   builtinSlashSuggestions,
@@ -115,6 +115,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
+import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch } from '../lib/touch-keyboard.ts';
 import {
@@ -678,14 +679,9 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!searchOpen || !q) return [];
-    return messages
-      .filter((m) => typeof m.content === 'string' && shownText(m).toLowerCase().includes(q))
-      .map((m) => m.id);
-  }, [messages, searchOpen, searchQuery]);
-
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
+  const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
@@ -984,6 +980,9 @@ export function ChatView(props: {
 
   const handleSend = async (steer = false): Promise<void> => {
     if (!client) return;
+    // What is sent shows at the end of the chat. A command only opens something.
+    const isCommand = !steer && composer.trimStart().startsWith('/');
+    if (!isCommand && (composer.trim() !== '' || attachments.length > 0)) scroll.toEnd();
     // Taken before the session is made, so that a second Enter makes no second one.
     let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
     /** Where it goes, and all that is sent off meanwhile. */
@@ -1038,9 +1037,10 @@ export function ChatView(props: {
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: writtenIn }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : 'Ctrl+K'} finds every action.`;
+          failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : `${MOD_KEY}+K`} finds every action.`;
           return sid;
         }
+        if (isHere()) scroll.toEnd();
       }
       if (latestRef.current.connection !== 'connected' && isHere()) onNotify('No connection. Your message goes out once it is back.', 'info');
       if (!sid) {
@@ -1935,7 +1935,7 @@ export function ChatView(props: {
         <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
             <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>{isTouch ? 'Send Now' : 'Ctrl+Enter'} sends a message into the running reply instead</span>
+            <span className="gv-muted" style={{ fontSize: 12 }}>{isTouch ? 'Send Now' : `${MOD_KEY}+Enter`} sends a message into the running reply instead</span>
           </div>
           {queued.map((item, idx) => {
             const changed = edited[item.id]?.text;
@@ -2126,7 +2126,7 @@ export function ChatView(props: {
             enterKeyHint="enter"
             placeholder={
               isTurnActive
-                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : 'Enter sends it after this reply, Ctrl+Enter into it'
+                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : `Enter sends it after this reply, ${MOD_KEY}+Enter into it`
                 : isNewChat
                   ? 'Ask GoodVibes anything'
                   : offeredText ?? 'Reply to GoodVibes'
@@ -2278,7 +2278,7 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title={withKey('Search in this chat', 'Ctrl+F')}
+                  title={withKey('Search in this chat', `${MOD_KEY}+F`)}
                   aria-label="Search in this chat"
                   onClick={() => setSearchOpen((v) => !v)}
                 >
@@ -2398,7 +2398,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title={withKey('Send it into the running reply', 'Ctrl+Enter')}
+                      title={withKey('Send it into the running reply', `${MOD_KEY}+Enter`)}
                       onClick={() => void handleSend(true)}
                     >
                       <Zap size={13} /> Send Now

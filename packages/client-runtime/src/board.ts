@@ -1,15 +1,21 @@
 /** The board of a project and the skills that were proposed, from a client. What the service refuses is thrown. */
-import { TAKEN_BY_USER, type BoardCard, type BoardColumn, type IncomingItem, type SkillProposal } from '@goodvibes/contracts/board';
+import { incomingCardLine, TAKEN_BY_USER, type BoardCard, type BoardColumn, type IncomingItem, type SkillProposal } from '@goodvibes/contracts/board';
 import type { ProgramRpcCall } from './program-models.ts';
 
 const CARDS_PER_CALL = 500;
 /** How many cards are in progress at once is up to the user. Only agents have a cap. */
 const USER_WIP_CAP = Number.MAX_SAFE_INTEGER;
 
+/** What the user reads when an agent, or another app, was faster. The service names the card and its versions instead, for an agent. */
+const OVERTAKEN: Readonly<Record<string, string>> = {
+  VERSION_CONFLICT: 'The card was changed meanwhile, so this was not done. Look at it and try again.',
+  NOT_FOUND: 'This card is not on the board any more.',
+};
+
 /** The changed card of an answer. */
 function cardOf(answer: unknown): BoardCard {
-  const { ok, card, message } = answer as { readonly ok: boolean; readonly card?: BoardCard; readonly message?: string };
-  if (!ok || !card) throw new Error(message ?? 'The card did not change.');
+  const { ok, card, code = '', message } = answer as { readonly ok: boolean; readonly card?: BoardCard; readonly code?: string; readonly message?: string };
+  if (!ok || !card) throw new Error(OVERTAKEN[code] ?? message ?? 'The card did not change.');
   return card;
 }
 
@@ -67,10 +73,14 @@ export async function giveBackBoardCard(call: ProgramRpcCall, card: BoardCard): 
   }));
 }
 
-/** With the chat it is done in, that chat counts as having read the text. */
-export async function putOnBoard(call: ProgramRpcCall, item: IncomingItem, sessionId?: string): Promise<BoardCard> {
-  const { card } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as { readonly card: BoardCard };
-  return card;
+/** What became of the item, and whether the decision model that is set failed to check it. With the chat it is done in, that chat counts as having read the text. */
+export async function putOnBoard(
+  call: ProgramRpcCall, item: IncomingItem, sessionId?: string,
+): Promise<{ readonly said: string; readonly modelFailed: boolean }> {
+  const { card, notChecked } = await call('kanban.triage.ingest', { ...item, ...(sessionId ? { sessionId } : {}) }) as {
+    readonly card: BoardCard; readonly notChecked?: string;
+  };
+  return { said: incomingCardLine(card, notChecked), modelFailed: notChecked !== undefined };
 }
 
 /** The proposals that were neither taken nor turned down, the newest first. */

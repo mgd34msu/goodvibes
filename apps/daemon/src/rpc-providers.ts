@@ -206,7 +206,7 @@ export function registerProviderRpcs(
     handler: async (p) => {
       if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const baseProviders = nativeDriver
-        ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, ...p }) => p)
+        ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, isKeptOutside: _isKeptOutside, ...p }) => p)
         : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
       const seenIds = new Set([...baseProviders.map((p) => p.id.toLowerCase()), ...RESERVED_BUILTIN_PROVIDER_IDS]);
       const pluginProviders = pluginHost.listProviders()
@@ -259,7 +259,7 @@ export function registerProviderRpcs(
           })),
         };
       }
-      return { providers: providers.map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)) };
+      return { providers: providers.map((p) => (!p.configured || ('hold' in p && p.hold) ? p : { ...p, hold: nativeDriver?.keyHold(p.id) })) };
     },
   });
 
@@ -1324,7 +1324,6 @@ export function registerProviderRpcs(
       if (spec?.altApiKeyEnv) {
         await secrets.resolveRefAsync(spec.altApiKeyEnv).catch(() => undefined);
       }
-      await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
       const discovered = nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [];
       if (discovered.length > 0 || spec) {
         return {
@@ -1411,7 +1410,6 @@ export function registerProviderRpcs(
           modelsDevStatus: 'unavailable' as const,
         };
       }
-      await secrets.warmExternalRefsAsync().catch(() => {});
       const refreshed = await nativeDriver.modelCatalog.refresh({
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),

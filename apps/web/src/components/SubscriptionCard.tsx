@@ -1,5 +1,5 @@
 /** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
-import { keyInEnvironmentNote } from '@goodvibes/contracts';
+import { keyHoldReason, keyInEnvironmentNote } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -25,6 +25,7 @@ export function SubscriptionCard(props: {
           <strong>{title}</strong>
           <div className="gv-muted" style={{ fontSize: 11 }}>{description}</div>
           {account?.keyPlace?.isVariable && <div className="gv-muted" style={{ fontSize: 11 }}>{keyInEnvironmentNote(account.keyPlace.name)}</div>}
+          {account?.hold && keyHoldReason(account.hold) && <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{keyHoldReason(account.hold)}</div>}
         </div>
         <div className="gv-row-wrap">
           {account?.configured &&<button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}

@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { failureInWords, firstChars, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn } from '@goodvibes/contracts/programs';
 
@@ -53,6 +53,19 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
       canRetry: true,
       canSwitchModel: hasNoKey,
       canSignIn: true,
+    };
+  }
+
+  if (saysKeyNotGiven(text)) {
+    return {
+      category: 'auth',
+      title: 'The key was not given',
+      guidance: text,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+      settings: 'connection',
     };
   }
 

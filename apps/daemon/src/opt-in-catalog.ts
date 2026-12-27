@@ -15,6 +15,7 @@ import {
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
+  type OutsideKey,
   type ProjectRecord,
   type ProjectResolver,
   type RepositoryFinder,
@@ -521,6 +522,7 @@ export function createDefaultOptInCatalog(deps: {
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
     resolveSecretStringAsync?: ((raw: string) => Promise<string | undefined>) | undefined;
+    outsideKey?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => OutsideKey | undefined) | undefined;
     warmExternalRefsAsync?: ((keys?: readonly string[], env?: Readonly<Record<string, string | undefined>>, options?: { readonly bypassCache?: boolean | undefined }) => Promise<void>) | undefined;
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
@@ -1368,6 +1370,7 @@ export function createDefaultOptInCatalog(deps: {
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           deps.serverOfToken,
+          (key) => deps.secretsStore?.outsideKey?.(key, hasVaultKey(key) ? {} : process.env),
         );
         deps.onVoiceReady?.(service);
         return service;

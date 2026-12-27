@@ -750,6 +750,7 @@ export function createDaemonDrivers(deps: {
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
+      outsideKey: (k) => secrets.outsideKey(k),
       saveSecrets: (changes) => { secrets.setAll(changes); },
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),

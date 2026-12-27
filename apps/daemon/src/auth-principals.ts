@@ -465,6 +465,8 @@ export interface WsData {
   deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly principalKey?: string | undefined; readonly close: () => void } | undefined;
   remotePowerSignalId?: string | undefined;
   liveWsClient?: ActiveLiveWsClient | undefined;
+  /** It has asked for events, and has got what the plugins show. */
+  hasSubscribed?: boolean | undefined;
   presentedRelayCode?: string | undefined;
   relayCodeEntry?: { readonly relayCode: string; readonly close: () => void } | undefined;
   transport?: RequestTransportKind | undefined;

@@ -879,6 +879,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
+          const shown = daemon.pluginHost.screen.noteFor(principal, clockNow());
+          if (shown) clientHandle.sendCustomEvent?.(shown);
           unsubDurable = sink.subscribe((env) => feed.stored(env));
           unsubLive = sink.subscribeLiveDelta((env) => feed.live(env));
           const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());

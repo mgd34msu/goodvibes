@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createInitialClientState, GoodVibesClient, type ClientRuntimeState } from '@goodvibes/client-runtime';
-import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { NOTHING_SHOWN, pluginScreenAfter, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
 import { startDaemon } from '@goodvibes/daemon';
 import { EventSink } from '@goodvibes/kernel';
 import { bundleLimitedPluginSource, capturePluginDirectorySnapshot, loadLimitedPluginInSandbox } from '@goodvibes/tools-core';
@@ -81,7 +81,7 @@ function collectFilesRecursive(root: string): { readonly files: string[]; readon
 }
 
 class StubTuiClient extends GoodVibesClient {
-  private readonly stubState: ClientRuntimeState;
+  private stubState: ClientRuntimeState;
   private readonly stubEventListeners = new Set<(env: EventEnvelope) => void>();
   private readonly stubStateListeners = new Set<(st: ClientRuntimeState) => void>();
   private readonly onCall: (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -130,6 +130,11 @@ class StubTuiClient extends GoodVibesClient {
       ts: Date.now(),
       event: rawEvent as EventEnvelope['event'],
     };
+    const pluginScreen = pluginScreenAfter(this.stubState.pluginScreen ?? NOTHING_SHOWN, envelope.event);
+    if (pluginScreen !== this.stubState.pluginScreen) {
+      this.stubState = { ...this.stubState, pluginScreen };
+      for (const listener of this.stubStateListeners) listener(this.stubState);
+    }
     for (const listener of this.stubEventListeners) {
       listener(envelope);
     }
@@ -1009,11 +1014,12 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     ctrl.feedInput('\x1b');
     await flushMicrotasks();
 
-    // 4. Trigger `/plugins` via composer to capture hooks, then invoke resetHostState (hostGen bump)
-    // and confirm BOTH status bar & widget slot are cleared!
+    // 4. Trigger `/plugins` via composer to capture hooks, then change to a computer whose plugins show nothing:
+    // status bar and widget are gone.
     ctrl.feedInput('/plugins\r');
     await flushMicrotasks();
     expect(capturedHooks).toBeDefined();
+    client.emitSyntheticEvent({ type: 'plugin.screen', ...NOTHING_SHOWN });
     capturedHooks.resetHostState?.();
     await flushMicrotasks();
     const afterHostSwitch = frameText();

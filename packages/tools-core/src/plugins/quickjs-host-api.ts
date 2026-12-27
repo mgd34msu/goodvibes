@@ -1,5 +1,6 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
+import { MAX_PLUGIN_QUESTION_CHARS, shownPluginText } from '@goodvibes/contracts';
 import { parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
@@ -21,12 +22,12 @@ import {
   FORBIDDEN_PLUGIN_FETCH_HEADERS,
   MAX_PLUGIN_CALLS_AT_ONCE,
   MAX_PLUGIN_EVENTS_IN_A_SECOND,
+  MAX_PLUGIN_QUESTIONS_AT_ONCE,
+  MAX_PLUGIN_QUESTIONS_IN_A_SECOND,
+  MAX_PLUGIN_SCREEN_KEY_CHARS,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
-  MAX_SANDBOX_CONCURRENT_UI_PROMPTS,
   MAX_SANDBOX_EVENT_DEPTH,
   MAX_SANDBOX_EVENT_NAME_CHARS,
-  MAX_SANDBOX_UI_PROMPTS_PER_WINDOW,
-  SANDBOX_UI_PROMPT_WINDOW_MS,
   bytesOfText,
   isPluginEventEmissionAllowed,
   pluginIsEnding,
@@ -50,8 +51,6 @@ export function attachPluginHostApis(
   localEventDepthStore: AsyncLocalStorage<number>,
 ): void {
   const { ctx } = vm;
-  let uiPromptWindowStartMs = 0;
-  let uiPromptWindowCount = 0;
   const eventPace = new Pace(MAX_PLUGIN_EVENTS_IN_A_SECOND);
   const refusalPace = new Pace(MAX_PLUGIN_EVENTS_IN_A_SECOND);
   /**
@@ -180,7 +179,7 @@ export function attachPluginHostApis(
         return ctx.undefined;
       }
       deferred = checkedDeferred;
-      const endEventWait = vm.beginWait('event');
+      const endEventWait = vm.beginWait();
       const over = (): void => {
         endEventWait();
         vm.underWay.giveBack(bytes);
@@ -220,88 +219,6 @@ export function attachPluginHostApis(
     }
   });
 
-  const uiObj = ctx.newObject();
-  try {
-    vm.attachFn(uiObj, 'notify', (msgH, lvlH) => {
-      const rawLvl = lvlH ? vm.dumpVm(lvlH) : undefined;
-      options.host?.ui?.notify?.(
-        msgH ? String(vm.dumpVm(msgH) ?? '') : '',
-        rawLvl === undefined || rawLvl === null ? undefined : String(rawLvl),
-      );
-    });
-    vm.attachFn(uiObj, 'setStatus', (kH, tH) => {
-      options.host?.ui?.setStatus?.(
-        kH ? String(vm.dumpVm(kH)) : '',
-        tH ? String(vm.dumpVm(tH)) : '',
-      );
-    });
-    vm.attachFn(uiObj, 'setWidget', (idH, contentH) => {
-      options.host?.ui?.setWidget?.(
-        idH ? String(vm.dumpVm(idH)) : '',
-        contentH ? String(vm.dumpVm(contentH)) : '',
-      );
-    });
-    const bridgeAsyncUi = (
-      name: string,
-      fn: (...fnArgs: QuickJSHandle[]) => Promise<unknown>,
-    ): void => {
-      vm.attachFn(uiObj, name, (...fnArgs) => {
-        if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
-          return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
-        }
-        if (vm.leaving.signal.aborted) return refuseEnding();
-        if (vm.getActiveWaits('prompt') >= MAX_SANDBOX_CONCURRENT_UI_PROMPTS) {
-          return vm.rejectPromiseWithError(
-            new Error(
-              `Plugin "${options.pluginId}" exceeded concurrent UI prompt limit (${MAX_SANDBOX_CONCURRENT_UI_PROMPTS}).`,
-            ),
-          );
-        }
-        const now = Date.now();
-        if (now - uiPromptWindowStartMs >= SANDBOX_UI_PROMPT_WINDOW_MS) {
-          uiPromptWindowStartMs = now;
-          uiPromptWindowCount = 0;
-        }
-        if (uiPromptWindowCount >= MAX_SANDBOX_UI_PROMPTS_PER_WINDOW) {
-          return vm.rejectPromiseWithError(
-            new Error(
-              `Plugin "${options.pluginId}" exceeded UI prompt rate limit (${MAX_SANDBOX_UI_PROMPTS_PER_WINDOW} prompts per ${SANDBOX_UI_PROMPT_WINDOW_MS}ms).`,
-            ),
-          );
-        }
-        const deferred = vm.newCheckedPromise();
-        if (!deferred) {
-          return ctx.undefined;
-        }
-        uiPromptWindowCount += 1;
-        const endUiWait = vm.beginWait('prompt');
-        vm.registerPendingDeferred(deferred, endUiWait);
-        void fn(...fnArgs).finally(endUiWait).then(
-          (val) => settle(deferred, () => resolve(deferred, val)),
-          (err: unknown) => settle(deferred, () => reject(deferred, err)),
-        );
-        return deferred.handle;
-      });
-    };
-    bridgeAsyncUi('select', async (promptH, choicesH) => {
-      const prompt = promptH ? String(vm.dumpVm(promptH)) : '';
-      const rawChoices = choicesH ? vm.dumpVm(choicesH) : [];
-      const choices = Array.isArray(rawChoices) ? rawChoices.map(String) : [];
-      return options.host?.ui?.select ? options.host.ui.select(prompt, choices) : undefined;
-    });
-    bridgeAsyncUi('confirm', async (promptH) => {
-      const prompt = promptH ? String(vm.dumpVm(promptH)) : '';
-      return options.host?.ui?.confirm ? options.host.ui.confirm(prompt) : false;
-    });
-    bridgeAsyncUi('input', async (promptH) => {
-      const prompt = promptH ? String(vm.dumpVm(promptH)) : '';
-      return options.host?.ui?.input ? options.host.ui.input(prompt) : undefined;
-    });
-    ctx.setProp(apiObj, 'ui', uiObj);
-  } finally {
-    uiObj.dispose();
-  }
-
   /** What ends calls of a kind. Files and storage are there until the end, for what the plugin saves then. */
   const endOf = (kind: keyof typeof turns): AbortSignal => (kind === 'file' ? vm.ended : vm.leaving).signal;
   const callOfPlugin = (kind: keyof typeof turns): PluginHostCall => ({ signal: stopOfPluginCall(endOf(kind)), underWay: vm.underWay });
@@ -319,19 +236,22 @@ export function attachPluginHostApis(
     return text;
   };
 
-  // Guarded Host I/O Bridges (`api.fs`, `api.fetch`, `api.exec`) with strict capability & tier enforcement
-  const bridgeAsyncHost = (
+  /**
+   * A function of the plugin that waits for something outside of it. `prepare` reads what the script gives, `run` does the
+   * work, and `end` or one of its `stops` ends it.
+   */
+  const bridgeAsync = (
     target: QuickJSHandle,
     name: string,
-    kind: keyof typeof turns,
-    prepare: (...fnArgs: QuickJSHandle[]) => () => Promise<unknown>,
+    end: AbortSignal,
+    prepare: (...fnArgs: QuickJSHandle[]) => (stops: readonly AbortSignal[], isNeeded: () => boolean) => Promise<unknown>,
   ): void => {
     vm.attachFn(target, name, (...fnArgs) => {
       if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
         return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
       }
-      if (endOf(kind).aborted) return refuseEnding();
-      let run: () => Promise<unknown>;
+      if (end.aborted) return refuseEnding();
+      let run: ReturnType<typeof prepare>;
       const bytesOfOther = bytesTaken;
       bytesTaken = 0;
       let bytes = 0;
@@ -349,17 +269,13 @@ export function attachPluginHostApis(
         vm.underWay.giveBack(bytes);
         return ctx.undefined;
       }
-      const endHostIoWait = vm.beginWait('host');
-      vm.registerPendingDeferred(deferred, endHostIoWait);
-      void stopsOfCall(endOf(kind)).then((stops) => turns[kind].take(stops, async () => {
-        if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) {
-          return undefined;
-        }
-        return run();
-      }))
+      const endWait = vm.beginWait();
+      vm.registerPendingDeferred(deferred, endWait);
+      const isNeeded = (): boolean => !vm.isDisposed() && !vm.isCpuQuarantined() && vm.hasPendingDeferred(deferred);
+      void stopsOfCall(end).then((stops) => run(stops, isNeeded))
         .finally(() => {
           vm.underWay.giveBack(bytes);
-          endHostIoWait();
+          endWait();
         })
         .then(
           (val) => settle(deferred, () => resolve(deferred, val)),
@@ -368,6 +284,135 @@ export function attachPluginHostApis(
       return deferred.handle;
     });
   };
+
+  // Guarded Host I/O Bridges (`api.fs`, `api.fetch`, `api.exec`) with strict capability & tier enforcement
+  const bridgeAsyncHost = (
+    target: QuickJSHandle,
+    name: string,
+    kind: keyof typeof turns,
+    prepare: (...fnArgs: QuickJSHandle[]) => () => Promise<unknown>,
+  ): void => {
+    bridgeAsync(target, name, endOf(kind), (...fnArgs) => {
+      const run = prepare(...fnArgs);
+      return (stops, isNeeded) => turns[kind].take(stops, async () => (isNeeded() ? run() : undefined));
+    });
+  };
+
+  /** What the plugin shows: a text whole, and of anything else what it says about itself. */
+  const textOf = (valueH: QuickJSHandle | undefined, what: string): string => {
+    if (!valueH) return '';
+    return ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, what) : String(vm.dumpVm(valueH) ?? '');
+  };
+  const keyOf = (keyH: QuickJSHandle | undefined, what: string): string => {
+    const key = textOf(keyH, what);
+    if (key.length > MAX_PLUGIN_SCREEN_KEY_CHARS) {
+      throw new Error(`${what} can have at most ${MAX_PLUGIN_SCREEN_KEY_CHARS} characters, and this one has ${key.length}.`);
+    }
+    return key;
+  };
+
+  const questionTurns = new Turns(MAX_PLUGIN_QUESTIONS_AT_ONCE);
+  const questionPace = new Pace(MAX_PLUGIN_QUESTIONS_IN_A_SECOND);
+  /** The questions that the plugin can take back, by the key it gave them. */
+  const questionsByKey = new Map<string, Set<AbortController>>();
+  const readQuestionOptions = (optionsH: QuickJSHandle | undefined): { readonly timeoutMs?: number; readonly key?: string } => {
+    if (!vm.isNonNullObject(optionsH)) return {};
+    const keyH = ctx.getProp(optionsH, 'key');
+    const timeoutH = ctx.getProp(optionsH, 'timeoutMs');
+    try {
+      const key = keyOf(keyH, 'The key of a question');
+      return { ...timeLimit(vm.dumpVm(timeoutH)), ...(key ? { key } : {}) };
+    } finally {
+      keyH.dispose();
+      timeoutH.dispose();
+    }
+  };
+  /**
+   * A question that waits for its turn and is then there until it is answered. When it is over in another way, because the
+   * plugin took it back, ends or set a time that is up, or because who waits for the plugin has stopped it, the script gets
+   * `unanswered`.
+   */
+  const bridgeQuestion = (
+    name: string,
+    unanswered: false | undefined,
+    prepare: (...fnArgs: QuickJSHandle[]) => {
+      readonly prompt: string;
+      readonly choices?: readonly string[];
+      readonly optionsH: QuickJSHandle | undefined;
+      readonly ask: (call: PluginHostCall) => Promise<unknown> | undefined;
+    },
+  ): void => {
+    bridgeAsync(uiObj, name, vm.leaving.signal, (...fnArgs) => {
+      const { prompt, choices = [], optionsH, ask } = prepare(...fnArgs);
+      const chars = choices.reduce((sum, choice) => sum + choice.length, prompt.length);
+      if (chars > MAX_PLUGIN_QUESTION_CHARS) {
+        throw new Error(`A question can have at most ${MAX_PLUGIN_QUESTION_CHARS} characters with its choices, and this one has ${chars}.`);
+      }
+      takeRoom(2 * chars, 'The question');
+      const { timeoutMs, key } = readQuestionOptions(optionsH);
+      const over = new AbortController();
+      const withSameKey = key === undefined ? undefined : questionsByKey.get(key) ?? new Set();
+      if (key !== undefined && withSameKey) questionsByKey.set(key, withSameKey.add(over));
+      return async (stops, isNeeded) => {
+        const ends = [...stops, over.signal];
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          for (const stop of stops) stop.throwIfAborted();
+          return await questionTurns.take(ends, async () => {
+            await questionPace.wait(ends);
+            if (!isNeeded()) return unanswered;
+            if (timeoutMs !== undefined) timer = setTimeout(() => over.abort(), timeoutMs);
+            return (await ask({ signal: AbortSignal.any(ends), underWay: vm.underWay })) ?? unanswered;
+          }).catch((err: unknown) => {
+            if (ends.some(({ aborted }) => aborted)) return unanswered;
+            throw err;
+          });
+        } finally {
+          clearTimeout(timer);
+          withSameKey?.delete(over);
+          if (key !== undefined && withSameKey?.size === 0) questionsByKey.delete(key);
+        }
+      };
+    });
+  };
+
+  const uiObj = ctx.newObject();
+  try {
+    vm.attachFn(uiObj, 'notify', (msgH, lvlH) => {
+      const rawLvl = lvlH ? vm.dumpVm(lvlH) : undefined;
+      options.host?.ui?.notify?.(
+        shownPluginText(textOf(msgH, 'The message')),
+        rawLvl === undefined || rawLvl === null ? undefined : String(rawLvl),
+      );
+    });
+    vm.attachFn(uiObj, 'setStatus', (keyH, textH) => {
+      options.host?.ui?.setStatus?.(keyOf(keyH, 'The name of a line'), shownPluginText(textOf(textH, 'The line')));
+    });
+    vm.attachFn(uiObj, 'setWidget', (idH, contentH) => {
+      options.host?.ui?.setWidget?.(keyOf(idH, 'The name of a widget'), shownPluginText(textOf(contentH, 'The widget')));
+    });
+    const promptOf = (promptH: QuickJSHandle | undefined): string => textOf(promptH, 'The question');
+    bridgeQuestion('select', undefined, (promptH, choicesH, optionsH) => {
+      const prompt = promptOf(promptH);
+      const given = choicesH ? vm.takeSent(choicesH, 'The list of choices') : undefined;
+      const choices = Array.isArray(given) ? given.map(String) : [];
+      return { prompt, choices, optionsH, ask: (call) => options.host?.ui?.select?.(prompt, choices, call) };
+    });
+    bridgeQuestion('confirm', false, (promptH, optionsH) => {
+      const prompt = promptOf(promptH);
+      return { prompt, optionsH, ask: (call) => options.host?.ui?.confirm?.(prompt, call) };
+    });
+    bridgeQuestion('input', undefined, (promptH, optionsH) => {
+      const prompt = promptOf(promptH);
+      return { prompt, optionsH, ask: (call) => options.host?.ui?.input?.(prompt, call) };
+    });
+    vm.attachFn(uiObj, 'withdraw', (keyH) => {
+      for (const over of [...(questionsByKey.get(textOf(keyH, 'The key of a question')) ?? [])]) over.abort();
+    });
+    ctx.setProp(apiObj, 'ui', uiObj);
+  } finally {
+    uiObj.dispose();
+  }
 
   const resolveAllowedWorkspaceRoot = (): string | undefined => {
     const scoped = getActivePluginWorkspaceRoot();

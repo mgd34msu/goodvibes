@@ -67,6 +67,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './panel-table.ts';
+export * from './plugin-screen.ts';
 export * from './plugin-states.ts';
 export * from './pasted-secret.ts';
 export * from './rpc-parts.ts';

@@ -2,12 +2,12 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
+import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
-import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
@@ -361,7 +361,6 @@ export function App() {
   const renameTextRef = useRef(renameText);
   renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [pluginPromptQueue, setPluginPromptQueue] = useState<readonly PluginPromptItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
     readonly path: string;
     readonly status: 'unknown' | 'untrusted';
@@ -522,8 +521,6 @@ export function App() {
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
-    pluginStatuses,
-    pluginWidgets,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
@@ -546,7 +543,6 @@ export function App() {
     pendingPair,
     setPendingPair,
     setBlockedExternalNotice,
-    setPluginPromptQueue,
     requestGlobalStepUpAssertion,
     cancelAllGlobalStepUps,
     notify,
@@ -574,6 +570,8 @@ export function App() {
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
   const failedModules = useClientStore(clientStore, (state) => state.failedModules);
+  const pluginScreen = useClientStore(clientStore, (state) => state.pluginScreen) ?? NOTHING_SHOWN;
+  const pluginQuestion = pluginScreen.questions[0];
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -1341,7 +1339,7 @@ export function App() {
           || artifactsOpen
           || settingsOpen
           || shortcutsOpen
-          || pluginPromptQueue.length > 0
+          || pluginQuestion !== undefined
           || activeStepUpPrompt !== null
         ) {
           return;
@@ -1357,7 +1355,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1426,14 +1424,14 @@ export function App() {
     readonly value?: string | boolean | undefined;
     readonly cancelled: boolean;
   }): Promise<void> => {
-    setPluginPromptQueue((prev) => prev.filter((p) => p.promptId !== resp.promptId));
     if (!clientRef.current) return;
     const reqEpoch = hostEpochRef.current;
     try {
-      await callWithStepUp('plugins.respondPrompt', {
+      const { resolved } = await callWithStepUp<{ readonly resolved: boolean }>('plugins.respondPrompt', {
         promptId: resp.promptId,
         ...(resp.cancelled ? { cancelled: true } : { value: resp.value, cancelled: false }),
       });
+      if (!resolved && !resp.cancelled && hostEpochRef.current === reqEpoch) notify(PLUGIN_QUESTION_IS_OVER, 'info');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
@@ -1545,12 +1543,6 @@ export function App() {
             onReconnect={handleReconnect}
             onReconnectRelay={handleReconnectRelay}
           />
-          {pluginPromptQueue[0] && (
-            <PluginPromptModal
-              prompt={pluginPromptQueue[0]}
-              onRespond={handleRespondPluginPrompt}
-            />
-          )}
           {activeStepUpPrompt !== null && connection === 'connected' && (
             <StepUpVerificationModal
               key={hostMountKey}
@@ -1645,7 +1637,8 @@ export function App() {
             onOpenSettingsTab={openSettingsTab}
             onOpenShortcuts={() => setShortcutsOpen(true)}
             onSignOut={handleSignOut}
-            pluginWidgets={pluginWidgets}
+            pluginLines={pluginScreen.lines}
+            pluginWidgets={pluginScreen.widgets}
           />
         </Suspense>
 
@@ -1660,7 +1653,7 @@ export function App() {
             autonomyLevel={autonomyLevel}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
-            pluginStatuses={pluginStatuses}
+            pluginLines={pluginScreen.lines}
             onToggleSidebar={toggleSidebar}
             onChangeAutonomy={handleAutonomyChange}
             onOpenPalette={() => setPaletteOpen(true)}
@@ -2149,10 +2142,10 @@ export function App() {
         </Suspense>
       )}
 
-      {pluginPromptQueue[0] && (
+      {pluginQuestion && (
         <Suspense fallback={null}>
           <PluginPromptModal
-            prompt={pluginPromptQueue[0]}
+            prompt={pluginQuestion}
             onRespond={handleRespondPluginPrompt}
           />
         </Suspense>

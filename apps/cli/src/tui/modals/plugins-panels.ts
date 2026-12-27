@@ -1,5 +1,5 @@
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { hasMoreRows, pluginLoadAction, pluginStateLabel } from '@goodvibes/contracts';
+import { firstChars, hasMoreRows, NOTHING_SHOWN, pluginLoadAction, pluginStateLabel, type PluginScreen } from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
@@ -25,7 +25,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
 import { isFailure, noticeLine } from './notice.ts';
-import { drawLogEnd, type PluginLogView } from './plugin-log.ts';
+import { drawLogEnd, textsOf, type PluginLogView } from './plugin-log.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Plugins Manager Modal (`/plugins`)
@@ -138,6 +138,9 @@ function trustTierColor(tier: string, tokens: TuiThemeTokens): string {
   return tokens.warning;
 }
 
+/** So much of what a plugin shows stands beside the list. */
+const MAX_SHOWN_TEXT_CHARS = 160;
+
 export function buildPluginsManagerModal(input: {
   readonly plugins: readonly PluginModalEntry[];
   readonly bundles: readonly PluginBundleSummaryEntry[];
@@ -147,6 +150,8 @@ export function buildPluginsManagerModal(input: {
   readonly statusNotice?: string | undefined;
   /** Of the selected row. */
   readonly log?: PluginLogView | undefined;
+  /** What the plugins show under the chat. */
+  readonly screen?: PluginScreen | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -304,6 +309,14 @@ export function buildPluginsManagerModal(input: {
         lines.push({
           text: `It asks for: ${pl.capabilities.map((c) => sanitizeDisplayText(c)).join(', ')}`,
           style: { fg: tokens.textFaint },
+        });
+      }
+      const shown = textsOf(input.screen ?? NOTHING_SHOWN, pl.id).map(({ key, text }) => `${key}: ${firstChars(text, MAX_SHOWN_TEXT_CHARS)}`).join(' · ');
+      if (shown) {
+        const isWhole = shown.length < MAX_SHOWN_TEXT_CHARS;
+        lines.push({
+          text: `It shows: ${sanitizeDisplayText(firstChars(shown, MAX_SHOWN_TEXT_CHARS))}${isWhole ? '' : '… All of it stands above the log.'}`,
+          style: { fg: tokens.textMuted },
         });
       }
       lines.push({ text: '' });

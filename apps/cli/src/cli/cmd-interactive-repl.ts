@@ -27,9 +27,11 @@ import {
   firstChars,
   getAutonomyLevelSpec,
   MISSING_OWN_TURN_NOTE,
+  NOTHING_SHOWN,
   PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
+  pluginMessageIn,
   REASONING_EFFORTS,
   shownMessage,
   withoutMiddle,
@@ -38,6 +40,8 @@ import {
   type FleetNodeRecord,
   type OneUseSecretPromptRecord,
   type PermissionMode,
+  type PluginQuestion,
+  type PluginScreen,
   type ProgramModels,
   type ProgramRef,
   type SessionRecord,
@@ -69,13 +73,12 @@ import {
   HIDDEN_QUESTION_HINT,
   isBesidePluginPrompt,
   isOwnText,
-  parsePluginNotifyEvent,
+  newPluginLines,
   parsePluginPromptAnswer,
-  parsePluginPromptEvent,
   pluginPromptAgain,
+  pluginQuestionOver,
   QUESTION_HINT,
   takeQuestionLine,
-  type ParsedPluginPromptEvent,
   type QuestionProgress,
   type QuestionStep,
 } from '../plugin-ui-events.ts';
@@ -384,7 +387,33 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     pendingInlineUsage = null;
     writeInline(usageLine);
   };
-  const pendingPluginPrompts: ParsedPluginPromptEvent[] = [];
+  /** What plugins showed when it was last written here. */
+  let toldScreen: PluginScreen = NOTHING_SHOWN;
+  /** The question of a plugin that stands here to be answered. */
+  let toldQuestion: PluginQuestion | undefined;
+  let isPluginAnswerOnTheWay = false;
+  /** The question of a plugin that is answered now. The next one stands here once it is known what became of the answer. */
+  const pluginQuestion = (): PluginQuestion | undefined =>
+    isPluginAnswerOnTheWay ? undefined : activeClient.getState().pluginScreen?.questions[0];
+  let onPluginQuestionOver: ((promptId: string) => void) | null = null;
+  /** Writes what plugins show and ask now, and that a question is over. */
+  const tellPluginScreen = (isPromptNext = false): void => {
+    const now = activeClient.getState().pluginScreen ?? NOTHING_SHOWN;
+    const lines = newPluginLines(toldScreen, now);
+    toldScreen = now;
+    const question = pluginQuestion();
+    if (!isPluginAnswerOnTheWay && question?.promptId !== toldQuestion?.promptId) {
+      if (toldQuestion) {
+        lines.push(pluginQuestionOver(toldQuestion));
+        onPluginQuestionOver?.(toldQuestion.promptId);
+      }
+      if (question) lines.push(formatPluginPromptLines(question));
+      toldQuestion = question;
+    }
+    if (lines.length === 0) return;
+    writeInline(`\n${lines.join('\n')}\n`);
+    if (!isPromptNext) repaintPromptFn?.();
+  };
   const approvalShownAtById = new Map<string, number>();
   const questionProgress: QuestionProgress = new Map();
   /** The card being answered, when an external program asks a question with it. */
@@ -474,23 +503,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
-    const pluginNotify = parsePluginNotifyEvent(env.event);
-    if (pluginNotify) {
-      writeInline(`\n${formatPluginNotifyLine(pluginNotify)}\n`);
+    const said = pluginMessageIn(env.event);
+    if (said) {
+      writeInline(`\n${formatPluginNotifyLine(said)}\n`);
       repaintPromptFn?.();
       return;
     }
-    const pluginPrompt = parsePluginPromptEvent(env.event);
-    if (pluginPrompt) {
-      if (!pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
-        pendingPluginPrompts.push(pluginPrompt);
-        if (pendingPluginPrompts.length === 1) {
-          writeInline(`\n${formatPluginPromptLines(pluginPrompt)}\n`);
-          repaintPromptFn?.();
-        }
-      }
-      return;
-    }
+    if ((activeClient.getState().pluginScreen ?? NOTHING_SHOWN) !== toldScreen) tellPluginScreen();
     if (env.event.type === 'settings.updated') {
       if (state.activeModeOverride === undefined) {
         state.activeAutonomyLevel = undefined;
@@ -650,6 +669,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   // Render & seed grace-window timestamps for any pre-existing pending approvals on the active
   // session (e.g., `--resume`, `--continue`, or attaching to a session already waiting approval)
   renderWaitingRequests();
+  tellPluginScreen();
 
   // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
   if (parsed.prompt?.trim()) {
@@ -726,11 +746,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** To be called when a question may have come up or gone. */
     const noteAsked = (): void => {
       const card = openQuestionCard();
-      const id = pendingPluginPrompts[0]?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
+      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
       if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
       else if (asked.at === Infinity) asked.at = Date.now();
+    };
+    /** What is in the line was begun as the answer to a question that is over. Where nobody can see the line, it may have been. */
+    let isAnswerLeft = false;
+    onPluginQuestionOver = (promptId) => {
+      const isEmpty = rl.line === '' && longLines?.isEmpty !== false;
+      isAnswerLeft = isTyped && (inlineAccessible && !longLines || (asked?.id === promptId && !asked.wasWriting && !isEmpty));
     };
     const questionNow = (): string | null => {
       noteAsked();
@@ -748,6 +774,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     repaintPromptFn = safePrompt;
 
     const secretAsked = (): boolean => nextQuestion(openQuestionCard())?.secret === true;
+    /** Whether the line answers a plugin. It isn't kept then: a plugin doesn't say when it asks for something secret. */
+    const isPluginAnswer = (line: string): boolean => {
+      const question = pluginQuestion();
+      return question ? !isBesidePluginPrompt(question, line) : isAnswerLeft;
+    };
     let pastes: PastesInLine | undefined;
     if (isLineEditor(rl)) {
       // A secret answer is typed hidden; readline writes everything it shows through this one method.
@@ -769,7 +800,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     }
     longLines?.on('typed', () => {
-      if (asked && longLines.isEmpty) asked.wasWriting = false;
+      if (!longLines.isEmpty) return;
+      isAnswerLeft = false;
+      if (asked) asked.wasWriting = false;
     });
     /** With `--accessible` a line comes once it is whole. */
     const linesTogether = isTyped && inlineAccessible
@@ -1285,7 +1318,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     /** Clears host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B. */
     const enterHost = async (nextSid: string | undefined): Promise<void> => {
-      pendingPluginPrompts.length = 0;
+      toldScreen = NOTHING_SHOWN;
+      toldQuestion = undefined;
       approvalShownAtById.clear();
       state.activeModeOverride = undefined;
       state.activeAutonomyLevel = undefined;
@@ -1301,6 +1335,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else {
         renderWaitingRequests();
       }
+      tellPluginScreen();
       await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
     };
 
@@ -1855,7 +1890,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         approvalShownAtById.set(pendingApproval.id, now);
       }
       const exactCh = ch || '';
-      if (asked && rl.line === '') asked.wasWriting = false;
+      if (rl.line === '') {
+        isAnswerLeft = false;
+        if (asked) asked.wasWriting = false;
+      }
       /** Several of them can have come at once from a key that is held down. */
       const isOnlyThisLetter = (): boolean => rl.line === exactCh.repeat(rl.line.length);
       const isLetterAlone = /^[yawAnd]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
@@ -1869,7 +1907,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           || shownAt === 0
           || Date.now() - shownAt < JUST_SHOWN_MS
           || !pasteRes.dispatch
-          || pendingPluginPrompts.length > 0
+          || pluginQuestion() !== undefined
           || pendingApproval.questions?.length
           // A capital A is an answer only where the card offers always; otherwise it is text.
           || (exactCh === 'A' && !approvalChoices(pendingApproval).includes('always'))
@@ -2008,7 +2046,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
       const isForChat = lineAsked?.isYesNo === true && !isYesNo(history[0] ?? '');
-      if (history[0] && !isForChat && (lineAsked || secretAsked())) {
+      if (history[0] && !isForChat && (lineAsked || secretAsked() || isPluginAnswer(history[0]))) {
         history.shift();
         return;
       }
@@ -2064,14 +2102,23 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     process.on('SIGTERM', onSigterm);
     process.on('SIGHUP', onSighup);
 
-    /** The line was not meant for the question that has come up. It goes back to where it was typed. */
-    const askAgain = (line: string): void => {
-      if (asked) asked.wasWriting = false;
+    /** The line goes back to where it was typed, and goes out as `what` with the next Enter. */
+    const giveBack = (line: string, why: string, what: string): void => {
       onePress.spend(PRESS_AGAIN_MS);
       const isLost = !canPutInLine && line.trim() !== '';
-      writeInline(`A question has just come up${isLost ? ', so this was not sent' : '. Press Enter again to answer it'}.\n`);
+      writeInline(`${why}${isLost ? ', so this was not sent' : `. Press Enter again to ${what}`}.\n`);
       safePrompt();
       if (canPutInLine && line) putInLine(line);
+    };
+    /** The line was not meant for the question that has come up. */
+    const askAgain = (line: string): void => {
+      if (asked) asked.wasWriting = false;
+      giveBack(line, 'A question has just come up', 'answer it');
+    };
+    /** An answer to a question that is over is no message for the chat. */
+    const giveBackAnswer = (line: string): void => {
+      isAnswerLeft = false;
+      giveBack(line, 'The question is over', 'send this to the chat');
     };
     /** The line stays where it was written, to be corrected. */
     const correctLine = (line: string): void => {
@@ -2087,9 +2134,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         askAgain(line);
         return;
       }
+      if (askedThen && !question && isTyped && line.trim() !== '') {
+        giveBackAnswer(line);
+        return;
+      }
       const isMessage = !askedThen;
-      if (!isMessage && pendingPluginPrompts.length > 0) {
-        const activePrompt = pendingPluginPrompts[0]!;
+      const activePrompt = isMessage ? undefined : pluginQuestion();
+      if (activePrompt) {
         if (isBesidePluginPrompt(activePrompt, line)) {
           writeInline(`${pluginPromptAgain(activePrompt)}\n`);
           await processTuiLine(line, null);
@@ -2101,20 +2152,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           correctLine(line);
           return;
         }
-        pendingPluginPrompts.shift();
+        const { promptId } = activePrompt;
+        isPluginAnswerOnTheWay = true;
+        let hasFailed = false;
         try {
-          await activeClient.call('plugins.respondPrompt', {
-            promptId: activePrompt.promptId,
+          const { resolved } = await activeClient.call<{ readonly resolved: boolean }>('plugins.respondPrompt', {
+            promptId,
             ...(parsedAnswer.cancelled ? { cancelled: true } : { value: parsedAnswer.value, cancelled: false }),
           });
-          writeInline(parsedAnswer.cancelled ? '[The plugin got no answer]\n' : '[The plugin has your answer]\n');
+          if (resolved) {
+            toldQuestion = undefined;
+            writeInline(parsedAnswer.cancelled ? '[The plugin got no answer]\n' : '[The plugin has your answer]\n');
+          }
         } catch (err) {
+          hasFailed = true;
           writeInlineErr(failedLine("Your answer didn't arrive", err));
         }
-        if (pendingPluginPrompts.length > 0) {
-          writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
-        }
-        safePrompt();
+        isPluginAnswerOnTheWay = false;
+        tellPluginScreen(true);
+        // The question is still there, and so is what was typed.
+        if (hasFailed && pluginQuestion()?.promptId === promptId) correctLine(line);
+        else safePrompt();
         return;
       }
       const card = isMessage ? undefined : openQuestionCard();
@@ -2181,10 +2239,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       stopNotingWaiting();
       stopFollowingCommits();
       stopNotingFailedModules();
-      while (pendingPluginPrompts.length > 0) {
-        const unanswered = pendingPluginPrompts.shift()!;
-        void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
-      }
       process.stdin.off('keypress', onKeypress);
       rl.off('SIGINT', onSigint);
       process.off('SIGINT', onSigint);
@@ -2239,8 +2293,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** An answer the agent waits for. */
     const isAnswer = (line: string): boolean => {
       const text = line.trim();
-      const pluginPrompt = pendingPluginPrompts[0];
-      if (pluginPrompt) return !isBesidePluginPrompt(pluginPrompt, line);
+      if (pluginQuestion()) return isPluginAnswer(line);
       return openQuestionCard() !== undefined
         || (text === '' && wantedSecret() !== undefined)
         || (/^[yawAn]$/.test(text) && activeClient.getState().approvals.some((a) => a.sessionId === state.activeSessionId));
@@ -2252,7 +2305,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       // Readline tells nothing of its history where the terminal edits the lines itself.
-      if (isLineShown && !secretAsked()) typedHistory.add(line);
+      if (isLineShown && !secretAsked() && !isPluginAnswer(line)) typedHistory.add(line);
       queuedAccessibleLines.push({ line, askedThen, enteredIn: stay });
       drainAccessibleLines();
     };
@@ -2266,7 +2319,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
         return true;
       }
-      const pluginPrompt = pendingPluginPrompts[0];
+      const pluginPrompt = pluginQuestion();
       if (pluginPrompt) {
         writeInline(`${pluginPromptAgain(pluginPrompt)}\n`);
         queueLine(line, null);
@@ -2297,6 +2350,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const askedThen = isTyped ? questionNow() : undefined;
       if (isTyped && asked && (asked.wasWriting || (line.trim() === '' && Date.now() - asked.at < JUST_SHOWN_MS))) {
         askAgain(line);
+        return;
+      }
+      if (isAnswerLeft && !askedThen && line.trim() !== '') {
+        giveBackAnswer(line);
         return;
       }
       if (!isTakenBesideCommand(line, askedThen)) queueLine(line, askedThen);

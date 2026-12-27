@@ -1,4 +1,14 @@
-import { answerProblem, choiceLimitText, type ApprovalAnswer, type ApprovalQuestion, type ApprovalRecord } from '@goodvibes/contracts';
+import {
+  answerProblem,
+  choiceLimitText,
+  PLUGIN_SHOWS,
+  type ApprovalAnswer,
+  type ApprovalQuestion,
+  type ApprovalRecord,
+  type PluginQuestion,
+  type PluginScreen,
+  type PluginScreenEvent,
+} from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import {
   extractPluginPanelsFromList,
@@ -11,95 +21,28 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { typedAfter } from './typed-words.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
-export interface ParsedPluginNotifyEvent {
-  readonly pluginId: string;
-  readonly kind: string;
-  readonly key?: string | undefined;
-  readonly level: string;
-  readonly message: string;
+export function formatPluginNotifyLine({ pluginId, message, level = 'info' }: { readonly pluginId: string; readonly message: string; readonly level?: string | undefined }): string {
+  const levelTag = level && level !== 'info' ? ` (${sanitizeDisplayText(level)})` : '';
+  return `Plugin ${sanitizeDisplayText(pluginId)}${levelTag}: ${sanitizeDisplayText(message)}`;
 }
 
-export interface ParsedPluginChangedEvent {
-  readonly pluginId?: string | undefined;
-  /** It ran and doesn't run any more: what it showed goes with it. */
-  readonly hasEnded: boolean;
+/** What a plugin says or shows with this event, a message as well as a line or a widget. */
+export function pluginLineIn(event: { readonly type: string }): string | undefined {
+  const { type, pluginId, message, level } = event as PluginScreenEvent;
+  return type === PLUGIN_SHOWS && pluginId !== undefined && message?.trim() ? formatPluginNotifyLine({ pluginId, message, level }) : undefined;
 }
 
-export interface ParsedPluginPromptEvent {
-  readonly promptId: string;
-  readonly pluginId: string;
-  readonly kind: 'select' | 'confirm' | 'input';
-  readonly prompt: string;
-  readonly choices?: readonly string[] | undefined;
-  readonly sessionId?: string | undefined;
+/** What plugins show now and didn't show then, a line for each. */
+export function newPluginLines(then: PluginScreen, now: PluginScreen): string[] {
+  return (['lines', 'widgets'] as const).flatMap((place) => now[place]
+    .filter((one) => !then[place].some(({ pluginId, key, text }) => pluginId === one.pluginId && key === one.key && text === one.text))
+    .map(({ pluginId, text }) => formatPluginNotifyLine({ pluginId, message: text })));
 }
 
-export function parsePluginNotifyEvent(rawEvent: unknown): ParsedPluginNotifyEvent | null {
-  if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null;
-  const rec = rawEvent as Record<string, unknown>;
-  if (rec['type'] !== 'plugin.notify') return null;
-  const kind = typeof rec['kind'] === 'string' && rec['kind'].trim() ? rec['kind'].trim().toLowerCase() : 'notify';
-  const message = typeof rec['message'] === 'string' ? rec['message'] : '';
-  const isSlotUpdate = kind === 'status' || kind === 'widget';
-  if (!isSlotUpdate && !message.trim()) return null;
-  const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
-    ? rec['pluginId'].trim()
-    : 'plugin';
-  const key = typeof rec['key'] === 'string' && rec['key'].trim() ? rec['key'].trim() : undefined;
-  const level = typeof rec['level'] === 'string' && rec['level'].trim() ? rec['level'].trim().toLowerCase() : 'info';
-  return {
-    pluginId,
-    kind,
-    ...(key !== undefined ? { key } : {}),
-    level,
-    message,
-  };
-}
+/** Said in the terminals that show a question which has ended without them. */
+export const pluginQuestionOver = ({ pluginId }: PluginQuestion): string => `The question of the plugin ${sanitizeDisplayText(pluginId)} is over.`;
 
-export function parsePluginChangedEvent(rawEvent: unknown): ParsedPluginChangedEvent | null {
-  if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null;
-  const rec = rawEvent as Record<string, unknown>;
-  if (rec['type'] !== 'plugin.changed') return null;
-  const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
-    ? rec['pluginId'].trim()
-    : undefined;
-  return { ...(pluginId !== undefined ? { pluginId } : {}), hasEnded: rec['reason'] === 'ended' };
-}
-
-export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEvent | null {
-  if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null;
-  const rec = rawEvent as Record<string, unknown>;
-  if (rec['type'] !== 'plugin.prompt') return null;
-  const promptId = typeof rec['promptId'] === 'string' && rec['promptId'].trim() ? rec['promptId'].trim() : '';
-  const prompt = typeof rec['prompt'] === 'string' ? rec['prompt'] : '';
-  const rawKind = rec['kind'];
-  if (!promptId || !prompt.trim()) return null;
-  if (rawKind !== 'select' && rawKind !== 'confirm' && rawKind !== 'input') return null;
-  const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
-    ? rec['pluginId'].trim()
-    : 'plugin';
-  const choices = rawKind === 'select' && Array.isArray(rec['choices'])
-    ? rec['choices'].filter((c): c is string => typeof c === 'string')
-    : undefined;
-  const sessionId = typeof rec['sessionId'] === 'string' && rec['sessionId'].trim()
-    ? rec['sessionId'].trim()
-    : undefined;
-  return {
-    promptId,
-    pluginId,
-    kind: rawKind,
-    prompt,
-    ...(choices ? { choices } : {}),
-    ...(sessionId ? { sessionId } : {}),
-  };
-}
-
-export function formatPluginNotifyLine(ev: ParsedPluginNotifyEvent): string {
-  const levelTag = ev.level && ev.level !== 'info' ? ` (${sanitizeDisplayText(ev.level)})` : '';
-  return `Plugin ${sanitizeDisplayText(ev.pluginId)}${levelTag}: ${sanitizeDisplayText(ev.message)}`;
-}
-
-export function formatPluginPromptLines(ev: ParsedPluginPromptEvent): string {
+export function formatPluginPromptLines(ev: PluginQuestion): string {
   const header = `The plugin ${sanitizeDisplayText(ev.pluginId)} asks: ${sanitizeDisplayText(ev.prompt)}`;
   if (ev.kind === 'confirm') {
     return `${header} (y or n; an empty line cancels)`;
@@ -117,13 +60,13 @@ function typedAnswer(rawLine: string): string {
 }
 
 /** Whether a line is no answer to the question of a plugin that takes only yes or no. Then it is for the chat. */
-export const isBesidePluginPrompt = (ev: ParsedPluginPromptEvent, line: string): boolean => ev.kind === 'confirm' && !isYesNo(line);
+export const isBesidePluginPrompt = (ev: PluginQuestion, line: string): boolean => ev.kind === 'confirm' && !isYesNo(line);
 
 /** The question once more, after a line that was for the chat. */
-export const pluginPromptAgain = (ev: ParsedPluginPromptEvent): string => `${GOES_TO_CHAT}\n${formatPluginPromptLines(ev)}`;
+export const pluginPromptAgain = (ev: PluginQuestion): string => `${GOES_TO_CHAT}\n${formatPluginPromptLines(ev)}`;
 
 export function parsePluginPromptAnswer(
-  ev: ParsedPluginPromptEvent,
+  ev: PluginQuestion,
   rawLine: string,
 ): { readonly cancelled: boolean; readonly value?: string | boolean | undefined; readonly invalidReason?: string | undefined } {
   const trimmed = rawLine.trim();

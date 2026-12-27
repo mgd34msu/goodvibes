@@ -1,5 +1,5 @@
-/** Drawing a plugin's log: its last lines beside the list of plugins, and all of it on a page of its own. */
-import type { PluginLog, PluginLogLine } from '@goodvibes/contracts';
+/** Drawing a plugin's log: its last lines beside the list of plugins, and all of it on a page of its own, after what the plugin shows. */
+import type { PluginLog, PluginLogLine, PluginScreen, PluginText } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -35,6 +35,7 @@ interface LogRow {
 const HINTS: readonly KitHint[] = [['↑↓', 'scroll'], ['esc', 'back']];
 /** Of a row that is no line of the log. */
 const NOTE = 'note';
+const TITLE = 'title';
 
 function writtenAt(timestamp: number): string {
   const at = new Date(timestamp);
@@ -76,12 +77,41 @@ function rowsOf({ log, problem }: PluginLogView, width: number): readonly LogRow
   return rows;
 }
 
+/** The lines and widgets of a plugin, wrapped, as they were drawn last. */
+let drawnTexts: { readonly screen: PluginScreen; readonly pluginId: string; readonly width: number; readonly rows: readonly LogRow[] } | undefined;
+
+/** All lines and widgets the plugin shows under the chat, whole. */
+export function textsOf({ lines, widgets }: PluginScreen, id: string): readonly PluginText[] {
+  return [...lines, ...widgets].filter(({ pluginId }) => pluginId === id);
+}
+
+/** Everything on the page: what the plugin shows, and then its log. */
+function pageRowsOf(view: PluginLogView, screen: PluginScreen, width: number): readonly LogRow[] {
+  const { pluginId } = view;
+  if (drawnTexts?.screen !== screen || drawnTexts.pluginId !== pluginId || drawnTexts.width !== width) {
+    const rows = textsOf(screen, pluginId).flatMap(({ key, text }) =>
+      stripAllAnsi(`${key}: ${text}`.replaceAll('\r\n', '\n'))
+        .split('\n')
+        .flatMap((line) => wrapAnsiLine(line, width))
+        .map((row) => ({ text: row, level: 'info' })));
+    drawnTexts = {
+      screen,
+      pluginId,
+      width,
+      rows: rows.length === 0 ? [] : [{ text: 'It shows', level: TITLE }, ...rows, { text: '', level: NOTE }, { text: 'Log', level: TITLE }],
+    };
+  }
+  return [...drawnTexts.rows, ...rowsOf(view, width)];
+}
+
 function putRow(canvas: SurfaceCanvas, x: number, y: number, { text, level }: LogRow, bg?: string): void {
   const { tokens } = canvas;
   const fg = level === 'error'
     ? tokens.error
-    : level === 'warn' ? tokens.warning : level === NOTE || level === 'debug' ? tokens.textFaint : tokens.textMuted;
-  canvas.put(x, y, text, { fg, ...(bg ? { bg } : {}) });
+    : level === 'warn'
+      ? tokens.warning
+      : level === TITLE ? tokens.text : level === NOTE || level === 'debug' ? tokens.textFaint : tokens.textMuted;
+  canvas.put(x, y, text, { fg, bold: level === TITLE, ...(bg ? { bg } : {}) });
 }
 
 /** The end of the log, in what is left of a box from `top` on. */
@@ -104,19 +134,20 @@ export function measureLogPage(cols: number, rows: number): { readonly width: nu
 }
 
 /** How far the page can be scrolled back. */
-export function longestScrollBack(view: PluginLogView, cols: number, rows: number): number {
+export function longestScrollBack(view: PluginLogView, screen: PluginScreen, cols: number, rows: number): number {
   const { width, room } = measureLogPage(cols, rows);
-  return Math.max(0, rowsOf(view, width).length - room);
+  return Math.max(0, pageRowsOf(view, screen, width).length - room);
 }
 
 export function buildPluginLogPage(input: {
   readonly view: PluginLogView;
+  readonly screen: PluginScreen;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
-  const { view, cols, rows } = input;
+  const { view, screen, cols, rows } = input;
   const frame = beginModal(cols, rows, {
     title: 'Plugins',
     crumbs: [sanitizeDisplayText(view.pluginId), 'Log'],
@@ -127,7 +158,7 @@ export function buildPluginLogPage(input: {
     isLight: input.isLight,
   });
   const { width, room } = measureLogPage(cols, rows);
-  const all = rowsOf(view, width);
+  const all = pageRowsOf(view, screen, width);
   const below = Math.min(view.scrollBack, Math.max(0, all.length - room));
   const end = all.length - below;
   const above = Math.max(0, end - room);

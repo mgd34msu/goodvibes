@@ -10,11 +10,11 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { ConnectionState } from '@goodvibes/client-runtime';
-import type { AutonomyLevel, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
+import type { AutonomyLevel, PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
+import { pluginLinesAbove } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import { mayDoEverything, type Rights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -37,7 +37,7 @@ export interface AppTopbarProps {
   readonly autonomyLevel: AutonomyLevel;
   readonly activeFleetCount: number;
   readonly inspectorOpen: boolean;
-  readonly pluginStatuses?: readonly PluginStatusEntry[] | undefined;
+  readonly pluginLines?: readonly PluginText[] | undefined;
   readonly onToggleSidebar: () => void;
   readonly onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   readonly onOpenPalette: () => void;
@@ -58,7 +58,7 @@ export function AppTopbar(props: AppTopbarProps) {
     autonomyLevel,
     activeFleetCount,
     inspectorOpen,
-    pluginStatuses,
+    pluginLines = [],
     onToggleSidebar,
     onChangeAutonomy,
     onOpenPalette,
@@ -88,20 +88,16 @@ export function AppTopbar(props: AppTopbarProps) {
         </span>
         {activeProject && <span className="gv-pill gv-topbar-secondary">{activeProject.name}</span>}
         {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary">{activeSession.branchName}</span>}
-        {pluginStatuses && pluginStatuses.length > 0 && (
-          <div className="gv-row" data-plugin-status-slot="true" style={{ gap: 4 }}>
-            {pluginStatuses.map((st) => (
-              <span
-                key={`${st.pluginId}:${st.key}`}
-                className="gv-pill gv-topbar-secondary"
-                data-plugin-status-key={`${st.pluginId}:${st.key}`}
-                title={`${st.pluginId} · ${st.key}: ${st.text}`}
-              >
-                {st.key}: {st.text}
-              </span>
-            ))}
-          </div>
-        )}
+        {pluginLinesAbove(pluginLines).map(({ pluginId, key, text }) => (
+          <span
+            key={`${pluginId}:${key}`}
+            className="gv-pill gv-topbar-secondary"
+            data-plugin-status-key={`${pluginId}:${key}`}
+            title={`${pluginId} · ${text}`}
+          >
+            {text}
+          </span>
+        ))}
       </div>
 
       <div className="gv-topbar-group">

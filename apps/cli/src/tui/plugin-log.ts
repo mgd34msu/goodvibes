@@ -1,6 +1,6 @@
 /** The log of the plugin that is selected in the plugins screen: reading it, and moving through it on its page. */
 import { followPluginLog } from '@goodvibes/client-runtime';
-import type { PluginLog } from '@goodvibes/contracts';
+import { NOTHING_SHOWN, type PluginLog } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { logRowsOf, longestScrollBack, measureLogPage, type PluginLogView } from './modals/plugin-log.ts';
 import { filterPluginManagerItems } from './modals/plugins-panels.ts';
@@ -66,7 +66,7 @@ export function closeLog(tui: TuiSessionState, actions: TuiSessionActions, scree
 
 export function handleLogKey(tui: TuiSessionState, actions: TuiSessionActions, view: PluginLogView, { name }: ModalKeyEvent, nav: ModalNav): void {
   const { cols, rows } = tui.getSize();
-  const longest = longestScrollBack(view, cols, rows);
+  const longest = longestScrollBack(view, tui.client.getState().pluginScreen ?? NOTHING_SHOWN, cols, rows);
   const page = Math.max(1, measureLogPage(cols, rows).room - 1);
   const step = name === 'home'
     ? longest

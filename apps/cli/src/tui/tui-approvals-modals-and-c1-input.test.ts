@@ -1,10 +1,10 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setSystemTime, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ApprovalRecord, CheckpointRecord, SessionRecord } from '@goodvibes/contracts';
+import { NOTHING_SHOWN, type ApprovalRecord, type CheckpointRecord, type PluginQuestion, type SessionRecord } from '@goodvibes/contracts';
 import { runCli } from '../cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from '../commands.ts';
 import { TerminalInputDecoder } from './compositor.ts';
@@ -619,7 +619,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
     }
   });
 
-  test('M10: active/queued plugin prompts stay visible across hydrateSessionTranscript, clearTranscript, and respondPrompt error', async () => {
+  test('a question of a plugin stays until it is over: across a redrawn transcript, a failed answer, and a reconnect', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-m10-prompts-'));
     try {
       const sess: SessionRecord = {
@@ -632,33 +632,33 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         createdAt: 1,
         updatedAt: 1,
       };
+      const first: PluginQuestion = { promptId: 'p-1', pluginId: 'acme', kind: 'input', prompt: 'First prompt?' };
+      const second: PluginQuestion = { ...first, promptId: 'p-2', prompt: 'Second prompt?' };
       const stateBox: { current: ClientRuntimeState } = {
-        current: { ...createInitialClientState(), sessions: [sess] },
+        current: { ...createInitialClientState(), sessions: [sess], pluginScreen: { ...NOTHING_SHOWN, questions: [first, second] } },
       };
       const eventListeners = new Set<(env: unknown) => void>();
       const stateListeners = new Set<(st: ClientRuntimeState) => void>();
+      const change = (next: Partial<ClientRuntimeState>): void => {
+        stateBox.current = { ...stateBox.current, ...next };
+        for (const fn of stateListeners) fn(stateBox.current);
+      };
 
-      // 1. Unit check: hydrateSessionTranscript preserves pendingPluginPrompts[0]
+      // 1. A transcript that is written again ends with the question
       const tui = makeTestTuiState(stateBox.current, sess, async () => ({}), dir);
-      tui.pendingPluginPrompts.push({
-        promptId: 'pr-1',
-        pluginId: 'acme-plugin',
-        kind: 'input',
-        prompt: 'Enter deployment target:',
-      });
       hydrateSessionTranscript(tui);
-      expect(tui.transcriptLines.join('\n')).toContain('Enter deployment target:');
+      expect(tui.transcriptLines.join('\n')).toContain('First prompt?');
 
-      // 2. Full-screen session-loop check: two queued prompts where first respondPrompt rejects -> second prompt MUST be displayed!
-      let rejectFirst = true;
+      // 2. In the running app the answer to the first one doesn't arrive, and then it does
+      const answers: unknown[] = [];
       const client = makeFakeClient(
         stateBox,
-        async (method) => {
-          if (method === 'plugins.respondPrompt' && rejectFirst) {
-            rejectFirst = false;
-            throw new Error('temporary network glitch');
-          }
-          return {};
+        async (method, params) => {
+          if (method !== 'plugins.respondPrompt') return {};
+          answers.push(params['value']);
+          if (answers.length === 1) throw new Error('temporary network glitch');
+          change({ pluginScreen: { ...NOTHING_SHOWN, questions: [second] } });
+          return { ok: true, promptId: params['promptId'], resolved: true };
         },
         eventListeners,
         stateListeners,
@@ -696,41 +696,43 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           .map((row) => row.map((c) => c.char || ' ').join('').trimEnd())
           .join('\n');
 
-      // Emit two plugin prompts
-      for (const fn of eventListeners) {
-        fn({
-          seq: 1,
-          timestamp: Date.now(),
-          event: { type: 'plugin.prompt', promptId: 'p-1', pluginId: 'acme', kind: 'input', prompt: 'First prompt?' },
-        });
-        fn({
-          seq: 2,
-          timestamp: Date.now(),
-          event: { type: 'plugin.prompt', promptId: 'p-2', pluginId: 'acme', kind: 'input', prompt: 'Second prompt?' },
-        });
-      }
-      await flushMicrotasks();
       expect(historyText()).toContain('First prompt?');
 
-      // Submit answer to p-1 (which rejects!) — p-2 MUST now be visible in transcript!
+      // The answer that didn't arrive is still there to be sent, and the question still waits for it
       ctrl.feedInput('ans1\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      const frame2 = historyText();
-      expect(frame2).toContain("Your answer to the plugin acme didn't arrive");
-      expect(frame2).toContain('Second prompt?');
+      expect(historyText()).toContain("Your answer to the plugin acme didn't arrive");
+      expect(historyText()).not.toContain('Second prompt?');
+      await flushMicrotasks();
+      // Two Enters at the same time would be a paste.
+      setSystemTime(Date.now() + 1000);
+      ctrl.feedInput('!\r');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(answers).toEqual(['ans1', 'ans1!']);
+      expect(historyText()).toContain('The plugin acme has your answer');
+      expect(historyText()).toContain('Second prompt?');
 
-      // Simulate reconnect resync -> p-2 MUST still be visible!
-      stateBox.current = { ...stateBox.current, connection: 'disconnected' };
-      for (const fn of stateListeners) fn(stateBox.current);
-      stateBox.current = { ...stateBox.current, connection: 'connected', cursor: 5 };
-      for (const fn of stateListeners) fn(stateBox.current);
+      change({ connection: 'disconnected' });
+      change({ connection: 'connected', cursor: 5 });
       await flushMicrotasks();
       expect(historyText()).toContain('Second prompt?');
+
+      // It ends elsewhere while its answer is being written: that is no message for the chat
+      setSystemTime(Date.now() + 1000);
+      ctrl.feedInput('ans2');
+      change({ pluginScreen: NOTHING_SHOWN });
+      ctrl.feedInput('\r');
+      await flushMicrotasks();
+      expect(historyText()).toContain('The question of the plugin acme is over.');
+      expect(historyText()).not.toContain('ans2');
+      expect(answers.length).toBe(2);
 
       ctrl.exit();
       await runProm;
     } finally {
+      setSystemTime();
       rmSync(dir, { recursive: true, force: true });
     }
   });

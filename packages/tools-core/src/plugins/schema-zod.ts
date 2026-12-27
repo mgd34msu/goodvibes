@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { RISK_CLASSES, type HookRunWatcher, type RiskClass } from '@goodvibes/contracts';
+import { RISK_CLASSES, type HookRunWatcher, type PluginQuestion, type RiskClass } from '@goodvibes/contracts';
 import type { RuleWarning } from '@goodvibes/policy';
 import { roundLongNumbers } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from '../json-schema.ts';
@@ -336,10 +336,7 @@ export interface PluginRuntimeUiNotification {
   readonly key?: string | undefined;
 }
 
-export type PluginRuntimeUiPromptRequest =
-  | { readonly pluginId: string; readonly kind: 'select'; readonly prompt: string; readonly choices: readonly string[] }
-  | { readonly pluginId: string; readonly kind: 'confirm'; readonly prompt: string }
-  | { readonly pluginId: string; readonly kind: 'input'; readonly prompt: string };
+export type PluginRuntimeUiPromptRequest = Omit<PluginQuestion, 'promptId'>;
 
 /** What takes the place of the service's own files, requests, programs and storage of a plugin. */
 type PluginHostStandIns = Pick<BridgedPluginHostCallbacks, Extract<keyof BridgedPluginHostCallbacks, `host${string}`>>;
@@ -365,7 +362,11 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   readonly offEvent?: ((eventName: string, pluginId: string, subscription: PluginRuntimeEventSubscription) => void) | undefined;
   readonly emitEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => Promise<void> | void) | undefined;
   readonly uiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
-  readonly uiPrompt?: ((request: PluginRuntimeUiPromptRequest) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
+  /** Asks the user. `over` is aborted when the plugin doesn't wait for the answer any more. */
+  readonly uiPrompt?: ((
+    request: PluginRuntimeUiPromptRequest,
+    over: AbortSignal,
+  ) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
   /** Told of every hook that runs a command or a plugin's own code, so that the user sees it run and can end it. */
   readonly onHookRun?: HookRunWatcher | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
@@ -374,8 +375,10 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   /** The folders attached to a session besides its own. */
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
-  /** An instance has ended; when its files have changed, the new one runs already. */
+  /** An instance has ended, or did not come up. What it showed goes with it. */
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;
+  /** One that is being loaded waits for an answer of the user, or doesn't any more. */
+  readonly onPluginWaits?: ((pluginId: string) => void) | undefined;
   /** One that ran doesn't run any more: it was unloaded, blocked or removed. */
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** One that was shown as being loaded has come up or has been turned away. */
@@ -398,8 +401,6 @@ export interface PluginRuntimeHostOptions {
   /** Require OS sandbox containment fail-closed for plugin `api.exec` and plugin/hook-pack command hooks. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly timeoutMs?: number | undefined;
-  /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
-  readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   /** Execute QuickJS-WASM plugins in dedicated Bun Worker threads (default `true`). */
   readonly useWorker?: boolean | undefined;

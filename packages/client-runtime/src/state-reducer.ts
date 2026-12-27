@@ -16,6 +16,7 @@ import type {
   NextMessageSuggestion,
   OneUseSecretPromptRecord,
   PermissionMode,
+  PluginScreen,
   PreviewTargetRecord,
   ProgramAccountSettings,
   ProgramActivity,
@@ -38,6 +39,7 @@ import {
   withProgress,
   withToolAttachments,
 } from '@goodvibes/contracts/message-parts';
+import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import type { WaitingCall } from './answered-call.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
@@ -91,6 +93,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** The questions, lines and widgets of plugins. The service sends all of it anew to each connection. */
+  readonly pluginScreen?: PluginScreen | undefined;
   /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
   readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
@@ -469,6 +473,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    // With limited rights this connection no longer hears of them.
+    pluginScreen: snap.rights ? undefined : state.pluginScreen,
     endsAfter: snap.endsAfter,
     fleet: snap.fleet,
     previews: snap.previews,
@@ -1768,9 +1774,11 @@ export function applySessionEvent(
       return { ...state, failedModules: ev.failedModules };
     case 'service.ending':
       return { ...state, endsAfter: ev.waitsFor };
-    default:
-      // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
-      // or unknown future event variants leave core ClientRuntimeState intact.
-      return state;
+    default: {
+      // Of the events that are only told, and of those of later versions, just what plugins show is kept.
+      const before = state.pluginScreen ?? NOTHING_SHOWN;
+      const pluginScreen = pluginScreenAfter(before, ev);
+      return pluginScreen === before ? state : { ...state, pluginScreen };
+    }
   }
 }

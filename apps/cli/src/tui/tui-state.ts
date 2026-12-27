@@ -39,6 +39,7 @@ import {
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
+  type PluginQuestion,
   type ProgramServerRef,
   type HooksThatCannotRun,
   type RunningHook,
@@ -62,7 +63,7 @@ import type {
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
-import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
+import { formatPluginPromptLines, pluginQuestionOver, type QuestionProgress } from '../plugin-ui-events.ts';
 import type { EarlierPrompt } from '../prompt-history.ts';
 import {
   arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks, type UnansweredMessage,
@@ -841,15 +842,17 @@ export interface TuiSessionState extends KeptChats {
   asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
   /** The window that was drawn last, or its title. */
   shownWindow: ActiveWorkspaceModal | string | null;
-  readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
+  /** The question of a plugin that stands in the transcript to be answered. */
+  shownPluginQuestion: PluginQuestion | undefined;
+  isPluginAnswerOnTheWay: boolean;
+  /** What is in the message box was begun as the answer to a question that is over. */
+  isAnswerLeft: boolean;
   /** Answers typed so far to a card with several questions. */
   readonly questionProgress: QuestionProgress;
   /** The reply whose suggestion for the next message the user has put aside. */
   dismissedSuggestion: string | undefined;
   /** The failed reply that is being tried again, until that has begun. */
   retriedReply: string | undefined;
-  readonly pluginStatusItems: Map<string, string>;
-  readonly pluginWidgets: Map<string, string>;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
@@ -1163,12 +1166,12 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pendingApprovalScopeConfirm: null,
     asked: undefined,
     shownWindow: null,
-    pendingPluginPrompts: [],
+    shownPluginQuestion: undefined,
+    isPluginAnswerOnTheWay: false,
+    isAnswerLeft: false,
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
     retriedReply: undefined,
-    pluginStatusItems: new Map(),
-    pluginWidgets: new Map(),
     usage: new UsageHistories(),
     conversationTotals: { askedFor: undefined, known: new Map() },
   };
@@ -1210,9 +1213,20 @@ export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined
   return shown?.questions?.length ? shown : undefined;
 }
 
+/** The questions of plugins, of which the first is answered now. None while an answer is on its way: the next one stands here after it. */
+export function pluginQuestions(s: TuiSessionState): readonly PluginQuestion[] {
+  return s.isPluginAnswerOnTheWay ? [] : s.client.getState().pluginScreen?.questions ?? [];
+}
+
+/** Puts the question of a plugin that is answered next at the end of the transcript. */
+export function showPluginQuestion(s: TuiSessionState): void {
+  s.shownPluginQuestion = pluginQuestions(s)[0];
+  if (s.shownPluginQuestion) appendTextToTranscript(s, formatPluginPromptLines(s.shownPluginQuestion));
+}
+
 /** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
 export function isAnswering(s: TuiSessionState): boolean {
-  return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
+  return pluginQuestions(s).length > 0 || openQuestionCard(s) !== undefined;
 }
 
 /** To be called when another window may have come up. */
@@ -1226,7 +1240,14 @@ export function noteWindow(s: TuiSessionState): void {
 /** To be called when a question may have come up or gone. */
 export function noteAsked(s: TuiSessionState): void {
   const isCovered = s.modal !== null || s.activeWorkspaceModal !== null || s.search.active;
-  const id = s.pendingPluginPrompts[0]?.promptId ?? openQuestionCard(s)?.id;
+  const shown = s.shownPluginQuestion;
+  if (!s.isPluginAnswerOnTheWay && shown?.promptId !== pluginQuestions(s)[0]?.promptId) {
+    if (shown) appendTextToTranscript(s, pluginQuestionOver(shown));
+    if (shown && s.asked?.id === shown.promptId && !s.asked.wasWriting) s.isAnswerLeft = true;
+    showPluginQuestion(s);
+  }
+  if (s.composer.isEmpty()) s.isAnswerLeft = false;
+  const id = pluginQuestions(s)[0]?.promptId ?? openQuestionCard(s)?.id;
   if (id !== s.asked?.id) s.asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: !s.composer.isEmpty() };
   if (!s.asked) return;
   if (isCovered) s.asked.at = Infinity;
@@ -2491,7 +2512,5 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
     showNotes(m.id);
   }
   showRunningCommand(s);
-  if (s.pendingPluginPrompts.length > 0) {
-    appendTextToTranscript(s, formatPluginPromptLines(s.pendingPluginPrompts[0]!));
-  }
+  showPluginQuestion(s);
 }

@@ -1286,7 +1286,7 @@ export function registerProviderRpcs(
     description: 'Respond to an active interactive plugin UI prompt (select, confirm, or input)',
     inputSchema: z.object({ promptId: z.string().trim().min(1), value: z.union([z.string(), z.boolean()]).optional(), cancelled: z.boolean().optional() }),
     handler: async (p) => {
-      const resolved = pluginHost.respondPrompt(p.promptId, p.value, p.cancelled);
+      const resolved = pluginHost.screen.answer(p.promptId, p.cancelled === true ? undefined : p.value);
       return { ok: resolved, promptId: p.promptId, resolved };
     },
   });

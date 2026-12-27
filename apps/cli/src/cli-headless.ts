@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -15,11 +15,7 @@ import {
   type IntakeBinding,
   type NativeIntakeJournalRecord,
 } from './intake-journal.ts';
-import {
-  formatPluginNotifyLine,
-  parsePluginNotifyEvent,
-  parsePluginPromptEvent,
-} from './plugin-ui-events.ts';
+import { pluginLineIn } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
@@ -1444,28 +1440,26 @@ export async function executeHeadlessRun(
       }
     };
 
+    const isIsolated = Boolean(isolatedDaemon || parsed.standalone);
+    /** Nobody is there to answer a plugin. On a service that others use too, only what this run made a plugin ask is ended. */
+    const declineQuestions = (questions: readonly PluginQuestion[]): void => {
+      for (const { promptId, sessionId: askedIn } of questions) {
+        const isOwn = askedIn !== undefined && (askedIn === sessionId || trackedChildSessions.has(askedIn));
+        if (isOwn || isIsolated) void client.call('plugins.respondPrompt', { promptId, cancelled: true }).catch(() => {});
+      }
+    };
+    if (isIsolated) declineQuestions(client.getState().pluginScreen?.questions ?? []);
+
     const unsub = client.subscribeEvents((env: EventEnvelope) => {
       if (settled) return;
-      const pluginNotify = parsePluginNotifyEvent(env.event);
-      if (pluginNotify) {
-        if (parsed.output === 'text') {
-          errOut(`${formatPluginNotifyLine(pluginNotify)}\n`);
-        }
+      const pluginLine = pluginLineIn(env.event);
+      if (pluginLine) {
+        if (parsed.output === 'text') errOut(`${pluginLine}\n`);
         return;
       }
-      const pluginPrompt = parsePluginPromptEvent(env.event);
-      if (pluginPrompt) {
-        const promptSessionId = pluginPrompt.sessionId ?? env.sessionId;
-        const ownedByThisRun = Boolean(
-          promptSessionId && (promptSessionId === sessionId || trackedChildSessions.has(promptSessionId)),
-        );
-        const isIsolated = Boolean(isolatedDaemon || parsed.standalone);
-        if (ownedByThisRun || isIsolated) {
-          // Headless non-interactive runs cannot answer interactive plugin prompts; cancel immediately
-          // ONLY when scoped to this run or an isolated standalone/ephemeral daemon so concurrent
-          // interactive TUI/WebUI prompts on a shared daemon are never aborted.
-          void client.call('plugins.respondPrompt', { promptId: pluginPrompt.promptId, cancelled: true }).catch(() => {});
-        }
+      const { questions } = pluginScreenAfter(NOTHING_SHOWN, env.event);
+      if (questions.length > 0) {
+        declineQuestions(questions);
         return;
       }
       if (cancelling) {

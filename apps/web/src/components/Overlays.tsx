@@ -5,6 +5,7 @@ import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalT
 import { noteNewPlace } from '../lib/one-press.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
+import { LongText } from './LongText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
@@ -16,6 +17,7 @@ import {
   type ParsedRelayPairingPayload,
   type redeemPairingCodeOverRelay,
 } from '@goodvibes/client-runtime';
+import type { PluginQuestion } from '@goodvibes/contracts';
 import {
   getDaemonBootDiagnostics,
   runLocalDaemon,
@@ -1337,16 +1339,8 @@ export function ConfirmDialog(props: {
   return renderInModalPortal(modal, portalTarget);
 }
 
-export interface PluginPromptItem {
-  readonly promptId: string;
-  readonly pluginId: string;
-  readonly kind: 'select' | 'confirm' | 'input';
-  readonly prompt: string;
-  readonly choices?: readonly string[] | undefined;
-}
-
 export function PluginPromptModal(props: {
-  readonly prompt: PluginPromptItem | null;
+  readonly prompt: PluginQuestion | null;
   readonly onRespond: (response: {
     readonly promptId: string;
     readonly value?: string | boolean | undefined;
@@ -1393,7 +1387,8 @@ export function PluginPromptModal(props: {
     // The next question stands where the last one was answered.
     if (props.prompt?.kind !== 'input') dialogRef.current?.focus();
     noteNewPlace();
-  }, [props.prompt]);
+    // A connection that is made again brings the same question as another object, and what is typed here stays.
+  }, [props.prompt?.promptId]);
 
   const submitForPrompt = async (
     promptId: string,
@@ -1453,7 +1448,23 @@ export function PluginPromptModal(props: {
             <X size={15} />
           </button>
         </div>
-        <p className="gv-muted" style={{ margin: '0 0 12px', fontSize: 13 }}>{active.prompt}</p>
+        <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12, minHeight: 0, overflow: 'auto' }}>
+          <p className="gv-muted" style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            <LongText key={active.promptId} text={active.prompt} chars={20_000} />
+          </p>
+          {active.kind === 'select' && (active.choices ?? []).map((choice) => (
+            <button
+              key={choice}
+              type="button"
+              className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
+              style={{ flex: 'none', justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+              disabled={submitting}
+              onClick={() => setSelectedChoice(choice)}
+            >
+              {choice}
+            </button>
+          ))}
+        </div>
         {active.kind === 'input' && (
           <input
             autoFocus
@@ -1469,22 +1480,6 @@ export function PluginPromptModal(props: {
               }
             }}
           />
-        )}
-        {active.kind === 'select' && (
-          <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 14 }}>
-            {(active.choices ?? []).map((choice) => (
-              <button
-                key={choice}
-                type="button"
-                className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
-                style={{ justifyContent: 'flex-start' }}
-                disabled={submitting}
-                onClick={() => setSelectedChoice(choice)}
-              >
-                {choice}
-              </button>
-            ))}
-          </div>
         )}
         <div className="gv-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
           <button

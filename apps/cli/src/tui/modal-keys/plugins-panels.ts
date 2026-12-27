@@ -4,6 +4,7 @@ import {
   PANEL_TABLE_ROWS,
   panelWithRows,
   pluginLoadAction,
+  pluginMessageIn,
   pluginStateSentence,
   programCommandSummary,
   type PanelRowsAnswer,
@@ -15,13 +16,7 @@ import {
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
 } from '../../plugin-command.ts';
-import {
-  formatPluginNotifyLine,
-  formatPluginPromptLines,
-  parsePluginChangedEvent,
-  parsePluginNotifyEvent,
-  parsePluginPromptEvent,
-} from '../../plugin-ui-events.ts';
+import { formatPluginNotifyLine } from '../../plugin-ui-events.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import { doneNotice, failedNotice, failure, isFailure } from '../modals/notice.ts';
 import {
@@ -36,7 +31,6 @@ import {
 } from '../modals/plugins-panels.ts';
 import { followSelectedLog, handleLogKey, openLog } from '../plugin-log.ts';
 import {
-  appendTextToTranscript,
   showNote,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
@@ -48,9 +42,6 @@ import { SAID_ELSEWHERE_MS, sayBelowChat } from '../below-chat.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 type PanelsModal = Extract<ActiveWorkspaceModal, { kind: 'panels' }>;
-
-const MAX_PLUGIN_STATUS_SLOTS = 16;
-const MAX_PLUGIN_WIDGET_SLOTS = 8;
 
 function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefined): PluginModalEntry[] {
   const rawPlugins = res && Array.isArray(res['plugins']) ? (res['plugins'] as unknown[]) : [];
@@ -936,37 +927,14 @@ export function handlePluginsPanelsMouseHit(
   return false;
 }
 
-function setBoundedMapSlot(map: Map<string, string>, key: string, value: string, maxSize: number): void {
-  const safe = sanitizeDisplayText(value).trim();
-  if (!safe) {
-    map.delete(key);
-    return;
-  }
-  if (!map.has(key) && map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, safe);
-}
-
-/**
- * Handle `plugin.changed`, `plugin.notify` (including `kind: 'status'` and `kind: 'widget'`),
- * and `plugin.prompt` daemon broadcast events.
- */
+/** When a plugin changed or says something. What plugins ask and show is in the client's state. */
 export function handlePluginDaemonEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  rawEvent: unknown,
+  event: { readonly type: string },
   noteId?: string,
 ): boolean {
-  const pluginChanged = parsePluginChangedEvent(rawEvent);
-  if (pluginChanged) {
-    if (pluginChanged.hasEnded) {
-      const prefix = `${pluginChanged.pluginId}:`;
-      for (const slots of [tui.pluginStatusItems, tui.pluginWidgets]) {
-        for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
-      }
-    }
+  if (event.type === 'plugin.changed') {
     void actions.refreshPluginCommands?.();
     void actions.refreshOpenModelList?.();
     void refreshActivePluginModal(tui, actions);
@@ -974,39 +942,11 @@ export function handlePluginDaemonEvent(
     return true;
   }
 
-  const pluginNotify = parsePluginNotifyEvent(rawEvent);
-  if (pluginNotify) {
-    if (pluginNotify.kind === 'status') {
-      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'default'}`;
-      setBoundedMapSlot(tui.pluginStatusItems, slotKey, pluginNotify.message, MAX_PLUGIN_STATUS_SLOTS);
-      actions.renderNow();
-      return true;
-    }
-    if (pluginNotify.kind === 'widget') {
-      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'widget'}`;
-      setBoundedMapSlot(tui.pluginWidgets, slotKey, pluginNotify.message, MAX_PLUGIN_WIDGET_SLOTS);
-      actions.renderNow();
-      return true;
-    }
-    const line = formatPluginNotifyLine(pluginNotify);
-    showNote(tui, line, pluginNotify.level === 'error', noteId);
-    actions.setTransientStatus(line);
-    actions.renderNow();
-    return true;
-  }
-
-  const pluginPrompt = parsePluginPromptEvent(rawEvent);
-  if (pluginPrompt) {
-    if (!tui.pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
-      tui.pendingPluginPrompts.push(pluginPrompt);
-      if (tui.pendingPluginPrompts.length === 1) {
-        appendTextToTranscript(tui, formatPluginPromptLines(pluginPrompt));
-        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" is waiting for an answer (Enter on an empty line cancels)`);
-        actions.renderNow();
-      }
-    }
-    return true;
-  }
-
-  return false;
+  const said = pluginMessageIn(event);
+  if (!said) return false;
+  const line = formatPluginNotifyLine(said);
+  showNote(tui, line, said.level === 'error', noteId);
+  actions.setTransientStatus(line);
+  actions.renderNow();
+  return true;
 }

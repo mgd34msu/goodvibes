@@ -795,6 +795,10 @@ export function createBunWebsocketHandler(
           ),
         );
       if (isSubscribeFrame) {
+        // Before anything else waits for this connection, so that it goes out whole however much it is.
+        const shown = ws.data.hasSubscribed ? undefined : daemon.pluginHost.screen.noteFor(livePrincipal, daemon.clockNow());
+        if (shown) ws.data.liveWsClient?.sendCustomEvent(shown);
+        ws.data.hasSubscribed = true;
         const prev = pendingSubscribeBySocket.get(ws.data);
         const next: Promise<void> = (prev ? prev.catch(() => {}) : Promise.resolve())
           .then(() => {

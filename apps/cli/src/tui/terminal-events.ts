@@ -84,6 +84,7 @@ import {
   isTurnRunning,
   offeredNextMessage,
   persistSessionFolds,
+  pluginQuestions,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   rowToSelect,
@@ -783,7 +784,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         return;
       }
       if (hit?.id.startsWith('approval:')) {
-        if (tui.pendingPluginPrompts.length > 0) return;
+        if (pluginQuestions(tui).length > 0) return;
         const rest = hit.id.slice('approval:'.length);
         const sep = rest.indexOf(':');
         const key = sep >= 0 ? rest.slice(0, sep) : rest;
@@ -1462,7 +1463,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (
     approvalVisible
     && allowSingleKeyApproval
-    && tui.pendingPluginPrompts.length === 0
+    && pluginQuestions(tui).length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
@@ -1483,7 +1484,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (
     approvalReady
     && allowSingleKeyApproval
-    && tui.pendingPluginPrompts.length === 0
+    && pluginQuestions(tui).length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
@@ -1658,6 +1659,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       if (opts?.isTypedAhead) tui.composer.insertNewline();
       else tui.onePress.spend(PRESS_AGAIN_MS);
       actions.setTransientStatus('New question. Enter again answers it.');
+      actions.renderNow();
+      return;
+    }
+    if (tui.isAnswerLeft && !isAnswering(tui)) {
+      tui.isAnswerLeft = false;
+      tui.onePress.spend(PRESS_AGAIN_MS);
+      actions.setTransientStatus('The question is over. Enter again sends this to the chat.');
       actions.renderNow();
       return;
     }

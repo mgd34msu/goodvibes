@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, shownMessage } from '@goodvibes/contracts';
+import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { hasCommand } from '../limited-rights.ts';
@@ -71,6 +71,7 @@ import {
   noteAsked,
   noteWindow,
   offeredNextMessage,
+  pluginQuestions,
   sessionFolder,
   shownBackgroundWork,
   shownElsewhere,
@@ -271,7 +272,7 @@ function computeWorkspaceModalCacheKey(
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}:${p.reason ?? ''}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}:${b.reason ?? ''}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}:${p.reason ?? ''}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}:${b.reason ?? ''}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}|${keyOf(s.client.getState().pluginScreen ?? NOTHING_SHOWN)}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel ? keyOf(wm.renderedPanel) : 0}|${wm.statusNotice ?? ''}`;
     case 'hosts':
@@ -662,7 +663,8 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'plugins' && wm.log?.isOpen) {
-    const layer = buildPluginLogPage({ view: wm.log, cols, rows, isLight, tokens });
+    const screen = s.client.getState().pluginScreen ?? NOTHING_SHOWN;
+    const layer = buildPluginLogPage({ view: wm.log, screen, cols, rows, isLight, tokens });
     return { kind: 'surface', title: 'Plugins', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
   }
   if (wm.kind === 'plugins') {
@@ -674,6 +676,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       log: wm.log,
+      screen: s.client.getState().pluginScreen,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
@@ -812,22 +815,15 @@ function drawFrame(s: TuiSessionState): void {
     : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
-  const activePluginPrompt = s.pendingPluginPrompts[0];
+  const [askedByPlugin, ...askedLater] = pluginQuestions(s);
   const effectiveStatusMessage =
     s.statusMessage
-    ?? (activePluginPrompt
-      ? `The plugin ${sanitizeDisplayText(activePluginPrompt.pluginId)} waits for your answer${s.pendingPluginPrompts.length > 1 ? `, and ${s.pendingPluginPrompts.length - 1} more` : ''}: ${firstChars(sanitizeDisplayText(activePluginPrompt.prompt), 80)}`
+    ?? (askedByPlugin
+      ? `The plugin ${sanitizeDisplayText(askedByPlugin.pluginId)} waits for your answer${askedLater.length > 0 ? `, and ${askedLater.length} more` : ''}: ${firstChars(sanitizeDisplayText(askedByPlugin.prompt), 80)}`
       : undefined);
 
   const program = programOf(cur);
   const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
-
-  const pluginStatuses = s.pluginStatusItems.size > 0
-    ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
-    : undefined;
-  const pluginWidgets = s.pluginWidgets.size > 0
-    ? [...s.pluginWidgets.entries()].map(([id, content]) => ({ id, content }))
-    : undefined;
 
   const frame = s.compositor.render({
     header: {
@@ -845,7 +841,7 @@ function drawFrame(s: TuiSessionState): void {
       queuedCount: queued.length,
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,
-      ...(pluginStatuses ? { pluginStatuses } : {}),
+      pluginLines: st.pluginScreen?.lines,
       sessionTitle: cur.title,
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),
@@ -890,7 +886,7 @@ function drawFrame(s: TuiSessionState): void {
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
-    ...(pluginWidgets ? { pluginWidgets } : {}),
+    pluginWidgets: st.pluginScreen?.widgets,
     troubles: [
       ...(trouble ? [`${trouble} Change it in the menu (ctrl+k) under Accounts of Other Programs.`] : []),
       ...(st.failedModules?.length ? [`More in the menu (ctrl+k) under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
@@ -933,7 +929,7 @@ function drawFrame(s: TuiSessionState): void {
     && s.modal === null
     && s.activeWorkspaceModal === null
     && !s.search.active
-    && s.pendingPluginPrompts.length === 0;
+    && askedByPlugin === undefined;
   if (!approvalVisiblyRendered) {
     if (s.shownApprovalId !== undefined || s.shownApprovalAt !== 0 || s.pendingApprovalScopeConfirm !== null) {
       s.shownApprovalId = undefined;

@@ -1052,6 +1052,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
       },
+      onPluginWaits: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading', pluginId, timestamp: clockNow() });
+      },
       onPluginEnded: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
       },
@@ -1059,11 +1062,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
       onHookRun: runningHooks.watch,
-      onUiNotify: (notification) => {
-        auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
-      },
-      onUiPrompt: (prompt) => {
-        auth.broadcastCustomEvent({ type: 'plugin.prompt', ...prompt }, { adminOnly: true });
+      onScreenChange: (event) => {
+        auth.broadcastCustomEvent({ ...event }, { adminOnly: true });
       },
       onPluginEvent: (eventName, payload, sourcePluginId) => {
         auth.broadcastCustomEvent(

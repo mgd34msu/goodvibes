@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, Pace, startThread } from '@goodvibes/sandbox';
-import { onStopOfPlugin, readIntoRoom, stopOfPluginCall, UnderWay } from './host-calls.ts';
+import { onStopOfPlugin, readIntoRoom, stopOfPluginCall, UnderWay, type PluginHostCall } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
@@ -126,7 +126,7 @@ export async function loadLimitedPluginInWorker(
   const interruptView = new Int32Array(interruptBuf);
   Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_RUNNING);
   const underWay = new UnderWay(new Int32Array(interruptBuf, 4, 1));
-  /** Ends the plugin's programs and requests, when it is told to end. */
+  /** Ends the plugin's programs, requests and questions, when it is told to end. */
   const leaving = new AbortController();
   /** Ends its work with files, when nothing of it runs any more. */
   const ended = new AbortController();
@@ -786,10 +786,18 @@ export async function loadLimitedPluginInWorker(
     }
   };
 
+  /** The open questions of the plugin. It takes one back by aborting what stands here. */
+  const questions = new Map<number, AbortController>();
+
   const handleAsyncHostCall = async (callId: number, req: AsyncHostCallPayload): Promise<void> => {
     openHostCalls += 1;
     const isForOthers = req.op === 'hostFetch' || req.op === 'hostExec';
     const call = { signal: stopOfPluginCall((isForOthers ? leaving : ended).signal), underWay };
+    const question = (): PluginHostCall => {
+      const over = new AbortController();
+      questions.set(callId, over);
+      return { signal: AbortSignal.any([stopOfPluginCall(leaving.signal), over.signal]), underWay };
+    };
     try {
       let value: unknown;
       switch (req.op) {
@@ -827,13 +835,13 @@ export async function loadLimitedPluginInWorker(
           value = await readIntoRoom(underWay, 'The list of its keys', (takeRoom) => options.host?.hostStorageList?.(req.pluginId, req.prefix, takeRoom));
           break;
         case 'uiSelect':
-          value = await options.host?.ui?.select?.(req.prompt, req.choices);
+          value = await options.host?.ui?.select?.(req.prompt, req.choices, question());
           break;
         case 'uiConfirm':
-          value = await options.host?.ui?.confirm?.(req.prompt);
+          value = await options.host?.ui?.confirm?.(req.prompt, question());
           break;
         case 'uiInput':
-          value = await options.host?.ui?.input?.(req.prompt);
+          value = await options.host?.ui?.input?.(req.prompt, question());
           break;
         case 'onEventEmitted':
           await options.host?.onEventEmitted?.(req.eventName, req.payload, req.meta);
@@ -851,6 +859,7 @@ export async function loadLimitedPluginInWorker(
         ...(ser.refusal ? { refusal: ser.refusal } : {}),
       });
     } finally {
+      questions.delete(callId);
       openHostCalls -= 1;
       signOfLife();
     }
@@ -946,6 +955,9 @@ export async function loadLimitedPluginInWorker(
         }
         return;
       }
+      case 'host-async-over':
+        questions.get(msg.callId)?.abort();
+        return;
       case 'host-log':
         options.host?.log?.(msg.level, msg.msg);
         return;
@@ -1000,7 +1012,6 @@ export async function loadLimitedPluginInWorker(
       ...(options.allowedPaths !== undefined ? { allowedPaths: options.allowedPaths } : {}),
       ...(options.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: options.uiPromptWaitTimeoutMs } : {}),
       ...(options.memoryBytes !== undefined ? { memoryBytes: options.memoryBytes } : {}),
       hasHostFsRead: Boolean(options.host?.hostFsRead),
       hasHostFsWrite: Boolean(options.host?.hostFsWrite),

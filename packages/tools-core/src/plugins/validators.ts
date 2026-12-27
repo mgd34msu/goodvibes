@@ -66,17 +66,17 @@ export const tooLargeForPlugin = (what: string): Error =>
 
 export const LIMITED_PLUGIN_STACK_BYTES = 256 * 1024;
 export const LIMITED_PLUGIN_TIMEOUT_MS = 10_000;
-export const DEFAULT_UI_PROMPT_TIMEOUT_MS = 60_000;
-export const MAX_UI_PROMPT_WAIT_MS = 65_000;
 export const MAX_CHANNEL_WEBHOOK_BODY_BYTES = 1024 * 1024;
 export const MAX_SANDBOX_EVENT_DEPTH = 8;
 /** Each one also goes to every connected app, so further ones wait for the next second. */
 export const MAX_PLUGIN_EVENTS_IN_A_SECOND = 64;
 /** So many events a plugin works on at a time. Further ones wait for their turn. */
 export const MAX_PLUGIN_EVENTS_AT_ONCE = 128;
-export const MAX_SANDBOX_CONCURRENT_UI_PROMPTS = 4;
-export const MAX_SANDBOX_UI_PROMPTS_PER_WINDOW = 16;
-export const SANDBOX_UI_PROMPT_WINDOW_MS = 10_000;
+/** So many questions of a plugin are put up at a time, and so many in a second. Further ones wait for their turn. */
+export const MAX_PLUGIN_QUESTIONS_AT_ONCE = 4;
+export const MAX_PLUGIN_QUESTIONS_IN_A_SECOND = 4;
+/** Of the name of a line, a widget or a question. */
+export const MAX_PLUGIN_SCREEN_KEY_CHARS = 256;
 /** So many files, as many requests and as many programs of a plugin at a time. Further ones wait for their turn. */
 export const MAX_PLUGIN_CALLS_AT_ONCE = 32;
 export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
@@ -652,7 +652,7 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
-/** When a plugin wants a program or a request of its own to be ended. A timer can't wait longer than 24 days. */
+/** When a plugin wants a program, a request or a question of its own to be ended. A timer can't wait longer than 24 days. */
 export function timeLimit(raw: unknown): { readonly timeoutMs?: number } {
   return typeof raw === 'number' && raw > 0 ? { timeoutMs: Math.min(2 ** 31 - 1, Math.ceil(raw)) } : {};
 }
@@ -1027,9 +1027,10 @@ export interface BridgedPluginHostCallbacks {
     readonly notify?: ((message: string, level?: string) => void) | undefined;
     readonly setStatus?: ((key: string, text: string) => void) | undefined;
     readonly setWidget?: ((id: string, content: string) => void) | undefined;
-    readonly select?: ((prompt: string, choices: readonly string[]) => Promise<string | undefined>) | undefined;
-    readonly confirm?: ((prompt: string) => Promise<boolean>) | undefined;
-    readonly input?: ((prompt: string) => Promise<string | undefined>) | undefined;
+    /** A question is there until it is answered or the call says that the plugin doesn't wait for it any more. */
+    readonly select?: ((prompt: string, choices: readonly string[], call: PluginHostCall) => Promise<string | undefined>) | undefined;
+    readonly confirm?: ((prompt: string, call: PluginHostCall) => Promise<boolean | undefined>) | undefined;
+    readonly input?: ((prompt: string, call: PluginHostCall) => Promise<string | undefined>) | undefined;
   } | undefined;
 }
 
@@ -1057,8 +1058,6 @@ export interface LoadLimitedPluginOptions {
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRoot?: (() => string) | undefined;
   readonly timeoutMs?: number | undefined;
-  /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
-  readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   /** Waited for when the script has been read, checked and compiled. None of it has run then. */
   readonly beforeStart?: (() => Promise<void>) | undefined;

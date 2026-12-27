@@ -55,7 +55,6 @@ import {
 } from '../commands.ts';
 import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
 import {
-  formatPluginPromptLines,
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
   pluginPromptAgain,
@@ -194,12 +193,14 @@ import {
   modelListsOf,
   noteAsked,
   openQuestionCard,
+  pluginQuestions,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
   redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
+  showPluginQuestion,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -2308,9 +2309,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (tui.replyId !== null) tui.shownMessages.delete(tui.replyId);
       resetMidStreamBuffers(tui);
       tui.compositor.scrollToBottom();
-      if (tui.pendingPluginPrompts.length > 0) {
-        appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-      }
+      showPluginQuestion(tui);
       renderNow();
     },
     openPalette: async () => {
@@ -2332,7 +2331,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     getApprovalShownAt: (approvalId: string): number =>
       tui.shownApprovalId === approvalId ? tui.shownApprovalAt : 0,
     getVisibleApprovalId: (): string | undefined =>
-      tui.pendingPluginPrompts.length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
+      pluginQuestions(tui).length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
     refreshTools: async (): Promise<void> => {
       const hostGen = tui.hostGen;
       const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
@@ -2368,11 +2367,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.approvalPasteGuard.suspended = false;
       tui.approvalPasteGuard.hintShown = false;
       tui.pendingYoloConfirmUntil = 0;
-      // Clear host-scoped prompts, plugin slash completions, status/widgets, overrides, and live streaming state.
-      tui.pendingPluginPrompts.length = 0;
+      // Clear host-scoped prompts, plugin slash completions, overrides, and live streaming state.
+      tui.shownPluginQuestion = undefined;
+      tui.isPluginAnswerOnTheWay = false;
       tui.pluginCommands = [];
-      tui.pluginStatusItems.clear();
-      tui.pluginWidgets.clear();
       tui.activeModeOverride = undefined;
       tui.explicitAutonomyOverride = undefined;
       tui.workTreeFocus.leaveFocus();
@@ -2900,10 +2898,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
-    const activePrompt = tui.pendingPluginPrompts[0];
+    const activePrompt = pluginQuestions(tui)[0];
     if (activePrompt && isBesidePluginPrompt(activePrompt, rawText)) {
       submitToChat(rawText, images, draft);
-      if (tui.pendingPluginPrompts[0] !== activePrompt) return;
+      if (pluginQuestions(tui)[0]?.promptId !== activePrompt.promptId) return;
       appendTextToTranscript(tui, pluginPromptAgain(activePrompt));
       renderNow();
       return;
@@ -2917,38 +2915,33 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         renderNow();
         return;
       }
-      tui.pendingPluginPrompts.shift();
+      const { promptId, pluginId } = activePrompt;
+      tui.isPluginAnswerOnTheWay = true;
       tui.onePress.spend();
       const hostGen = tui.hostGen;
-      const switchGen = tui.sessionSwitchGen;
+      const isLeft = (): boolean => tui.closed || tui.hostGen !== hostGen;
+      let hasFailed = false;
       void tui.client
-        .call('plugins.respondPrompt', {
-          promptId: activePrompt.promptId,
+        .call<{ readonly resolved: boolean }>('plugins.respondPrompt', {
+          promptId,
           ...(parsedAnswer.cancelled ? { cancelled: true } : { value: parsedAnswer.value, cancelled: false }),
         })
-        .then(() => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          showNote(
-            tui,
-            parsedAnswer.cancelled
-              ? `The plugin ${activePrompt.pluginId} got no answer`
-              : `The plugin ${activePrompt.pluginId} has your answer`,
-          );
-          if (tui.pendingPluginPrompts.length > 0) {
-            appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-          }
-          renderNow();
+        .then(({ resolved }) => {
+          if (isLeft()) return;
+          tui.shownPluginQuestion = resolved ? undefined : activePrompt;
+          if (resolved) showNote(tui, parsedAnswer.cancelled ? `The plugin ${pluginId} got no answer` : `The plugin ${pluginId} has your answer`);
         })
         .catch((err) => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          showNote(
-            tui,
-            stripAllAnsi(whyNotDone(`Your answer to the plugin ${activePrompt.pluginId} didn't arrive`, err)),
-            true,
-          );
-          if (tui.pendingPluginPrompts.length > 0) {
-            appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-          }
+          if (isLeft()) return;
+          hasFailed = true;
+          showNote(tui, stripAllAnsi(whyNotDone(`Your answer to the plugin ${pluginId} didn't arrive`, err)), true);
+        })
+        .finally(() => {
+          if (isLeft()) return;
+          tui.isPluginAnswerOnTheWay = false;
+          noteAsked(tui);
+          // The question is still there, and so is what was typed.
+          if (hasFailed && tui.composer.isEmpty() && pluginQuestions(tui)[0]?.promptId === promptId) tui.composer.setEarlier(rawText);
           renderNow();
         });
       renderNow();
@@ -3162,7 +3155,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
-    if (st.approvals !== prevState.approvals) noteAsked(tui);
+    if (st.approvals !== prevState.approvals || st.pluginScreen !== prevState.pluginScreen) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
@@ -3554,10 +3547,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.spinnerInterval) { clearInterval(tui.spinnerInterval); tui.spinnerInterval = null; }
     clearInterval(waitingInterval);
     if (tui.statusClearTimer) { clearTimeout(tui.statusClearTimer); tui.statusClearTimer = null; }
-    while (tui.pendingPluginPrompts.length > 0) {
-      const unanswered = tui.pendingPluginPrompts.shift()!;
-      void tui.client.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
-    }
     stopFollowingCommits();
     unsubEvents();
     unsubState();

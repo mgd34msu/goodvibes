@@ -24,7 +24,6 @@ import {
   LIMITED_PLUGIN_STACK_BYTES,
   LIMITED_PLUGIN_TIMEOUT_MS,
   MAX_REFUSAL_REGISTRY_ENTRIES,
-  MAX_UI_PROMPT_WAIT_MS,
   tooLargeForPlugin,
   WHOLE_PLUGIN_VALUE,
   type LoadLimitedPluginOptions,
@@ -61,9 +60,6 @@ function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpV
   }
 }
 
-/** For an answer of the user, for a file, a request or a program, or for those who listen to an event. */
-export type PluginWait = 'prompt' | 'host' | 'event';
-
 export interface QuickJsVmSession {
   readonly ctx: QuickJSContext;
   readonly isDisposed: () => boolean;
@@ -75,9 +71,11 @@ export interface QuickJsVmSession {
   /** Aborted when nothing of it runs any more. */
   readonly ended: AbortController;
   readonly underWay: UnderWay;
-  readonly getActiveWaits: (kind: PluginWait) => number;
-  /** The script only waits from now on, until what this gives is called. That isn't counted as its own time. */
-  readonly beginWait: (kind: PluginWait) => () => void;
+  /**
+   * The script only waits from now on, for a file, a request, a program, an answer of the user or those who listen to an
+   * event, until what this gives is called. That isn't counted as its own time.
+   */
+  readonly beginWait: () => () => void;
   readonly registerPendingDeferred: (deferred: QuickJSDeferredPromise, releaseWait?: () => void) => void;
   readonly hasPendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
   readonly deletePendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
@@ -140,10 +138,6 @@ export async function createQuickJsVmSession(
   const cpuWindowMs = Math.max(60_000, timeoutMs * 6);
   const pluginWindowCpuBudgetMs = timeoutMs * 2;
   const detachedWindowCpuBudgetMs = timeoutMs;
-  const maxUiPromptWaitMs = Math.max(
-    1,
-    Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS),
-  );
   const leaving = new AbortController();
   const ended = new AbortController();
   const underWay = options.interruptBuf ? new UnderWay(new Int32Array(options.interruptBuf, 4, 1)) : new UnderWay();
@@ -152,8 +146,8 @@ export async function createQuickJsVmSession(
   let cpuQuarantineReason: string | undefined;
   let activeDeadline = 0;
   let deadlineTripped = false;
-  const waits: Record<PluginWait, number> = { prompt: 0, host: 0, event: 0 };
-  /** How many waits are over. The time of the script, and the time for an answer, count anew after each. */
+  let waits = 0;
+  /** How many waits are over. The time of the script counts anew after each. */
   let waitsOver = 0;
   const waitStateListeners = new Set<() => void>();
 
@@ -518,7 +512,7 @@ export async function createQuickJsVmSession(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    waits.prompt = waits.host = waits.event = 0;
+    waits = 0;
     waitStateListeners.clear();
     activeCpuBudgets.clear();
     const disposeErr = new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" disposed`);
@@ -943,27 +937,20 @@ export async function createQuickJsVmSession(
           onDisposeReject = failWait;
           disposeRejectors.add(failWait);
 
-          // What a request or a program takes isn't limited here
-          const currentBucket = (): PluginWait | 'cpu' =>
-            waits.host > 0 ? 'host' : waits.event > 0 ? 'event' : waits.prompt > 0 ? 'prompt' : 'cpu';
-
-          let activeBucket = currentBucket();
-          let bucketStartMs = performance.now();
-          let promptWaitElapsedMs = 0;
+          let wasWaiting = waits > 0;
+          let countedUntilMs = performance.now();
           let cpuIdleElapsedMs = 0;
           let waitsOverBefore = waitsOver;
 
-          const flushBucketElapsed = (now: number): void => {
-            const delta = Math.max(0, now - bucketStartMs);
-            bucketStartMs = now;
+          const countElapsed = (now: number): void => {
+            const delta = Math.max(0, now - countedUntilMs);
+            countedUntilMs = now;
             if (waitsOver > waitsOverBefore) {
               waitsOverBefore = waitsOver;
-              promptWaitElapsedMs = 0;
               cpuIdleElapsedMs = 0;
               // While the plugin ends, its script has one time for all it does, or one that saves again and again would never go
               if (!leaving.signal.aborted) remainingCpuMs = timeoutMs;
-            } else if (activeBucket === 'prompt') promptWaitElapsedMs += delta;
-            else if (activeBucket === 'cpu') cpuIdleElapsedMs += delta;
+            } else if (!wasWaiting) cpuIdleElapsedMs += delta;
           };
 
           const rescheduleTimer = (): void => {
@@ -972,24 +959,16 @@ export async function createQuickJsVmSession(
               clearTimeout(timer);
               timer = undefined;
             }
-            const now = performance.now();
-            flushBucketElapsed(now);
-            activeBucket = currentBucket();
-            if (activeBucket === 'host' || activeBucket === 'event') return;
+            countElapsed(performance.now());
+            // What a request, a program or an answer of the user takes isn't limited here
+            wasWaiting = waits > 0;
+            if (wasWaiting) return;
 
-            const isPrompt = activeBucket === 'prompt';
-            const waitMs = isPrompt ? maxUiPromptWaitMs - promptWaitElapsedMs : remainingCpuMs - cpuIdleElapsedMs;
+            const waitMs = remainingCpuMs - cpuIdleElapsedMs;
             if (waitMs <= 0) {
-              const timeoutError = isPrompt
-                ? `Plugin "${options.pluginId}" UI prompt wait timed out after ${maxUiPromptWaitMs}ms`
-                : timedOut(undefined, 'callback timed out');
-              const err = new Error(timeoutError);
-              failWait(err);
-              if (!isPrompt) {
-                quarantineOnCpuExhaustion(timeoutError);
-              } else if (activeCpuBudgets.size <= 1) {
-                cancelPendingDeferreds();
-              }
+              const timeoutError = timedOut(undefined, 'callback timed out');
+              failWait(new Error(timeoutError));
+              quarantineOnCpuExhaustion(timeoutError);
               return;
             }
             timer = setTimeout(() => {
@@ -1351,15 +1330,14 @@ export async function createQuickJsVmSession(
     leaving,
     ended,
     underWay,
-    getActiveWaits: (kind) => waits[kind],
-    beginWait: (kind) => {
+    beginWait: () => {
       let active = true;
-      waits[kind] += 1;
+      waits += 1;
       notifyWaitStateChanged();
       return () => {
         if (!active) return;
         active = false;
-        waits[kind] = Math.max(0, waits[kind] - 1);
+        waits = Math.max(0, waits - 1);
         waitsOver += 1;
         notifyWaitStateChanged();
       };

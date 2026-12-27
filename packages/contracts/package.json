@@ -68,6 +68,10 @@
       "types": "./src/panel-table.ts",
       "default": "./src/panel-table.ts"
     },
+    "./plugin-screen": {
+      "types": "./src/plugin-screen.ts",
+      "default": "./src/plugin-screen.ts"
+    },
     "./plugin-states": {
       "types": "./src/plugin-states.ts",
       "default": "./src/plugin-states.ts"

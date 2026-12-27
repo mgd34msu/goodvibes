@@ -23,11 +23,8 @@ import {
 } from '../lib/plugin-slash-commands.ts';
 import {
   PLUGIN_UI_STATE_KEY_PREFIX,
-  applyPluginStatusUpdate,
-  applyPluginWidgetUpdate,
   clearPluginUiState,
   loadPluginUiState,
-  parsePluginNotifyEvent,
   pluginUiStateStorageKey,
   savePluginUiState,
 } from '../lib/plugin-ui-state.ts';
@@ -850,34 +847,8 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
   });
 
   test('renders dedicated setStatus chip in AppTopbar and collapsible setWidget card in AppSidebar with XSS escaping', () => {
-    const parsedStatus = parsePluginNotifyEvent({
-      pluginId: 'ci-plugin',
-      kind: 'status',
-      key: 'build',
-      message: '<script>evil()</script> passing',
-    });
-    expect(parsedStatus).toEqual({
-      kind: 'status',
-      pluginId: 'ci-plugin',
-      key: 'build',
-      text: '<script>evil()</script> passing',
-    });
-
-    const parsedWidget = parsePluginNotifyEvent({
-      pluginId: 'ci-plugin',
-      kind: 'widget',
-      key: 'queue-widget',
-      message: 'Jobs: 4 <img src=x onerror=alert(1)>',
-    });
-    expect(parsedWidget).toEqual({
-      kind: 'widget',
-      pluginId: 'ci-plugin',
-      id: 'queue-widget',
-      content: 'Jobs: 4 <img src=x onerror=alert(1)>',
-    });
-
-    let statuses = applyPluginStatusUpdate([], { pluginId: 'ci-plugin', key: 'build', text: '<script>evil()</script> passing' });
-    let widgets = applyPluginWidgetUpdate([], { pluginId: 'ci-plugin', id: 'queue-widget', content: 'Jobs: 4 <img src=x onerror=alert(1)>' });
+    const statuses = [{ pluginId: 'ci-plugin', key: 'build', text: '<script>evil()</script> passing' }];
+    const widgets = [{ pluginId: 'ci-plugin', key: 'queue-widget', text: 'Jobs: 4 <img src=x onerror=alert(1)>' }];
 
     const topbarHtml = renderToStaticMarkup(
       <AppTopbar
@@ -889,7 +860,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         autonomyLevel="medium"
         activeFleetCount={0}
         inspectorOpen={false}
-        pluginStatuses={statuses}
+        pluginLines={statuses}
         onToggleSidebar={() => {}}
         onChangeAutonomy={async () => {}}
         onOpenPalette={() => {}}
@@ -899,7 +870,6 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         onNotify={() => {}}
       />,
     );
-    expect(topbarHtml).toContain('data-plugin-status-slot="true"');
     expect(topbarHtml).toContain('data-plugin-status-key="ci-plugin:build"');
     expect(topbarHtml).not.toContain('<script>evil()');
     expect(topbarHtml).toContain('&lt;script&gt;evil()&lt;/script&gt; passing');
@@ -965,12 +935,6 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
     expect(sidebarHtml).toContain('data-plugin-widget-id="ci-plugin:queue-widget"');
     expect(sidebarHtml).not.toContain('<img src=x');
     expect(sidebarHtml).toContain('&lt;img src=x onerror=alert(1)&gt;');
-
-    // Empty message clears the slot entry
-    statuses = applyPluginStatusUpdate(statuses, { pluginId: 'ci-plugin', key: 'build', text: '' });
-    widgets = applyPluginWidgetUpdate(widgets, { pluginId: 'ci-plugin', id: 'queue-widget', content: '' });
-    expect(statuses.length).toBe(0);
-    expect(widgets.length).toBe(0);
   });
 
   test('PluginPageView renders pageSlot panel and live-refreshes when plugin.changed arrives', async () => {

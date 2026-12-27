@@ -1,4 +1,4 @@
-import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
+import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
@@ -959,7 +959,7 @@ export interface CompositorHeaderState {
   readonly throbberElapsedMs?: number | undefined;
   readonly throbberKey?: RunningKey | undefined;
   readonly failoverNote?: string | undefined;
-  readonly pluginStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }> | undefined;
+  readonly pluginLines?: readonly PluginText[] | undefined;
 }
 
 export interface FooterHitTarget {
@@ -1036,7 +1036,7 @@ export interface CompositorRenderState {
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
-  readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
+  readonly pluginWidgets?: readonly PluginText[] | undefined;
   /** What stays wrong until somebody does something, and what to do: why no message can be sent now, for example. */
   readonly troubles?: readonly string[] | undefined;
   /** What GoodVibes works on for long, apart from replies. */
@@ -1158,6 +1158,9 @@ function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean
   out += plain.slice(last);
   return out;
 }
+
+/** So many lines and so many widgets of plugins stand under the chat. All of them stand on the page of the plugins. */
+const MAX_PLUGIN_TEXTS_BELOW = 2;
 
 function singleLine(text: string): string {
   return sanitizeDisplayText(text);
@@ -1512,7 +1515,7 @@ export function buildScreenFrame(
       approvalHeaderVisible && approvalTruncationVisible && approvalActionsVisible;
   }
 
-  const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
+  const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
   const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
@@ -1582,13 +1585,14 @@ export function buildScreenFrame(
     );
   }
 
-  if (state.pluginWidgets && state.pluginWidgets.length > 0) {
-    for (const w of state.pluginWidgets.slice(0, 2)) {
-      const safeId = truncateDisplay(sanitizeDisplayText(w.id), 20);
-      const safeContent = truncateDisplay(sanitizeDisplayText(w.content), Math.max(12, cols - 10 - safeId.length));
-      footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}`, cols));
-    }
-  }
+  const widgets = state.pluginWidgets ?? [];
+  widgets.slice(0, MAX_PLUGIN_TEXTS_BELOW).forEach(({ key, text }, index) => {
+    const left = index === MAX_PLUGIN_TEXTS_BELOW - 1 ? widgets.length - MAX_PLUGIN_TEXTS_BELOW : 0;
+    const more = left > 0 ? ` · ${left} more under Plugins` : '';
+    const safeId = truncateDisplay(sanitizeDisplayText(key), 20);
+    const safeContent = truncateDisplay(sanitizeDisplayText(text), Math.max(12, cols - 10 - safeId.length - more.length));
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}${fg(tokens.textFaint)}${more}${rst}`, cols));
+  });
 
   for (const trouble of state.troubles ?? []) {
     footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(trouble)), Math.max(12, cols - 6))}${rst}`, cols));
@@ -1752,8 +1756,12 @@ export function buildScreenFrame(
     if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > width) leftParts.length = 0;
     leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, width)}${rst}`);
   }
-  for (const ps of (state.header.pluginStatuses ?? []).slice(0, 2)) {
-    leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(ps.text), 24)}${rst}`);
+  const pluginLines = state.header.pluginLines ?? [];
+  for (const { text } of pluginLines.slice(0, MAX_PLUGIN_TEXTS_BELOW)) {
+    leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(text), 24)}${rst}`);
+  }
+  if (pluginLines.length > MAX_PLUGIN_TEXTS_BELOW) {
+    leftParts.push(`${fg(tokens.textFaint)}${pluginLines.length - MAX_PLUGIN_TEXTS_BELOW} more under Plugins${rst}`);
   }
 
   const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';

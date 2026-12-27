@@ -84,7 +84,6 @@ export class PluginRuntimeHost {
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
   private readonly requireOsContainmentOption?: boolean | (() => boolean) | undefined;
   private readonly timeoutMs?: number | undefined;
-  private readonly uiPromptWaitTimeoutMs?: number | undefined;
   private readonly memoryBytes?: number | undefined;
   private readonly useWorker?: boolean | undefined;
   private readonly devHotReloadDebounceMs?: number | undefined;
@@ -99,6 +98,7 @@ export class PluginRuntimeHost {
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
+  private readonly asking: PluginHostLifecycleContext['asking'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
   private readonly valuesInMemory = new ValuesInMemory();
@@ -121,7 +121,6 @@ export class PluginRuntimeHost {
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
     this.requireOsContainmentOption = options.requireOsContainment;
     this.timeoutMs = options.timeoutMs;
-    this.uiPromptWaitTimeoutMs = options.uiPromptWaitTimeoutMs;
     this.memoryBytes = options.memoryBytes;
     this.useWorker = options.useWorker;
     this.devHotReloadDebounceMs = options.devHotReloadDebounceMs;
@@ -156,7 +155,6 @@ export class PluginRuntimeHost {
         ? { resolveSessionWorkspaceRootFn: this.resolveSessionWorkspaceRootFn }
         : {}),
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
-      ...(this.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: this.uiPromptWaitTimeoutMs } : {}),
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
       ...(this.useWorker !== undefined ? { useWorker: this.useWorker } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
@@ -167,6 +165,7 @@ export class PluginRuntimeHost {
       statuses: this.statuses,
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
+      asking: this.asking,
       replacing: this.replacing,
       saving: this.saving,
       hostEventListeners: this.hostEventListeners,
@@ -251,8 +250,8 @@ export class PluginRuntimeHost {
     if (this.disposed) return;
     const active = this.activePlugins.get(pluginId);
     if (!active || active.unloadState !== unloadState) {
+      // One that is not up yet, or ends already. What it was begun by sees to the rest.
       unloadState.unloaded = true;
-      try { this.callbacks.onPluginUnloaded?.(pluginId, reason); } catch { /* best-effort */ }
       return;
     }
     this.activePlugins.delete(pluginId);
@@ -332,10 +331,10 @@ export class PluginRuntimeHost {
     }
   }
 
-  /** Whether one of the plugins that are still being loaded can have one of these capabilities. */
+  /** Whether one of the plugins that are still being loaded can have one of these capabilities. Nothing waits for one that asks the user something. */
   isLoadingAnyWith(capabilities: readonly PluginCapability[]): boolean {
     return [...this.capabilitiesToCome].some(([id, own]) =>
-      this.statuses.get(id)?.state === 'loading' && own.some((capability) => capabilities.includes(capability)));
+      this.statuses.get(id)?.state === 'loading' && !this.asking.has(id) && own.some((capability) => capabilities.includes(capability)));
   }
 
   /** Whether a plugin with one of these capabilities, or any, is gone only until its new version has begun. */

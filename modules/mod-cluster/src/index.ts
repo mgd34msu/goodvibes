@@ -656,9 +656,9 @@ export class ClusterService {
       this.wsMesh = created;
       created.onPeerAuthenticated((peerId) => {
         this.links.connected(peerId);
-        this.earlier.linked(peerId);
-        // The other machine is to see at once that this one is there.
+        // The other machine is to see at once that this one is there, and which version it has before it hears who leads.
         this.emitHeartbeatNow();
+        this.earlier.linked(peerId);
         this.cards.tell(this.ownAddresses());
         this.cards.greet(peerId);
       });

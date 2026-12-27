@@ -462,7 +462,7 @@ describe('#3: Retain partial output/tools/thinking on mid-turn failure & reconci
     );
     expect(toolsHtml).toContain('gv-message assistant');
     expect(toolsHtml).toContain('Run bun test');
-    expect(toolsHtml).toContain('Reasoning (44 chars)');
+    expect(toolsHtml).toContain('<span>Thought</span>');
     expect(toolsHtml).toContain('gv-turn-failure-row');
     expect(toolsHtml).toContain('The model could not be reached');
 

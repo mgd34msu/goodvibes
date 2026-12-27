@@ -1,6 +1,7 @@
 import { IS_WITHOUT_LINKS } from './git-dir.ts';
 import { PERL_OLDER_CALLS } from './older-calls.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
+import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
 
 /** Stands at the beginning of the programs that run beside a command and do things for it. */
 export const HELPER = 'A helper of GoodVibes.';
@@ -705,20 +706,7 @@ sub rename_to_copy {
   unlink $done ? $from : $part;
   return $error;
 }
-# Puts what is in an open file into a new one, with its permissions and when it was changed.
-sub copy_file {
-  my ($in, $path) = @_;
-  my ($out, $data);
-  my @s = stat $in;
-  my $done = sysopen $out, $path, 0301, 0600;
-  while ($done) {
-    my $got = sysread $in, $data, 1 << 20;
-    $done = defined $got && (syswrite($out, $data) // -1) == $got;
-    last unless $got;
-  }
-  return $done && chmod($s[2] & 07777, $out) && utime($s[8], $s[9], $out) && close($out);
-}
-
+${PERL_COPY_WHEN_NEEDED}
 # Asks GoodVibes about a path. It answers with what the list would have said about it, or with nothing. $pipes is how the
 # paths of the two pipes begin.
 my ($question, $answers);
@@ -1490,7 +1478,7 @@ sub move {
   uncarry($f, $from);
   have_real($f);
   $real_to = "$f->{real}/$to";
-  my $error = $flags ? rename_with($here, $real_to, $flags) : replace($f, $here, $real_to, $to) ? 0 : $! + 0;
+  my $error = $flags ? rename_with($here, $real_to, $flags) : replace($f, $here, $real_to) ? 0 : $! + 0;
   if ($error) {
     carry($f, $from);
     # Another disk, or one where this can't be told: the command's own folder does for now.
@@ -1630,11 +1618,14 @@ sub between {
   # What the command has made itself is in its own folder, with a second name in the real one.
   uncarry($f, $from) if $is_own && !$is_link;
   my $error = !$is_link ? rename_with($source, $target, $flags) : syscall($n{linkat}, -100, $source, -100, $target, 0) == 0 ? 0 : $! + 0;
+  # The command's own folder can be on another disk than the real one, which the program has nothing to do with.
+  $error = replace($f, $source, $target) ? 0 : $! + 0 if $error == 18 && $is_own && !$is_link && !$flags && is_one_disk($f->{real}, cut($target));
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
   return 0;
 }
+sub is_one_disk { my ($one) = stat $_[0]; my ($other) = stat $_[1]; return defined $one && defined $other && $one == $other }
 # The path of a file or folder, or of a file that may be made or replaced, if the command may change it, and whether it is
 # one that the command has made itself in its own folder.
 sub entry_in {
@@ -1691,26 +1682,45 @@ sub entry_at {
 }
 
 sub replace {
-  my ($f, $from, $to, $name) = @_;
+  my ($f, $from, $to) = @_;
   return 1 if rename $from, $to;
   return 0 if $! != 18;
-  # Another disk. What to take away after a crash is noted first.
-  my $part = $to;
-  $part =~ s{[^/]+\z}{.$name.from-command};
-  my ($in, $note);
-  # Never through a link: this process gets further than the command.
+  # Another disk. What to take away after a crash is noted first. No other command uses this name, and it is short, as the
+  # file's own can be as long as a name can be.
+  my ($command, $number) = $f->{at} =~ m{([^/]+)/([^/]+)\z};
+  my $part = ".goodvibes-$command-$number.from-command";
+  my ($at) = cut($to);
   my $link = readlink $from;
-  my $done = (defined $link || sysopen($in, $from, $n{nofollow} | 04000) && -f $in) && !lstat $part;
-  return do { $! = 18; 0 } unless $done;
-  open $note, '>', "$f->{at}.part" or return 0;
-  syswrite $note, substr($f->{path}, length "$host/real") . "/.$name.from-command";
+  my $in = defined $link ? undef : open_made($from);
+  return do { $! = 18; 0 } unless (defined $link || $in && -f $in) && !lstat "$at/$part";
+  open my $note, '>', "$f->{at}.part" or return 0;
+  syswrite $note, substr(readlink($at) // $f->{path}, length "$host/real") . "/$part";
   close $note;
-  $done = (defined $link ? symlink $link, $part : copy_file($in, $part)) && rename($part, $to);
+  my $done = (defined $link ? copy_link($link, $from, "$at/$part") : copy_file($in, "$at/$part")) && rename("$at/$part", $to);
   my $error = $! + 0;
-  unlink $done ? $from : $part;
+  unlink $done ? $from : "$at/$part";
   unlink "$f->{at}.part";
   $! = $error;
   return $done;
+}
+# Opens a file of the command to read it, also one that it has closed to itself. Never through a link: this process gets further
+# than the command.
+sub open_made {
+  my ($path) = @_;
+  my ($in, $is_open);
+  return $in if sysopen $in, $path, $n{nofollow} | 04000;
+  return if $! != 13;
+  my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  return if $open < 0;
+  my $place = "/proc/self/fd/$open";
+  my $mode = (stat $place)[2];
+  if (-f _) {
+    chmod $mode & 07777 | 0400, $place;
+    $is_open = sysopen $in, $place, 04000;
+    chmod $mode & 07777, $place;
+  }
+  syscall($n{close}, $open);
+  return $is_open ? $in : undef;
 }
 
 sub make_file_there {
@@ -2129,7 +2139,7 @@ const statWith = (path, flags) => {
   const kind = mode & 0o170000;
   return {
     disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
-    owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000, isSocket: kind === 0o140000 || kind === 0o010000,
+    owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), group: all.readUInt32LE(process.arch === "x64" ? 32 : 28), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000, isSocket: kind === 0o140000 || kind === 0o010000,
     device: kind === 0o020000 ? all.readUInt32LE(process.arch === "x64" ? 40 : 32) : 0,
     times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96), touched: Number(all.readBigInt64LE(104)),
   };
@@ -2249,20 +2259,7 @@ const renameToCopy = (from, to) => {
   call("unlink", isDone ? from : part);
   return failed;
 };
-/** Puts what is in an open file into a new one, with its permissions and when it was changed. The first one is closed then. */
-const copyFile = (input, s, path) => {
-  const output = call("open", path, 0o301, 0o600);
-  let isDone = output >= 0;
-  const data = Buffer.allocUnsafe(1 << 20);
-  while (isDone) {
-    const got = call("read", input, data, data.length);
-    isDone = got >= 0 && call("write", output, data, got) === got;
-    if (got <= 0) break;
-  }
-  call("close", input);
-  return isDone && does("fchmod", output, s.permissions) && does("futimens", output, s.times) && does("close", output);
-};
-
+${BUN_COPY}
 /**
  * Asks GoodVibes about a path. It answers with what the list would have said about it, or with nothing. pipes is how the
  * paths of the two pipes begin.
@@ -3140,7 +3137,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   uncarry(f, from);
   haveReal(f);
   const target = f.real + "/" + to;
-  const result = flags ? renameWith(here, target, flags) : replace(f, here, target, to);
+  const result = flags ? renameWith(here, target, flags) : replace(f, here, target);
   if (result) {
     carry(f, from);
     // Another disk, or one where this can't be told: the command's own folder does for now.
@@ -3267,12 +3264,15 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   const isOwn = found && source !== found[0].real + "/" + found[1];
   const isOverOwn = foundTo && shown(foundTo[0], foundTo[1]) === false;
   if (isOwn && !isLink) uncarry(...found);
-  const result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
+  let result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
+  // The command's own folder can be on another disk than the real one, which the program has nothing to do with.
+  if (result === 18 && isOwn && !isLink && !flags && isOneDisk(found[0].real, cut(target)[0])) result = replace(found[0], source, target);
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
   return 0;
 };
+const isOneDisk = (one, other) => { const [s, t] = [stat(one), stat(other)]; return Boolean(s && t && s.disk === t.disk); };
 // The path of a file or folder, or of a file that may be made or replaced, if the command may change it. One that the
 // command has made itself is in its own folder.
 const entryIn = ([f, name], isNew) => {
@@ -3321,26 +3321,47 @@ const entryAt = ({ above, name, open }, isNew) => {
   return does("faccessat", -100, seen + "/" + name, 2) || error !== 30 ? real + "/" + name : null;
 };
 
-const replace = (f, from, to, name) => {
+const replace = (f, from, to) => {
   if (does("rename", from, to)) return 0;
   if (error !== 18) return error;
-  // Another disk. What to take away after a crash is noted first.
-  const part = to.replace(/[^/]+$/, () => "." + name + ".from-command");
-  // Never through a link: this process gets further than the command.
+  // Another disk. What to take away after a crash is noted first. No other command uses this name, and it is short, as the
+  // file's own can be as long as a name can be.
+  const [number, command] = f.at.split("/").reverse();
+  const name = ".goodvibes-" + command + "-" + number + ".from-command";
+  const [folder] = cut(to);
+  const part = folder + "/" + name;
   const link = readlink(from);
-  const input = link === null ? call("open", from, n.nofollow | 0x80800, 0) : -1;
+  const input = link === null ? openMade(from) : -1;
   const s = input < 0 ? null : stat("/proc/self/fd/" + input);
   if ((link === null && !s?.isFile) || lstat(part)) { if (input >= 0) call("close", input); return 18; }
   const note = call("open", f.at + ".part", 0o1101, 0o666);
   if (note < 0) { const result = error; if (input >= 0) call("close", input); return result; }
-  const noted = f.path.slice((host + "/real").length) + "/." + name + ".from-command";
+  const noted = (readlink(folder) ?? f.path).slice((host + "/real").length) + "/" + name;
   call("write", note, Buffer.from(noted, "latin1"), noted.length);
   call("close", note);
-  const isDone = (link !== null ? does("symlink", link, part) : copyFile(input, s, part)) && does("rename", part, to);
+  const isDone = (link !== null ? copyLink(link, from, part) : copyFile(input, s, part)) && does("rename", part, to);
   const result = isDone ? 0 : error;
   call("unlink", isDone ? from : part);
   call("unlink", f.at + ".part");
   return result;
+};
+// Opens a file of the command to read it, also one that it has closed to itself. Never through a link: this process gets further
+// than the command.
+const openMade = (path) => {
+  const open = call("open", path, n.nofollow | 0x80800, 0);
+  if (open >= 0 || error !== 13) return open;
+  const place = call("openat", -100, path, 0x280000 | n.nofollow, 0);
+  if (place < 0) return place;
+  const at = "/proc/self/fd/" + place;
+  const s = stat(at);
+  let input = -1;
+  if (s?.isFile) {
+    call("chmod", at, s.permissions | 0o400);
+    input = call("open", at, 0x80800, 0);
+    call("chmod", at, s.permissions);
+  }
+  call("close", place);
+  return input;
 };
 
 const createFile = (id, folder, at, flags, mode) => {

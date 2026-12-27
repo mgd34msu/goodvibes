@@ -1,43 +1,6 @@
 /** What a user gives an MCP server so that it lets them in: a key for an address, variables for a local program. */
-import type { Database } from 'bun:sqlite';
-import { isAtServerOf, type McpNotKept, type McpServerKey, type McpServerVariable } from '@goodvibes/contracts';
+import type { McpNotKept, McpServerKey, McpServerVariable } from '@goodvibes/contracts';
 import { buildSanitizedEnv } from '@goodvibes/sandbox';
-import type { EncryptedSecretsStore } from '@goodvibes/secrets';
-
-/** Where a server is, as it is saved with its headers and variables: its address, or the command of a program. */
-export function placeOf({ url, command }: { readonly url?: string | null | undefined; readonly command?: readonly string[] | undefined }): string {
-  return url || JSON.stringify(command ?? []);
-}
-
-/** Under which names the keys and variables of the saved servers are stored, and where each server is. */
-export function mcpKeyPlaces(db: Database): Record<string, string> {
-  const rows = db.query<{ id: string; url: string | null; command_json: string | null }, []>('SELECT id, url, command_json FROM mcp_servers').all();
-  return Object.fromEntries(rows.flatMap(({ id, url, command_json: command }) => {
-    const place = url || command || placeOf({});
-    return [[`mcp.${id}.headers`, place], [`mcp.${id}.env`, place]];
-  }));
-}
-
-/**
- * The saved headers or variables of a server that is at `place`. When the service ended while it saved a new key
- * together with a new address, the key can stand there beside the former address, and is sent to no other than its own.
- */
-export function savedValues(
-  secrets: EncryptedSecretsStore,
-  id: string,
-  kind: 'headers' | 'env',
-  place: string,
-): { readonly values?: Record<string, string> | undefined; readonly isForAnother: boolean } {
-  const raw = secrets.get(`mcp.${id}.${kind}`);
-  if (!raw) return { isForAnother: false };
-  const savedFor = secrets.savedFor(`mcp.${id}.${kind}`);
-  if (savedFor !== undefined && savedFor !== place && !isAtServerOf(place, savedFor)) return { isForAnother: true };
-  try {
-    return { values: JSON.parse(raw) as Record<string, string>, isForAnother: false };
-  } catch {
-    return { isForAnother: false };
-  }
-}
 
 export interface McpKeyChange {
   readonly value: string;
@@ -99,7 +62,7 @@ export function withKey(headers: Values | undefined, saved: string | undefined, 
   };
 }
 
-/** What of these headers a server at another address does not get. A key that is given anew takes the place of the one there was. */
+/** What of these headers goes when a program takes the place of a server at an address. A key that is given anew takes the place of the one there was. */
 export function headersNotKept(headers: Values | undefined, saved: string | undefined, hasNewKey: boolean): readonly McpNotKept[] {
   const key = keyHeaderOf(headers, saved);
   const others = Object.keys(headers ?? {}).filter((name) => name !== key);

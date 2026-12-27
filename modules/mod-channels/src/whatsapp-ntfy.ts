@@ -1,7 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
-  assertSafePublicHttpUrl,
-  assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
@@ -12,6 +10,7 @@ import {
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
 import { whatsAppSaid, type Said } from './arrived-files.ts';
+import { ownAddress, ownDestination } from './own-address.ts';
 import { errorText, listenRefused, LISTEN_SENTENCES, lookedUp, movedText, refusalOf, TokenRefusedError } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
@@ -223,13 +222,12 @@ export async function publishNtfy(params: {
     throw new Error('The saved token for ntfy is not one (NTFY_ACCESS_TOKEN).');
   }
   const fetchImpl = params.fetchImpl ?? fetch;
-  // Always enforce synchronous SSRF validation even with injected fetchImpl; add DNS check when live or dnsLookupFn supplied
-  // Require https: whenever Bearer accessToken is supplied so credentials never traverse cleartext HTTP.
-  const requireHttps = Boolean(accessToken);
-  const parsed = requireHttps ? assertSafePublicHttpsUrl(params.topicUrl) : assertSafePublicHttpUrl(params.topicUrl);
-  const dest = fetchImpl === fetch || params.dnsLookupFn
-    ? await lookedUp(resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps, signal: params.stop }), params.stop)
-    : { url: parsed, addresses: [] as readonly string[] };
+  const dest = await ownDestination(params.topicUrl, 'the ntfy topic', {
+    isSecret: Boolean(accessToken),
+    isLookedUp: fetchImpl === fetch || params.dnsLookupFn !== undefined,
+    dnsLookupFn: params.dnsLookupFn,
+    signal: params.stop,
+  });
   const headers: Record<string, string> = {
     'content-type': 'text/plain; charset=utf-8',
     'x-tags': NTFY_SELF_TAG,
@@ -334,17 +332,19 @@ export class NtfySubscriber {
       throw new Error('The saved token for ntfy is not one (NTFY_ACCESS_TOKEN).');
     }
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const requireHttps = Boolean(accessToken);
-    const parsedTopic = requireHttps ? assertSafePublicHttpsUrl(this.options.topicUrl) : assertSafePublicHttpUrl(this.options.topicUrl);
+    const isSecret = Boolean(accessToken);
+    const parsedTopic = ownAddress(this.options.topicUrl, 'the ntfy topic', isSecret);
     if (!parsedTopic.pathname.endsWith('/json')) {
       parsedTopic.pathname = `${parsedTopic.pathname.replace(/\/$/, '')}/json`;
     }
     const since = this.options.since?.();
     if (since !== undefined) parsedTopic.searchParams.set('since', String(since));
-    const streamUrl = parsedTopic.toString();
-    const dest = fetchImpl === fetch || this.options.dnsLookupFn
-      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps, signal: this.stopping })
-      : { url: parsedTopic, addresses: [] as readonly string[] };
+    const dest = await ownDestination(parsedTopic.toString(), 'the ntfy topic', {
+      isSecret,
+      isLookedUp: fetchImpl === fetch || this.options.dnsLookupFn !== undefined,
+      dnsLookupFn: this.options.dnsLookupFn,
+      signal: this.stopping,
+    });
     if (this.stopped || gen !== this.startGen) return null;
     const ac = new AbortController();
     this.abort = ac;

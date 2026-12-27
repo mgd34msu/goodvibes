@@ -131,7 +131,7 @@ function validatePeerUrl(raw: string, options?: { readonly allowInsecureHttp?: b
   if (trimmed.length > MAX_PEER_URL_LENGTH) {
     throw new Error(`An address of more than ${MAX_PEER_URL_LENGTH.toLocaleString('en-US')} characters is not possible.`);
   }
-  const normalized = assertSafeServiceBaseUrl(trimmed, 'peer link URL');
+  const normalized = assertSafeServiceBaseUrl(trimmed, 'the address of the other computer');
   const parsed = new URL(normalized);
   if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname) && !options?.allowInsecureHttp) {
     throw new Error(
@@ -311,7 +311,7 @@ export class PeerLinkStore {
       throw new Error('This computer is no longer linked.');
     }
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
-    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', {
+    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'the address of the other computer', {
       dnsLookupFn: input.dnsLookupFn,
       signal: input.signal,
     });

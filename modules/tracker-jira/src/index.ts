@@ -96,7 +96,7 @@ function validateJiraBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('JIRA_BASE_URL'));
   }
-  const safe = assertSafeServiceBaseUrl(raw, 'Jira base URL');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Jira');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -112,7 +112,6 @@ export interface JiraTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -134,7 +133,7 @@ export class JiraTrackerService {
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateJiraBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeBase, 'Jira base URL', {
+      return resolveSafeServiceDestination(safeBase, 'the address of Jira', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
       });
@@ -148,7 +147,6 @@ export class JiraTrackerService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
     };
     const { token, isSaved, address } = signInFor('JIRA_API_TOKEN', entered);
     // The one in the environment belongs to the token there.

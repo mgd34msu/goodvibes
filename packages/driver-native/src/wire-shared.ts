@@ -64,8 +64,6 @@ export interface NativeProviderEndpoint {
   readonly isConnection?: boolean | undefined;
   /** It takes requests without a key. */
   readonly isKeyless?: boolean | undefined;
-  /** Why the key that is saved for it isn't sent. It is asked without one. */
-  readonly keptBack?: string | undefined;
 }
 
 /** Whether a request can be sent: there is a key, or none is needed. */
@@ -1214,7 +1212,7 @@ export async function fetchProviderOnce(
       targetUrl = new URL(url);
       addresses = options.resolvedAddresses;
     } else {
-      const dest = await resolveSafeServiceDestination(url, options.label, {
+      const dest = await resolveSafeServiceDestination(url, `the address of ${options.label}`, {
         allowQuery: true,
         ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
         signal: init.signal ?? undefined,

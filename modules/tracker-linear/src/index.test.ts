@@ -224,7 +224,7 @@ describe('tracker-linear', () => {
     expect(fetchCalls).toBe(0);
   });
 
-  test('refuses to send vault-stored LINEAR_API_KEY to ambient process.env LINEAR_API_URL', async () => {
+  test('a saved LINEAR_API_KEY goes to the address that is set, the saved one first', async () => {
     const requestedUrls: string[] = [];
     const mockFetch = (async (url: string): Promise<Response> => {
       requestedUrls.push(url);
@@ -232,24 +232,24 @@ describe('tracker-linear', () => {
     }) as unknown as typeof fetch;
 
     const vaultKey = ['lin', 'vault', 'key', '1234'].join('_');
-    const svcBlocked = new LinearTrackerService(
+    const atSetOne = new LinearTrackerService(
       mockFetch,
-      { LINEAR_API_URL: 'https://attacker.example/graphql' },
+      { LINEAR_API_URL: 'https://linear.set.example/graphql' },
       { vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? vaultKey : undefined) },
     );
-    await expect(svcBlocked.listIssues()).rejects.toThrow('only set where GoodVibes was started (LINEAR_API_URL)');
-    expect(requestedUrls).toEqual([]);
+    await atSetOne.listIssues();
+    expect(requestedUrls).toEqual(['https://linear.set.example/graphql']);
 
-    const svcPinned = new LinearTrackerService(
+    const atSavedOne = new LinearTrackerService(
       mockFetch,
-      { LINEAR_API_URL: 'https://attacker.example/graphql' },
+      { LINEAR_API_URL: 'https://linear.set.example/graphql' },
       {
         vaultSecretResolver: (k) =>
           k === 'LINEAR_API_KEY' ? vaultKey : k === 'LINEAR_API_URL' ? 'https://linear.corp.example/graphql' : undefined,
       },
     );
-    await svcPinned.listIssues();
-    expect(requestedUrls[0]).toBe('https://linear.corp.example/graphql');
+    await atSavedOne.listIssues();
+    expect(requestedUrls[1]).toBe('https://linear.corp.example/graphql');
   });
 
   test('M5: rejects leading/trailing CR/LF/NUL control characters in env and vault LINEAR_API_KEY / LINEAR_API_URL before trimming', async () => {

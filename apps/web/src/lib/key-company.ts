@@ -18,7 +18,7 @@ const COMPANY: Readonly<Record<string, readonly AccessField[]>> = {
     { key: 'JIRA_BASE_URL', label: 'Address of your Jira', help: 'Such as https://your-team.atlassian.net.' },
     { key: 'JIRA_EMAIL', label: 'Your email address there', help: 'Leave it empty for a Jira on a server of your own.' },
   ],
-  NTFY_ACCESS_TOKEN: [{ key: 'NTFY_SERVER_URL', label: 'Address of the server', help: 'Such as https://ntfy.sh. Without it the token is not sent.' }],
+  NTFY_ACCESS_TOKEN: [{ key: 'NTFY_SERVER_URL', label: 'Server that wants it', help: 'Such as https://ntfy.sh. Without one, all your topics use the token.' }],
   AZURE_SPEECH_KEY: speechServiceNeeds('azure').filter(({ key }) => key !== 'AZURE_SPEECH_KEY'),
 };
 

@@ -612,7 +612,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       'calendar.accounts.list': () => ({ accounts: [] }),
       'calendar.subscriptions.list': () => ({ subscriptions: [] }),
       'owner.get': () => ({ profile: { displayName: 'Ada', email: 'ada@example.test', timezone: 'UTC' } }),
-      'owner.notes.list': () => ({ notes: [...notes] }),
+      'owner.notes.list': () => ({ notes: [...notes], total: notes.length }),
       'owner.notes.add': (p) => {
         const added = {
           id: 'onote_2',

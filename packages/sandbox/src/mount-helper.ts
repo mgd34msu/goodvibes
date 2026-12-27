@@ -1971,7 +1971,7 @@ const { i64, i64_fast, i32 } = FFIType;
 const numbered = (count, returns = i32) => ({ args: Array(count).fill(i64), returns });
 /** Functions of the C library. Each one takes a third of a millisecond, so there are only a few. "node:fs" would take 6 ms. */
 const functions = (wanted) => {
-  for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"]) try { return dlopen(name, wanted).symbols; } catch {}
+  for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so", "libdl.so.2"]) try { return dlopen(name, wanted).symbols; } catch {}
 };
 const c = functions({ syscall: numbered(7, i64_fast), __errno_location: { args: [], returns: FFIType.ptr } });
 const errorAt = c.__errno_location();
@@ -2058,6 +2058,39 @@ const all = readText("/proc/self/cmdline").split("\0").slice(0, -1);
 const START = all.indexOf("--") + 1;
 const environment = () => readText("/proc/self/environ").split("\0").filter(Boolean);
 const readNumber = (from) => { const number = new Int32Array(1); return call("read", from, number, 4) === 4 ? number[0] : null; };
+/**
+ * How this process hears at once that another one has ended. Any thread of Bun can get the signal for that, and at that moment none of
+ * them may run JavaScript. So the signal calls a function of the C library, which writes to what is open under the number it is
+ * given: that of the signal, 17. This opens it, before anything else gets the number. "hearEnds" is for later.
+ */
+const openEnds = () => {
+  if (call("fcntl", 17, 1) >= 0) return false;
+  const made = call("eventfd2", 0, 0x80800);
+  if (made < 0 || made === 17) return made === 17;
+  const isThere = call("dup3", made, 17, 0x80000) === 17;
+  call("close", made);
+  return isThere;
+};
+/**
+ * Once the other process has been started, which would get all of this too. Returns two things that can be read when a process has
+ * ended. The first one is -1 where nothing is sure to tell that.
+ */
+const hearEnds = (isOpen) => {
+  const { sigaction } = functions({ sigaction: numbered(3) }) ?? {};
+  // Older ones have this in a library of its own.
+  const { dlsym } = functions({ dlsym: numbered(2, i64_fast) }) ?? {};
+  const [name, how, signal] = [Buffer.from("eventfd_write\0"), Buffer.alloc(152), new BigUint64Array([1n << 16n])];
+  const write = dlsym?.(0, ptr(name));
+  how.writeBigUInt64LE(BigInt(write || 0), 0);
+  // 4: the function also gets the address of what the signal is about, and so writes a number that isn't zero. 1: not when a process
+  // is only stopped. The last one: the call that was interrupted goes on.
+  how.writeUInt32LE(4 | 1 | 0x10000000, 136);
+  const isHeard = Boolean(isOpen && write && sigaction?.(17, ptr(how), 0) === 0);
+  // Never in this thread: an answer to the command that the signal interrupts is lost, and the command waits for ever. When no other
+  // thread is there to get it, it stays where the second one is read from.
+  call("rt_sigprocmask", 0, signal, 0, 8);
+  return [isHeard ? 17 : -1, call("signalfd4", -1, signal, 8, 0x80800)];
+};
 /** Starts a second Bun with the same program and other arguments. */
 const startOther = (changed) => {
   const [started, path, args, env] = [new Int32Array(1), pointersTo([all[0]]), pointersTo(changed), pointersTo(environment())];
@@ -2456,9 +2489,11 @@ if (n.say) {
 }
 
 if (!does("ioctl", 0, 0x540f, new Int32Array(1))) call("setpgid", 0, 0);
+const canHear = openEnds();
 const [said, told] = [new Int32Array(2), new Int32Array(2)];
 if (!does("pipe", said) || !does("pipe", told)) failed("pipe");
 const command = startOther(all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]));
+const [ends, leftEnds] = hearEnds(canHear);
 call("close", said[1]);
 call("close", told[0]);
 rights(1 << 18 | 1 << 19 | 1 << 21);
@@ -3559,16 +3594,19 @@ if (watching) beginToWatch();
 let listener = readNumber(said[0]) ?? -1;
 if (watching && listener >= 0 && !watch()) failed("watching");
 call("write", told[1], new Int32Array([1]), 4);
-const poll = Buffer.alloc(24);
-[call("pidfd_open", command, 0), listener, changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
-// Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.
-const wait = new BigInt64Array([0n, 500_000_000n]);
+const poll = Buffer.alloc(40);
+[call("pidfd_open", command, 0), listener, changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
+// Where nothing tells about changes, or that a process has ended, it is looked for them twice a second.
+const wait = mustLook || ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
 const soon = new BigInt64Array([0n, 50_000_000n]);
+const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 for (;;) {
-  const count = call("ppoll", poll, 3, pending.size ? soon : wait, 0, 0);
+  const count = call("ppoll", poll, 5, pending.size ? soon : wait, 0, 0);
   if (count === 0 && mustLook) look();
   if (count === 0 && pending.size) settleTrees();
-  const status = new Int32Array(1);
+  // Read first, so that one that ends from now on is told of again.
+  if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);
+  if (count > 0 && poll.readInt16LE(38)) call("read", leftEnds, signals, 128);
   for (let who; (who = call("waitpid", -1, status, 1)) > 0;) {
     if (who !== command) continue;
     // The last thing it did may still be waiting here. There are never more than 16384 changes.

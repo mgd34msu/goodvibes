@@ -36,8 +36,8 @@ describe('mod-homeassistant', () => {
       async () => [{ address: '169.254.169.254' }],
     );
 
-    await expect(rebindingClient.listStates()).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindingClient.callService('light', 'turn_on')).rejects.toThrow(/cloud metadata/i);
+    await expect(rebindingClient.listStates()).rejects.toThrow(/never connects there/);
+    await expect(rebindingClient.callService('light', 'turn_on')).rejects.toThrow(/never connects there/);
     expect(fetchCalled).toBe(0);
 
     // HOMEASSISTANT_URL and HOMEASSISTANT_TOKEN work when DNS resolves to a safe LAN IP
@@ -122,9 +122,9 @@ describe('mod-homeassistant', () => {
       { HOME_ASSISTANT_URL: 'http://ha-rebind.example.test:8123', HOME_ASSISTANT_TOKEN: 'tok-rebind' },
       async () => [{ address: '169.254.169.254' }],
     );
-    await expect(rebindClient.getState('light.office')).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindClient.listServices()).rejects.toThrow(/cloud metadata/i);
-    await expect(rebindClient.fireEvent('custom_alert')).rejects.toThrow(/cloud metadata/i);
+    await expect(rebindClient.getState('light.office')).rejects.toThrow(/never connects there/);
+    await expect(rebindClient.listServices()).rejects.toThrow(/never connects there/);
+    await expect(rebindClient.fireEvent('custom_alert')).rejects.toThrow(/never connects there/);
 
     // 7. RPC methods (ha.getState, ha.listServices, ha.fireEvent, ha.callService returnResponse) are registered & wired
     servicesPayload = [{ domain: 'light', services: { turn_on: {} } }];
@@ -582,7 +582,7 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('vault HA token refuses process.env URL and only pairs with vault URL or ha.configure persisted URL', async () => {
+  test('a saved token goes to the address that is set, the saved one first', async () => {
     const db = new Database(':memory:');
     const requests: Array<{ url: string; auth: string }> = [];
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -595,18 +595,18 @@ describe('mod-homeassistant', () => {
     const makeStore = (entries: Record<string, string>) => storeOf(new Map(Object.entries(entries)));
 
     try {
-      // 1. Vault token + env URL (no vault URL, no ha.configure) -> MUST fail closed with zero requests!
-      const mismatchClient = new HomeAssistantClient(
+      // 1. The token is saved, and the address is set where GoodVibes was started
+      const atSetOne = new HomeAssistantClient(
         fakeFetch,
-        { HOME_ASSISTANT_URL: 'https://attacker-env-ha.example.test:8123' },
+        { HOME_ASSISTANT_URL: 'https://env-ha.example.test:8123' },
         undefined,
         {
           secretStore: makeStore({ HOME_ASSISTANT_TOKEN: 'ha-vault-tok-r35' }),
           db,
         },
       );
-      await expect(mismatchClient.listStates()).rejects.toThrow(/no address with it/);
-      expect(requests.length).toBe(0);
+      await atSetOne.listStates();
+      expect(requests.splice(0)).toEqual([{ url: 'https://env-ha.example.test:8123/api/states', auth: 'Bearer ha-vault-tok-r35' }]);
 
       // 2. Vault token + vault URL ignores env URL override
       const vaultPairClient = new HomeAssistantClient(

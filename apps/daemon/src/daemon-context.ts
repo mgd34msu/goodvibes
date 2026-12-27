@@ -343,6 +343,8 @@ export interface McpReconnectResult {
 export interface McpClientEntry {
   readonly client: McpStdioPluginClient | McpHttpClient;
   readonly toolNames: string[];
+  /** The tool the agent reads the server's resources with. It is no tool of the server, so neither its pages nor other programs get it. */
+  readonly resourceReader?: string | undefined;
   readonly hasSecretRefCredentials?: boolean | undefined;
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;

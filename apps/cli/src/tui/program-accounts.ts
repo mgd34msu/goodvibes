@@ -23,15 +23,17 @@ import {
 import {
   accountNameProblem,
   accountStateLabel,
+  agentToAddAgain,
   fieldProblem,
   isAccountOn,
+  isAgentGone,
   isSigningIn,
   movedOrder,
   programAccountLine,
   programKey,
+  programOfKey,
   runningLine,
   sameProgram,
-  SAVED_FOR_OTHER,
   shownFields,
   typedLevels,
   variableNameProblem,
@@ -94,8 +96,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
-  /** The programs that were asked how they stand. */
-  readonly asked: Set<string>;
+  /** The programs that were asked how they stand, with what kept each from being used then. */
+  readonly asked: Map<string, string | undefined>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
@@ -146,7 +148,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
-    this.screen.asked.add(keyOf(account));
+    this.screen.asked.set(keyOf(account), this.accounts.find((known) => sameProgram(known, account))?.problem);
     const status = await loadProgramAccount(this.call, account, (read) => {
       this.screen.statuses.set(keyOf(account), read);
       this.actions.renderNow();
@@ -176,13 +178,14 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
-  /** Asks those that were added or turned on elsewhere. One that was removed is asked anew when it comes back. */
+  /** Asks those that were added, turned on or can be used again. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
     const { asked, statuses } = this.screen;
     const { accounts } = this;
-    const known = new Set(accounts.map(keyOf));
-    for (const key of [...asked]) {
-      if (known.has(key)) continue;
+    const known = new Map(accounts.map((account) => [keyOf(account), account]));
+    for (const [key, problem] of [...asked]) {
+      const now = known.get(key);
+      if (now && now.problem === problem) continue;
       asked.delete(key);
       statuses.delete(key);
     }
@@ -247,9 +250,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     const { screen } = this;
     this.load(this.read().then(() => {
       if (this.isOver()) return;
-      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
-      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) {
-        screen.selectedIndex = at;
+      const { wanted } = screen;
+      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === wanted || (acpAgentId ?? driverId) === wanted);
+      const isGone = wanted !== undefined && !programOfKey(wanted) && isAgentGone({ driverId: 'acp', acpAgentId: wanted }, this.accounts);
+      if (isGone) this.say(agentToAddAgain(wanted));
+      if ((at > 0 || isGone) && screen.path.length === 1 && screen.selectedIndex === 0) {
+        // Behind the last program stands the row that adds one.
+        screen.selectedIndex = isGone ? this.accounts.length : at;
         screen.underSelection = undefined;
       }
       screen.wanted = undefined;
@@ -360,10 +367,6 @@ function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccou
   };
 }
 
-/** In the row of a secret that was entered for another address or program. */
-const ENTER_AGAIN = 'enter it again';
-const FOR_OTHER: PageLine = { text: SAVED_FOR_OTHER, isWarning: true };
-
 function fieldRow(account: ProgramAccountSettings, field: AccountField, shortensAt: number | 'off' | undefined): Row {
   const value = account.fields[field.id] ?? '';
   const row = { id: field.id, label: field.label };
@@ -378,14 +381,12 @@ function fieldRow(account: ProgramAccountSettings, field: AccountField, shortens
     const count = value.split('\n').filter(Boolean).length;
     return { ...row, right: count > 0 ? String(count) : 'empty', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
-  const isForOther = account.fieldsForOther?.includes(field.id) === true;
   if (account.storedFields.includes(field.id) && !value) {
-    return { ...row, right: isForOther ? ENTER_AGAIN : 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
+    return { ...row, right: 'stored', run: (visit) => visit.open({ at: 'field', account, field: field.id }) };
   }
   const now = field.id === 'compactAt' && shortensAt !== undefined
     ? ` Now: ${shortensAt === 'off' ? 'it does not shorten by itself' : `at ${shortensAt} tokens`}.`
     : '';
-  if (isForOther) return { ...row, right: ENTER_AGAIN, run: (visit) => visit.edit(fieldEditor(account, field, '', ` ${SAVED_FOR_OTHER}`)) };
   return { ...row, right: value || 'empty', run: (visit) => visit.edit(fieldEditor(account, field, value, now)) };
 }
 
@@ -409,7 +410,8 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
   const project = tui.client.getState().projects.find(({ id }) => id === projectId);
   const lines: PageLine[] = account.isOn
     ? [
-        ...(status ? [{ text: [programAccountLine(status).replace(/\.$/, ''), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
+        // Of one that can't be used the status says no more than the problem below.
+        ...(status && !account.problem ? [{ text: [programAccountLine(status).replace(/\.$/, ''), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
         ...(limits.length > 0
           ? [{ text: `Limits: ${limits.map(({ label, usedPct }) => `${label} ${usedPct === undefined ? 'ok' : `${Math.round(usedPct)}% used`}`).join(', ')}` }]
           : []),
@@ -553,7 +555,7 @@ function fieldView(account: ProgramAccountSettings, field: AccountField): View {
   if (field.kind === 'secret') {
     return {
       title: `${account.name}: ${field.label}`,
-      lines: [{ text: 'A value is stored. It is not shown.' }, ...(account.fieldsForOther?.includes(field.id) ? [FOR_OTHER] : [])],
+      lines: [{ text: 'A value is stored. It is not shown.' }],
       rows: [
         { id: 'replace', label: 'Replace it…', run: (visit) => { visit.back(); visit.edit(fieldEditor(account, field, '')); } },
         { id: 'delete', label: 'Delete it', isDanger: true, decides: true, run: (visit) => set(visit, null) },
@@ -585,10 +587,10 @@ function variablesView(account: ProgramAccountSettings): View {
     title: `${account.name}: environment variables`,
     lines: [{ text: 'The program is started with these. Secret values are stored encrypted and never shown again.' }],
     rows: [
-      ...account.variables.map(({ name, value, isStored, isForOther }): Row => ({
+      ...account.variables.map(({ name, value, isStored }): Row => ({
         id: name,
         label: name,
-        right: isForOther ? ENTER_AGAIN : isStored ? 'stored' : value ?? '',
+        right: isStored ? 'stored' : value ?? '',
         run: (visit) => visit.open({ at: 'variable', account, name }),
       })),
       {
@@ -635,18 +637,12 @@ function newVariableView(account: ProgramAccountSettings, name: string): View {
 
 function variableView(account: ProgramAccountSettings, name: string): View {
   const known = account.variables.find((variable) => variable.name === name);
-  const { value, isSecret = true, isStored, isForOther } = known ?? {};
+  const { value, isSecret = true, isStored } = known ?? {};
   return {
     title: `${account.name}: ${name}`,
-    lines: [...(isStored ? [{ text: 'A value is stored. It is not shown.' }] : []), ...(isForOther ? [FOR_OTHER] : [])],
+    lines: isStored ? [{ text: 'A value is stored. It is not shown.' }] : [],
     rows: !known ? [] : [
-      {
-        id: 'value',
-        label: isStored ? 'Replace the value…' : 'Value…',
-        ...(value ? { right: value } : {}),
-        // Empty for one to be entered again: with Enter on what stands there already nothing would be saved.
-        run: (visit) => visit.edit(valueEditor(account, name, isSecret, isForOther ? '' : value)),
-      },
+      { id: 'value', label: isStored ? 'Replace the value…' : 'Value…', ...(value ? { right: value } : {}), run: (visit) => visit.edit(valueEditor(account, name, isSecret, value)) },
       ...(!isStored && value !== undefined
         ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', decides: true, run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
         : []),
@@ -862,7 +858,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     path: [{ page: { at: 'list' }, selectedIndex: 0 }],
     selectedIndex: 0,
     statuses: new Map(),
-    asked: new Set(),
+    asked: new Map(),
     limits: new Map(),
     installs: new Map(),
     signIns: new Set(),

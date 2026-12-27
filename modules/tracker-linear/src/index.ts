@@ -61,7 +61,7 @@ function validateLinearUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('LINEAR_API_URL'));
   }
-  const safe = assertSafeServiceBaseUrl(raw, 'Linear API URL', { preserveTrailingSlash: true });
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Linear', { preserveTrailingSlash: true });
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -77,7 +77,6 @@ export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -96,7 +95,7 @@ export class LinearTrackerService {
   private async resolveDestination(rawUrl: string): Promise<ResolvedDestination> {
     const safeUrl = validateLinearUrl(rawUrl);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeUrl, 'Linear API URL', {
+      return resolveSafeServiceDestination(safeUrl, 'the address of Linear', {
         preserveTrailingSlash: true,
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
@@ -110,7 +109,6 @@ export class LinearTrackerService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
     });
     try {
       const dest = await this.resolveDestination(address);

@@ -52,7 +52,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, shared, memoryFolder, names, takenAt, tmux, startsIn, cover, forBun] = [(1 << 13) - 1];
+let [every, shared, memoryFolder, names, takenAt, tmux, tmuxInUse, startsIn, cover, forBun] = [(1 << 13) - 1];
 const covered = new Set();
 const [rules, held, outer, pools] = [[], [], [], []];
 const OF_PROCESS = new RegExp(${JSON.stringify(SAID_OF_PROCESS)});
@@ -89,6 +89,7 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
   else if (kind === "covered") covered.add(value);
   else if (kind === "cwd") startsIn = value;
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
+  else if (kind === "in-use") tmuxInUse = value;
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
@@ -220,6 +221,7 @@ if (n.say) {
 // The command ends with GoodVibes, as it does with bubblewrap.
 if (!filter) { call("prctl", 1, 9, 0, 0, 0); become(0); }
 
+const canHear = openEnds();
 // Tells when something comes to a folder that can't be read as a whole, whoever makes it.
 const changes = call("inotify_init1", 0x80800);
 let hasNew = false;
@@ -238,6 +240,7 @@ const goodvibes = call("pidfd_open", Number(/^PPid:\s*(\d+)/m.exec(readText("/pr
 const pair = new Int32Array(2);
 if (!does("socketpair", 1, 1, 0, pair)) failed("socketpair");
 const command = startOther(all.with(START + 1, numbers + ",say=" + pair[1] + ",above=" + process.pid));
+const [ends, leftEnds] = hearEnds(canHear);
 const said = pair[0];
 call("close", pair[1]);
 call("close", 9);
@@ -363,7 +366,29 @@ call("clock_gettime", 5, clock);
 const began = [clock[0], Number(clock[1])];
 for (const pool of pools) fill(pool);
 if (names !== undefined) { shortenNames(); readNames(); }
-if (tmux !== undefined && does("mkdir", tmux, 0o700)) claim(shared, tmux.slice(shared.path.length + 1), idOf(tmux)?.id);
+// The folder for the sockets of tmux is there as long as a command of the session runs, or something that it has started. Each
+// one keeps the same file locked until then, and the last one takes the folder away.
+const beginTmux = () => {
+  const lock = call("open", tmuxInUse, 0o2002101, 0o600);
+  if (lock < 0 || !does("flock", lock, 1)) return -1;
+  call("mkdir", tmux, 0o700);
+  const s = lstat(tmux);
+  // Anybody can make one in /tmp.
+  if (s?.isFolder && s.owner === process.geteuid()) shared.own.set(tmux.slice(shared.path.length + 1), idOf(tmux)?.id);
+  return lock;
+};
+const tmuxLock = tmux === undefined ? -1 : beginTmux();
+const endTmux = () => {
+  if (!does("flock", tmuxLock, 6) || does("rmdir", tmux)) return;
+  // A server of tmux goes on when all of GoodVibes was ended by force.
+  if ((readText("/proc/net/unix") ?? tmux + "/").includes(tmux + "/")) return;
+  // It leaves its socket behind, and nothing else is deleted before the session is.
+  for (const folder of namesIn(tmux).map((name) => tmux + "/" + name)) {
+    for (const path of namesIn(folder).map((name) => folder + "/" + name)) if (lstat(path)?.isSocket) call("unlink", path);
+    call("rmdir", folder);
+  }
+  call("rmdir", tmux);
+};
 {
   const stores = pools.map((pool) => [pool.path, namesOf(pool)]);
   const own = [shared, memoryFolder].flatMap((f) => (f ? [...f.own].map(([name, id]) => [f.path + "/" + name, id]) : []));
@@ -1250,7 +1275,7 @@ const sameOpen = (number) => {
   }
   call("close", said);
 }
-const poll = Buffer.alloc(40);
+const poll = Buffer.alloc(56);
 // From now on, every file that is opened is looked at.
 const seeAll = () => {
   if (hasNew) return;
@@ -1258,15 +1283,19 @@ const seeAll = () => {
   poll.writeInt32LE(-1, 32);
   call("close", changes);
 };
-[call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
-// Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.
-const wait = new BigInt64Array([0n, 500_000_000n]);
+[call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
+// Where nothing tells that a process has ended, it is looked for ended ones twice a second, and each time the command asks something.
+const wait = ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
+const soon = new BigInt64Array([0n, 50_000_000n]);
+const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [isDone, isAlone] = [false, above < 0];
 for (;;) {
-  wait[1] = pending.size ? 50_000_000n : 500_000_000n;
-  const count = call("ppoll", poll, 5, wait, 0, 0);
+  const count = call("ppoll", poll, 7, pending.size ? soon : wait, 0, 0);
   if (count === 0 && pending.size) settleTrees();
-  const [ended, asks, gone, isLeft, tells] = count > 0 ? [6, 14, 22, 30, 38].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0];
+  const [ended, asks, gone, isLeft, tells, others, left] = count > 0 ? [6, 14, 22, 30, 38, 46, 54].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0, 0, 0];
+  // Read first, so that one that ends from now on is told of again.
+  if (others) call("read", ends, signals, 128);
+  if (left) call("read", leftEnds, signals, 128);
   if (tells && !hasNew && somethingNew()) seeAll();
   if (asks & 1) { answer(); closeOpened(); }
   else if (asks) poll.writeInt32LE(-1, 8);
@@ -1277,8 +1306,7 @@ for (;;) {
   if (isLeft) poll.writeInt32LE(-1, 24);
   // Whoever ended the first process wants the command to end.
   if ((gone || isLeft) && !isDone) call("kill", command, 9);
-  if (count > 0 && !ended && !gone) continue;
-  const status = new Int32Array(1);
+  if (count > 0 && !ended && !gone && !others && !left && ends >= 0) continue;
   let who;
   while ((who = call("waitpid", -1, status, 1)) > 0) {
     if (who !== command) continue;
@@ -1292,6 +1320,7 @@ for (;;) {
   if (trees.length) finishTrees();
   for (const { aside } of pools) for (const path of aside.keys()) drop(path);
   for (const { path, above: folder, disk } of pools) if (folder && disk !== undefined) { empty(path); call("rmdir", folder); }
+  if (tmuxLock >= 0) endTmux();
   call("exit", 0);
 }
 `;

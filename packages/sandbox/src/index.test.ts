@@ -9,6 +9,7 @@ import {
   assertSafePublicHttpUrlResolved,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
+  CloudAddressError,
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   buildSanitizedEnv,
@@ -118,21 +119,21 @@ describe('@goodvibes/sandbox', () => {
     expect(isRestrictedHost('8.8.8.8')).toBe(false);
     expect(isRestrictedHost('api.example.com')).toBe(false);
 
-    expect(() => assertSafePublicHttpUrl('http://127.0.0.1/admin')).toThrow(/Blocked private or metadata host/);
-    expect(() => assertSafePublicHttpUrl('https://user:pass@example.com/')).toThrow(/Embedded credentials/);
+    expect(() => assertSafePublicHttpUrl('http://127.0.0.1/admin')).toThrow('127.0.0.1 is this computer. Only addresses on the internet can be used here.');
+    expect(() => assertSafePublicHttpUrl('https://user:pass@example.com/')).toThrow(/has a user name or password in it/);
     expect(assertSafePublicHttpUrl('https://example.com/path').hostname).toBe('example.com');
 
     await expect(
       assertSafePublicHttpUrlResolved('https://rebind.example', async () => [{ address: '169.254.169.254' }]),
-    ).rejects.toThrow(/resolving to restricted IP/);
+    ).rejects.toThrow(/leads to 169\.254\.169\.254\. GoodVibes never connects there/);
     expect(
       (await assertSafePublicHttpUrlResolved('https://public.example', async () => [{ address: '93.184.216.34' }])).hostname,
     ).toBe('public.example');
 
     expect(assertSafeServiceBaseUrl('http://192.168.1.50:8123/', 'HA')).toBe('http://192.168.1.50:8123');
     expect(assertSafeServiceBaseUrl('http://localhost:8080/tts?fmt=wav', 'Piper', { allowQuery: true })).toBe('http://localhost:8080/tts?fmt=wav');
-    expect(() => assertSafeServiceBaseUrl('http://169.254.169.254/latest', 'HA')).toThrow(/Blocked cloud metadata host/);
-    expect(() => assertSafeServiceBaseUrl('https://example.com/?q=1', 'Jira')).toThrow(/Query parameters/);
+    expect(() => assertSafeServiceBaseUrl('http://169.254.169.254/latest', 'HA')).toThrow(/never connects to 169\.254\.169\.254.* Check HA\./);
+    expect(() => assertSafeServiceBaseUrl('https://example.com/?q=1', 'Jira')).toThrow(/has a \? or # in it/);
 
     expect(await readBoundedJsonStrict(new Response('{"ok":true}'), 64, 'Test')).toEqual({ ok: true });
     await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(TooLargeError);
@@ -147,7 +148,7 @@ describe('@goodvibes/sandbox', () => {
       assertSafeServiceBaseUrlResolved('http://meta.internal', 'SearXNG', {
         dnsLookupFn: async () => [{ address: '169.254.169.254' }],
       }),
-    ).rejects.toThrow(/cloud metadata IP/);
+    ).rejects.toThrow(CloudAddressError);
     const sbpl = buildSeatbeltProfile('/tmp/work', true, '/Users/tester', '/tmp/gv-sb-123');
     expect(sbpl).toContain('(deny default)');
     expect(sbpl).toContain('(deny network*)');

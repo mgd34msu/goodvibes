@@ -1,4 +1,4 @@
-/** A work contract in the terminal app: its criteria as rows to reword, drop and add, running it, and its attempts. It opens from the list of contracts. */
+/** A work contract in the terminal app: its criteria as rows to reword, drop and add, running it, its tasks, ending it, and its attempts. It opens from the list of contracts. */
 import {
   attemptState,
   CANDIDATE_COUNTS,
@@ -7,6 +7,8 @@ import {
   contractChange,
   contractRounds,
   draftOfCriteria,
+  isContractOver,
+  isRefused,
   LostAnswerError,
   nameOfProgram,
   newIdempotencyKey,
@@ -14,13 +16,15 @@ import {
   unchangeableReason,
   type ChangeableContract,
   type ContractAttemptState,
+  type ContractTask,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
 import { conversationTotal } from '@goodvibes/client-runtime/usage-history';
 import { refreshList, type DriverId, type ListPage } from '@goodvibes/contracts';
 import type { ConversationUsage } from '@goodvibes/contracts/usage';
-import { AttemptScreen } from './attempt-screen.ts';
-import { showItems } from './modal-keys/inspector-items.ts';
+import { AttemptScreen, type AttemptSteps } from './attempt-screen.ts';
+import { ContractPages, type ContractPage } from './contract-pages.ts';
+import { keepSelected, showItems } from './modal-keys/inspector-items.ts';
 import {
   inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './modal-keys/loaders.ts';
@@ -28,6 +32,7 @@ import type { ResourceInspectorItem } from './modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
+import { headed } from './page-parts.ts';
 import { isNoticeNew, rowOfHit, scrollOnPage, type PagesOnScreen, type Scrolled } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
@@ -38,6 +43,7 @@ export interface ContractChangeScreen {
   list: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
   readonly contractId: string;
   contract?: ChangeableContract | undefined;
+  tasks: readonly ContractTask[];
   attempts: readonly ContractAttemptState[];
   /** What the attempts used, by session, and the state they were in when that was asked for. */
   readonly used: Map<string, { readonly state: string; text?: string | undefined }>;
@@ -69,7 +75,7 @@ function hasChanges({ before, draft }: ContractChangeScreen): boolean {
 
 function runRows(screen: ContractChangeScreen): PageRow[] {
   const { contract, candidates, isLaunching } = screen;
-  if (!contract || contract.status === 'completed' || contract.status === 'cancelled') return [];
+  if (!contract || isContractOver(contract)) return [];
   return [
     { id: 'candidates', heading: 'New attempts', label: 'Number of attempts', right: `${candidates}` },
     ...contractCandidates(candidates, screen.drivers).map(({ label, driverId }, idx): PageRow => ({ id: `driver:${idx}`, label, right: nameOfProgram(driverId) })),
@@ -82,10 +88,23 @@ function runRows(screen: ContractChangeScreen): PageRow[] {
   ];
 }
 
+/** What opens a page of its own: `id` is that page. */
+function contractRows({ contract, tasks }: ContractChangeScreen): PageRow[] {
+  if (!contract) return [];
+  const isOver = isContractOver(contract);
+  return headed('The contract', [
+    ...(unchangeableReason(contract) ? [] : [{ id: 'about', label: 'Title and goal' }]),
+    ...(isOver && tasks.length === 0 ? [] : [{ id: 'tasks', label: 'Tasks', right: String(tasks.length) }]),
+    ...(isOver ? [] : [{ id: 'cancel', label: 'Cancel it…', isDanger: true }]),
+    { id: 'delete', label: 'Delete it…', isDanger: true },
+  ]);
+}
+
 function rowsOf(screen: ContractChangeScreen): PageRow[] {
   const { contract, before, attempts, draft, isSaving } = screen;
   const moreRows = [
     ...runRows(screen),
+    ...contractRows(screen),
     ...attempts.map((attempt, idx): PageRow => ({
       id: `attempt:${attempt.id}`,
       ...(idx === 0 ? { heading: 'Attempts so far' } : {}),
@@ -127,7 +146,7 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScr
           ]
         : [{ text: 'Loading…' }],
       rows: rowsOf(screen),
-      keys: [['ctrl+d', 'drop or keep']],
+      keys: contract && !reason ? [['ctrl+d', 'drop or keep']] : undefined,
     },
     selectedIndex: screen.selectedIndex,
     scroll: screen.scroll,
@@ -157,21 +176,33 @@ function keepOpen({ client }: TuiSessionState, screen: ContractChangeScreen): vo
   leftOpen.set(client, left.set(screen.contractId, screen));
 }
 
+/** The screen of a contract as it was left, or a new one. */
+function screenOf({ client }: TuiSessionState, list: ContractChangeScreen['list'], contractId: string): ContractChangeScreen {
+  const left = leftOpen.get(client)?.get(contractId);
+  if (left) left.list = list;
+  return left ?? {
+    kind: 'contract-change', list, contractId, tasks: [], attempts: [], used: new Map(), draft: [], candidates: 2, drivers: [], isLaunching: false,
+    selectedIndex: 0, isLeaving: false, isSaving: false,
+  };
+}
+
 export function openContractChange(
   tui: TuiSessionState,
   actions: Actions,
   list: ContractChangeScreen['list'],
   contractId: string,
 ): void {
-  const left = leftOpen.get(tui.client)?.get(contractId);
-  if (left) left.list = list;
-  const screen: ContractChangeScreen = left ?? {
-    kind: 'contract-change', list, contractId, attempts: [], used: new Map(), draft: [], candidates: 2, drivers: [], isLaunching: false,
-    selectedIndex: 0, isLeaving: false, isSaving: false,
-  };
+  const screen = screenOf(tui, list, contractId);
   tui.activeWorkspaceModal = screen;
   actions.renderNow();
   load(tui, actions, screen);
+}
+
+/** The question from the list, which is shown again when it stays. */
+export function askToDeleteContract(tui: TuiSessionState, actions: Actions, list: ContractChangeScreen['list'], contract: ChangeableContract): void {
+  const screen = screenOf(tui, list, contract.id);
+  screen.contract = contract;
+  openPages(tui, actions, screen, { at: 'delete' }, () => backToList(tui, actions, screen));
 }
 
 /** The criteria as they are now, unless the user is changing them. */
@@ -192,7 +223,7 @@ function loadUsed(tui: TuiSessionState, actions: Actions, screen: ContractChange
     screen.used.set(sessionId, used);
     void tui.client.call<ConversationUsage>('usage.conversation', { sessionId }).then((usage) => {
       used.text = conversationTotal(usage)?.both;
-      if (isShown() || openedAttempt(tui, screen)) actions.renderNow();
+      if (isShown() || openedAbove(tui, screen)) actions.renderNow();
     }).catch(() => {
       // Without an answer there is nothing to show here; the usage screen tells what is wrong.
     });
@@ -201,12 +232,13 @@ function loadUsed(tui: TuiSessionState, actions: Actions, screen: ContractChange
 
 const newestLoad = new WeakMap<ContractChangeScreen, symbol>();
 
-/** The contract with its first attempts is shown at once, the other attempts as they come. */
+/** The contract with its tasks and first attempts is shown at once, the other attempts as they come. */
 function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
   const { contractId } = screen;
   const isShown = whileShown(tui, screen);
   const ticket = Symbol();
   newestLoad.set(screen, ticket);
+  let read: Pick<ContractChangeScreen, 'contract' | 'tasks'> = screen;
   const readAttempts = async (cursor: string): Promise<ListPage<ContractAttemptState>> => {
     if (cursor) {
       const { attempts, nextCursor } = await tui.client.call<{ attempts: readonly ContractAttemptState[]; nextCursor?: string }>(
@@ -214,10 +246,10 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       );
       return { items: attempts, nextCursor };
     }
-    const { contract, attempts, nextAttempts } = await tui.client.call<{
-      contract: ChangeableContract; attempts: readonly ContractAttemptState[]; nextAttempts?: string;
+    const { contract, tasks, attempts, nextAttempts } = await tui.client.call<{
+      contract: ChangeableContract; tasks: readonly ContractTask[]; attempts: readonly ContractAttemptState[]; nextAttempts?: string;
     }>('contracts.detail', { contractId });
-    if (newestLoad.get(screen) === ticket) screen.contract = contract;
+    read = { contract, tasks };
     return { items: attempts, nextCursor: nextAttempts };
   };
   void refreshList<ContractAttemptState>({
@@ -228,12 +260,14 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       if (newestLoad.get(screen) !== ticket) return false;
       const change = (): void => {
         const selected = rowsOf(screen)[screen.selectedIndex]?.id;
+        screen.contract = read.contract;
+        screen.tasks = read.tasks;
         screen.attempts = attempts;
         showFreshCriteria(screen);
         const at = rowsOf(screen).findIndex(({ id }) => id === selected);
         if (at >= 0) screen.selectedIndex = at;
       };
-      const opened = openedAttempt(tui, screen);
+      const opened = openedAbove(tui, screen);
       if (opened) opened.update(change);
       else change();
       loadUsed(tui, actions, screen);
@@ -241,7 +275,12 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       return true;
     },
   }).catch((err: unknown) => {
-    const opened = openedAttempt(tui, screen);
+    if (newestLoad.get(screen) !== ticket) return;
+    const opened = openedAbove(tui, screen);
+    if (isRefused(err, 'CONTRACT_NOT_FOUND')) {
+      if (opened || isShown()) leaveDeleted(tui, actions, screen, `"${titleOf(screen)}" was deleted.`);
+      return;
+    }
     if (opened) {
       opened.say(failure(err));
       return;
@@ -251,15 +290,39 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   });
 }
 
-/** The page of an attempt that is open above the contract. */
-function openedAttempt(tui: TuiSessionState, screen: ContractChangeScreen): AttemptScreen | undefined {
+const isAboveContract = (shown: ActiveWorkspaceModal | null | undefined): shown is AttemptScreen | ContractPages =>
+  shown instanceof AttemptScreen || shown instanceof ContractPages;
+
+/** The pages that are open above the contract. */
+function openedAbove(tui: TuiSessionState, screen: ContractChangeScreen): AttemptScreen | ContractPages | undefined {
   const shown = tui.activeWorkspaceModal;
-  return shown instanceof AttemptScreen && shown.from === screen ? shown : undefined;
+  return isAboveContract(shown) && shown.from === screen ? shown : undefined;
 }
 
-function openAttempt(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen, attemptId: string): void {
+const titleOf = ({ contract, contractId, list }: ContractChangeScreen): string =>
+  contract?.title ?? list.items.find(({ id }) => id === contractId)?.label ?? contractId;
+
+/** The contract is no longer there: what is open of it closes, and the list goes on without it. */
+function leaveDeleted(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen, text: string, mark = (said: string): string => said): void {
+  const { contractId, list } = screen;
+  leftOpen.get(tui.client)?.delete(contractId);
+  keepSelected(list, () => { list.items = list.items.filter(({ id }) => id !== contractId); });
+  if (openedAbove(tui, screen) || whileShown(tui, screen)()) backToList(tui, actions, screen, mark(text));
+  else tellAfterLeaving(tui, actions, text, mark);
+}
+
+function openPages(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen, page: ContractPage, leave?: () => void): void {
   const { hostGen } = tui;
-  new AttemptScreen(tui, actions.renderNow, screen, attemptId, {
+  new ContractPages(tui, actions.renderNow, screen, page, {
+    ...stepsOf(tui, actions, screen),
+    ...(leave ? { leave } : {}),
+    gone: (text, mark) => { if (!tui.closed && tui.hostGen === hostGen) leaveDeleted(tui, actions, screen, text, mark); },
+  }).show();
+}
+
+function stepsOf(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): AttemptSteps {
+  const { hostGen } = tui;
+  return {
     leave: () => {
       tui.activeWorkspaceModal = screen;
       actions.renderNow();
@@ -276,10 +339,10 @@ function openAttempt(tui: TuiSessionState, actions: Actions, screen: ContractCha
         screen.statusNotice = mark(text);
         actions.renderNow();
       } else if (!tui.closed && tui.hostGen === hostGen) {
-        tellAfterLeaving(tui, actions, `${screen.contract?.title ?? screen.contractId}: ${text}`, mark);
+        tellAfterLeaving(tui, actions, `${titleOf(screen)}: ${text}`, mark);
       }
     },
-  }).show();
+  };
 }
 
 /** Shows the contracts page by page. `opened` is what the list was opened with, so that its page isn't read twice. */
@@ -321,7 +384,7 @@ export async function showContracts(
 /** Contracts changed, or may have while there was no connection: what is shown of them is loaded again. */
 export function refreshContracts(tui: TuiSessionState, actions: Actions): void {
   const modal = tui.activeWorkspaceModal;
-  const screen = modal instanceof AttemptScreen ? modal.from : modal;
+  const screen = isAboveContract(modal) ? modal.from : modal;
   if (screen?.kind === 'contract-change') {
     load(tui, actions, screen);
     void showContracts(tui, actions, screen.list);
@@ -336,10 +399,10 @@ function backToList(tui: TuiSessionState, actions: Actions, { list }: ContractCh
   actions.renderNow();
 }
 
-/** Says how something ended on the page of an attempt or in the list of contracts, or below the chat when they are closed too. */
+/** Says how something ended on the pages above a contract or in the list of contracts, or below the chat when they are closed too. */
 function tellAfterLeaving(tui: TuiSessionState, actions: Actions, text: string, mark: (text: string) => string): void {
   const shown = tui.activeWorkspaceModal;
-  if (shown instanceof AttemptScreen) {
+  if (isAboveContract(shown)) {
     shown.say(mark(text));
   } else if (shown?.kind === 'inspector' && shown.resourceKind === 'work') {
     shown.statusNotice = mark(text);
@@ -370,6 +433,10 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     else if (isHere()) tellAfterLeaving(tui, actions, `Changed the contract "${before.title}". It has new rounds.`, doneNotice);
   }).catch((err: unknown) => {
     screen.isSaving = false;
+    if (isHere() && isRefused(err, 'CONTRACT_NOT_FOUND')) {
+      leaveDeleted(tui, actions, screen, `"${before.title}" was deleted, so your changes to it are gone.`);
+      return;
+    }
     screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
     else if (isHere()) {
@@ -498,8 +565,11 @@ export function handleContractChangeKey(
       const at = Number(chosen.slice('driver:'.length));
       screen.drivers = contractCandidates(Math.max(...CANDIDATE_COUNTS), screen.drivers)
         .map(({ driverId }, idx) => (idx === at ? after(CANDIDATE_DRIVERS, driverId) : driverId));
+    } else if (chosen === 'about' || chosen === 'tasks' || chosen === 'cancel' || chosen === 'delete') {
+      openPages(tui, actions, screen, { at: chosen });
+      return;
     } else if (chosen.startsWith('attempt:')) {
-      openAttempt(tui, actions, screen, chosen.slice('attempt:'.length));
+      new AttemptScreen(tui, actions.renderNow, screen, chosen.slice('attempt:'.length), stepsOf(tui, actions, screen)).show();
       return;
     } else screen.editor = { at: criterion ? selected : screen.draft.length, before: criterion?.text ?? '', text: criterion?.text ?? '' };
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && criterion) {

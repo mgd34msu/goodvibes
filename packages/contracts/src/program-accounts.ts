@@ -23,19 +23,6 @@ export interface AccountVariable {
   readonly value?: string | undefined;
   /** GoodVibes keeps a value it does not show. */
   readonly isStored?: boolean | undefined;
-  /** It was entered for another address or program, and isn't given to this one: see `SAVED_FOR_OTHER`. */
-  readonly isForOther?: boolean | undefined;
-}
-
-/** What stands beside a secret that isn't used until it is entered again. */
-export const SAVED_FOR_OTHER = 'It was saved for another address or program. Enter it again.';
-
-/** The same as the reason why the program cannot be used. */
-export function savedForOther(names: readonly string[]): string {
-  const all = names.map((name) => `"${name}"`);
-  return all.length === 1
-    ? `${all.join()} was saved for another address or program. Enter it again.`
-    : `${all.slice(0, -1).join(', ')} and ${all.at(-1)} were saved for another address or program. Enter them again.`;
 }
 
 /** A model the program does not list. */
@@ -63,8 +50,6 @@ export interface ProgramAccountSettings extends ProgramRef {
   readonly fields: Readonly<Record<string, string>>;
   /** The secret fields that have a value. */
   readonly storedFields: readonly string[];
-  /** The secret fields that were entered for another address or program, as `isForOther` of a variable. */
-  readonly fieldsForOther?: readonly string[] | undefined;
   readonly variables: readonly AccountVariable[];
   readonly models: AccountModels;
   /** Why it cannot be used, although it is on. */
@@ -113,6 +98,22 @@ export interface VariableChange {
   /** `null` removes the variable. Without it a stored value stays. */
   readonly value?: string | null | undefined;
   readonly isSecret?: boolean | undefined;
+}
+
+/** The program of a chat is an ACP agent that was removed, or never was here. */
+export const noAgentHere = (agent: string): string => `The ACP agent "${agent}" is not set up here.`;
+
+/** The same for a message that such an agent was to answer. */
+export const noAgentFor = (agent: string): string => `${noAgentHere(agent)} Choose another program for this chat, or add the agent under Settings → Providers.`;
+
+/** The same in the settings opened from its chat. */
+export const agentToAddAgain = (agent: string): string => `${noAgentHere(agent)} Add it again, or choose another program for the chat.`;
+
+export const saysNoAgent = (text: string): boolean => /^The ACP agent "[^"\n]{1,100}" is not set up here\. /.test(text);
+
+/** The agent is none of those there are. They have small letters only, also where a chat names one otherwise. */
+export function isAgentGone({ driverId, acpAgentId }: ProgramRef, accounts: readonly ProgramRef[]): boolean {
+  return driverId === 'acp' && acpAgentId !== undefined && !accounts.some((account) => account.acpAgentId === acpAgentId.toLowerCase());
 }
 
 export function sameProgram(a: ProgramRef, b: ProgramRef): boolean {

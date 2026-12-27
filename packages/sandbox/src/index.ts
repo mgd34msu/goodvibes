@@ -6,10 +6,14 @@ export {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
   BlockedAddressError,
+  CloudAddressError,
+  isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  onlyToTheInternet,
   ONLY_TO_SAVE,
+  openlyOnInternet,
   openSafePublic,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
@@ -233,7 +237,7 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
-export { programOnMac, sessionOnMac } from './mac-processes.ts';
+export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
@@ -279,7 +283,7 @@ export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {

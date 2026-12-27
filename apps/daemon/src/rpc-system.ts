@@ -46,7 +46,6 @@ import {
   isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   reclampAllSessionCeilingsForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
@@ -105,7 +104,6 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
 /** Written by the service alone. */
 const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
 ]);
@@ -1065,9 +1063,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1310,7 +1305,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error(`${p.key} must be a string or null`);
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key, ONLY_TO_SAVE);
+          await assertSafeServiceBaseUrlResolved(p.value.trim(), `the address of the ${p.key === 'embeddings.baseUrl' ? 'embedding provider' : 'decision model'}`, ONLY_TO_SAVE);
         }
       }
       if (p.key === 'decision.model') {
@@ -1326,7 +1321,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           }
           return ((entry as Record<string, unknown>)['baseUrl'] as string).trim();
         });
-        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
+        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'the address of the decision model', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);
@@ -1336,9 +1331,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(keptByGoodVibes(p.key));
-      }
-      if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
-        throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');
       }
       if (p.key === 'embeddings.apiKeyOrigin') {
         if (p.value !== null && typeof p.value !== 'string') {
@@ -1478,9 +1470,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
-        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
-          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
-        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {

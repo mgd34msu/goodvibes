@@ -2,9 +2,14 @@
 import {
   acknowledgeReminder,
   addGift,
+  changeGift,
+  changePlan,
   comingOccasions,
+  deleteGift,
+  deletePlan,
+  giftDraft,
+  giftPrice,
   giftProblem,
-  giftText,
   loadGifts,
   loadOccasions,
   loadReminders,
@@ -18,6 +23,7 @@ import {
   occasionDraft,
   occasionProblem,
   planDays,
+  planDraft,
   planProblem,
   REMINDERS_BY_ITSELF,
   reminderText,
@@ -37,17 +43,21 @@ import {
   type Occasions,
   type PlanDraft,
 } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'dates' | 'plan-form' | 'kind' | 'reminders' }
-  | { readonly at: 'date' | 'gift-form' | 'delete-date'; readonly date: Occasion }
-  /** Without a date a new one. */
+  | { readonly at: 'dates' | 'kind' | 'reminders' }
+  | { readonly at: 'date' | 'delete-date'; readonly date: Occasion }
+  /** Without a date a new one. The same goes for a gift and a plan. */
   | { readonly at: 'date-form'; readonly date?: Occasion | undefined }
-  | { readonly at: 'plan' | 'delete-plan'; readonly plan: OccasionPlan };
+  | { readonly at: 'gift' | 'delete-gift'; readonly date: Occasion; readonly gift: OccasionGift }
+  | { readonly at: 'gift-form'; readonly date: Occasion; readonly gift?: OccasionGift | undefined }
+  | { readonly at: 'plan' | 'delete-plan'; readonly plan: OccasionPlan }
+  | { readonly at: 'plan-form'; readonly plan?: OccasionPlan | undefined };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
@@ -55,6 +65,9 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 const MODULE = 'mod-occasions';
 const KINDS = Object.keys(OCCASION_KINDS) as readonly OccasionKind[];
 const REMINDERS = Object.keys(OCCASION_REMINDERS) as readonly OccasionReminders[];
+
+/** More than fits into a row of the widest window. */
+const ROW_CHARS = 200;
 
 const twoDigits = (text: string): string => text.padStart(2, '0');
 const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
@@ -69,8 +82,12 @@ class DatesScreen extends PagesScreen<Page> {
   private gifts: { readonly of: string; readonly gifts: readonly OccasionGift[] } | undefined;
   private draft: OccasionDraft = NEW_OCCASION;
   private draftOf: string | undefined;
+  /** What was typed for a new date, while another one is being changed. The same goes for `newPlan`. */
+  private newDate: OccasionDraft = NEW_OCCASION;
   private gift: GiftDraft = newGift();
   private plan: PlanDraft = NEW_PLAN;
+  private planOf: string | undefined;
+  private newPlan: PlanDraft = NEW_PLAN;
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'dates' });
@@ -143,9 +160,21 @@ class DatesScreen extends PagesScreen<Page> {
     return this.all?.occasions.find(({ id }) => id === date.id) ?? date;
   }
 
+  private giftNow(gift: OccasionGift): OccasionGift {
+    return this.gifts?.gifts.find(({ id }) => id === gift.id) ?? gift;
+  }
+
+  private planNow(plan: OccasionPlan): OccasionPlan {
+    return this.all?.plans.find(({ id }) => id === plan.id) ?? plan;
+  }
+
   protected override isFilledIn(page: Page): boolean {
-    if (page.at === 'date-form') return page.date !== undefined && !Bun.deepEquals(occasionDraft(this.asItIsNow(page.date)), this.draft);
-    return page.at === 'gift-form' && `${this.gift.item}${this.gift.price}${this.gift.notes}` !== '';
+    switch (page.at) {
+      case 'date-form': return page.date !== undefined && !Bun.deepEquals(occasionDraft(this.asItIsNow(page.date)), this.draft);
+      case 'plan-form': return page.plan !== undefined && !Bun.deepEquals(planDraft(this.planNow(page.plan)), this.plan);
+      case 'gift-form': return page.gift ? !Bun.deepEquals(giftDraft(this.giftNow(page.gift)), this.gift) : `${this.gift.item}${this.gift.price}${this.gift.notes}` !== '';
+      default: return false;
+    }
   }
 
   protected view(page: Page): View {
@@ -159,9 +188,11 @@ class DatesScreen extends PagesScreen<Page> {
           this.draft = { ...this.draft, actionKind };
         });
       case 'delete-date': return this.deleteView(page.date.title, 'The gifts you noted for it go with it.', () => this.deleteDate(page.date));
-      case 'gift-form': return this.giftFormView(page.date);
-      case 'plan': return this.planView(page.plan);
-      case 'plan-form': return this.planFormView();
+      case 'gift': return this.giftView(page.date, this.giftNow(page.gift));
+      case 'gift-form': return this.giftFormView(page.date, page.gift);
+      case 'delete-gift': return this.deleteView(page.gift.item, undefined, () => this.deleteGift(page.gift));
+      case 'plan': return this.planView(this.planNow(page.plan));
+      case 'plan-form': return this.planFormView(page.plan);
       case 'delete-plan': return this.deleteView(page.plan.title, undefined, () => this.deletePlan(page.plan));
     }
   }
@@ -176,7 +207,7 @@ class DatesScreen extends PagesScreen<Page> {
       id: date.id, label: date.title, detail: OCCASION_KINDS[date.kind], right: occasionDay(date), run: () => this.openDatePage(date),
     }));
     const plans = (all?.plans ?? []).map((plan): Row => ({
-      id: plan.id, label: plan.title, detail: plan.destination, right: planDays(plan), run: () => this.open({ at: 'plan', plan }),
+      id: plan.id, label: plan.title, detail: [planDays(plan), plan.destination].filter(Boolean).join(' · '), run: () => this.open({ at: 'plan', plan }),
     }));
     return {
       title: '',
@@ -191,12 +222,20 @@ class DatesScreen extends PagesScreen<Page> {
           label: 'New date',
           run: () => {
             // What was typed for a new date is kept until it is saved
-            if (this.draftOf !== undefined) this.draft = NEW_OCCASION;
+            if (this.draftOf !== undefined) this.draft = this.newDate;
             this.draftOf = undefined;
             this.open({ at: 'date-form' });
           },
         },
-        { id: 'new-plan', label: 'New plan', run: () => this.open({ at: 'plan-form' }) },
+        {
+          id: 'new-plan',
+          label: 'New plan',
+          run: () => {
+            if (this.planOf !== undefined) this.plan = this.newPlan;
+            this.planOf = undefined;
+            this.open({ at: 'plan-form' });
+          },
+        },
         ...headed('Coming Up', due),
         ...headed('Dates', dates),
         ...headed('Plans', plans),
@@ -206,8 +245,6 @@ class DatesScreen extends PagesScreen<Page> {
 
   private dateView(date: Occasion): View {
     const gifts = this.gifts?.of === date.id ? this.gifts.gifts : undefined;
-    const text = [date.notes, gifts && gifts.length > 0 ? `Gifts:\n${gifts.map((gift) => `${gift.year}: ${giftText(gift)}`).join('\n')}` : undefined]
-      .filter(Boolean).join('\n\n');
     const reminder = this.due.find(({ id }) => id === date.id);
     return {
       title: date.title,
@@ -233,6 +270,7 @@ class DatesScreen extends PagesScreen<Page> {
           id: 'change',
           label: 'Change it',
           run: () => {
+            if (this.draftOf === undefined) this.newDate = this.draft;
             this.draft = occasionDraft(date);
             this.draftOf = date.id;
             this.open({ at: 'date-form', date });
@@ -247,8 +285,15 @@ class DatesScreen extends PagesScreen<Page> {
           },
         },
         { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete-date', date }) },
+        ...headed('Gifts', (gifts ?? []).map((gift): Row => ({
+          id: gift.id,
+          label: gift.item,
+          detail: [giftPrice(gift), firstChars(gift.notes ?? '', ROW_CHARS).replace(/\s+/g, ' ')].filter(Boolean).join(', '),
+          right: String(gift.year),
+          run: () => this.open({ at: 'gift', date, gift }),
+        }))),
       ],
-      ...(text ? { written: { text } } : {}),
+      ...(date.notes ? { written: { text: date.notes } } : {}),
     };
   }
 
@@ -292,7 +337,7 @@ class DatesScreen extends PagesScreen<Page> {
           detail: draft.actionKind ? OCCASION_REMINDERS[draft.actionKind] : REMINDERS_BY_ITSELF,
           run: () => this.open({ at: 'reminders' }, draft.actionKind ? REMINDERS.indexOf(draft.actionKind) : 0),
         },
-        this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '' }, (notes) => this.fill({ notes })),
+        this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '', isLong: true }, (notes) => this.fill({ notes })),
         { id: 'save', label: date ? 'Save' : 'Add it', decides: true, run: () => this.saveDate(date) },
       ],
     };
@@ -345,20 +390,40 @@ class DatesScreen extends PagesScreen<Page> {
     });
   }
 
-  private giftFormView(date: Occasion): View {
+  private giftView(date: Occasion, gift: OccasionGift): View {
+    const price = giftPrice(gift);
+    return {
+      title: gift.item,
+      lines: [{ text: `For ${date.title}, ${gift.year}` }, ...(price ? [{ text: price }] : [])],
+      rows: [
+        {
+          id: 'change',
+          label: 'Change it',
+          run: () => {
+            this.gift = giftDraft(gift);
+            this.open({ at: 'gift-form', date, gift });
+          },
+        },
+        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete-gift', date, gift }) },
+      ],
+      ...(gift.notes ? { written: { text: gift.notes } } : {}),
+    };
+  }
+
+  private giftFormView(date: Occasion, before: OccasionGift | undefined): View {
     const { gift } = this;
     const fill = (part: keyof GiftDraft) => (text: string): void => { this.gift = { ...this.gift, [part]: text }; };
     return {
-      title: `Gift for ${date.title}`,
+      title: before ? `Change ${before.item}` : `Gift for ${date.title}`,
       lines: [],
       rows: [
         this.field({ id: 'item', label: 'Gift', value: gift.item }, fill('item')),
         this.field({ id: 'year', label: 'Year', value: gift.year }, fill('year')),
         this.field({ id: 'price', label: 'Price in dollars', value: gift.price, whenEmpty: '' }, fill('price')),
-        this.field({ id: 'notes', label: 'Notes', value: gift.notes, whenEmpty: '' }, fill('notes')),
+        this.field({ id: 'notes', label: 'Notes', value: gift.notes, whenEmpty: '', isLong: true }, fill('notes')),
         {
-          id: 'add',
-          label: 'Add it',
+          id: 'save',
+          label: before ? 'Save' : 'Add it',
           run: () => {
             const problem = giftProblem(gift);
             if (problem !== undefined) {
@@ -366,8 +431,9 @@ class DatesScreen extends PagesScreen<Page> {
               return;
             }
             this.change('Saving', 'gift-form', 1, async () => {
-              await addGift(this.client, date.id, gift);
-              return `Noted "${gift.item}"`;
+              if (before) await changeGift(this.client, before, gift);
+              else await addGift(this.client, date.id, gift);
+              return `${before ? 'Changed' : 'Noted'} "${gift.item}"`;
             });
           },
         },
@@ -375,16 +441,35 @@ class DatesScreen extends PagesScreen<Page> {
     };
   }
 
+  private deleteGift(gift: OccasionGift): void {
+    this.change('Deleting', 'delete-gift', 2, async () => {
+      await deleteGift(this.client, gift);
+      return `Deleted "${gift.item}"`;
+    });
+  }
+
   private planView(plan: OccasionPlan): View {
     return {
       title: plan.title,
       lines: [{ text: planDays(plan) }, ...(plan.destination ? [{ text: plan.destination }] : [])],
-      rows: [{ id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete-plan', plan }) }],
+      rows: [
+        {
+          id: 'change',
+          label: 'Change it',
+          run: () => {
+            if (this.planOf === undefined) this.newPlan = this.plan;
+            this.plan = planDraft(plan);
+            this.planOf = plan.id;
+            this.open({ at: 'plan-form', plan });
+          },
+        },
+        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete-plan', plan }) },
+      ],
       ...(plan.notes ? { written: { text: plan.notes } } : {}),
     };
   }
 
-  private planFormView(): View {
+  private planFormView(before: OccasionPlan | undefined): View {
     const { plan } = this;
     const fill = (part: keyof PlanDraft) => (text: string): void => { this.plan = { ...this.plan, [part]: text }; };
     const day = (part: 'first' | 'last', label: string, whenEmpty: string): Row => ({
@@ -402,17 +487,17 @@ class DatesScreen extends PagesScreen<Page> {
       }),
     });
     return {
-      title: 'New plan',
+      title: before ? `Change ${before.title}` : 'New plan',
       lines: [],
       rows: [
         this.field({ id: 'title', label: 'Name', value: plan.title, help: 'Such as Autumn in Kyoto.' }, fill('title')),
         day('first', 'First day', 'missing'),
         day('last', 'Last day', 'the same'),
         this.field({ id: 'destination', label: 'Where to', value: plan.destination, whenEmpty: '' }, fill('destination')),
-        this.field({ id: 'notes', label: 'Notes', value: plan.notes, whenEmpty: '' }, fill('notes')),
+        this.field({ id: 'notes', label: 'Notes', value: plan.notes, whenEmpty: '', isLong: true }, fill('notes')),
         {
           id: 'save',
-          label: 'Add it',
+          label: before ? 'Save' : 'Add it',
           run: () => {
             const problem = planProblem(plan);
             if (problem !== undefined) {
@@ -420,9 +505,10 @@ class DatesScreen extends PagesScreen<Page> {
               return;
             }
             this.change('Saving', 'plan-form', 1, async () => {
-              await savePlan(this.client, plan);
+              if (before) await changePlan(this.client, this.planNow(before), plan);
+              else await savePlan(this.client, plan);
               if (this.plan === plan) this.plan = NEW_PLAN;
-              return `Added "${plan.title}"`;
+              return `${before ? 'Changed' : 'Added'} "${plan.title}"`;
             });
           },
         },
@@ -432,7 +518,7 @@ class DatesScreen extends PagesScreen<Page> {
 
   private deletePlan(plan: OccasionPlan): void {
     this.change('Deleting', 'delete-plan', 2, async () => {
-      await this.call('occasions.plans.delete', { id: plan.id });
+      await deletePlan(this.client, plan);
       return `Deleted "${plan.title}"`;
     });
   }

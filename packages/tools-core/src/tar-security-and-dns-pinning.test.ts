@@ -113,7 +113,7 @@ describe('tar security and dns pinning', () => {
             { kind: 'url', location: 'https://rebind-bundle.example.test/bundle.tar', sha256: expectedSha },
             { dnsLookupFn: async () => [{ address: '127.0.0.1' }] },
           ),
-        ).rejects.toThrow(/restricted IP/i);
+        ).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
       } finally {
         srv.stop(true);
       }
@@ -148,7 +148,7 @@ describe('tar security and dns pinning', () => {
               return [{ address: '169.254.169.254' }];
             },
           }),
-        ).rejects.toThrow(/metadata/i);
+        ).rejects.toThrow(/never connects there/);
         expect(dnsCalled).toBe(true);
 
         // Public OAuth endpoint resolving to restricted IP is blocked before connecting
@@ -156,7 +156,7 @@ describe('tar security and dns pinning', () => {
           fetchSafeOAuthJson('https://oauth-public.example.test/.well-known/oauth', {
             dnsLookupFn: async () => [{ address: '127.0.0.1' }],
           }),
-        ).rejects.toThrow(/restricted IP/i);
+        ).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
       } finally {
         srv.stop(true);
       }
@@ -228,7 +228,7 @@ describe('tar security and dns pinning', () => {
             return [{ address: '169.254.169.254' }];
           },
         });
-        await expect(metaClient.start()).rejects.toThrow(/metadata/i);
+        await expect(metaClient.start()).rejects.toThrow(/never connects there/);
         expect(metaDnsCalled).toBe(true);
       } finally {
         handler.close();
@@ -281,7 +281,7 @@ describe('tar security and dns pinning', () => {
             return [{ address: '169.254.169.254' }];
           },
         });
-        await expect(metaProvider.embedBatch(['hello'])).rejects.toThrow(/metadata/i);
+        await expect(metaProvider.embedBatch(['hello'])).rejects.toThrow(/never connects there/);
         expect(metaDnsCalled).toBe(true);
       } finally {
         srv.stop(true);
@@ -325,7 +325,7 @@ describe('tar security and dns pinning', () => {
           { sessionId: 's-search-meta', workspaceRoot: ws, signal: new AbortController().signal },
         );
         expect(searxMetaRes.ok).toBe(false);
-        expect(searxMetaRes.error).toMatch(/metadata/i);
+        expect(searxMetaRes.error).toMatch(/never connects there/);
 
         // Public search provider (Brave) resolving to loopback is rejected before connecting
         const braveTools = createBuiltinCoreTools({
@@ -338,7 +338,7 @@ describe('tar security and dns pinning', () => {
           { sessionId: 's-search-2', workspaceRoot: ws, signal: new AbortController().signal },
         );
         expect(braveRes.ok).toBe(false);
-        expect(braveRes.error).toMatch(/restricted IP/i);
+        expect(braveRes.error).toMatch(/leads to 127\.0\.0\.1, which is this computer/);
       } finally {
         srv.stop(true);
         rmSync(ws, { recursive: true, force: true });

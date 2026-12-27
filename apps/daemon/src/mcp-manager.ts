@@ -32,6 +32,7 @@ import {
   type ElicitationResponse,
   type McpOAuthTokenRecord,
   type McpServerConfig,
+  type ToolRegistry,
 } from '@goodvibes/tools-core';
 import { keepToolFile } from './arriving-files.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
@@ -48,7 +49,7 @@ import type {
   RemovedMcpServer,
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
-import { headersNotKept, isAuthorization, keyHeaderOf, placeOf, savedValues, shownNames, withKey, withVariables } from './mcp-keys.ts';
+import { headersNotKept, isAuthorization, keyHeaderOf, shownNames, withKey, withVariables } from './mcp-keys.ts';
 import { saveWithKeys } from './save-with-keys.ts';
 import { TellingMap } from './telling-map.ts';
 import { projectFolderOf } from './work-project.ts';
@@ -278,7 +279,6 @@ type McpNeeds = Pick<McpServerConnectionState, 'needsSignIn' | 'needsKey'>;
 
 function needsText({ needsSignIn, needsKey }: McpNeeds): string | undefined {
   if (needsKey === 'refused') return 'its key was refused';
-  if (needsKey === 'elsewhere') return 'its key was saved for another address and has to be entered again';
   if (needsKey) return needsSignIn ? 'it needs a sign-in or a key' : 'it needs a key';
   return needsSignIn ? 'it needs a sign-in' : undefined;
 }
@@ -292,18 +292,9 @@ class McpRefusedError extends Error {
   constructor(id: string, needs: McpNeeds, cause: unknown) {
     super(needs.needsKey === 'refused'
       ? `The MCP server "${id}" refused the key.`
-      : needs.needsKey === 'elsewhere'
-        ? `The key of the MCP server "${id}" was saved for another address. Enter it again.`
-        : `The MCP server "${id}" ${(needsText(needs) ?? 'refused the connection').replace(/^it /, '')}.`, { cause });
+      : `The MCP server "${id}" ${(needsText(needs) ?? 'refused the connection').replace(/^it /, '')}.`, { cause });
     this.needs = needs;
     this.answered = isForbidden(cause) ? 'It answered with HTTP 403.' : undefined;
-  }
-}
-
-/** A program is not given the variables that were saved for another command. */
-class VariablesElsewhereError extends Error {
-  constructor() {
-    super('The variables were saved for another command. Enter them again.');
   }
 }
 
@@ -313,7 +304,7 @@ function isForbidden(err: unknown): boolean {
 
 /** What signing in at this address may do: at a server in the user's own network also without HTTPS, and there only at that server. */
 export async function mcpSignInReach(serverUrl: string): Promise<{ readonly allowHttp?: true; readonly allowPrivateHost?: true }> {
-  const { url, addresses } = await resolveSafeServiceDestination(serverUrl, 'MCP server URL', { allowQuery: true, preserveTrailingSlash: true });
+  const { url, addresses } = await resolveSafeServiceDestination(serverUrl, 'the address of the MCP server', { allowQuery: true, preserveTrailingSlash: true });
   return isRestrictedHost(url.hostname) || addresses.some(isRestrictedHost) ? { allowHttp: true, allowPrivateHost: true } : {};
 }
 
@@ -388,6 +379,13 @@ export async function resolveMcpRecordSecretRefs(
     out[k] = resolved;
   }
   return out;
+}
+
+/** Takes the tools of a server from the agent. */
+export function withdrawMcpTools(tools: ToolRegistry, entry: McpClientEntry | undefined): void {
+  if (!entry) return;
+  for (const name of entry.toolNames) tools.unregister(name);
+  if (entry.resourceReader !== undefined) tools.unregister(entry.resourceReader);
 }
 
 const noServerText = (id: string): string => `There is no MCP server "${id}".`;
@@ -723,15 +721,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const buildConnectConfigFromSavedRow = (row: SavedMcpServerRow): McpConnectConfig => {
     const boundary: 'host-allowed' | 'required' | undefined =
       row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
-    const command = row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined;
-    const place = placeOf({ url: row.url, command });
     return {
       id: row.id,
       transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
-      command,
+      command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
       url: row.url ?? undefined,
-      headers: savedValues(secrets, row.id, 'headers', place).values,
-      env: savedValues(secrets, row.id, 'env', place).values,
+      headers: parseSaved(secrets.get(`mcp.${row.id}.headers`)),
+      env: parseSaved(secrets.get(`mcp.${row.id}.env`)),
       cwd: savedMcpFolder(row.cwd),
       useBubblewrap: row.use_bubblewrap !== 0,
       boundary,
@@ -892,12 +888,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       return answerElicitation(req);
     };
 
-  /** Register the tools of a running server; a call that comes while the server is started again waits for that. */
-  const offerTools = (
-    id: string,
-    client: McpHttpClient | McpStdioPluginClient,
-    listed: readonly CoreToolDefinition[],
-  ): string[] => listed.map((tool) => {
+  /** Registers a tool for a running server; a call that comes while the server is started again waits for that. */
+  const offerTool = (id: string, client: McpHttpClient | McpStdioPluginClient, tool: CoreToolDefinition): string => {
     const offered: CoreToolDefinition = {
       ...tool,
       get project() { return mcpClients.get(id)?.project; },
@@ -954,7 +946,22 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     };
     tools.register(offered);
     return tool.name;
-  });
+  };
+
+  /** Gives the agent the tools of a server in place of those it had, and the one that reads what they link to. */
+  const offerTools = (
+    id: string,
+    client: McpHttpClient | McpStdioPluginClient,
+    listed: readonly CoreToolDefinition[],
+    before: McpClientEntry | undefined,
+  ): Pick<McpClientEntry, 'toolNames' | 'resourceReader'> => {
+    withdrawMcpTools(tools, before);
+    const reader = client.getResourceReader();
+    return {
+      toolNames: listed.map((tool) => offerTool(id, client, tool)),
+      resourceReader: reader && offerTool(id, client, reader),
+    };
+  };
 
   const beingReadAgain = new Set<McpHttpClient | McpStdioPluginClient>();
   /** The server says that its tools are others now. */
@@ -974,9 +981,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (!listed) return;
       const entry = mcpClients.get(id);
       if (!entry || !isCurrent()) return;
-      for (const oldName of entry.toolNames) tools.unregister(oldName);
-      const toolNames = offerTools(id, client, listed.tools);
-      mcpClients.set(id, { ...entry, toolNames });
+      const offered = offerTools(id, client, listed.tools, entry);
+      mcpClients.set(id, { ...entry, ...offered });
       const before = mcpServerStates.get(id);
       mcpServerStates.set(id, {
         id,
@@ -988,7 +994,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         ...(before?.afterCalls ? { afterCalls: before.afterCalls } : {}),
         ...(listed.changed.length > 0 ? { changedTools: listed.changed } : {}),
       });
-      if (toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
+      if (offered.toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
     }, 'itself')).catch((err: unknown) => {
       if (!isStopping()) console.warn(`[goodvibes-daemon] The changed tools of MCP server "${id}" could not be read: ${String(err)}`);
     });
@@ -1010,7 +1016,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     // A server that is changed in place still has its own; see `keepsEnv` and `keepsHeaders`.
     const copied = !change.renames ? {} : {
       env: change.env ?? (isProgram && saved.transport === 'stdio' ? saved.env : undefined),
-      headers: change.headers ?? (isAtServerOf(url ?? '', saved.url) ? saved.headers : undefined),
+      headers: change.headers ?? (isProgram ? undefined : saved.headers),
     };
     return {
       ...change,
@@ -1073,25 +1079,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
       const hasExistingConfig = Boolean(prevEntry) || Boolean(cfg.replace && existingRow);
 
-      // The variables of a program and the headers of an address stay when they aren't named. Headers and
-      // a sign-in are only ever sent to the host they were made for.
+      // The variables of a program and the headers of an address stay when they aren't named. A sign-in is only of
+      // use at the server that it was made at.
       const prevUrl = existingRow ? existingRow.url ?? undefined : prevEntry?.client.config.url;
       const wasProgram = !prevUrl;
       const isProgram = transport === 'stdio';
-      const place = placeOf({ url: isProgram ? undefined : cfg.url, command: cfg.command });
-      const prevPlace = existingRow ? existingRow.url || existingRow.command_json || place : placeOf(prevEntry?.client.config ?? {});
-      const savedEnv = [place, prevPlace].map((at) => savedValues(secrets, cfg.id, 'env', at)).find(({ isForAnother }) => !isForAnother);
-      const keepsEnv = hasExistingConfig && wasProgram === isProgram && savedEnv !== undefined;
-      const headersAreFor = secrets.savedFor(`mcp.${cfg.id}.headers`) ?? prevUrl;
-      const keepsHeaders = hasExistingConfig && !isProgram && isAtServerOf(cfg.url ?? '', headersAreFor);
-      if (cfg.isPersistedServer && !isProgram && !keepsHeaders && !cfg.headers && secrets.has(`mcp.${cfg.id}.headers`)) {
-        throw new McpRefusedError(cfg.id, { needsKey: 'elsewhere' }, undefined);
-      }
-      if (cfg.isPersistedServer && isProgram && !savedEnv && !cfg.env) throw new VariablesElsewhereError();
+      const keepsEnv = hasExistingConfig && wasProgram && isProgram;
+      const keepsHeaders = hasExistingConfig && !wasProgram && !isProgram;
       const signInIsForAnother = hasExistingConfig && !(wasProgram && isProgram) && !isSameMcpResource(prevUrl, cfg.url);
 
-      let effectiveHeaders = cfg.headers ?? (keepsHeaders ? savedValues(secrets, cfg.id, 'headers', place).values : undefined);
-      let effectiveEnv = cfg.env ?? (keepsEnv ? savedEnv?.values : undefined);
+      let effectiveHeaders = cfg.headers ?? (keepsHeaders ? parseSaved(secrets.get(`mcp.${cfg.id}.headers`)) : undefined);
+      let effectiveEnv = cfg.env ?? (keepsEnv ? parseSaved(secrets.get(`mcp.${cfg.id}.env`)) : undefined);
       if (cfg.key !== undefined && isProgram) throw new Error('A key is for a server at an address. A local program gets its key in a variable.');
       if (cfg.variables !== undefined && !isProgram) throw new Error('Variables are for a local program. A server at an address gets a key.');
       const savedAs = existingRow ?? (cfg.renames ? loadSavedMcpServerRow(cfg.renames) : null);
@@ -1249,7 +1247,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           [`mcp.${cfg.id}.headers`]: asSaved(effectiveHeaders) ?? (headersGiven || !keepsHeaders ? null : undefined),
           [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
           [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
-        }, place));
+        }));
         mcpServersChanged();
       };
 
@@ -1278,7 +1276,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile) {
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
-        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
+        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `the address of the MCP server "${cfg.id}"`, { allowQuery: true, preserveTrailingSlash: true });
         save();
         dropOldSignIns();
         startNow(cfg.id);
@@ -1322,10 +1320,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           await client.stop().catch(() => {});
           return { id: cfg.id, toolNames: livePrevEntry.toolNames, digest, afterCalls: true, ...(notKept.length > 0 ? { notKept } : {}) };
         }
-        if (livePrevEntry) {
-          for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
-        }
-        const toolNames = offerTools(cfg.id, client, discovered);
+        const offered = offerTools(cfg.id, client, discovered, livePrevEntry);
         clientCredentialOrigin.set(client, {
           headersHadSecretRef: headersHadSecretRef || inheritedUnattributedSecretRef,
           envHadSecretRef: envHadSecretRef || inheritedUnattributedSecretRef,
@@ -1338,7 +1333,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         mcpClients.set(cfg.id, {
           client,
-          toolNames,
+          ...offered,
           hasSecretRefCredentials,
           requiresContainment,
           hasExplicitToolsPin,
@@ -1364,7 +1359,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         else if (client.hasChangedTools) readToolsAgain(cfg.id, client);
         await evictExternalDriverSessionsForMcpChange();
         if (livePrevEntry) await stopMcpClient(livePrevEntry.client);
-        return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
+        return { id: cfg.id, toolNames: offered.toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
         if (stopping) await stopping;
         else await client.stop().catch(() => {});
@@ -1495,7 +1490,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(id);
     if (!entry) return;
     mcpClients.delete(id);
-    for (const name of entry.toolNames) tools.unregister(name);
+    withdrawMcpTools(tools, entry);
     await evictExternalDriverSessionsForMcpChange();
     await stopMcpClient(entry.client);
   };
@@ -1516,11 +1511,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(id);
     if (entry && !isRunning(id) && keepsFailing) {
       mcpClients.delete(id);
-      for (const name of entry.toolNames) tools.unregister(name);
+      withdrawMcpTools(tools, entry);
       void evictExternalDriverSessionsForMcpChange().catch(() => {});
     }
     // Without another key it would only be refused again.
-    if (err instanceof McpToolsChangedError || err instanceof VariablesElsewhereError || refused?.needs.needsKey || (isProgram && keepsFailing)) {
+    if (err instanceof McpToolsChangedError || refused?.needs.needsKey || (isProgram && keepsFailing)) {
       clearReconnectTimerOnly(id);
       mcpServerStates.set(id, {
         id,

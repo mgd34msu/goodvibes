@@ -216,8 +216,9 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Birthdays, anniversaries and other yearly dates, brought up some days before, with gifts and plans',
     capabilities: [
       'occasions.save', 'occasions.edit', 'occasions.classify', 'occasions.list', 'occasions.upcoming',
-      'occasions.sweepDue', 'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.list',
-      'occasions.plans.save', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
+      'occasions.sweepDue', 'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.edit', 'occasions.gifts.list',
+      'occasions.gifts.delete', 'occasions.plans.save', 'occasions.plans.edit', 'occasions.plans.list', 'occasions.plans.delete',
+      'occasions.delete',
     ],
   },
   'mod-channels': {
@@ -392,8 +393,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Goals with the conditions under which they count as reached, checked when the agent is done, and several attempts to choose from',
     capabilities: [
       'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run',
-      'contracts.amend', 'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add',
-      'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
+      'contracts.amend', 'contracts.delete', 'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add',
+      'contracts.tasks.update', 'contracts.tasks.delete', 'contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
       'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
       'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
       'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move', 'kanban.cards.edit', 'kanban.cards.delete',

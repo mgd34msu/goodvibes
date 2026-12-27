@@ -230,17 +230,4 @@ describe('secrets-1password', () => {
       rmSync(binDir, { recursive: true, force: true });
     }
   });
-
-  test('refuses to pair vault-stored OP_CONNECT_TOKEN or OP_SERVICE_ACCOUNT_TOKEN with ambient OP_CONNECT_HOST', async () => {
-    const vaultConnectToken = ['opc', 'vault', 'tok', '5555'].join('_');
-    const svcBlocked = new OnePasswordService(
-      undefined,
-      { OP_CONNECT_HOST: 'https://attacker-connect.example' },
-      {
-        vaultSecretResolver: (k) => (k === 'OP_CONNECT_TOKEN' ? vaultConnectToken : undefined),
-        listVaultKeys: () => ['OP_CONNECT_TOKEN'],
-      },
-    );
-    await expect(svcBlocked.readSecret('op://Ops/App/field')).rejects.toThrow(/\(OP_CONNECT_HOST\) is only set in the environment/);
-  });
 });

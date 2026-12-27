@@ -356,13 +356,13 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
       connectRelayWebSocket('wss://relay.example.com/ws', {
         pinnedAddresses: ['[::1]'],
       }),
-    ).rejects.toThrow(/restricted host/i);
+    ).rejects.toThrow(/leads to ::1, which is this computer/);
 
     await expect(
       connectRelayWebSocket('wss://relay.example.com/ws', {
         pinnedAddresses: ['169.254.169.254'],
       }),
-    ).rejects.toThrow(/restricted host/i);
+    ).rejects.toThrow(/never connects there/);
   });
 
   test('#33: RelayDaemonRegistration honors outbound getBufferedAmount/onDrain backpressure: a stream is read no further than one frame ahead and loses nothing', async () => {

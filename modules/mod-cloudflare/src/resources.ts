@@ -8,6 +8,7 @@ import {
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   DNS_RECORD_COMMENT,
   GOODVIBES_POLICY_NAMES,
+  TUNNEL_TARGET,
 } from './constants.ts';
 import {
   CloudflareAccessManager,
@@ -627,7 +628,7 @@ export async function ensureTunnel(
     try {
       serviceUrl = await assertSafeServiceBaseUrlResolved(
         rawServiceUrl,
-        'tunnelServiceUrl',
+        TUNNEL_TARGET,
         input.dnsLookupFn ? { dnsLookupFn: input.dnsLookupFn } : undefined,
       );
     } catch (err) {

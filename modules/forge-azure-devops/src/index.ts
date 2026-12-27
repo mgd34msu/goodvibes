@@ -122,7 +122,7 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
     throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
   }
   if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('AZURE_DEVOPS_API_BASE'));
-  const safe = assertSafeServiceBaseUrl(raw, 'Azure DevOps API base');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Azure DevOps');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -176,7 +176,6 @@ export interface AzureDevOpsForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: AzureDevOpsSecretStorePort | undefined;
   readonly stop?: AbortSignal | undefined;
 }
@@ -212,14 +211,14 @@ export class AzureDevOpsForgeService {
   }
 
   private get entered(): EnteredKeys {
-    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
-    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
+    const { vaultSecretResolver, hasVaultKey, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey };
   }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateAzureDevOpsBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeBase, 'Azure DevOps API base', {
+      return resolveSafeServiceDestination(safeBase, 'the address of Azure DevOps', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
       });

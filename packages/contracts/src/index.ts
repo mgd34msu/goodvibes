@@ -73,6 +73,7 @@ export * from './usage.ts';
 export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
+export { compareLines } from './compare-lines.ts';
 export * from './tool-output.ts';
 export * from './typed-answers.ts';
 export * from './paged-list.ts';
@@ -87,6 +88,7 @@ export type * from './commits.ts';
 export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
+export * from './not-asked.ts';
 export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
@@ -105,22 +107,12 @@ export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
   assertAddresses,
-  isKeyFor,
-  keysForServers,
-  noteAfter,
-  noteOf,
-  placesOfOlderKeys,
   readEntered,
   savedServerAddress,
-  serverIn,
-  serversIn,
   signInFor,
   usableKey,
-  whyNotSent,
-  type Destination,
   type EnteredKey,
   type EnteredKeys,
-  type KeyDestinations,
 } from './key-servers.ts';
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
@@ -821,6 +813,14 @@ export interface OpenedFile extends FoundFile {
   readonly close: () => void;
 }
 
+/** The SSH host a call of a tool goes to. */
+export interface CallHost {
+  /** Who signs in where. What the user allows or refuses there for longer than once counts for this. */
+  readonly address: string;
+  /** What the user calls it. */
+  readonly name: string;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -840,6 +840,8 @@ export interface ModuleToolRegistration {
    * is turned away before the user would be asked about it.
    */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
+  /** For a tool with commands that run on SSH hosts: on which one this call does. */
+  readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

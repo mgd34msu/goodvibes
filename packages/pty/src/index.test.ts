@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import {
   PtyManager,
   sanitizeTerminalOutput,
-  selectBsdSessionOrphansFromRows,
   stripDangerousTerminalEscapesStreaming,
 } from './index.ts';
 import { wrapPipeFallbackWithSetsid } from './posix-orphans.ts';
@@ -342,27 +341,6 @@ describe('pty', () => {
     expect(sanitizeTerminalOutput('paXss=1\x1b[5D\x1b[1P')).toBe('pass=1');
     expect(sanitizeTerminalOutput('xxxxtail\x1b[1;1Hhead')).toBe('headtail');
     expect(sanitizeTerminalOutput('headXXXX\x1b[4D\x1b[0Jtail')).toBe('headtail');
-  });
-
-  test('what a terminal leaves behind is found by its session, and nothing of the session of GoodVibes', () => {
-    const rows = [
-      { pid: 100, ppid: 1, pgid: 100, sid: 90 }, // GoodVibes
-      { pid: 101, ppid: 100, pgid: 101, sid: 90 }, // another program in its session
-      { pid: 200, ppid: 100, pgid: 200, sid: 200 }, // the shell
-      { pid: 201, ppid: 1, pgid: 250, sid: 200 }, // its job in the background, given to another parent
-      { pid: 202, ppid: 201, pgid: 250, sid: 200 },
-    ];
-    expect(selectBsdSessionOrphansFromRows(rows, 200, 100).map((p) => p.pid).sort()).toEqual([201, 202]);
-    // The shell has ended.
-    expect(selectBsdSessionOrphansFromRows(rows.filter(({ pid }) => pid !== 200), 200, 100).map((p) => p.pid).sort()).toEqual([201, 202]);
-
-    // The shell never got a session of its own.
-    const unisolatedRows = [
-      { pid: 100, ppid: 1, pgid: 100, sid: 90 },
-      { pid: 101, ppid: 100, pgid: 101, sid: 90 },
-      { pid: 200, ppid: 100, pgid: 200, sid: 90 },
-    ];
-    expect(selectBsdSessionOrphansFromRows(unisolatedRows, 200, 100)).toEqual([]);
   });
 
   test('sanitizeTerminalOutput handles 8-bit C1 CSI sequences without leaking parameter/final bytes', () => {

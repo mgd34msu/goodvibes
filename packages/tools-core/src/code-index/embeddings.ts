@@ -345,7 +345,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
           ? `${cleanBase}/v1beta/models/${encodeURIComponent(cfg.model)}:batchEmbedContents`
           : `${cleanBase}/embeddings`;
 
-    const resolveAddress = (): ReturnType<typeof resolveSafeServiceDestination> => resolveSafeServiceDestination(endpoint, 'embedding provider URL', {
+    const resolveAddress = (): ReturnType<typeof resolveSafeServiceDestination> => resolveSafeServiceDestination(endpoint, 'the address of the embedding provider', {
       ...(cfg.dnsLookupFn
         ? { dnsLookupFn: cfg.dnsLookupFn }
         : fetcher !== fetch

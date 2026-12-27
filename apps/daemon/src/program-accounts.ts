@@ -13,25 +13,27 @@ import {
   COMPACT_FIELD,
   DRIVER_IDS,
   fieldProblem,
+  holdOfKeys,
   HOME_FIELD,
   isAccountOn,
+  keyHoldReason,
   MAX_ACCOUNT_VALUE_CHARS,
   MAX_ACCOUNT_VARIABLES,
   MAX_OWN_MODELS,
   modelSettingKey,
-  PASSWORD_FIELD,
   PATH_FIELD,
   PROGRAM_NAMES,
   programKey,
   sameProgram,
-  savedForOther,
   shownFields,
   splitArguments,
+  unrefTimer,
   variableNameProblem,
   type AccountChange,
   type AccountModels,
   type AccountVariable,
   type DriverId,
+  type KeyHold,
   type ProgramAccountSettings,
   type ProgramRef,
   type VariableChange,
@@ -42,6 +44,9 @@ import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { saveWithKeys } from './save-with-keys.ts';
 
+/** A password manager that is unlocked answers before this, and nothing needs to be said about waiting for it. */
+const SAID_AFTER_MS = 2_000;
+
 export interface StoredAccount {
   readonly name?: string | undefined;
   readonly isOff?: boolean | undefined;
@@ -50,8 +55,6 @@ export interface StoredAccount {
   readonly variables?: readonly StoredVariable[] | undefined;
   /** The secret fields with a value in the encrypted store, and when it was put there. */
   readonly storedFields?: Readonly<Record<string, number>> | undefined;
-  /** For which place each reference into a password manager was entered. A value in the encrypted store has that beside it. */
-  readonly referencesFor?: Readonly<Record<string, string>> | undefined;
   readonly models?: AccountModels | undefined;
   /** What a setting named the account up to 4.3. Antigravity goes on in the profile of that name. */
   readonly profile?: string | undefined;
@@ -68,13 +71,6 @@ interface AccountSecret {
 }
 
 type SecretChange = AccountSecret & { readonly value: string | undefined };
-
-interface AccountNow {
-  readonly start?: AccountStart | undefined;
-  readonly problem?: string | undefined;
-  /** What was entered for another address or program. */
-  readonly forOther?: readonly AccountSecret[] | undefined;
-}
 
 export interface ProgramAccountsDeps {
   readonly sink: EventSink;
@@ -97,8 +93,9 @@ export class ProgramAccounts {
   private readonly rows = new Map<string, { readonly program: ProgramRef; readonly stored: StoredAccount }>();
   /** What references into a password manager led to when they were last read. What runs goes on with it. */
   private readonly resolved = new Map<string, string>();
-  /** Those that could not be read the last time. */
-  private readonly unread = new Set<string>();
+  /** Those that led to nothing, and why. */
+  private readonly unread = new Map<string, KeyHold>();
+  private lateLook: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly deps: ProgramAccountsDeps) {
     const rows = deps.sink.db
@@ -159,9 +156,7 @@ export class ProgramAccounts {
 
   private view(program: ProgramRef): ProgramAccountSettings {
     const { isOff, projects, fields, variables, storedFields, models } = this.stored(program);
-    const { problem, forOther = [] } = this.readNow(program);
-    const isForOther = (kind: AccountSecret['kind'], of: string): boolean => forOther.some((secret) => secret.kind === kind && secret.of === of);
-    const fieldsForOther = forOther.flatMap(({ kind, of }) => (kind === 'field' ? [of] : []));
+    const { problem } = this.readNow(program);
     return {
       ...program,
       name: this.nameOf(program),
@@ -169,17 +164,15 @@ export class ProgramAccounts {
       ...(projects && Object.keys(projects).length > 0 ? { projects } : {}),
       fields: fields ?? {},
       storedFields: Object.keys(storedFields ?? {}),
-      ...(fieldsForOther.length > 0 ? { fieldsForOther } : {}),
       variables: (variables ?? []).map(({ name, isSecret, value, isStored }) => ({
         name,
         isSecret,
         ...(value === undefined ? {} : { value }),
         ...(isStored ? { isStored } : {}),
-        ...(isForOther('variable', name) ? { isForOther: true } : {}),
       })),
       models: models ?? {},
       ...(problem ? { problem } : {}),
-      ...(this.references(program).some((reference) => this.unread.has(reference)) ? { canReadAgain: true } : {}),
+      ...(this.references(program).some((reference) => this.unread.get(reference)?.why === 'not-given') ? { canReadAgain: true } : {}),
       running: this.deps.running(program),
     };
   }
@@ -199,33 +192,79 @@ export class ProgramAccounts {
     return this.readNow(program).start;
   }
 
-  /** Reads the references of all programs into a password manager. `again`: also those read a moment ago. */
-  async readReferences(again: boolean): Promise<void> {
-    await Promise.all([...this.rows.values()].map(({ program }) => this.readReferencesOf(program, again)));
+  /**
+   * Takes over what is known by now of all references into a password manager, without waiting for that one: it can want
+   * to be unlocked first. `again`: those it did not give are asked for once more, and the clients are told what came of it.
+   */
+  lookAtReferences(again = false): void {
+    const references = [...new Set([...this.rows.values()].flatMap(({ program }) => this.references(program)))];
+    if (this.look(references) && !this.lateLook) {
+      this.lateLook = setTimeout(() => {
+        this.lateLook = undefined;
+        this.look(references, true);
+      }, SAID_AFTER_MS);
+      unrefTimer(this.lateLook);
+    }
+    if (!again) return;
+    for (const reference of references) {
+      if (this.unread.get(reference)?.why === 'not-given') void this.askFor(reference, true).then(() => this.look([reference]));
+    }
+  }
+
+  /**
+   * The clients are told when something else is to be said now of the accounts that have one of them. Returns whether the
+   * answer to one is still to come, which is only said once it takes long.
+   */
+  private look(references: readonly string[], isLate = false): boolean {
+    let isOther = false;
+    let isOpen = false;
+    for (const reference of references) {
+      const key = this.deps.secrets.outsideKey(reference, {});
+      const before = this.unread.get(reference);
+      if (key?.value) {
+        this.resolved.set(reference, key.value);
+        isOther = this.unread.delete(reference) || isOther;
+        continue;
+      }
+      const now = holdOfKeys([key]) ?? { why: 'not-given', by: 'The password manager', problem: 'Unlock it, then read again.' };
+      if (now.why === 'awaited' && !before && !isLate) {
+        isOpen = true;
+        continue;
+      }
+      this.unread.set(reference, now);
+      isOther ||= before === undefined || keyHoldReason(before) !== keyHoldReason(now);
+    }
+    if (isOther) this.deps.changed();
+    return isOpen;
+  }
+
+  private async askFor(reference: string, bypassCache = false): Promise<void> {
+    await this.deps.secrets.resolveRefAsync(reference, {}, { bypassCache }).catch(() => undefined);
   }
 
   private references(program: ProgramRef): readonly string[] {
-    return this.referencesIn(program, this.stored(program)).map(({ reference }) => reference);
+    const { fields, variables } = this.stored(program);
+    const secretFields = accountFields(program.driverId).filter(({ kind }) => kind === 'secret').map(({ id }) => fields?.[id]);
+    return [...secretFields, ...(variables ?? []).map(({ value }) => value)]
+      .filter((value): value is string => value !== undefined && this.isReference(value));
   }
 
-  private referencesIn({ driverId }: ProgramRef, { fields = {}, variables = [] }: StoredAccount): readonly (AccountSecret & { readonly reference: string })[] {
-    const secretFields = accountFields(driverId).filter(({ kind }) => kind === 'secret');
-    return [
-      ...secretFields.map(({ id }) => ({ kind: 'field' as const, of: id, reference: fields[id] })),
-      ...variables.map(({ name, value }) => ({ kind: 'variable' as const, of: name, reference: value })),
-    ].flatMap(({ reference, ...secret }) => (reference !== undefined && this.isReference(reference) ? [{ ...secret, reference }] : []));
+  /** Waits for the password manager. When that takes long, the clients say meanwhile what is waited for. */
+  private async readReferencesOf(program: ProgramRef): Promise<void> {
+    const references = this.references(program);
+    if (references.length === 0) return;
+    const late = setTimeout(() => this.look(references, true), SAID_AFTER_MS);
+    unrefTimer(late);
+    await Promise.all(references.map((reference) => this.askFor(reference)));
+    clearTimeout(late);
+    this.look(references);
   }
 
-  private async readReferencesOf(program: ProgramRef, bypassCache = false): Promise<void> {
-    await Promise.all(this.references(program).map(async (reference) => {
-      const value = await this.deps.secrets.resolveRefAsync(reference, {}, { bypassCache }).catch(() => undefined);
-      if (value) {
-        this.resolved.set(reference, value);
-        this.unread.delete(reference);
-      } else {
-        this.unread.add(reference);
-      }
-    }));
+  private unreadable(name: string, reference: string | undefined): string {
+    if (reference === undefined) return `The stored value of ${name} cannot be read. Type it again.`;
+    const hold = this.unread.get(reference);
+    const reason = hold && keyHoldReason(hold);
+    return hold?.why === 'awaited' && reason ? reason : [`${name} cannot be read from the password manager.`, reason].filter(Boolean).join(' ');
   }
 
   private isReference(value: string): boolean {
@@ -233,31 +272,21 @@ export class ProgramAccounts {
     return scheme !== undefined && (scheme === 'op' || this.deps.secrets.hasExternalRefResolver(scheme));
   }
 
-  private readNow(program: ProgramRef): AccountNow {
+  private readNow(program: ProgramRef): { readonly start?: AccountStart | undefined; readonly problem?: string | undefined } {
     if (!this.rows.has(keyOf(program))) return {};
     const { driverId } = program;
     const stored = this.stored(program);
     const { fields = {}, storedFields = {}, variables = [], profile } = stored;
     let problem: string | undefined;
-    const placeOf = this.places(program, stored);
-    const forOther: (AccountSecret & { readonly label: string })[] = [];
-    /** Whether a secret was entered for the place it goes to now. If not, it goes nowhere. */
-    const isForHere = (label: string, kind: AccountSecret['kind'], of: string, isReference: boolean): boolean => {
-      const isFor = this.noteOf(program, stored, { kind, of }, isReference);
-      if (isFor === undefined || isFor === placeOf({ kind, of })) return true;
-      forOther.push({ label, kind, of });
-      return false;
-    };
     const secret = (kind: AccountSecret['kind'], of: string): string | undefined => this.secret(accountSecretName(program, kind, of));
     const values: Record<string, string> = {};
     for (const field of shownFields(driverId, fields)) {
       const text = fields[field.id];
       if (field.kind === 'secret') {
         if (!text && storedFields[field.id] === undefined) continue;
-        if (!isForHere(field.label, 'field', field.id, Boolean(text))) continue;
         const value = text ? this.resolved.get(text) : secret('field', field.id);
         if (value) values[field.id] = value;
-        if (text ? this.unread.has(text) : !value) problem ??= unreadable(field.label, text);
+        if (text ? this.unread.has(text) : !value) problem ??= this.unreadable(field.label, text);
       } else if (text?.trim()) {
         const wrong = fieldProblem(driverId, field, text);
         if (wrong) problem ??= `${field.label}: ${wrong}`;
@@ -267,11 +296,9 @@ export class ProgramAccounts {
     const env: Record<string, string | undefined> = {};
     for (const { name, value, isStored } of variables) {
       const isReference = value !== undefined && this.isReference(value);
-      env[name] = undefined;
-      if ((isStored || isReference) && !isForHere(name, 'variable', name, isReference)) continue;
       const read = isStored ? secret('variable', name) : isReference ? this.resolved.get(value) : value;
       env[name] = read || undefined;
-      if (isReference ? this.unread.has(value) : !read) problem ??= unreadable(name, value);
+      if (isReference ? this.unread.has(value) : !read) problem ??= this.unreadable(name, value);
     }
     const { [PATH_FIELD]: typedPath, [ARGUMENTS_FIELD]: typedArguments, ...own } = values;
     const path = typedPath === undefined ? undefined : expandHome(typedPath.trim());
@@ -289,8 +316,7 @@ export class ProgramAccounts {
     };
     const isPlain = path === undefined && args === undefined && variables.length === 0 && profile === undefined && Object.keys(own).length === 0;
     const fingerprint = createHash('sha256').update(JSON.stringify([start, Object.keys(env)])).digest('hex');
-    if (forOther.length > 0) problem = savedForOther(forOther.map(({ label }) => label));
-    return { ...(isPlain ? {} : { start: { ...start, fingerprint } }), ...(problem ? { problem } : {}), forOther };
+    return { ...(isPlain ? {} : { start: { ...start, fingerprint } }), ...(problem ? { problem } : {}) };
   }
 
   /** Where Codex or Claude Code keeps its sign-in and conversations. The others have no field for that. */
@@ -405,10 +431,7 @@ export class ProgramAccounts {
       ...(models ? { models: { ...before.models, ...models } } : {}),
       ...(change.fields ? this.withFields(program, before, change.fields, secrets) : {}),
       ...(change.variables ? { variables: this.withVariables(before.variables ?? [], change.variables, secrets) } : {}),
-    }, secrets, new Set([
-      ...Object.entries(change.fields ?? {}).flatMap(([of, value]) => (value ? [secretKey({ kind: 'field', of })] : [])),
-      ...(change.variables ?? []).flatMap(({ name: of, value }) => (value ? [secretKey({ kind: 'variable', of })] : [])),
-    ]));
+    }, secrets);
   }
 
   private withFields(
@@ -420,10 +443,6 @@ export class ProgramAccounts {
     const { driverId } = program;
     const fields: Record<string, string> = { ...before.fields };
     const storedFields: Record<string, number> = { ...before.storedFields };
-    const forgetSecret = (id: string): void => {
-      if (storedFields[id] !== undefined) secrets.push({ kind: 'field', of: id, value: undefined });
-      delete storedFields[id];
-    };
     const known = accountFields(driverId);
     for (const [id, value] of Object.entries(changed)) {
       const field = known.find((candidate) => candidate.id === id);
@@ -433,7 +452,8 @@ export class ProgramAccounts {
         if (wrong) throw new Error(`${field.label}: ${wrong}`);
       }
       delete fields[id];
-      if (field.kind === 'secret') forgetSecret(id);
+      if (storedFields[id] !== undefined) secrets.push({ kind: 'field', of: id, value: undefined });
+      delete storedFields[id];
       if (!value?.trim()) continue;
       if (field.kind === 'secret' && !this.isReference(value)) {
         secrets.push({ kind: 'field', of: id, value: value.trim() });
@@ -441,12 +461,6 @@ export class ProgramAccounts {
       } else {
         fields[id] = value;
       }
-    }
-    // A password is for one server, and no other one is told it.
-    const isElsewhere = serverOf(before.fields?.[ADDRESS_FIELD]) !== serverOf(fields[ADDRESS_FIELD]);
-    if (isElsewhere && changed[PASSWORD_FIELD] === undefined) {
-      forgetSecret(PASSWORD_FIELD);
-      delete fields[PASSWORD_FIELD];
     }
     return { fields, storedFields };
   }
@@ -484,64 +498,6 @@ export class ProgramAccounts {
     return this.deps.secrets.get(`drivers.account.${name}`);
   }
 
-  /** Under which names the secrets of the accounts are stored, and where each goes now. */
-  secretPlaces(): Record<string, string> {
-    return Object.fromEntries([...this.rows.values()].flatMap(({ program, stored }) => this.placesOfStored(program, stored)));
-  }
-
-  private placesOfStored(program: ProgramRef, stored: StoredAccount): readonly (readonly [name: string, place: string])[] {
-    const secrets = secretsIn(stored);
-    if (secrets.length === 0) return [];
-    const placeOf = this.places(program, stored);
-    return secrets.map((secret) => [`drivers.account.${accountSecretName(program, secret.kind, secret.of)}`, placeOf(secret)] as const);
-  }
-
-  /** For the start: references that were entered in a version up to 4.4 are for the place they go to now. */
-  noteWhatReferencesAreFor(): void {
-    for (const { program, stored } of this.rows.values()) {
-      const referencesFor = this.notesOfReferences(program, stored);
-      if (Object.keys(referencesFor).every((key) => stored.referencesFor?.[key] !== undefined)) continue;
-      const noted = { ...stored, referencesFor };
-      this.put(program, noted);
-      this.rows.set(keyOf(program), { program, stored: noted });
-    }
-  }
-
-  private notesOfReferences(program: ProgramRef, stored: StoredAccount): Readonly<Record<string, string>> {
-    const references = this.referencesIn(program, stored);
-    if (references.length === 0) return {};
-    const placeOf = this.places(program, stored);
-    return Object.fromEntries(references.map((secret) => [secretKey(secret), stored.referencesFor?.[secretKey(secret)] ?? placeOf(secret)]));
-  }
-
-  /** For which place a secret of an account was entered. Undefined when a version up to 4.4 saved it, until the next start. */
-  private noteOf(program: ProgramRef, { referencesFor }: StoredAccount, secret: AccountSecret, isReference: boolean): string | undefined {
-    return isReference
-      ? referencesFor?.[secretKey(secret)]
-      : this.deps.secrets.savedFor(`drivers.account.${accountSecretName(program, secret.kind, secret.of)}`);
-  }
-
-  /**
-   * Where each secret of an account goes: to its program, and to the servers that its variables name. An address that is
-   * secret itself goes to no other one, and the password of a running server only there. `changes` are not saved yet.
-   */
-  private places(program: ProgramRef, { fields = {}, variables = [] }: StoredAccount, changes: readonly SecretChange[] = []): (secret: AccountSecret) => string {
-    const path = fields[PATH_FIELD]?.trim() ?? '';
-    const server = serverOf(fields[ADDRESS_FIELD]);
-    const addresses = new Map(variables.flatMap(({ name, value, isStored }) => {
-      const now = isStored
-        ? changes.findLast(({ kind, of }) => kind === 'variable' && of === name)?.value ?? this.secret(accountSecretName(program, 'variable', name))
-        : value;
-      const address = now === undefined ? undefined : addressIn(name, now);
-      return address === undefined ? [] : [[name, address] as const];
-    }));
-    const all = placeName([path, ...[...addresses].map(([name, address]) => `${name}=${address}`).sort()]);
-    return ({ kind, of }) => {
-      if (kind === 'field' && of === PASSWORD_FIELD) return placeName(server ? [server] : [path]);
-      return kind === 'variable' && addresses.has(of) ? placeName([path]) : all;
-    };
-  }
-
   /** What this account was called in the version before, while that can come back: it looks for the secrets under that name. */
   private formerIds({ driverId, acpAgentId = '' }: ProgramRef): readonly string[] {
     return this.deps.sink.db
@@ -551,53 +507,25 @@ export class ProgramAccounts {
       .map(({ account_id: id }) => id);
   }
 
-  /**
-   * The secrets and the row change together or not at all. A secret that is not entered with this change goes on being
-   * for the place it was entered for, also when the account is elsewhere now.
-   */
-  private save(
-    program: ProgramRef,
-    stored: StoredAccount | undefined,
-    changes: readonly SecretChange[],
-    /** The secrets that were entered, also when they are what they were: see `secretKey`. */
-    entered: ReadonlySet<string> = new Set(),
-  ): void {
+  /** The secrets and the row change together or not at all. */
+  private save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): void {
     const { secrets, sink } = this.deps;
     const formerIds = changes.length > 0 ? this.formerIds(program) : [];
-    const before = this.stored(program);
-    // Where the start could not note it.
-    secrets.noteFor(Object.fromEntries(this.placesOfStored(program, before)));
-    const placeOf = this.places(program, stored ?? {}, changes);
-    const names = changes.flatMap((change) =>
-      [undefined, ...formerIds].map((id) => ({ change, name: `drivers.account.${accountSecretName(program, change.kind, change.of, id)}` })));
-    const known = this.notesOfReferences(program, before);
-    const referencesFor = stored && Object.fromEntries(this.referencesIn(program, stored).map((secret) => {
-      const key = secretKey(secret);
-      return [key, (entered.has(key) ? undefined : known[key]) ?? placeOf(secret)];
-    }));
-    const next = stored && { ...stored, referencesFor: referencesFor && Object.keys(referencesFor).length > 0 ? referencesFor : undefined };
-    saveWithKeys(
-      sink.db,
-      () => this.put(program, next),
-      () => secrets.setAll(
-        Object.fromEntries(names.map(({ change, name }) => [name, change.value || null])),
-        Object.fromEntries(names.map(({ change, name }) => [name, placeOf(change)])),
-      ),
-    );
-    if (next) this.rows.set(keyOf(program), { program, stored: next });
+    const secretChanges = Object.fromEntries(changes.flatMap(({ kind, of, value }) =>
+      [undefined, ...formerIds].map((id) => [`drivers.account.${accountSecretName(program, kind, of, id)}`, value || null])));
+    const { driverId, acpAgentId = '' } = program;
+    saveWithKeys(sink.db, () => {
+      if (stored) {
+        sink.db.query(
+          `INSERT INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, ?, ?)
+           ON CONFLICT (driver_id, acp_agent_id) DO UPDATE SET account_json = excluded.account_json`,
+        ).run(driverId, acpAgentId, JSON.stringify(stored));
+      } else {
+        sink.db.query('DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?').run(driverId, acpAgentId);
+      }
+    }, () => secrets.setAll(secretChanges));
+    if (stored) this.rows.set(keyOf(program), { program, stored });
     else this.rows.delete(keyOf(program));
-  }
-
-  private put({ driverId, acpAgentId = '' }: ProgramRef, stored: StoredAccount | undefined): void {
-    const { db } = this.deps.sink;
-    if (stored) {
-      db.query(
-        `INSERT INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, ?, ?)
-         ON CONFLICT (driver_id, acp_agent_id) DO UPDATE SET account_json = excluded.account_json`,
-      ).run(driverId, acpAgentId, JSON.stringify(stored));
-    } else {
-      db.query('DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?').run(driverId, acpAgentId);
-    }
   }
 }
 
@@ -627,30 +555,9 @@ function secretsIn({ variables = [], storedFields = {} }: StoredAccount): readon
   ];
 }
 
-const secretKey = ({ kind, of }: AccountSecret): string => `${kind}.${of}`;
-
-/** Such as `OPENAI_BASE_URL`, `OLLAMA_HOST` or `AZURE_OPENAI_ENDPOINT`, whose value may be without https://. */
-const ADDRESS_NAME_RE = /(?:^|_)(?:URL|URI|HOST|ENDPOINT|SERVER|ADDRESS|ORIGIN|BASE)$/i;
-
-/** The server a variable says to call, or as much of it as can be told. Undefined for one that names none. */
-function addressIn(name: string, value: string): string | undefined {
-  const text = value.trim();
-  if (/^https?:\/\//i.test(text)) return serverOf(text) || text;
-  return ADDRESS_NAME_RE.test(name) ? text : undefined;
-}
-
-/** The note of a place. What it is made of may be secret itself. */
-const placeName = (parts: readonly string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-
 /** The names of all secrets stored for an account. */
 export function accountSecretNames(program: ProgramRef, stored: StoredAccount, accountId?: string): readonly string[] {
   return secretsIn(stored).map(({ kind, of }) => accountSecretName(program, kind, of, accountId));
-}
-
-function unreadable(name: string, reference: string | undefined): string {
-  return reference === undefined
-    ? `The stored value of ${name} cannot be read. Type it again.`
-    : `${name} cannot be read from the password manager. Unlock it, then read again.`;
 }
 
 function refuse(problem: string | undefined): void {

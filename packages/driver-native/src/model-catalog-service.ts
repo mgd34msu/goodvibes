@@ -18,9 +18,9 @@ import { ConnectionListError, readConnectionModels, whySilent } from './connecti
 import knownModels from './known-models.json.gz' with { type: 'file' };
 import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
-import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
+import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
-import { KeysOfProvider, type KeySources } from './provider-keys.ts';
+import type { KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './saved-json.ts';
 import { suggestModels } from './suggested-models.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
@@ -83,7 +83,7 @@ export interface ProviderDiscoveryReport {
   readonly listedAt?: number | undefined;
   /** Why its list could not be read, in a sentence. */
   readonly error?: string | undefined;
-  /** Nobody has set it up: it was only looked for where such a server usually is on this computer. */
+  /** It isn't set up: it was asked all the same, or looked for where such a server usually is on this computer. */
   readonly isUnused?: boolean | undefined;
 }
 
@@ -875,9 +875,7 @@ export class ModelCatalogService {
       const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
       return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
     });
-    const forOthers = all.flatMap(({ configured, hold }) => (!configured && hold?.why === 'other-server' ? [hold.problem] : []));
-    if (lists.length === 0 && forOthers.length < 2) return forOthers[0];
-    return `No model was found to answer with. ${[...forOthers, ...lists].join(' ')}`;
+    return lists.length === 0 ? undefined : `No model was found to answer with. ${lists.join(' ')}`;
   }
 
   /** What the downloaded list says about how much a model can read and answer. */
@@ -1243,7 +1241,11 @@ export class ModelCatalogService {
         liveProviders: liveProvidersCount,
         builtin: builtinCount,
       },
-      reports: [...this.lastReports.values()],
+      reports: [...this.lastReports.values()].filter(({ providerId, error, isUnused }) => {
+        const provider = providerById.get(providerId);
+        // What a key or a sign-in was answered that isn't there any more says nothing of the provider now.
+        return !error || isUnused || !provider || provider.configured || provider.hold !== undefined;
+      }),
       modelsDevProblem: this.modelsDevProblem,
     };
   }
@@ -1394,7 +1396,9 @@ export class ModelCatalogService {
     const providers = opts.providers
       ?? await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
     stop?.throwIfAborted();
-    const targetFilter = opts.providerId?.trim().toLowerCase();
+    const wanted = opts.providerId?.trim().toLowerCase();
+    // The models of several providers are put together from the lists of all of them.
+    const targetFilter = wanted === SYNTHETIC_MULTI_PROVIDER_ID ? undefined : wanted;
 
     const targets = targetFilter
       ? providers.filter((p) => p.id.toLowerCase() === targetFilter)
@@ -1464,6 +1468,7 @@ export class ModelCatalogService {
             ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
             // What models.dev has is all there is to have of a service that never had a list.
             ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
+            ...(spec.configured || spec.hold ? {} : { isUnused: true }),
           });
         }
       }).answered(stop);
@@ -1524,13 +1529,13 @@ export class ModelCatalogService {
             return;
           }
           const mySeq = this.nextProviderSeq(pid);
-          const spec = rt.apiKeyEnv ? BUILTIN_PROVIDER_MAP.get(pid) : undefined;
-          const keys = spec && new KeysOfProvider(spec, env, this.options);
           await this.providerRequests.ask(pid, async (ended) => {
             try {
               // Resolve secret references (`op://`, `secret://`, `goodvibes://`, `env:`, `file:`, etc.)
               // via async/sync resolvers and fail closed to `undefined` so literal refs are never sent over HTTP.
-              const apiKey = keys && await lookupCredentialAsync(rt.apiKeyEnv, env, keys.secretResolverAsync, keys.secretResolver);
+              const apiKey = rt.apiKeyEnv
+                ? await lookupCredentialAsync(rt.apiKeyEnv, env, this.options.secretResolverAsync, this.options.secretResolver)
+                : undefined;
               const listed = await readConnectionModels(
                 { address: rt.baseUrl, format: 'openai', key: apiKey },
                 { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn, signal: ended },
@@ -1542,8 +1547,7 @@ export class ModelCatalogService {
               ended.throwIfAborted();
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               const latestPrev = savedNow() ?? prev;
-              const needsOther = error instanceof ConnectionListError && error.needsKey ? keys?.keptBack?.problem : undefined;
-              const why = { error: needsOther ?? (error instanceof Error ? error.message : String(error)), ...(rt.isSetUp ? {} : { isUnused: true }) };
+              const why = { error: error instanceof Error ? error.message : String(error), ...(rt.isSetUp ? {} : { isUnused: true }) };
               if (!(error instanceof ConnectionListError) || error.isKeptBack) {
                 this.report({
                   providerId: pid,
@@ -1590,7 +1594,7 @@ export class ModelCatalogService {
       await Promise.all(remainingLocalTargets.map((spec) => refreshOneProvider(spec)));
     }
 
-    const snap = this.buildSnapshot(providers, { ...(targetFilter ? { providerId: targetFilter } : {}) });
+    const snap = this.buildSnapshot(providers, { ...(wanted ? { providerId: wanted } : {}) });
     return {
       ...snap,
       refreshedProviders,

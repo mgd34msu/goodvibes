@@ -41,7 +41,7 @@ import {
   type RoomFor,
   type TooLargeMessage,
 } from '@goodvibes/sandbox';
-import type { CoreToolDefinition, ToolExecutionContext } from './index.ts';
+import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from './index.ts';
 import {
   buildMcpRequestHeaders,
   buildStatelessClientMeta,
@@ -96,7 +96,7 @@ import {
   type McpToolInfo,
 } from './mcp/app-resources.ts';
 import { readToolList, type RawMcpTool, type ToolList } from './mcp/listed-tools.ts';
-import { readMcpToolResult } from './mcp/tool-result.ts';
+import { readMcpResource, readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 
@@ -444,6 +444,10 @@ abstract class McpClientBase {
   private discoveredToolInfos: readonly McpToolInfo[] = [];
   private offeredTools: readonly PinnableMcpTool[] = [];
   private leftOutTools: readonly McpLeftOutTool[] = [];
+  /** The names of all its tools, those that wait for the user and those that can't be used too. */
+  private namesOfTools: ReadonlySet<string | undefined> = new Set();
+  /** It says that it has resources: files and other things that its tools can link to. */
+  private hasResources = false;
   private toolsChanged = false;
   private isAsking = false;
   private isWaitingForLife = false;
@@ -466,8 +470,14 @@ abstract class McpClientBase {
   abstract getPinEndpoint(): string;
   /** A question every server answers; not all of them know `ping`. */
   protected abstract askForTools(timeoutMs: number): Promise<unknown>;
-  protected abstract sendCall(params: unknown, call: RunningCall): Promise<unknown>;
+  protected abstract sendCall(method: string, params: unknown, call: RunningCall): Promise<unknown>;
   protected abstract notify(method: string, params: unknown): Promise<void>;
+
+  /** `begun`: what the server says of itself when it begins. */
+  protected noteAbilities(begun: unknown): void {
+    const abilities = isPlainJsonObject(begun) ? begun['capabilities'] : undefined;
+    this.hasResources = isPlainJsonObject(abilities) && isPlainJsonObject(abilities['resources']);
+  }
 
   /** Why the server is gone, unless it runs or was stopped. */
   get endedBecause(): string | undefined {
@@ -589,7 +599,8 @@ abstract class McpClientBase {
     this.noticeSilence();
   }
 
-  private async callTool(name: string, args: unknown, { signal, onProgress }: CallContext): Promise<unknown> {
+  /** What the agent asks of the server, a tool or a resource: it takes as long as it needs, and can be stopped. */
+  private async call(method: string, params: Readonly<Record<string, unknown>>, { signal, onProgress }: CallContext): Promise<unknown> {
     if (signal.aborted) throw whyStopped(signal);
     const ended = new AbortController();
     const call: RunningCall = { signal: ended.signal };
@@ -611,7 +622,7 @@ abstract class McpClientBase {
     if (token !== undefined && progress) this.progressOf.set(token, progress);
     if (this.silentSince !== undefined) progress?.silent(this.silentSince);
     try {
-      return await this.sendCall({ name, arguments: args, ...(token !== undefined ? { _meta: { progressToken: token } } : {}) }, call);
+      return await this.sendCall(method, { ...params, ...(token !== undefined ? { _meta: { progressToken: token } } : {}) }, call);
     } catch (err) {
       throw wasConnectionLost(err) ? new Error(connectionLostText(this.config.id)) : err;
     } finally {
@@ -656,6 +667,7 @@ abstract class McpClientBase {
     this.toolsChanged = false;
     const list = await readToolList(this.config.id, (method, params) => this.request(method, params));
     this.leftOutTools = list.leftOut;
+    this.namesOfTools = new Set([...list.tools, ...list.leftOut].map(({ name }) => name));
     this.isUp = true;
     return list;
   }
@@ -663,7 +675,15 @@ abstract class McpClientBase {
   private buildTools(rawTools: readonly RawMcpTool[]): CoreToolDefinition[] {
     this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
     this.offeredTools = rawTools.map(toPinnableMcpTool);
-    return buildCoreTools(this.config.id, this.riskClass, rawTools, (name, args, ctx) => this.callTool(name, args, ctx));
+    return buildCoreTools(this.config.id, this.riskClass, rawTools, (name, args, ctx) => this.call('tools/call', { name, arguments: args }, ctx));
+  }
+
+  /** What the agent reads the resources of the server with, once its tools are listed. It isn't one of those. */
+  getResourceReader(): CoreToolDefinition | undefined {
+    if (!this.hasResources) return undefined;
+    let name = 'read_resource';
+    for (let i = 2; this.namesOfTools.has(name); i += 1) name = `read_resource_${i}`;
+    return buildResourceReader(this.config.id, this.riskClass, name, (address, ctx) => this.call('resources/read', { uri: address }, ctx));
   }
 
   private async readCheckedTools(): Promise<readonly RawMcpTool[]> {
@@ -812,26 +832,60 @@ function buildCoreTools(
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
       execute: async (input, ctx) => {
         assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
-        // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
-        ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
-        const answer = await callTool(t.name, input, ctx);
-        ctx.passMcpResult?.(answer);
-        const { isError, text, images, files } = await readMcpToolResult(t.name, answer, ctx);
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
-        const given = {
-          ...(images.length > 0 ? { images } : {}),
-          ...(files.length > 0 ? { files } : {}),
-        };
-        ctx.passFiles?.(given);
-        return {
-          ok: !isError,
-          output: text,
-          ...given,
-          ...(isError ? { error: text || 'MCP tool failed' } : {}),
-        };
+        return askServer(serverId, ctx, async () => {
+          const answer = await callTool(t.name, input, ctx);
+          ctx.passMcpResult?.(answer);
+          return readMcpToolResult(t.name, answer, ctx);
+        });
       },
     };
   });
+}
+
+/** Asks a server for the agent. What comes back counts as from outside. */
+async function askServer(serverId: string, ctx: ToolExecutionContext, ask: () => Promise<McpToolResult>): Promise<ToolRunOutput> {
+  // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
+  ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
+  const { isError, text, images, files } = await ask();
+  ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
+  const given = {
+    ...(images.length > 0 ? { images } : {}),
+    ...(files.length > 0 ? { files } : {}),
+  };
+  ctx.passFiles?.(given);
+  return {
+    ok: !isError,
+    output: text,
+    ...given,
+    ...(isError ? { error: text || 'MCP tool failed' } : {}),
+  };
+}
+
+/** Not called `uri`: the rules take that for a file or a page, and this is a place on the server whatever it looks like. */
+const addressInput = z.object({
+  address: z.string().min(1, 'It is empty').describe('The address exactly as the server gave it, such as the one in "[Link: name address]"'),
+});
+
+/** The rights and the question are those of the server's own tools, so its class is theirs. */
+function buildResourceReader(
+  serverId: string,
+  riskClass: 'exec' | 'network',
+  name: string,
+  read: (address: string, ctx: CallContext) => Promise<unknown>,
+): CoreToolDefinition {
+  const reader: CoreToolDefinition<z.infer<typeof addressInput>> = {
+    name: formatMcpToolName(serverId, name),
+    riskClass,
+    isRepeatable: true,
+    description: `Read a file or another resource of the MCP server "${serverId}" by its address, such as one that a tool of this server links to.`,
+    inputSchema: addressInput,
+    describeActivity: ({ address }) => ({ label: `Reading ${address} from MCP server ${serverId}`, detail: address }),
+    execute: async ({ address }, ctx) => {
+      assertNoUnconsumedSecretRefs(address, `the address for MCP server "${serverId}"`);
+      return askServer(serverId, ctx, async () => readMcpResource(address, await read(address, ctx), ctx));
+    },
+  };
+  return reader as CoreToolDefinition;
 }
 
 /** The body of an answer, read in pieces and given up as soon as it is too large. */
@@ -877,7 +931,7 @@ async function resolveSseEndpointDestination(
       `The MCP server at ${base.origin} wants its messages at another address, and yours only go to it: ${resolved.origin}${resolved.pathname}`,
     );
   }
-  return resolveSafeServiceDestination(resolved.toString(), 'MCP server message address', {
+  return resolveSafeServiceDestination(resolved.toString(), 'the address for messages to the MCP server', {
     allowQuery: true,
     preserveTrailingSlash: true,
     ...(dnsLookupFn
@@ -977,8 +1031,8 @@ export class McpStdioPluginClient extends McpClientBase {
     return this.request('tools/list', {}, timeoutMs);
   }
 
-  protected sendCall(params: unknown, call: RunningCall): Promise<unknown> {
-    return this.request('tools/call', params, call);
+  protected sendCall(method: string, params: unknown, call: RunningCall): Promise<unknown> {
+    return this.request(method, params, call);
   }
 
   async start(): Promise<void> {
@@ -1071,11 +1125,11 @@ export class McpStdioPluginClient extends McpClientBase {
     void this.drainStderr(proc.stderr);
     void this.readLoop(proc, proc.stdout);
     try {
-      await this.request('initialize', {
+      this.noteAbilities(await this.request('initialize', {
         protocolVersion: this.config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION,
         clientInfo: CLIENT_INFO,
         capabilities: clientCapabilities(this.config),
-      });
+      }));
       await this.notify('notifications/initialized', {});
     } catch (err) {
       await this.stop();
@@ -1306,8 +1360,8 @@ export class McpHttpSseClient extends McpClientBase {
     return this.request('tools/list', {}, timeoutMs);
   }
 
-  protected sendCall(params: unknown, call: RunningCall): Promise<unknown> {
-    return this.request('tools/call', params, call);
+  protected sendCall(method: string, params: unknown, call: RunningCall): Promise<unknown> {
+    return this.request(method, params, call);
   }
 
   getMessageEndpoint(): string | undefined {
@@ -1349,7 +1403,7 @@ export class McpHttpSseClient extends McpClientBase {
     this.sseAbort?.abort();
     const abort = new AbortController();
     this.sseAbort = abort;
-    const sseDest = await resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
+    const sseDest = await resolveSafeServiceDestination(raw, `the address of the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1443,11 +1497,11 @@ export class McpHttpSseClient extends McpClientBase {
       }
       this.messageEndpoint = validatedEndpoint;
 
-      await this.request('initialize', {
+      this.noteAbilities(await this.request('initialize', {
         protocolVersion: '2024-11-05',
         clientInfo: CLIENT_INFO,
         capabilities: clientCapabilities(this.config),
-      });
+      }));
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
         throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
@@ -1598,7 +1652,7 @@ export class McpHttpSseClient extends McpClientBase {
       throw new Error(`MCP server "${this.config.id}" is not started`);
     }
     const signal = AbortSignal.any([abort.signal, tooLate]);
-    const dest = await resolveSafeServiceDestination(endpoint, `MCP server "${this.config.id}" endpoint`, {
+    const dest = await resolveSafeServiceDestination(endpoint, `the address for messages to the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1770,8 +1824,8 @@ export class McpHttpClient extends McpClientBase {
     return this.request('tools/list', {}, { timeoutMs });
   }
 
-  protected sendCall(params: unknown, call: RunningCall): Promise<unknown> {
-    return this.request('tools/call', params, { call });
+  protected sendCall(method: string, params: unknown, call: RunningCall): Promise<unknown> {
+    return this.request(method, params, { call });
   }
 
   override get hasChangedTools(): boolean {
@@ -1802,7 +1856,7 @@ export class McpHttpClient extends McpClientBase {
   private async resolveDestination(signal: AbortSignal): Promise<ResolvedDestination> {
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
-    return resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
+    return resolveSafeServiceDestination(raw, `the address of the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -2213,6 +2267,7 @@ export class McpHttpClient extends McpClientBase {
       this.negotiatedVersion = initRes.protocolVersion;
     }
     this.saysWhenToolsChange = initRes?.capabilities?.tools?.listChanged === true;
+    this.noteAbilities(initRes);
     this.goOn();
     await this.notify('notifications/initialized', {}).catch(() => {});
   }
@@ -2272,6 +2327,7 @@ export class McpHttpClient extends McpClientBase {
           throw new Error(`MCP server "${this.config.id}" stopped during start`);
         }
         if (discovered && (!discovered.protocolVersion || discovered.protocolVersion === LATEST_MCP_PROTOCOL_VERSION)) {
+          this.noteAbilities(discovered);
           return;
         }
       } catch (err) {
@@ -2470,6 +2526,10 @@ export class McpHttpClient extends McpClientBase {
 
   override getLeftOutTools(): readonly McpLeftOutTool[] {
     return this.legacySseDelegate?.getLeftOutTools() ?? super.getLeftOutTools();
+  }
+
+  override getResourceReader(): CoreToolDefinition | undefined {
+    return this.legacySseDelegate ? this.legacySseDelegate.getResourceReader() : super.getResourceReader();
   }
 
   getPinEndpoint(): string {

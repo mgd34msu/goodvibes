@@ -7,6 +7,8 @@ export interface ListedCalendar extends Omit<SyncedCalendar, 'source'> {
   readonly name: string;
   /** Of the main calendar: the id it has there. It can have been asked for by that as well. */
   readonly ownId?: string | undefined;
+  /** Of the main calendar of a CalDAV account: where it is, with a slash at the end. */
+  readonly at?: string | undefined;
   /** Whether it is taken over when it is new here. */
   readonly isOnAtFirst: boolean;
 }
@@ -45,9 +47,20 @@ export class AccountCalendars {
   /** The calendars that the list of an account does not name any more. One that it never named was asked for by its id, and stays. */
   goneFrom(source: string, listed: readonly ListedCalendar[], canLackMain: boolean): AccountCalendar[] {
     const named = new Set(listed.map(({ calendarId, address }) => syncKey({ source, calendarId, address })));
-    return this.of(source).filter((calendar) => !named.has(syncKey(calendar)) && (calendar.name !== undefined
-      || (canLackMain && isFirstCalendar(calendar))
-      || listed.some(({ ownId }) => ownId === calendar.calendarId)));
+    return [
+      ...this.of(source).filter((calendar) => !named.has(syncKey(calendar)) && (calendar.name !== undefined
+        || (canLackMain && isFirstCalendar(calendar))
+        || listed.some(({ ownId }) => ownId === calendar.calendarId))),
+      ...this.leftBehind(source, listed),
+    ];
+  }
+
+  /** What was the main calendar of an account before the account got another address. */
+  private leftBehind(source: string, listed: readonly ListedCalendar[]): AccountCalendar[] {
+    const main = listed.find(({ at }) => at !== undefined);
+    const before = this.db.query<{ address: string | null }, [string]>('SELECT main_address AS address FROM mod_calendar_lists WHERE source = ?').get(source)?.address;
+    if (!main?.at || !before || main.at.startsWith(before) || before.startsWith(main.at)) return [];
+    return [{ source, calendarId: main.calendarId, address: before, isOn: false }];
   }
 
   /**
@@ -67,8 +80,10 @@ export class AccountCalendars {
       this.store({ source, calendarId, address, name, isOn: known?.isOn ?? (isOnAtFirst && areNewOnesWanted) });
     }
     for (const calendar of gone) this.forget(calendar);
-    this.db.query('INSERT INTO mod_calendar_lists (source, read_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET read_at = excluded.read_at')
-      .run(source, Date.now());
+    this.db.query(
+      `INSERT INTO mod_calendar_lists (source, read_at, main_address) VALUES (?, ?, ?)
+        ON CONFLICT (source) DO UPDATE SET read_at = excluded.read_at, main_address = excluded.main_address`,
+    ).run(source, Date.now(), listed.find(({ at }) => at !== undefined)?.at ?? null);
     return { gone, isNew: isNew || gone.length > 0 };
   }
 

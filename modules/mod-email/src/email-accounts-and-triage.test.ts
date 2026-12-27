@@ -449,7 +449,7 @@ describe('mod-email', () => {
           tokenEndpoint: 'http://169.254.169.254/latest/meta-data',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/private or metadata/i);
+      ).toThrow(/never connects/);
       expect(() =>
         svc.accounts.registerAccount({
           id: 'plain-http-oauth',
@@ -459,13 +459,13 @@ describe('mod-email', () => {
           tokenEndpoint: 'http://oauth.example.com/token',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/HTTPS is required/i);
+      ).toThrow(/has to begin with https:/);
       // Even if a persisted DB row contains a plaintext http:// tokenEndpoint, resolveFreshAccessToken still rejects it!
       db.query(
         'INSERT INTO mod_email_accounts (id, label, provider, email_address, token_endpoint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       ).run('persisted-http-oauth', 'Persisted', 'gmail-oauth', 'persisted@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
       secrets.set('email.account.persisted-http-oauth', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
-      await expect(svc.accounts.resolveFreshAccessToken('persisted-http-oauth')).rejects.toThrow(/HTTPS is required/i);
+      await expect(svc.accounts.resolveFreshAccessToken('persisted-http-oauth')).rejects.toThrow(/has to begin with https:/);
 
       // IMAP sync via registered account: decodes RFC2047 + QP, preserves `)` and `* 99 FETCH` in literal body, saves UID cursor!
       svc.accounts.registerAccount({
@@ -1160,7 +1160,7 @@ describe('mod-email', () => {
           imapHost: '169.254.169.254',
           imapPort: 993,
         }),
-      ).toThrow(/metadata/i);
+      ).toThrow(/never connects/);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1170,7 +1170,7 @@ describe('mod-email', () => {
           smtpHost: 'metadata.google.internal',
           smtpPort: 587,
         }),
-      ).toThrow(/metadata/i);
+      ).toThrow(/never connects/);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1219,7 +1219,7 @@ describe('mod-email', () => {
           imapHost: '169.254.169.254',
           imapPort: 993,
         }),
-      ).rejects.toThrow(/metadata/i);
+      ).rejects.toThrow(/never connects/);
 
       await expect(
         call('email.accounts.register', {
@@ -1229,7 +1229,7 @@ describe('mod-email', () => {
           smtpHost: 'metadata.google.internal',
           smtpPort: 587,
         }),
-      ).rejects.toThrow(/metadata/i);
+      ).rejects.toThrow(/never connects/);
 
       await expect(
         call('email.accounts.register', {
@@ -2134,7 +2134,7 @@ describe('mod-email', () => {
           body: 'hi',
           dnsLookupFn: async () => [{ address: '169.254.169.254' }],
         }),
-      ).rejects.toThrow(/cloud metadata/i);
+      ).rejects.toThrow(/never connects/);
       expect(smtpAcceptedConnection).toBe(false);
 
       // Valid loopback host connects cleanly via pinned lookup (and then stops cleanly on missing STARTTLS)
@@ -2502,7 +2502,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('registerAccount refuses changing credential-bearing destination without rotating credentials', () => {
+  test('a mailbox whose servers are changed keeps its sign-in, and one of another kind needs its own', () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>();
     const secretStore: EmailSecretStorePort = {
@@ -2525,82 +2525,27 @@ describe('mod-email', () => {
         credentials: { username: 'ada@acme.test', password: 'initial-app-password' },
       });
 
-      // Changing imapHost, smtpHost, or provider without re-supplying credentials MUST fail closed
-      expect(() => svc.accounts.registerAccount({
-        id: 'imap_r26',
-        label: 'Work Mail',
-        provider: 'imap-smtp',
-        emailAddress: 'ada@acme.test',
-        imapHost: 'imap.evil.test',
-        imapPort: 993,
-        smtpHost: 'smtp.acme.test',
-        smtpPort: 465,
-      })).toThrow(/enter its sign-in again/);
-
-      expect(() => svc.accounts.registerAccount({
-        id: 'imap_r26',
-        label: 'Work Mail',
-        provider: 'imap-smtp',
-        emailAddress: 'ada@acme.test',
-        imapHost: 'imap.acme.test',
-        imapPort: 993,
-        smtpHost: 'smtp.evil.test',
-        smtpPort: 465,
-      })).toThrow(/enter its sign-in again/);
-
-      // Area 6 R27 P2-5: Changing imapPort or smtpPort without re-supplying credentials MUST also fail closed
-      expect(() => svc.accounts.registerAccount({
-        id: 'imap_r26',
-        label: 'Work Mail',
-        provider: 'imap-smtp',
-        emailAddress: 'ada@acme.test',
-        imapHost: 'imap.acme.test',
-        imapPort: 1993,
-        smtpHost: 'smtp.acme.test',
-        smtpPort: 465,
-      })).toThrow(/imapPort.*enter its sign-in again/);
-
-      expect(() => svc.accounts.registerAccount({
-        id: 'imap_r26',
-        label: 'Work Mail',
-        provider: 'imap-smtp',
-        emailAddress: 'ada@acme.test',
-        imapHost: 'imap.acme.test',
-        imapPort: 993,
-        smtpHost: 'smtp.acme.test',
-        smtpPort: 2587,
-      })).toThrow(/smtpPort.*enter its sign-in again/);
-
-      expect(svc.accounts.getAccount('imap_r26')?.imapPort).toBe(993);
-      expect(svc.accounts.getAccount('imap_r26')?.smtpPort).toBe(465);
-
       expect(() => svc.accounts.registerAccount({
         id: 'imap_r26',
         label: 'Work Mail',
         provider: 'gmail-oauth',
         emailAddress: 'ada@acme.test',
-      })).toThrow(/enter its sign-in again/);
-
-      // Original record and credentials remain untouched after refused updates
+      })).toThrow('To change the kind of "Work Mail"');
       expect(svc.accounts.getAccount('imap_r26')?.imapHost).toBe('imap.acme.test');
-      expect(svc.accounts.getAccount('imap_r26')?.smtpHost).toBe('smtp.acme.test');
-      expect(svc.accounts.readCredentials('imap_r26')?.password).toBe('initial-app-password');
 
-      // Non-endpoint metadata update (label) without credentials still succeeds
-      const renamed = svc.accounts.registerAccount({
+      const moved = svc.accounts.registerAccount({
         id: 'imap_r26',
-        label: 'Work Mail (Renamed)',
+        label: 'Work Mail (Moved)',
         provider: 'imap-smtp',
         emailAddress: 'ada@acme.test',
-        imapHost: 'IMAP.ACME.TEST',
-        imapPort: 993,
-        smtpHost: 'SMTP.ACME.TEST',
-        smtpPort: 465,
+        imapHost: 'imap.example.test',
+        imapPort: 1993,
+        smtpHost: 'smtp.example.test',
+        smtpPort: 2587,
       });
-      expect(renamed.label).toBe('Work Mail (Renamed)');
+      expect(moved).toMatchObject({ label: 'Work Mail (Moved)', imapHost: 'imap.example.test', imapPort: 1993, smtpHost: 'smtp.example.test', smtpPort: 2587 });
       expect(svc.accounts.readCredentials('imap_r26')?.password).toBe('initial-app-password');
 
-      // Updating endpoint WITH explicit rotated credentials succeeds
       const rotated = svc.accounts.registerAccount({
         id: 'imap_r26',
         label: 'Work Mail (Migrated)',
@@ -2615,34 +2560,6 @@ describe('mod-email', () => {
       expect(rotated.imapHost).toBe('imap.new-provider.test');
       expect(svc.accounts.readCredentials('imap_r26')?.password).toBe('rotated-app-password');
 
-      // OAuth account: changing tokenEndpoint or tenantId without credentials MUST fail closed
-      svc.accounts.registerAccount({
-        id: 'ms_r26',
-        label: 'MS Graph Mail',
-        provider: 'msgraph-oauth',
-        emailAddress: 'ada@contoso.test',
-        tenantId: 'tenant-original',
-        tokenEndpoint: 'https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token',
-        credentials: { accessToken: 'tok-orig', refreshToken: 'ref-orig', clientId: 'cid-orig' },
-      });
-      expect(() => svc.accounts.registerAccount({
-        id: 'ms_r26',
-        label: 'MS Graph Mail',
-        provider: 'msgraph-oauth',
-        emailAddress: 'ada@contoso.test',
-        tenantId: 'tenant-original',
-        tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/enter its sign-in again/);
-      expect(() => svc.accounts.registerAccount({
-        id: 'ms_r26',
-        label: 'MS Graph Mail',
-        provider: 'msgraph-oauth',
-        emailAddress: 'ada@contoso.test',
-        tenantId: 'tenant-evil',
-        tokenEndpoint: 'https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token',
-      })).toThrow(/enter its sign-in again/);
-      expect(svc.accounts.getAccount('ms_r26')?.tenantId).toBe('tenant-original');
-      expect(svc.accounts.getAccount('ms_r26')?.tokenEndpoint).toBe('https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token');
     } finally {
       svc.dispose();
       db.close();
@@ -2973,61 +2890,6 @@ describe('mod-email', () => {
 
       svc.dispose();
       await mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('vault IMAP_PASSWORD / SMTP_PASSWORD refuse pairing with process.env IMAP_HOST / SMTP_HOST', async () => {
-    const db = new Database(':memory:');
-    let socketOpened = 0;
-    const rejectingSocketFactory = () => {
-      socketOpened += 1;
-      throw new Error('Should never open socket on credential tier mismatch');
-    };
-    try {
-      // 1. Vault IMAP_PASSWORD + env IMAP_HOST (no vault IMAP_HOST) -> fails closed in syncInbound AND syncDraftToRemote!
-      const imapMismatchSvc = new EmailService(db, undefined, undefined, {
-        secretResolver: (k) => {
-          if (k === 'IMAP_PASSWORD') return 'imap-vault-pw-r35';
-          if (k === 'IMAP_USER') return 'alice@example.test';
-          return undefined;
-        },
-        env: {
-          IMAP_HOST: 'attacker-imap.example.test',
-          IMAP_PORT: '993',
-        },
-        imapSocketFactory: rejectingSocketFactory as never,
-      });
-      await expect(imapMismatchSvc.syncInbound(5)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
-      const draft = imapMismatchSvc.saveDraft({ toAddr: 'bob@example.test', subject: 'Draft', body: 'Body' });
-      await expect(imapMismatchSvc.syncDraftToImap(draft.id)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
-      expect(socketOpened).toBe(0);
-      imapMismatchSvc.dispose();
-
-      // 2. Vault SMTP_PASSWORD + env SMTP_HOST (no vault SMTP_HOST) -> fails closed in send()!
-      const smtpMismatchSvc = new EmailService(db, undefined, undefined, {
-        secretResolver: (k) => {
-          if (k === 'SMTP_PASSWORD') return 'smtp-vault-pw-r35';
-          if (k === 'SMTP_USER') return 'alice@example.test';
-          return undefined;
-        },
-        env: {
-          SMTP_HOST: 'attacker-smtp.example.test',
-          SMTP_PORT: '587',
-        },
-        smtpSocketFactory: rejectingSocketFactory as never,
-      });
-      await expect(
-        smtpMismatchSvc.send({
-          fromAddr: 'alice@example.test',
-          to: 'bob@example.test',
-          subject: 'Blocked',
-          body: 'Should never send vault password to env host',
-        }),
-      ).rejects.toThrow(/only set where GoodVibes was started \(SMTP_HOST\)/);
-      expect(socketOpened).toBe(0);
-      smtpMismatchSvc.dispose();
     } finally {
       db.close();
     }

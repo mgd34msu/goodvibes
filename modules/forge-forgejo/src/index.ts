@@ -111,7 +111,7 @@ function validateForgejoBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('FORGEJO_API_BASE'));
   }
-  const safe = assertSafeServiceBaseUrl(raw, 'Forgejo API base');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Forgejo');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -127,7 +127,6 @@ export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -146,7 +145,7 @@ export class ForgejoService {
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateForgejoBaseUrl(rawBase);
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(safeBase, 'Forgejo API base', {
+      return resolveSafeServiceDestination(safeBase, 'the address of Forgejo', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
         signal: this.options?.stop,
       });
@@ -159,7 +158,6 @@ export class ForgejoService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
     });
   }
 

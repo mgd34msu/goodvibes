@@ -135,7 +135,7 @@ function onClick(event: MouseEvent): void {
   countPress(event.detail > 1);
   const control = controlOf(event.target);
   // A key on a button, or a label for its checkbox, makes a click as well: those have no number.
-  if (event.detail > 0 && ((control && isForAnother(event)) || (event.detail > 1 && control !== clicked))) {
+  if (event.detail > 0 && (isForAnother(event) || (event.detail > 1 && control !== clicked))) {
     event.preventDefault();
     event.stopImmediatePropagation();
     return;

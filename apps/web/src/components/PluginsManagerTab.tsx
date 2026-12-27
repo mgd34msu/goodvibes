@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
+import { usePlaceState } from '../lib/page-place.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -326,14 +327,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [error, setError] = useState<string | null>(null);
 
   // Install bundle form
-  const [installSourceKind, setInstallSourceKind] = useState<'auto' | BundleSourceKind>('auto');
+  const [installSourceKind, setInstallSourceKind] = usePlaceState<'auto' | BundleSourceKind>('typed.plugins.from', 'auto');
   const [installSource, setInstallSource] = useState('');
   const [installSha256, setInstallSha256] = useState('');
   const [installRef, setInstallRef] = useState('');
 
   // Signed catalog browse form
   const [catalogUrl, setCatalogUrl] = useState('');
-  const [catalogRequireSigned, setCatalogRequireSigned] = useState(true);
+  const [catalogRequireSigned, setCatalogRequireSigned] = usePlaceState('typed.plugins.onlySigned', true);
   const [catalogFingerprints, setCatalogFingerprints] = useState('');
   const [catalogBundles, setCatalogBundles] = useState<readonly CatalogBundleEntry[]>([]);
   const [catalogDrawn, setCatalogDrawn] = useState(LIST_PAGE_ROWS);

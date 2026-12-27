@@ -4,6 +4,7 @@ import { ShieldCheck } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UserWorkspaceRole } from '@goodvibes/contracts';
 import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -112,11 +113,11 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [status, setStatus] = useState<OidcStatusSnapshot>();
   /** What was changed here and isn't saved yet: what is stored doesn't go over it. */
-  const [typed, setTyped] = useState<Partial<OidcForm>>({});
+  const [typed, setTyped] = usePlaceState<Partial<OidcForm>>('typed.oidc', {});
   const [clientSecret, setClientSecret] = useState('');
   /** What the last save did to the secret of another address. */
   const [removal, setRemoval] = useState<string>();
-  const [isForAll, setForAll] = useState(false);
+  const [isForAll, setForAll] = usePlaceState('typed.oidc.isForAll', false);
   const [account, setAccount] = useState('');
   /** How many of the blocked accounts are drawn. */
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);

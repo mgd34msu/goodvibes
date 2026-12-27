@@ -36,6 +36,7 @@ import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
@@ -182,8 +183,8 @@ export function SettingsModal(props: {
 
   // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
-  const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
-  const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
+  const [ruleAction, setRuleAction] = usePlaceState<'allow' | 'deny'>('typed.rules.action', 'allow');
+  const [ruleScope, setRuleScope] = usePlaceState<'always' | 'workspace' | 'session'>('typed.rules.where', 'workspace');
   const [ruleCmdPrefix, setRuleCmdPrefix] = useState('');
   const [rulePathPrefix, setRulePathPrefix] = useState('');
   const [neverRunInput, setNeverRunInput] = useState('');
@@ -905,7 +906,7 @@ export function SettingsModal(props: {
               </div>
             )}</Tab>
 
-            {section === 'permissions' && (
+            <Tab id="permissions" shown={section}>{section === 'permissions' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <AutonomySlider
@@ -1199,7 +1200,7 @@ export function SettingsModal(props: {
                   )}
                 </div>
               </div>
-            )}
+            )}</Tab>
 
             <Tab id="voice" shown={section}>{section === 'voice' && isEverythingHere && (
               <div className="gv-dest-stack">
@@ -1247,7 +1248,7 @@ export function SettingsModal(props: {
                       {SPEECH_WORDS.isOff}
                     </SwitchedOff>
                   )}
-                  <SpeechServices client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
+                  <SpeechServices where="settings" client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
                   <Field label={SPEECH_WORDS.reader}>
                     <select
                       className="gv-select"

@@ -4,6 +4,7 @@ import { Activity, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-reac
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings } from '../lib/readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -261,7 +262,7 @@ export function DiagnosticsPanel({ client, connected, sessions, undelivered, onN
   readonly undelivered: number | undefined;
   readonly onNotify: Notify;
 }) {
-  const [part, setPart] = useState<'overview' | 'observe' | 'ops' | 'oidc'>('overview');
+  const [part, setPart] = usePlaceState<'overview' | 'observe' | 'ops' | 'oidc'>('diagnostics', 'overview');
 
   return (
     <div className="gv-dest-stack">

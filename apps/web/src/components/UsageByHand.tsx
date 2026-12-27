@@ -1,7 +1,7 @@
 /** Adds use of a model to the history that GoodVibes did not see itself. */
-import { useState } from 'react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, DriverIdSchema, type DriverId, type SessionRecord } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Fold } from './Fold.tsx';
@@ -28,7 +28,7 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
   readonly sessions: readonly SessionRecord[];
   readonly onNotify: Notify;
 }) {
-  const [typed, setTyped] = useState(NOTHING);
+  const [typed, setTyped] = usePlaceState('typed.usage.byHand', NOTHING);
   const { act, isBusy } = useAct(client, onNotify, () => setTyped(NOTHING));
   const chat = sessions.find(({ id }) => id === typed.sessionId);
   const program = typed.program ?? chat?.driverId ?? 'native';

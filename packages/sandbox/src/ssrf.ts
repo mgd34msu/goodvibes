@@ -506,7 +506,7 @@ export async function readBoundedJsonStrict(resp: Response, maxBytes: number, la
 /**
  * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (fail-closed)
  * returning both the parsed URL and its verified IP addresses for pinned connection establishment.
- * `allowUnresolvedDns` is for saving an address only, never for connecting to it. `signal` ends the waiting at once.
+ * `allowUnresolvedDns` is for saving an address, or for one that a proxy connects to, never for connecting to it from here. `signal` ends the waiting at once.
  */
 export async function resolveSafePublicDestination(
   raw: string,

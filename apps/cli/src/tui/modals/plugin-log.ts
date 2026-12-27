@@ -1,6 +1,6 @@
 /** Drawing a plugin's log: its last lines beside the list of plugins, and all of it on a page of its own, after what the plugin shows. */
 import type { PluginLog, PluginLogLine, PluginScreen, PluginText } from '@goodvibes/contracts';
-import { sanitizeDisplayText, stripAllAnsi } from '../ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi, withLinesAsTheyEnded } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -50,7 +50,7 @@ export function pluginLogKey({ pluginId, isOpen, scrollBack, problem, log }: Plu
 
 export function logRowsOf(lines: readonly PluginLogLine[], width: number): LogRow[] {
   return lines.flatMap(({ level, message, timestamp }) =>
-    stripAllAnsi(`${writtenAt(timestamp)} ${level} ${message}`.replaceAll('\r\n', '\n'))
+    stripAllAnsi(`${writtenAt(timestamp)} ${level} ${withLinesAsTheyEnded(message)}`)
       .split('\n')
       .flatMap((line) => wrapAnsiLine(line, width))
       .map((text) => ({ text, level })));
@@ -90,7 +90,7 @@ function pageRowsOf(view: PluginLogView, screen: PluginScreen, width: number): r
   const { pluginId } = view;
   if (drawnTexts?.screen !== screen || drawnTexts.pluginId !== pluginId || drawnTexts.width !== width) {
     const rows = textsOf(screen, pluginId).flatMap(({ key, text }) =>
-      stripAllAnsi(`${key}: ${text}`.replaceAll('\r\n', '\n'))
+      stripAllAnsi(`${key}: ${withLinesAsTheyEnded(text)}`)
         .split('\n')
         .flatMap((line) => wrapAnsiLine(line, width))
         .map((row) => ({ text: row, level: 'info' })));

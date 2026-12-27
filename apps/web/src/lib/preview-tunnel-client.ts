@@ -1,6 +1,6 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
-import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
+import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl, reachableHost } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { makePageSafe } from './safe-page.ts';
 import { SandboxedHtmlHardeningError } from './sandbox-html-csp.ts';
@@ -219,7 +219,7 @@ export function resolvePreviewTunnelUrl(
   const isRelay = transport === 'relay' || route?.kind === 'relay';
   const isRemote = isRelay || (route !== null && route !== undefined && route.kind !== 'loopback');
   if (!isRemote) {
-    return { url: trimmed, tunneled: false, mode: 'direct' };
+    return { url: trimmed.replace(/^https?:\/\/\[::1\]/i, reachableHost), tunneled: false, mode: 'direct' };
   }
   const target = extractPreviewTargetPort(trimmed);
   if (!target) {

@@ -183,6 +183,9 @@ export function setTrustedFolderCheck(check: (folder: string) => boolean): void 
   isTrustedByPerson = check;
 }
 
+/** Whether the person trusts a folder. */
+export const isTrustedFolder = (folder: string): boolean => isTrustedByPerson(folder);
+
 interface Repository {
   readonly project: string;
   readonly own: string;

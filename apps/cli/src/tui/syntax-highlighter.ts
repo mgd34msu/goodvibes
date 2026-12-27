@@ -382,22 +382,20 @@ function isDigit(code: number): boolean {
   return code >= 48 && code <= 57;
 }
 
+/** Not `console`: there `#` stands in front of what is typed. */
+const HASH_COMMENT_LANGS: ReadonlySet<string> = new Set([
+  'py', 'python', 'sh', 'bash', 'zsh', 'shell', 'fish', 'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'properties', 'env', 'dotenv',
+  'rb', 'ruby', 'perl', 'pl', 'r', 'julia', 'jl', 'elixir', 'ex', 'exs', 'nix', 'powershell', 'ps1', 'pwsh',
+  'dockerfile', 'docker', 'make', 'makefile', 'cmake', 'nginx', 'gitignore',
+]);
+
 /**
  * Synchronous linear-time $O(N)$ fallback tokenizer resolving through the same `SyntaxRole`
  * map as tree-sitter. Uses bounded index scanning (zero regex backtracking) and skips
  * tokenization on ultra-long lines to guarantee the TUI event loop can never freeze.
  */
 export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
-  const lower = lang.toLowerCase();
-  const hashComments =
-    lower === 'py'
-    || lower === 'python'
-    || lower === 'sh'
-    || lower === 'bash'
-    || lower === 'zsh'
-    || lower === 'yaml'
-    || lower === 'yml'
-    || lower === 'toml';
+  const hashComments = HASH_COMMENT_LANGS.has(lang.toLowerCase());
 
   return code.split('\n').map((line) => {
     if (line.length === 0) return [];
@@ -422,8 +420,8 @@ export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
     while (i < len) {
       const ch = line.charCodeAt(i);
 
-      // Hash line comments (Python, Shell, YAML, TOML)
-      if (hashComments && ch === 35 /* # */) {
+      // Behind anything but a blank it belongs to a word, as in `$#` or `page#part`.
+      if (hashComments && ch === 35 /* # */ && (i === 0 || line.charCodeAt(i - 1) === 32 || line.charCodeAt(i - 1) === 9)) {
         flushPlain(i);
         tokens.push({ text: line.slice(i), role: 'comment' });
         plainStart = len;
@@ -433,7 +431,8 @@ export function highlightCodeLinesRegex(code: string, lang = ''): RoleLine[] {
       // C-style line (`//`) and block (`/* ... */`) comments
       if (!hashComments && ch === 47 /* / */ && i + 1 < len) {
         const next = line.charCodeAt(i + 1);
-        if (next === 47 /* / */) {
+        // Behind a colon it is the address of a page.
+        if (next === 47 /* / */ && (i === 0 || line.charCodeAt(i - 1) !== 58 /* : */)) {
           flushPlain(i);
           tokens.push({ text: line.slice(i), role: 'comment' });
           plainStart = len;

@@ -39,7 +39,7 @@ import {
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
-import { knownValuesOfAddress } from '@goodvibes/redaction';
+import { knownValuesOfAddress, secretValuesInAddress } from '@goodvibes/redaction';
 import { asTyped } from '@goodvibes/sandbox';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
@@ -1101,6 +1101,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly asyncExternalRefResolvers = new WeakSet<ExternalSecretRefResolver>();
   private readonly externalRefCache = new Map<string, { readonly scheme: string; readonly value: string; readonly expiresAt: number }>();
   private readonly externalRedactionValues = new Set<string>();
+  /** Which of these are the address of a server, as they were read and as the address alone. */
+  private readonly externalAddresses = new Map<string, string>();
   private readonly inFlightExternalRefs = new Map<string, Promise<string | undefined>>();
   private cacheGeneration = 0;
   private readonly externalRefCacheTtlMs: number;
@@ -1631,6 +1633,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.externalRefResolvers.clear();
     this.externalRefCache.clear();
     this.externalRedactionValues.clear();
+    this.externalAddresses.clear();
     this.inFlightExternalRefs.clear();
   }
 
@@ -2446,19 +2449,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Return all stored plaintext values AND extracted sensitive leaf fields from JSON-serialized
    * vault blobs (`payments.card.*`, `email.account.*`, `calendar.account.*`, `mcp.*`) so redaction
-   * guarantees zero leakage across all surfaces. The name of the server in an address entered for one stays readable.
+   * guarantees zero leakage across all surfaces.
    */
   allSecretValuesForRedaction(): string[] {
     this.syncFromDiskIfChanged();
     const out = new Set<string>();
     for (const [key, entry] of Object.entries(this.entries)) {
-      if (classifyCredentialScope(key)?.isOpen) continue;
-      const address = savedServerAddress(key, entry.value);
-      if (address === undefined) collectRedactionStringsFromValue(entry.value, out);
-      else for (const known of knownValuesOfAddress(address)) out.add(known);
-      // The address may be kept in another program, such as 1Password.
-      const kept = savedServerAddress(key, this.externalRefCache.get(entry.value.trim())?.value ?? '');
-      if (kept !== undefined) for (const known of knownValuesOfAddress(kept)) this.externalRedactionValues.add(known);
+      if (!classifyCredentialScope(key)?.isOpen) collectRedactionStringsFromValue(entry.value, out);
     }
     const now = this.nowFn();
     for (const [ref, cached] of this.externalRefCache.entries()) {
@@ -2473,8 +2470,34 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return [...out];
   }
 
-  private recordExternalRedactionValue(value: string): void {
+  /** The hidden values as a log uses them: of the address entered for a server its name can be read. */
+  withServersShown(values: readonly string[]): string[] {
+    return this.withoutAddresses(values, knownValuesOfAddress);
+  }
+
+  /** The hidden values that are secret by themselves: the address entered for a server is not, a password or key in it is. */
+  withoutServers(values: readonly string[]): string[] {
+    return this.withoutAddresses(values, secretValuesInAddress);
+  }
+
+  private withoutAddresses(values: readonly string[], instead: (address: string) => readonly string[]): string[] {
+    const addresses = new Map(this.externalAddresses);
+    for (const [key, { value }] of Object.entries(this.entries)) {
+      const address = savedServerAddress(key, value);
+      if (address !== undefined) addresses.set(value, address).set(value.trim(), address);
+    }
+    const out = new Set(values);
+    const found = [...addresses].flatMap(([value, address]) => (out.delete(value) ? instead(address) : []));
+    return [...out, ...found];
+  }
+
+  /** `ref` is where the value is kept, such as `op://…`. */
+  private recordExternalRedactionValue(value: string, ref: string): void {
     if (!value) return;
+    for (const [key, entry] of Object.entries(this.entries)) {
+      const address = entry.value.trim() === ref ? savedServerAddress(key, value) : undefined;
+      if (address !== undefined) this.externalAddresses.set(value, address).set(value.trim(), address);
+    }
     const extracted = new Set<string>();
     collectRedactionStringsFromValue(value, extracted);
     for (const secretStr of extracted) {
@@ -2486,6 +2509,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         const oldest = this.externalRedactionValues.values().next();
         if (oldest.done) break;
         this.externalRedactionValues.delete(oldest.value);
+        this.externalAddresses.delete(oldest.value);
       }
     }
   }
@@ -2563,7 +2587,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
   private putCachedExternalRef(scheme: string, ref: string, value: string, ttlMs: number): void {
     if (value.length > 0) {
-      this.recordExternalRedactionValue(value);
+      this.recordExternalRedactionValue(value, ref);
     }
     if (ttlMs <= 0 || value.length === 0) return;
     const writeNow = this.nowFn();
@@ -2674,7 +2698,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       const tracked = Promise.resolve(result)
         .then((resolved) => {
           if (typeof resolved === 'string' && resolved.length > 0) {
-            this.recordExternalRedactionValue(resolved);
+            this.recordExternalRedactionValue(resolved, trimmedRef);
             if (
               ttlMs > 0
               && inFlightGeneration === this.cacheGeneration
@@ -2703,7 +2727,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       return undefined;
     }
     if (typeof result === 'string' && result.length > 0) {
-      this.recordExternalRedactionValue(result);
+      this.recordExternalRedactionValue(result, trimmedRef);
       if (this.externalRefCacheTtlMs > 0) {
         this.putCachedExternalRef(scheme, trimmedRef, result, this.externalRefCacheTtlMs);
       }
@@ -2843,7 +2867,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       const bypassGeneration = this.cacheGeneration;
       const resolved = await callResolver();
       if (typeof resolved === 'string' && resolved.length > 0) {
-        this.recordExternalRedactionValue(resolved);
+        this.recordExternalRedactionValue(resolved, ref);
         if (
           effectiveTtlMs > 0
           && bypassGeneration === this.cacheGeneration
@@ -2869,7 +2893,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         .then(() => callResolver())
         .then((resolved) => {
           if (typeof resolved === 'string' && resolved.length > 0) {
-            this.recordExternalRedactionValue(resolved);
+            this.recordExternalRedactionValue(resolved, ref);
             if (
               inFlightGeneration === this.cacheGeneration
               && this.inFlightExternalRefs.get(inFlightKey) === req
@@ -2891,7 +2915,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
     const resolved = await callResolver();
     if (typeof resolved === 'string' && resolved.length > 0) {
-      this.recordExternalRedactionValue(resolved);
+      this.recordExternalRedactionValue(resolved, ref);
     }
     return resolved;
   }

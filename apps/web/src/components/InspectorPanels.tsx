@@ -1531,6 +1531,7 @@ export function InspectorPanels(props: {
                     <FramedPreview
                       key={`${effectivePreviewUrl}-${previewNonce}`}
                       url={effectivePreviewUrl}
+                      isFromService={resolvedPreview?.tunneled === true}
                       title={currentPreview.title}
                       viewportMode={viewportMode}
                     />

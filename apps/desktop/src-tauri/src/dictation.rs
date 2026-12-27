@@ -12,13 +12,11 @@ use std::time::{Duration, Instant};
 use crate::discovery::resolve_v4_home;
 use crate::kept_dictations::{mend_wav, Kept, WAV_HEADER_BYTES};
 use crate::media::{
-    command_exists_in_path, resolve_whisper_model_candidates, select_speech_backend,
-    spoken_language, whisper_language, DesktopSpeechResult, SpeechBackendPlan,
+    resolve_whisper_model_candidates, select_speech_backend, spoken_language, whisper_language,
+    DesktopSpeechResult, SpeechBackendPlan,
 };
 use crate::{outside, sanitize_notification_text};
 
-/// `hear` ends when it has understood nothing new for so many seconds.
-const SILENCE_SECS: &str = "5";
 /// After a pause this long, `hear` may begin again with only what was said since.
 const PAUSE: Duration = Duration::from_secs(1);
 /// `hear` writes down the last words a moment after they were said.
@@ -315,9 +313,8 @@ pub(crate) fn dictate_with_hear(
     microphone: &Microphone,
 ) -> DesktopSpeechResult {
     const BACKEND: &str = "macos-hear";
-    let mut child = match start(
-        outside::command(program).args(["-p", "-d", "-t", SILENCE_SECS, "-l", language]),
-    ) {
+    // Without a time of silence after which it would end by itself
+    let mut child = match start(outside::command(program).args(["-p", "-d", "-l", language])) {
         Ok(child) => child,
         Err(reason) => return unavailable(BACKEND, reason),
     };
@@ -367,7 +364,7 @@ fn record_command(recorder: &str) -> Command {
         }
         _ => {
             let (format, device) = if std::env::consts::OS == "macos" {
-                ("avfoundation", ":0")
+                ("avfoundation", ":default")
             } else {
                 ("pulse", "default")
             };
@@ -490,7 +487,7 @@ fn keep(kept: &Kept, result: DesktopSpeechResult) -> DesktopSpeechResult {
 fn speech_plan(language: &str) -> Result<SpeechBackendPlan, String> {
     let data_dir = resolve_v4_home();
     let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
-    select_speech_backend(std::env::consts::OS, command_exists_in_path, || {
+    select_speech_backend(std::env::consts::OS, |tool| outside::find(tool).is_some(), || {
         resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
             .into_iter()
             .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))

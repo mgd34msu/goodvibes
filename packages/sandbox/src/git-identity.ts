@@ -436,6 +436,35 @@ export function lineFor(key: string, value: string | null): string {
   return `[${section}${part === undefined ? '' : ` "${part.replace(/[\\"]/g, '\\$&')}"`}]\n\t${name}${value === null ? '' : ` = ${quoted(value)}`}\n`;
 }
 
+/** Keys and values byte for byte, each byte as one character. */
+type EverySetting = ReadonlyArray<{ readonly key: string; readonly value: string | null }>;
+let lastEvery: { readonly folder: string; readonly at: number; readonly settings: EverySetting } | undefined;
+
+/**
+ * All that the person and the computer have set for Git in a folder, also under a condition. Passwords can be among it, so it is only
+ * for what reaches a server for the person. It is read again after a minute, and after `forgetGitSettings`.
+ */
+export function everyGitSetting(folder: string): EverySetting {
+  if (lastEvery?.folder === folder && Math.abs(Date.now() - lastEvery.at) < 60_000) return lastEvery.settings;
+  const env = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']
+    .flatMap((name) => (process.env[name] ? [`${name}=${process.env[name]}`] : name === 'HOME' ? [`HOME=${homedir()}`] : []));
+  const { bytes, fault } = runConfig(['--show-scope', '--includes', '-z', '--list'], folder, env);
+  if (!bytes) throw new Error(`Git can't read the settings: ${fault}`);
+  const fields = bytes.toString('latin1').split('\0');
+  const settings = fields.flatMap((entry, i) => {
+    if (i % 2 === 0 || !/^(?:system|global)$/.test(fields[i - 1]!)) return [];
+    const cut = entry.indexOf('\n');
+    const key = cut < 0 ? entry : entry.slice(0, cut);
+    // What they include is listed as well.
+    return /^include(?:if)?\./.test(key) ? [] : [{ key, value: cut < 0 ? null : entry.slice(cut + 1) }];
+  });
+  lastEvery = { folder, at: Date.now(), settings };
+  return settings;
+}
+
+/** For after something has failed: the person may change them before they try it again. */
+export const forgetGitSettings = (): void => { lastEvery = undefined; };
+
 /**
  * The text of a settings file that stands for these ones, and behind it the files that it includes under a condition, which are
  * called by their number, with `prefix` before it. `write` says what is written for a setting, and whether a file is included.

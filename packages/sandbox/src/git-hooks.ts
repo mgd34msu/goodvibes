@@ -5,10 +5,10 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
-import { pythonEnvironment, quote } from './git-filters.ts';
+import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
-import { relayedHook } from './git-relay.ts';
+import { quote, relayedHook, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -182,6 +182,7 @@ export interface CommitHookEnd {
  */
 export class HooksUnderWay {
   protected isOver = false;
+  protected relay?: GitRelay | undefined;
 
   constructor(
     /** Git looks for the hooks in here. */
@@ -251,7 +252,7 @@ export class HooksUnderWay {
     const [script, name] = this.note('running')?.split(' ') ?? [];
     if (!name) {
       // No further hook starts. If Git itself takes its time, it can still be ended.
-      if (force) endGit(this.pid);
+      if (force) endGit(this.pid, this.relay);
       return;
     }
     const all = listProcesses();
@@ -398,8 +399,9 @@ rm -f ${at('running')}
   }
 
   /** To be told once Git runs. */
-  begun(pid: number): void {
+  begun(pid: number, relay?: GitRelay): void {
     this.pid = pid;
+    this.relay = relay;
     this.ownFolder.begun(pid);
     for (const keepFor of this.keepFor) keepFor(pid);
   }
@@ -427,8 +429,15 @@ function nearestFrom(all: readonly SeenProcess[], pid: number, fits: (one: SeenP
 }
 
 /** Tells Git itself to end, for it takes its locks away then. `pid` is what it was started through. False when it isn't there. */
-export function endGit(pid: number): boolean {
-  const found = nearestFrom(listProcesses(), pid, (one) => one.name === 'git');
+export function endGit(pid: number, relay?: GitRelay): boolean {
+  let from = pid;
+  try {
+    // What the relay has started for it can be a Git as well.
+    if (relay) from = Number(readFileSync(relay.number, 'utf8')) || pid;
+  } catch {
+    // It hasn't begun.
+  }
+  const found = nearestFrom(listProcesses(), from, (one) => one.name === 'git');
   signal(found, 'SIGTERM');
   return found.length > 0;
 }

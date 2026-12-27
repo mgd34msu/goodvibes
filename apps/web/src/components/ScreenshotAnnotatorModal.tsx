@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowUpRight, Check, Pencil, RotateCcw, Square, Trash2, X } from 'lucide-react';
-import type { DesktopScreenshotResult } from '../lib/desktop-actions.ts';
+import { fileSizeText } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 
 export type AnnotatorTool = 'pen' | 'rect' | 'arrow';
@@ -84,9 +84,9 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: AnnotatorStroke): voi
 
 export interface ScreenshotAnnotatorModalProps {
   readonly open: boolean;
-  readonly screenshot: DesktopScreenshotResult | null;
+  readonly screenshot: File | null;
   readonly onClose: () => void;
-  readonly onAttach: (annotatedDataUrl: string) => void;
+  readonly onAttach: (picture: File) => void;
 }
 
 export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
@@ -96,7 +96,9 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
   const [strokeWidth, setStrokeWidth] = useState<number>(4);
   const [strokes, setStrokes] = useState<readonly AnnotatorStroke[]>([]);
   const [draftStroke, setDraftStroke] = useState<AnnotatorStroke | null>(null);
-  const [imageReady, setImageReady] = useState(false);
+  /** Known once the picture is there. */
+  const [size, setSize] = useState<{ readonly width: number; readonly height: number }>();
+  const [problem, setProblem] = useState<string>();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseImageRef = useRef<HTMLImageElement | null>(null);
@@ -109,29 +111,34 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
   useEffect(() => {
     setStrokes([]);
     setDraftStroke(null);
-    setImageReady(false);
+    setSize(undefined);
+    setProblem(undefined);
     baseImageRef.current = null;
-    if (!open || !screenshot?.dataUrl) return;
+    if (!open || !screenshot) return;
     if (typeof Image === 'undefined') return;
     let cancelled = false;
+    const url = URL.createObjectURL(screenshot);
     const img = new Image();
     img.onload = () => {
       if (cancelled) return;
       baseImageRef.current = img;
-      setImageReady(true);
+      setSize({ width: img.naturalWidth, height: img.naturalHeight });
     };
-    img.src = screenshot.dataUrl;
+    img.onerror = () => {
+      if (!cancelled) setProblem('This picture can’t be shown here. You can still attach it.');
+    };
+    img.src = url;
     return () => {
       cancelled = true;
+      URL.revokeObjectURL(url);
     };
-  }, [open, screenshot?.dataUrl]);
+  }, [open, screenshot]);
 
   const redrawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     const img = baseImageRef.current;
-    if (!canvas || !img) return;
-    const width = img.naturalWidth || screenshot?.width || 800;
-    const height = img.naturalHeight || screenshot?.height || 500;
+    if (!canvas || !img || !size) return;
+    const { width, height } = size;
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
@@ -146,11 +153,9 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
     if (draftStroke) {
       drawStroke(ctx, draftStroke);
     }
-  }, [draftStroke, screenshot?.height, screenshot?.width, strokes]);
+  }, [draftStroke, size, strokes]);
 
-  useEffect(() => {
-    if (imageReady) redrawCanvas();
-  }, [imageReady, redrawCanvas]);
+  useEffect(redrawCanvas, [redrawCanvas]);
 
   if (!open || !screenshot) return null;
 
@@ -175,7 +180,8 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
     setDraftStroke({
       tool,
       color,
-      width: strokeWidth,
+      // As thick as it says on this screen, also when a large picture is shown smaller
+      width: strokeWidth * (e.currentTarget.width / e.currentTarget.getBoundingClientRect().width),
       points: [pt],
     });
   };
@@ -201,18 +207,14 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
 
   const handleAttach = (): void => {
     const canvas = canvasRef.current;
-    if (canvas && imageReady && strokes.length > 0) {
-      try {
-        const exported = canvas.toDataURL('image/png');
-        if (exported.startsWith('data:image/png;base64,')) {
-          onAttach(exported);
-          return;
-        }
-      } catch {
-        // Fallback to raw captured PNG dataUrl
-      }
+    if (!canvas || strokes.length === 0) {
+      onAttach(screenshot);
+      return;
     }
-    onAttach(screenshot.dataUrl);
+    canvas.toBlob((drawnOn) => {
+      if (drawnOn) onAttach(new File([drawnOn], screenshot.name, { type: 'image/png' }));
+      else setProblem('What you drew could not be saved. Try again, or clear it and attach the picture alone.');
+    }, 'image/png');
   };
 
   const modal = (
@@ -225,20 +227,18 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
         aria-modal="true"
         aria-label="Draw on the Screenshot"
         data-testid="screenshot-annotator-modal"
-        style={{ width: 'min(920px, 94vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column', gap: 10 }}
+        style={{ maxWidth: 1200, maxHeight: '90vh', display: 'flex', flexDirection: 'column', gap: 10 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div className="gv-row" style={{ gap: 8 }}>
             <strong>Draw on the Screenshot</strong>
-            {screenshot.width && screenshot.height && (
+            {size && (
               <span className="gv-pill gv-mono">
-                {screenshot.width}×{screenshot.height}
+                {size.width}×{size.height}
               </span>
             )}
-            <span className="gv-pill gv-mono">
-              {Math.max(1, Math.round(screenshot.bytes / 1024))} KB
-            </span>
+            <span className="gv-pill gv-mono">{fileSizeText(screenshot.size)}</span>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
             <kbd className="gv-kbd">Esc</kbd>
@@ -341,6 +341,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
           </div>
         </div>
 
+        {problem && <div className="gv-text-danger" role="alert">{problem}</div>}
         <div
           style={{
             flex: 1,
@@ -359,8 +360,8 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
           <canvas
             ref={canvasRef}
             data-testid="screenshot-annotator-canvas"
-            width={screenshot.width ?? 800}
-            height={screenshot.height ?? 500}
+            width={800}
+            height={500}
             style={{
               maxWidth: '100%',
               maxHeight: '60vh',

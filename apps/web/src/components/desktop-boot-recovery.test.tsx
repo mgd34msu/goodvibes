@@ -798,30 +798,25 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
     }
   });
 
-  test('ScreenshotAnnotatorModal renders annotation toolbar and attaches PNG data URL', async () => {
+  test('ScreenshotAnnotatorModal offers what to draw with and attaches the picture as it was when nothing is drawn', async () => {
     const { doc, rootEl } = installDom();
-    const attached: string[] = [];
+    const picture = new File([new Uint8Array(2048)], 'screenshot-1.png', { type: 'image/png' });
+    const attached: File[] = [];
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
         root.render(
           <ScreenshotAnnotatorModal
             open
-            screenshot={{
-              dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
-              width: 640,
-              height: 480,
-              bytes: 2048,
-            }}
+            screenshot={picture}
             onClose={() => {}}
-            onAttach={(url) => attached.push(url)}
+            onAttach={(file) => attached.push(file)}
           />,
         );
         await flushMicrotasks();
       });
 
       expect(doc.body.textContent).toContain('Draw on the Screenshot');
-      expect(doc.body.textContent).toContain('640×480');
       expect(doc.body.textContent).toContain('Box');
       expect(doc.body.textContent).toContain('Arrow');
 
@@ -829,7 +824,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         findButtonByText(doc.body, 'Attach to Chat').click();
         await flushMicrotasks();
       });
-      expect(attached).toEqual(['data:image/png;base64,iVBORw0KGgo=']);
+      expect(attached).toEqual([picture]);
     } finally {
       act(() => root.unmount());
     }

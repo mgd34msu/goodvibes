@@ -38,10 +38,9 @@ pub use hosts::{
 };
 pub use installed::{daemon_binary_candidates, newest_first};
 pub use media::{
-    build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
-    parse_screenshot_mode, read_bounded_png_file, resolve_whisper_model_candidates,
-    select_screenshot_backend, select_speech_backend, DesktopSpeechResult, ScreenshotBackend,
-    ScreenshotCaptureResult, ScreenshotMode, SpeechBackendPlan, MAX_SCREENSHOT_BYTES,
+    parse_screenshot_mode, resolve_whisper_model_candidates, select_screenshot_backend,
+    select_speech_backend, DesktopSpeechResult, ScreenshotBackend, ScreenshotMode,
+    SpeechBackendPlan,
 };
 pub use preview_window::{
     format_preview_window_title, validate_preview_window_url, PREVIEW_WINDOW_LABEL,
@@ -74,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
     ask_to_start_without_secrets, ensure_local_daemon_and_notify, get_last_boot_error,
@@ -86,7 +85,7 @@ use dictation::{
 };
 use kept_dictations::{kept_dictations_blocking, Kept, KeptDictation};
 use discovery::discover_daemon_blocking;
-use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
+use files::{open_with_system, open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use saved_files::{
@@ -185,21 +184,11 @@ fn get_desktop_info() -> DesktopInfo {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let safe = validate_external_url(&url)?;
-    #[cfg(target_os = "linux")]
-    let cmd = {
-        let mut c = outside::command("xdg-open");
-        c.arg(&safe);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let cmd = {
-        let mut c = outside::command("open");
-        c.arg(&safe);
-        c
-    };
-    spawn_and_reap(cmd).map_err(|e| format!("Failed to open URL: {e}"))
+async fn open_external_url(url: String) -> Result<(), String> {
+    let address = validate_external_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || open_with_system(address, None))
+        .await
+        .map_err(|e| format!("This computer did not open it: {e}"))?
 }
 
 /// Every window tells of the same thing with the same `tag`, and the first one is shown.
@@ -291,15 +280,17 @@ async fn close_preview_window(app: tauri::AppHandle) -> Result<bool, String> {
         .map_err(|e| format!("Failed to join close preview window task: {e}"))?
 }
 
+/// The bytes of a PNG, and none when the person gave it up.
 #[tauri::command]
 async fn capture_desktop_screenshot(
     mode: Option<String>,
-) -> Result<ScreenshotCaptureResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         capture_desktop_screenshot_blocking(mode.as_deref())
     })
     .await
-    .map_err(|e| format!("Failed to join screenshot capture task: {e}"))?
+    .map_err(|e| format!("The picture of the screen could not be taken: {e}"))?
+    .map(|picture| tauri::ipc::Response::new(picture.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -469,19 +460,9 @@ pub(crate) fn emit_webview_app_event<T: Serialize>(
     event_name: &str,
     payload: &T,
 ) {
-    let _ = app.emit(event_name, payload);
-    if let (Ok(js_name), Ok(raw_detail)) = (
-        serde_json::to_string(event_name),
-        serde_json::to_string(payload),
-    ) {
-        let js_detail = escape_js_json_literal(&raw_detail);
-        let script = format!(
-            "window.dispatchEvent(new CustomEvent({js_name}, {{ detail: {js_detail} }}));"
-        );
-        for (label, win) in app.webview_windows() {
-            if label != PREVIEW_WINDOW_LABEL {
-                let _ = win.eval(&script);
-            }
+    for (label, win) in app.webview_windows() {
+        if label != PREVIEW_WINDOW_LABEL {
+            emit_webview_window_event(&win, event_name, payload);
         }
     }
 }
@@ -491,7 +472,6 @@ fn emit_webview_window_event<T: Serialize>(
     event_name: &str,
     payload: &T,
 ) {
-    let _ = win.emit_to(win.label(), event_name, payload);
     if let (Ok(js_name), Ok(raw_detail)) = (
         serde_json::to_string(event_name),
         serde_json::to_string(payload),
@@ -503,19 +483,18 @@ fn emit_webview_window_event<T: Serialize>(
     }
 }
 
-fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow, hash_route: &str) {
+fn deliver_deep_link_to_window(win: &tauri::WebviewWindow, hash_route: &str) {
     focus_window(win);
     if let Ok(js_hash) = serde_json::to_string(hash_route) {
         let _ = win.eval(format!(
             "window.location.hash = {js_hash}; window.dispatchEvent(new CustomEvent('goodvibes:deep-link', {{ detail: {js_hash} }}));"
         ));
     }
-    let _ = app.emit("goodvibes:deep-link", hash_route);
 }
 
 fn dispatch_runtime_deep_link(app: &tauri::AppHandle, hash_route: String) {
     if let Some(win) = find_primary_window(app) {
-        deliver_deep_link_to_window(app, &win, &hash_route);
+        deliver_deep_link_to_window(&win, &hash_route);
     } else if SETUP_COMPLETE.load(Ordering::Acquire) {
         let handle = app.clone();
         std::thread::spawn(move || {
@@ -531,7 +510,7 @@ async fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, St
     let route = parse_deep_link_route(&url)?;
     let hash_route = route.trim_start_matches("index.html").to_string();
     if let Some(win) = find_primary_window(&app) {
-        deliver_deep_link_to_window(&app, &win, &hash_route);
+        deliver_deep_link_to_window(&win, &hash_route);
         return Ok(hash_route);
     }
     let route_for_window = hash_route.clone();

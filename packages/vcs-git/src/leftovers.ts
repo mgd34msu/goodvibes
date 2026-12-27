@@ -1,6 +1,6 @@
 import { closeSync, fstatSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { openFolder, Pace, readProcesses, TO_READ, type HeldFolder } from '@goodvibes/sandbox';
+import { openFolder, Pace, readProcesses, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
 import { readAndClose } from './held-files.ts';
 
 /** What is left when GoodVibes is ended by force. Before version 4.5.0 it had all its temporary files in the Git folder. */
@@ -25,11 +25,49 @@ function isLockOfNobody(folder: HeldFolder): boolean {
 const looked = new Set<string>();
 
 /** Clears up in a Git folder, once per start of GoodVibes. What a Git still works with stays until the next one. */
-export function clearLeftovers(gitDir: string): void {
-  if (looked.has(gitDir)) return;
-  looked.add(gitDir);
+export function clearLeftovers(gitDir: string, commonDir = gitDir): void {
   // Nothing waits for it.
-  void clear(gitDir).catch(() => {});
+  if (!looked.has(gitDir)) void clear(gitDir).catch(() => {});
+  if (!looked.has(commonDir)) void clearLeftContents(commonDir).catch(() => {});
+  looked.add(gitDir).add(commonDir);
+}
+
+/** The processes from before GoodVibes was started, each with its variables, and whether something still works with what is called so. */
+async function findUsers(): Promise<(name: string) => boolean> {
+  // macOS doesn't show with what its own Git works.
+  const isGit = /^(?:\S*\/)?git\s/;
+  const running = (await readProcesses()).filter(({ startedAt }) => startedAt < performance.timeOrigin).map(({ variables }) => variables);
+  return (name) => running.some((variables) => variables.includes(name) || (process.platform === 'darwin' && isGit.test(variables)));
+}
+
+/** Deletes the folders with contents from a server that were never put to the others, see `prepareContents`. */
+export async function clearUnfinishedContents(gitFolder: string, isLeft: (name: string) => boolean): Promise<void> {
+  const top = openFolder(gitFolder);
+  try {
+    const objects = top.folder('objects');
+    try {
+      const packs = objects.folder('pack');
+      try {
+        for (const { name } of await packs.entries()) if (name.startsWith(UNFINISHED_CONTENTS) && isLeft(name)) await packs.removeAll(name);
+      } finally {
+        packs.close();
+      }
+    } finally {
+      objects.close();
+    }
+  } finally {
+    top.close();
+  }
+}
+
+async function clearLeftContents(gitFolder: string): Promise<void> {
+  const packs = join(gitFolder, 'objects', 'pack');
+  const isOld = (name: string): boolean => (lstatSync(join(packs, name), { throwIfNoEntry: false })?.ctimeMs ?? Infinity) < performance.timeOrigin;
+  const left = readdirSync(packs).filter((name) => name.startsWith(UNFINISHED_CONTENTS) && isOld(name));
+  if (left.length === 0) return;
+  const isUsed = await findUsers();
+  // All that is started for it is told the name of its folder, which is in the middle.
+  await clearUnfinishedContents(gitFolder, (name) => left.includes(name) && !isUsed(name.slice(UNFINISHED_CONTENTS.length, name.lastIndexOf('_'))));
 }
 
 async function clear(gitDir: string): Promise<void> {
@@ -43,12 +81,8 @@ async function clear(gitDir: string): Promise<void> {
       return ctimeMs < performance.timeOrigin && (LEFT.test(name) || nlink > 1);
     });
     if (left.length === 0) return;
-    // macOS doesn't show with what its own Git works.
-    const isGit = /^(?:\S*\/)?git\s/;
-    const running = (await readProcesses()).filter(({ startedAt }) => startedAt < performance.timeOrigin).map(({ variables }) => variables);
-    for (const name of left) {
-      if (!running.some((variables) => variables.includes(name) || (process.platform === 'darwin' && isGit.test(variables)))) await folder.removeAll(name);
-    }
+    const isUsed = await findUsers();
+    for (const name of left) if (!isUsed(name)) await folder.removeAll(name);
   } finally {
     folder.close();
   }

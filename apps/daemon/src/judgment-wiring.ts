@@ -254,6 +254,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       const evaluator = createJudgmentPolicyEvaluator(portOrTiers, {
         timeoutMs,
         secretValuesProvider,
+        secretsBesidesServers: () => secrets.withoutServers(secretValuesProvider()),
         dataDir,
         endpoint: safeBaseUrl,
         ...(resolvedLowUrl !== undefined ? { lowEndpoint: resolvedLowUrl } : {}),

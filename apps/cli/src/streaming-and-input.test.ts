@@ -321,6 +321,8 @@ describe('P1 High Fixes', () => {
 
     // Unterminated OSC, 2-byte RIS, DCS, PM, SOS, C1, bidi overrides
     expect(sanitizeTranscriptAnsi('a\x1b]52;c;YWJj')).toBe('a');
+    expect(sanitizeTranscriptAnsi('a\x1b]52;c;YWJj\nthe next line')).toBe('a\nthe next line');
+    expect(sanitizeTranscriptAnsi(`a\x1b]1337;File=:${'YWJj'.repeat(500_000)}\x07b`)).toBe('ab');
     expect(sanitizeTranscriptAnsi('a\x1bcb\x1bPfoo\x1b\\c\x1bXbar\x1b\\d\x1b^baz\x1b\\e\x9b2Jf\u202eg')).toBe('abcdefg');
     // OSC 8 URL containing bidi override or C1 control rejected
     expect(sanitizeTranscriptAnsi('\x1b]8;;https://example.com/\u202eevil\x07click\x1b]8;;\x07')).toBe('click');

@@ -2,7 +2,6 @@ import {
   closeSync,
   constants,
   fstatSync,
-  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -19,6 +18,7 @@ import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { boxGit, hasGitBox, type GitReach } from './git-box.ts';
 import { lineFor } from './git-identity.ts';
+import { NOT_EMPTY, sameStart, SettingsWrite } from './git-settings-file.ts';
 import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
@@ -36,8 +36,6 @@ const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
 export const MEMORY_SHARE = 16;
 const NAMED_SETTINGS = 20;
-/** What a lock of this process holds. */
-const NOT_EMPTY = Buffer.from('\n');
 
 /** The values of each setting. Null is a setting without a value. */
 export type Settings = Map<string, readonly (string | null)[]>;
@@ -143,13 +141,9 @@ const startOfLine = (text: Buffer, at: number): number => (at <= 0 ? 0 : text.la
  * Git does it. False also when that can't be seen from the lines. To ask Git takes long with a large file.
  */
 function differInRemoteBranchesOnly(before: Buffer, now: Buffer): boolean {
-  const shorter = Math.min(before.length, now.length);
-  let start = 0;
-  while (start + PIECE <= shorter && before.compare(now, start, start + PIECE, start, start + PIECE) === 0) start += PIECE;
-  while (start < shorter && before[start] === now[start]) start += 1;
-  start = startOfLine(before, start);
+  const start = startOfLine(before, sameStart(before, now));
   let same = 0;
-  const most = shorter - start;
+  const most = Math.min(before.length, now.length) - start;
   while (same + PIECE <= most
     && before.compare(now, now.length - same - PIECE, now.length - same, before.length - same - PIECE, before.length - same) === 0) same += PIECE;
   while (same < most && before[before.length - same - 1] === now[now.length - same - 1]) same += 1;
@@ -256,6 +250,12 @@ interface FileNow {
   readonly stamp: string;
 }
 
+/** What has become of the real file, and the stamp that it had before. */
+interface Replaced {
+  readonly before: string;
+  readonly now: FileNow;
+}
+
 const stampFrom = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
 
 const stampOf = (path: string): string | null => {
@@ -266,6 +266,15 @@ const stampOf = (path: string): string | null => {
     return null;
   }
 };
+
+function stampIn(folder: HeldFolder, name: string): string {
+  const fd = folder.open(name, TO_READ);
+  try {
+    return stampFrom(fstatSync(fd, { bigint: true }));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function readOpened(fd: number): FileNow {
   try {
@@ -281,24 +290,6 @@ function readOpened(fd: number): FileNow {
 
 /** The command decides what stands at the place of its copy, so nothing but a file is opened there. */
 export const readFileAt = (path: string): FileNow => readOpened(openSync(path, TO_READ | constants.O_NOFOLLOW));
-
-/** Writes over the text of a file. A new file in its place would take the protection off it in every running sandbox. Returns its stamp. */
-function writeOver(folder: HeldFolder, name: string, text: Buffer, before: Buffer): string {
-  const fd = folder.open(name, constants.O_WRONLY);
-  const write = (what: Buffer): void => {
-    writeAllSync(fd, what, 0);
-    ftruncateSync(fd, what.length);
-  };
-  try {
-    write(text);
-    return stampFrom(fstatSync(fd, { bigint: true }));
-  } catch (err) {
-    write(before);
-    throw err;
-  } finally {
-    closeSync(fd);
-  }
-}
 
 /** What the folder with a copy is called. */
 export const folderOfCopy = (dir: string, index: number): string => join(dir, `git-${index}`);
@@ -652,7 +643,7 @@ export class GitSettingsCopy {
     this.last = { ...now, settings };
     const { saved, refused } = sortChanges(known, settings, (branch) => this.hasBranch(branch));
     if (saved.size > 0) {
-      const { before, now: after } = this.store(saved);
+      const { before, now: after } = this.replace((real) => this.withValues(real, saved)) ?? {};
       for (const [key, values] of saved) put(known, key, values.length > 0 ? values : undefined);
       // After a crash, what is saved now isn't saved again.
       writeFileSync(`${this.folder}.before`, now.text);
@@ -702,17 +693,14 @@ export class GitSettingsCopy {
     const before = readFileSync(`${this.folder}.before`);
     if (text.equals(before)) return true;
     if (!differInRemoteBranchesOnly(before, text)) return false;
-    let stored: string | undefined;
+    let stored: Replaced | undefined;
     try {
-      this.whileLocked(this.file, (folder) => {
-        const name = basename(this.file);
-        if (readOpened(folder.open(name, TO_READ)).text.equals(before)) stored = writeOver(folder, name, text, before);
-      });
+      stored = this.replace((now) => (now.equals(before) ? text : undefined));
     } catch {
       return false; // Then `save` notes what there is to be saved.
     }
     if (stored === undefined) return false;
-    this.real = { text, stamp: stored };
+    this.real = stored.now;
     writeFileSync(`${this.folder}.before`, text);
     this.known = undefined;
     return true;
@@ -729,25 +717,40 @@ export class GitSettingsCopy {
     const now = new Map(before);
     edit(now);
     const { saved } = sortChanges(before, now, (branch) => this.hasBranch(branch));
-    if (saved.size > 0) this.store(saved);
+    if (saved.size > 0) this.replace((real) => this.withValues(real, saved));
     return [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))];
   }
 
-  /** Puts these values into the real file. Returns the stamp it had before, and what it is now. */
-  private store(saved: Settings): { readonly before: string; readonly now: FileNow | undefined } {
-    const name = basename(this.file);
-    let before = '';
-    let now: FileNow | undefined;
-    // The Git of a person fails while the lock is there, so what takes long comes before that. Mostly nobody changes it meanwhile.
-    const then = this.readReal();
-    const ahead = this.withValues(then.text, saved);
-    this.whileLocked(this.file, (folder) => {
-      const real = readOpened(folder.open(name, TO_READ));
-      before = real.stamp;
-      const text = real.stamp === then.stamp ? ahead : this.withValues(real.text, saved);
-      now = { text, stamp: writeOver(folder, name, text, real.text) };
+  /** Puts what `textFor` makes of the real settings in their place, unless it makes nothing of them. */
+  private replace(textFor: (real: Buffer) => Buffer | undefined): Replaced | undefined {
+    return this.inRealFolder((opened) => {
+      const name = basename(this.file);
+      const read = (folder: HeldFolder): FileNow => readOpened(folder.open(name, TO_READ));
+      // The Git of a person fails while the lock is there, so what takes long comes before that. Mostly nobody changes it meanwhile.
+      let then = read(opened);
+      let text = textFor(then.text);
+      if (text === undefined) return undefined;
+      if (text.equals(then.text)) return { before: then.stamp, now: then };
+      const write = new SettingsWrite(opened, this.file, dirname(dirname(this.folder)));
+      let replaced: Replaced | undefined;
+      try {
+        write.prepare(text, then.text);
+        this.whileLocked(this.file, (folder) => {
+          const real = read(folder);
+          if (real.stamp !== then.stamp) {
+            then = real;
+            text = textFor(real.text);
+            if (text === undefined) return;
+            write.prepare(text, real.text);
+          }
+          write.put(folder);
+          replaced = { before: then.stamp, now: { text, stamp: stampIn(folder, name) } };
+        });
+      } finally {
+        write.end();
+      }
+      return replaced;
     });
-    return { before, now };
   }
 
   private withValues(text: Buffer, saved: Settings): Buffer {

@@ -1407,9 +1407,15 @@ sub remove_there {
   ask_to_save($copy) if $copy && $name eq 'config.lock' && !$error;
   return $error;
 }
-# Has GoodVibes save what the command has written to its copy. When another program puts new settings in the place of the real
-# ones, a command sees those until the link is there again (cover_settings), and would leave out what isn't saved yet.
-sub ask_to_save { my ($copy) = @_; ask($copy->{path} =~ s{[^/]+\z}{${QUESTIONS}}r, substr $copy->{path}, length "$host/real") }
+# Has GoodVibes save what the command has written to its copy. When GoodVibes or another program puts new settings in the place of
+# the real ones, a command sees those until the link is there again (cover_settings), and would leave out what isn't saved yet. So
+# the link is there before the command goes on.
+sub ask_to_save {
+  my ($copy) = @_;
+  ask($copy->{path} =~ s{[^/]+\z}{${QUESTIONS}}r, substr $copy->{path}, length "$host/real");
+  # There are never more than 16384 changes.
+  for (1 .. 64) { read_changes() or last }
+}
 
 # Before Linux 5.9: what Git has in its folder for the worktree of another session stays there.
 sub all_stays {
@@ -3059,9 +3065,14 @@ const remove = (folder, at, flags) => {
   if (copy && name === "config.lock" && !result) askToSave(copy);
   return result;
 };
-// Has GoodVibes save what the command has written to its copy. When another program puts new settings in the place of the real
-// ones, a command sees those until the link is there again (coverSettings), and would leave out what isn't saved yet.
-const askToSave = (copy) => { ask(copy.path.replace(/[^/]+$/, "${QUESTIONS}"), copy.path.slice((host + "/real").length)); };
+// Has GoodVibes save what the command has written to its copy. When GoodVibes or another program puts new settings in the place of
+// the real ones, a command sees those until the link is there again (coverSettings), and would leave out what isn't saved yet. So
+// the link is there before the command goes on.
+const askToSave = (copy) => {
+  ask(copy.path.replace(/[^/]+$/, "${QUESTIONS}"), copy.path.slice((host + "/real").length));
+  // There are never more than 16384 changes.
+  for (let i = 0; i < 64 && readChanges(); i += 1);
+};
 
 // Before Linux 5.9: what Git has in its folder for the worktree of another session stays there.
 const allStays = (f, isReal) => {

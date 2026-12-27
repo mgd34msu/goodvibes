@@ -25,6 +25,7 @@ import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
+import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
@@ -1104,8 +1105,11 @@ export class StandInFolders {
   static finishAbandoned(homeDir?: string): void {
     for (const root of listStandInRoots(homeDir)) {
       checkedForAbandoned.add(root);
-      for (const id of namesIn(root)) {
-        if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
+      const ids = namesIn(root);
+      // First of all: what follows needs Git, and that stops at settings that are only half there.
+      for (const id of ids) if (isNoteOfSave(id) && !isProcessRunning(id) && !StandInFolders.finishAbandonedSave(join(root, id))) checkedForAbandoned.delete(root);
+      for (const id of ids) {
+        if (!/^[^-]+-[^-]/.test(id) || isNoteOfSave(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.includes(MADE)) {
           if (removeMadeFolders(dir)) removeIfPossible(dir);
@@ -1129,6 +1133,17 @@ export class StandInFolders {
           console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
         }
       }
+    }
+  }
+
+  /** Returns whether the next command doesn't have to try again. */
+  private static finishAbandonedSave(note: string): boolean {
+    try {
+      finishSave(note);
+      return true;
+    } catch (err) {
+      // The repository is gone, or on a drive that isn't there now. The next start looks again.
+      return err instanceof Error && 'code' in err && err.code === 'ENOENT';
     }
   }
 

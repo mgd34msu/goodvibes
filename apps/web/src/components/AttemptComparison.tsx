@@ -118,7 +118,8 @@ export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[],
   return attempts.find((a) => a.winner)?.id ?? attempts[0]?.id ?? '';
 }
 
-export function AttemptComparison(props: {
+/** A contract can have hundreds of attempts: they are drawn again only when what is passed in changes. */
+export const AttemptComparison = memo(function AttemptComparison(props: {
   readonly client: GoodVibesClient | null;
   readonly contractId: string;
   /** How far the contract is. */
@@ -410,4 +411,4 @@ export function AttemptComparison(props: {
       />
     </div>
   );
-}
+});

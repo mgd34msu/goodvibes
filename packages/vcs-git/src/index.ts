@@ -1301,17 +1301,16 @@ export async function diffWorktree(
     git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
   ]);
 
-  let baseRef: string;
+  let baseRef = '';
   if (repoHeadRes.ok && wtHeadRes.ok) {
-    const repoHead = repoHeadRes.stdout.trim();
-    const wtHead = wtHeadRes.stdout.trim();
-    const mbRes = await git(safeWorktreePath, ['merge-base', repoHead, wtHead], c);
-    baseRef = mbRes.ok && mbRes.stdout.trim() ? mbRes.stdout.trim() : wtHead;
-  } else if (wtHeadRes.ok) {
-    baseRef = wtHeadRes.stdout.trim();
-  } else {
-    baseRef = await nameNoFiles(safeWorktreePath, c);
+    const shared = await git(safeWorktreePath, ['merge-base', repoHeadRes.stdout.trim(), wtHeadRes.stdout.trim()], c);
+    // When there is none, Git ends with 1 and says nothing. The sandbox ends with 1 as well when it fails.
+    const problem = shared.ok ? '' : shared.stderr.trim();
+    if (problem || shared.exitCode > 1) throw new Error(problem || `git ended with ${shared.exitCode}`);
+    baseRef = shared.stdout.trim();
   }
+  // Without a commit that both have, everything in the worktree is new.
+  baseRef ||= await nameNoFiles(safeWorktreePath, c);
 
   // Of a submodule, the diff shows that it is at another commit. That is all a merge takes along.
   const diff = ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short'];

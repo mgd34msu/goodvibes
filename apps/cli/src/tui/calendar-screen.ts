@@ -4,9 +4,11 @@ import {
   answeringAddress,
   answerInvitation,
   answerOf,
+  CALENDAR_FILE,
   CALENDAR_PROVIDERS,
   calendarAccountAgain,
   calendarAccountProblem,
+  CalendarFiles,
   calendarSyncText,
   changeEvent,
   connectCalendar,
@@ -19,12 +21,12 @@ import {
   eventDraft,
   eventRepeats,
   eventWhen,
-  exportIcs,
   importIcs,
   invitedLines,
   loadCalendarEvents,
   loadCalendars,
   localDateTimeInput,
+  notInFileText,
   notReadText,
   oneCalendarText,
   REMOVING_CALENDAR,
@@ -45,10 +47,12 @@ import {
   type CalendarSyncState,
   type CalendarWithoutAccount,
   type EventDraft,
+  type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { momentOfText } from '@goodvibes/contracts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
-import { failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -119,6 +123,23 @@ const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, 
 
 const accountStart = (again: CalendarAccount | undefined): CalendarAccountDraft => (again ? calendarAccountAgain(again) : EMPTY_CALENDAR_ACCOUNT);
 
+/** All events of the calendar as a file. That goes on when the calendar is closed. */
+interface Saving {
+  readonly files: CalendarFiles<GoodVibesClient>;
+  /** The calendar that was opened last. */
+  screen?: CalendarScreen | undefined;
+}
+
+const savingBy = new WeakMap<TuiSessionState, Saving>();
+
+function savingIn(tui: TuiSessionState): Saving {
+  const known = savingBy.get(tui);
+  if (known) return known;
+  const now: Saving = { files: new CalendarFiles(() => now.screen?.redraw()) };
+  savingBy.set(tui, now);
+  return now;
+}
+
 class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
@@ -132,11 +153,15 @@ class CalendarScreen extends PagesScreen<Page> {
   private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
   private feed = NEW_FEED;
 
+  private readonly saving: Saving;
+
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'month' });
+    this.saving = savingIn(tui);
   }
 
   begin(): void {
+    this.saving.screen = this;
     this.show();
     this.loadAll();
   }
@@ -151,6 +176,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   protected leave(): void {
+    this.saving.files.seen(this.client);
     this.actions.closeModal(null);
   }
 
@@ -290,8 +316,27 @@ class CalendarScreen extends PagesScreen<Page> {
     this.change('Importing', async () => syncedText('the file', await importIcs(this.client, (await readTypedFile(path)).trim(), undefined)));
   }
 
+  redraw(): void {
+    if (!this.isOver()) this.keepingRows(() => {});
+  }
+
+  /** Says what came of the file, in the calendar that is open now or where everything else is said. */
+  private tell(said: string, mark: (text: string) => string = (text) => text, whenClosed = said): void {
+    const { screen } = this.saving;
+    if (screen && !screen.isOver()) screen.say(mark(screen.page.at === 'month' ? said : whenClosed));
+    else if (!this.tui.closed) sayBelowChat(this.tui, this.renderNow, whenClosed, SAID_ELSEWHERE_MS);
+  }
+
   private saveAll(): void {
-    this.work('Saving', async () => `Saved as ${collapseHome(await saveToDownloads('goodvibes-calendar.ics', Buffer.from(await exportIcs(this.client))))}`);
+    void this.saving.files.save(this.client, {
+      onStopped: () => this.tell(CALENDAR_FILE.notSaved),
+      onFailed: (err) => this.tell(err instanceof Error ? err.message : String(err), markFor(err)),
+      take: async (ics, notRead) => {
+        const saved = `Saved as ${collapseHome(await saveToDownloads(CALENDAR_FILE.name, Buffer.from(ics)))}`;
+        this.tell(saved, doneNotice, notRead.length > 0 ? `${saved}. ${notInFileText(notRead)}` : saved);
+        return true;
+      },
+    });
   }
 
   protected override isFilledIn(page: Page): boolean {
@@ -327,6 +372,7 @@ class CalendarScreen extends PagesScreen<Page> {
     const { first, events, days, hasEventToday, isPartial = events === undefined, notRead = [], problem } = this.month;
     const isThisMonth = first.getTime() === thisMonth().getTime();
     const areAllHere = !isPartial && notRead.length === 0;
+    const file = this.saving.files.of(this.client);
     const count = events && (events.length > 0 || areAllHere) ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : '';
     return {
       title: '',
@@ -335,6 +381,8 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(events && areAllHere && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
         ...notRead.map((missing) => ({ text: notReadText(missing), isWarning: true })),
         ...(problem === undefined ? [] : [{ text: whyNotDone('The events could not be loaded', problem), isWarning: true }]),
+        ...(file?.isReading ? [{ text: CALENDAR_FILE.isRead }] : []),
+        ...(file && file.notRead.length > 0 ? [{ text: notInFileText(file.notRead), isWarning: true }] : []),
       ],
       rows: [
         { id: 'new', label: 'New event', run: () => this.openForm() },
@@ -348,7 +396,9 @@ class CalendarScreen extends PagesScreen<Page> {
           label: 'Import a calendar file',
           run: () => this.edit({ label: 'Path of the .ics file', enter: 'import', before: '', save: (_, path) => this.importFile(path) }),
         },
-        { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
+        file?.isReading
+          ? { id: 'stop-export', label: CALENDAR_FILE.stop, decides: true, run: file.stop }
+          : { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
       ],
     };
   }

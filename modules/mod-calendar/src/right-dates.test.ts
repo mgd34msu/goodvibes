@@ -34,7 +34,7 @@ describe('calendar dates', () => {
   test('an all-day event is on its own date in every time zone, and still is after an export and import', async () => {
     const store = new CalendarStore(new Database(':memory:'));
     await store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
-    const exported = store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
+    const { ics: exported } = await store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
     const again = new CalendarStore(new Database(':memory:'));
     await again.importIcs(exported, 'imported', true);
     // Midnight to midnight on January 2, 3 and 4 in each zone.

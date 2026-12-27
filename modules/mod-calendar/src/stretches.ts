@@ -59,12 +59,17 @@ export function completeWithSeries(kept: Stretch, series: Stretch | undefined): 
   ].filter(({ fromMs, toMs }) => fromMs < toMs);
 }
 
+/** A time that was read, and when that was. */
+interface ReadStretch extends Stretch {
+  readonly at: number;
+}
+
 /** Times that were read because somebody looked at them. They count for as long as the calendar goes without being asked for news. */
 export class LookedAt {
-  private readonly byCalendar = new Map<string, ReadonlyArray<Stretch & { readonly at: number }>>();
+  private readonly byCalendar = new Map<string, readonly ReadStretch[]>();
 
   /** Those of a calendar that need not be read again yet. */
-  of(key: string, now = Date.now()): readonly Stretch[] {
+  of(key: string, now = Date.now()): readonly ReadStretch[] {
     const recent = (this.byCalendar.get(key) ?? []).filter(({ at }) => !hasPassed(at, SYNC_EVERY_MS, now));
     if (recent.length > 0) this.byCalendar.set(key, recent);
     else this.byCalendar.delete(key);

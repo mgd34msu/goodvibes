@@ -42,12 +42,9 @@ import {
   type ProcessUsage,
 } from './remote-proxy.ts';
 
-import {
-  sanitizeObservedCommandSummary,
-} from './observed-processes.ts';
 import { TerminatedSessions } from './stopped-sessions.ts';
 
-export { detectObservedExternalProcesses } from './observed-processes.ts';
+export { detectObservedExternalProcesses, type RunningProgram } from './observed-processes.ts';
 export { PausedSessions } from './stopped-sessions.ts';
 
 export {
@@ -1084,8 +1081,6 @@ export class FleetCoordinator {
       }
       activeIds.add(id);
       const existingMeta = existing ? this.metaById.get(id) : undefined;
-      const safeSummary = sanitizeObservedCommandSummary(proc.command);
-      const activityText = safeSummary || proc.driverId;
       // GoodVibes only watches it, so one that is running is `running`.
       const desiredStatus = toCoarseStatus('running');
       if (
@@ -1100,7 +1095,7 @@ export class FleetCoordinator {
             existingMeta.state === 'running'
             && existingMeta.observedPid === proc.pid
             && existingMeta.activity?.kind === 'phase'
-            && existingMeta.activity.text === activityText
+            && existingMeta.activity.text === proc.command
           ) {
             continue;
           }
@@ -1109,7 +1104,7 @@ export class FleetCoordinator {
           const hydrated = this.ensureMeta(existing);
           hydrated.state = 'running';
           hydrated.observedPid = proc.pid;
-          hydrated.activity = { kind: 'phase', text: activityText, at: Date.now() };
+          hydrated.activity = { kind: 'phase', text: proc.command, at: Date.now() };
           continue;
         }
       }
@@ -1122,7 +1117,7 @@ export class FleetCoordinator {
           driverId: proc.driverId,
           state: 'running',
           observedPid: proc.pid,
-          activity: { kind: 'phase', text: activityText, at: Date.now() },
+          activity: { kind: 'phase', text: proc.command, at: Date.now() },
         },
         true,
       );

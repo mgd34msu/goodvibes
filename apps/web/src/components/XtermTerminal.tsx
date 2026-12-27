@@ -3,7 +3,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fenced } from '../lib/fenced.ts';
 import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import {
   createTerminalBackend,
@@ -17,6 +17,8 @@ import { TerminalInput } from '../lib/terminal-input.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 const LINES_TO_SEND = 120;
+/** What a person does in the terminal. */
+const USES = ['pointerdown', 'focusin', 'keydown'] as const;
 
 export function XtermTerminal(props: {
   readonly client: GoodVibesClient;
@@ -46,6 +48,8 @@ export function XtermTerminal(props: {
   const inputRef = useRef<TerminalInput | null>(null);
   const exitCodeRef = useRef(props.exitCode ?? null);
   const exitedRef = useRef(false);
+  /** Something was typed here since the last answer. */
+  const isUsedRef = useRef(false);
   const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 80, rows: 24 });
   const [exitedCode, setExitedCode] = useState<number | null>(null);
   const [activeBackendKind, setActiveBackendKind] = useState<TerminalBackendKind>('xterm');
@@ -65,8 +69,27 @@ export function XtermTerminal(props: {
     let unsubEvents: (() => void) | null = null;
     let unsubState: (() => void) | null = null;
     let hydrateGen = 0;
+    // A terminal has one size and can be open in several windows. It gets that of the window in which it is used.
+    const takeSize = (): void => {
+      const own = backendRef.current;
+      if (own && !disposed && !exitedRef.current) void quietly(client)('pty.resize', { ptyId, cols: own.cols, rows: own.rows }).catch(() => {});
+    };
+    const noteUse = ({ type }: Event): void => {
+      if (type === 'keydown') isUsedRef.current = true;
+      else takeSize();
+    };
+    // xterm hands on none of the keys it takes.
+    for (const type of USES) host.addEventListener(type, noteUse, true);
+    const send = async (data: string): Promise<void> => {
+      const { cols, rows } = await callWithStepUp<{ readonly cols?: number; readonly rows?: number }>('pty.write', { ptyId, data });
+      const own = backendRef.current;
+      // What a terminal answers a program by itself comes from every window: each would take the size back from the other.
+      if (!isUsedRef.current || !own || cols === undefined) return;
+      isUsedRef.current = false;
+      if (cols !== own.cols || rows !== own.rows) takeSize();
+    };
     const input = new TerminalInput(
-      (data) => callWithStepUp('pty.write', { ptyId, data }),
+      send,
       (err) => { if (!disposed && !isStepUpCancelledError(err)) onNotify(errMsg(err), 'error'); },
     );
     inputRef.current = input;
@@ -200,6 +223,7 @@ export function XtermTerminal(props: {
       disposed = true;
       hydrateGen += 1;
       if (resizeTimer) clearTimeout(resizeTimer);
+      for (const type of USES) host.removeEventListener(type, noteUse, true);
       ro?.disconnect();
       themeObserver?.disconnect();
       dataDisposable?.dispose();
@@ -222,6 +246,7 @@ export function XtermTerminal(props: {
 
   const sendSeq = (seq: string): void => {
     if (exitedRef.current) return;
+    isUsedRef.current = true;
     inputRef.current?.write(seq);
     backendRef.current?.focus();
   };

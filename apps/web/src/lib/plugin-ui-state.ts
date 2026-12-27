@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { firstChars, type PluginText } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
+import { placeBefore, usePlaceState } from './page-place.ts';
 import {
   safeGetSessionStorage,
   safeRemoveSessionStorage,
@@ -28,7 +29,7 @@ export function pluginLinesAbove(lines: readonly PluginText[]): readonly PluginT
 export const fitAbove = (lines: readonly PluginText[]): boolean =>
   lines.length <= LINES_ABOVE && lines.every((line) => textOf(line).length <= LINE_CHARS_ABOVE);
 
-const VALID_INSPECTOR_TABS = new Set<string>(['fleet', 'git', 'terminal', 'preview', 'plugins']);
+const VALID_INSPECTOR_TABS = new Set<string>(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] satisfies InspectorTab[]);
 
 export interface PersistedPluginUiState {
   readonly inspectorTab?: InspectorTab | undefined;
@@ -126,19 +127,17 @@ export function clearPluginUiState(hostId?: string): void {
   }
 }
 
+const TAB = 'inspector.tab';
+const PANEL = 'inspector.panel';
+
 function getInitialHostId(): string {
   return safeGetSessionStorage('gv_env_id')?.trim() || 'default';
 }
 
 export function usePluginUiPersistence() {
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>(() => {
-    const saved = loadPluginUiState(getInitialHostId());
-    return saved.inspectorTab ?? 'fleet';
-  });
-  const [selectedPluginPanelKey, setSelectedPluginPanelKey] = useState<string>(() => {
-    const saved = loadPluginUiState(getInitialHostId());
-    return saved.selectedPluginPanelKey ?? '';
-  });
+  // The session of the browser ends with the desktop app, so these are kept for a new version too
+  const [inspectorTab, setInspectorTab] = usePlaceState<InspectorTab>(TAB, () => loadPluginUiState(getInitialHostId()).inspectorTab ?? 'fleet');
+  const [selectedPluginPanelKey, setSelectedPluginPanelKey] = usePlaceState<string>(PANEL, () => loadPluginUiState(getInitialHostId()).selectedPluginPanelKey ?? '');
   const [activePluginPageKey, setActivePluginPageKey] = useState<string>(() => {
     const hashKey = typeof window !== 'undefined' ? parsePluginPageDeepLink(window.location.hash) : undefined;
     if (hashKey) return hashKey;
@@ -147,15 +146,18 @@ export function usePluginUiPersistence() {
   });
 
   const resetPluginUiState = useCallback((): void => {
-    setInspectorTab('fleet');
-    setSelectedPluginPanelKey('');
+    // A page that was just loaded again also comes here, when it is connected over a relay.
+    setInspectorTab(placeBefore(TAB) ?? 'fleet');
+    setSelectedPluginPanelKey(placeBefore(PANEL) ?? '');
     setActivePluginPageKey('');
   }, []);
 
   const restorePluginUiState = useCallback((hostId: string): void => {
     const saved = loadPluginUiState(hostId);
-    if (saved.inspectorTab) setInspectorTab(saved.inspectorTab);
-    if (saved.selectedPluginPanelKey) setSelectedPluginPanelKey(saved.selectedPluginPanelKey);
+    const tab = placeBefore<InspectorTab>(TAB) ?? saved.inspectorTab;
+    const panel = placeBefore<string>(PANEL) ?? saved.selectedPluginPanelKey;
+    if (tab) setInspectorTab(tab);
+    if (panel) setSelectedPluginPanelKey(panel);
     const hashKey = typeof window !== 'undefined' ? parsePluginPageDeepLink(window.location.hash) : undefined;
     if (hashKey) {
       setActivePluginPageKey(hashKey);
@@ -188,6 +190,7 @@ export function usePersistPluginUiState(
       (inspectorTab === undefined || inspectorTab === 'fleet')
       && !selectedPluginPanelKey
       && !activePluginPageKey
+      && loadPluginUiState(activeEnvId).inspectorTab === undefined
     ) {
       return;
     }

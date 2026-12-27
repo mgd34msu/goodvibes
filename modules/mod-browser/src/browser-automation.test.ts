@@ -1865,7 +1865,7 @@ exec tail -f /dev/null
     const capturedPrompts: string[] = [];
     let assessPortCalls = 0;
     const recordingPort = {
-      ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }, opts?: { readonly site?: string }) => {
+      ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }) => {
         capturedPrompts.push(JSON.stringify(req));
         const qs = req.questions ?? {};
         if ('contains_injection' in qs) {

@@ -245,11 +245,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         ['session:read'],
       );
 
-      for (const device of [readDevice, writeOnlyDevice]) {
-        const denied = await callRpc(daemon.url, device.bearerToken, 'cache.metrics', {});
-        expect(denied.ok).toBe(false);
-        expect(denied.message ?? '').toMatch(/may only/);
-      }
+      expect((await callRpc(daemon.url, readDevice.bearerToken, 'cache.metrics', {})).ok).toBe(true);
+
+      const deniedWriteOnly = await callRpc(daemon.url, writeOnlyDevice.bearerToken, 'cache.metrics', {});
+      expect(deniedWriteOnly.ok).toBe(false);
+      expect(deniedWriteOnly.message ?? '').toMatch(/may only do what it was paired for/);
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'cache.metrics', {});
       expect(deniedPeer.ok).toBe(false);
@@ -360,7 +360,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
 
       const deniedNonAdmin = await callRpc(daemon.url, nonAdminDevice.bearerToken, 'calibration.reload', {});
       expect(deniedNonAdmin.ok).toBe(false);
-      expect(deniedNonAdmin.message ?? '').toMatch(/may only use the chats/);
+      expect(deniedNonAdmin.message ?? '').toMatch(/may only do what it was paired for/);
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'calibration.reload', {});
       expect(deniedPeer.ok).toBe(false);
@@ -524,7 +524,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         ok: true,
       });
       expect(readOnlyReport.ok).toBe(false);
-      expect(readOnlyReport.message ?? '').toMatch(/may only read the chats/);
+      expect(readOnlyReport.message ?? '').toMatch(/may only read/);
 
       const peerReport = await callRpc(daemon.url, peerToken, 'phone.result', {
         commandId: cmdAId,
@@ -738,7 +738,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         tokens: 32_000,
       });
       expect(deniedNonAdmin.ok).toBe(false);
-      expect(deniedNonAdmin.message ?? '').toMatch(/may only use the chats/);
+      expect(deniedNonAdmin.message ?? '').toMatch(/may only do what it was paired for/);
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'providers.contextWindows.setOverride', {
         model: 'openai/gpt-4.1',
@@ -807,14 +807,14 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(registered.ok).toBe(true);
       const targetId = registered.result!.id;
 
-      // Owner can call preview.list; a device without full rights and a peer cannot
+      // Owner and session:read device can call preview.list; peer cannot
       const ownerList = await callRpc<{ readonly targets: PreviewTargetRecord[] }>(daemon.url, daemon.token, 'preview.list', {});
       expect(ownerList.ok).toBe(true);
       expect(ownerList.result?.targets.some((t) => t.id === targetId)).toBe(true);
 
-      const roList = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.list', {});
-      expect(roList.ok).toBe(false);
-      expect(roList.message ?? '').toMatch(/may only/);
+      const roList = await callRpc<{ readonly targets: PreviewTargetRecord[] }>(daemon.url, readOnlyDevice.bearerToken, 'preview.list', {});
+      expect(roList.ok).toBe(true);
+      expect(roList.result?.targets.some((t) => t.id === targetId)).toBe(true);
 
       const peerPreviewList = await callRpc(daemon.url, peerToken, 'preview.list', {});
       expect(peerPreviewList.ok).toBe(false);
@@ -827,11 +827,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         title: 'Denied',
       });
       expect(roRegister.ok).toBe(false);
-      expect(roRegister.message ?? '').toMatch(/may only/);
+      expect(roRegister.message ?? '').toMatch(/may only read/);
 
       const roRemove = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.remove', { id: targetId });
       expect(roRemove.ok).toBe(false);
-      expect(roRemove.message ?? '').toMatch(/may only/);
+      expect(roRemove.message ?? '').toMatch(/may only read/);
 
       // Owner removes preview target cleanly
       const removed = await callRpc<{ readonly removed: boolean; readonly targets: PreviewTargetRecord[] }>(
@@ -854,7 +854,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       ] as const) {
         const deniedRw = await callRpc(daemon.url, readWriteDevice.bearerToken, method, params);
         expect(deniedRw.ok).toBe(false);
-        expect(deniedRw.message ?? '').toMatch(/may only use the chats/);
+        expect(deniedRw.message ?? '').toMatch(/may only do what it was paired for/);
 
         const deniedPeer = await callRpc(daemon.url, peerToken, method, params);
         expect(deniedPeer.ok).toBe(false);

@@ -357,7 +357,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite) and are blocked from browser secretFill', async () => {
+  test('vault secrets persist strictly in EncryptedSecretsStore (never SQLite)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mj5-vault-'));
     const dataDir = join(dir, 'data');
     const daemon = await startDaemon({

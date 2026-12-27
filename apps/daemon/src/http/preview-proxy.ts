@@ -4,6 +4,8 @@ import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import {
   authorizePrincipalRpc,
+  buildDefaultExportRedactionContext,
+  cleanRpcOutputForPrincipal,
   isRelayedHttpRequest,
   relayStepUpVerifiedStorage,
   whyNot,
@@ -350,13 +352,17 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       return answer;
     }
 
+    const textFor = (text: string): Promise<string> => cleanRpcOutputForPrincipal(text, authRes.principal, buildDefaultExportRedactionContext({
+      profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+    }));
+
     let page: PanelPage | null | undefined;
     try {
       page = await daemon.pluginHost.panelPage(pluginId, panelId);
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: err instanceof Error ? err.message : String(err) },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: await textFor(err instanceof Error ? err.message : String(err)) },
           { status: 500 },
         ),
       );
@@ -375,7 +381,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     let hardenedHtml: string;
     try {
       hardenedHtml = await pageMadeSafe(
-        { from: 'plugin', html: page.html, styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal,
+        { from: 'plugin', html: await textFor(page.html), styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal,
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

@@ -37,6 +37,7 @@ import {
   TurnSuspendedEventSchema,
 } from './execution-schemas.ts';
 import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
+import type { LimitedRights } from './limited-rights.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
@@ -57,6 +58,7 @@ export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './lent-devices.ts';
+export * from './limited-rights.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './provider-settings.ts';
@@ -499,12 +501,10 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 // Shell Snapshot & WebSocket Wire Frames
 // ---------------------------------------------------------------------------
 
-/**
- * What a connection may do that may not do everything: use the chats, or as an admin of some projects also answer for the
- * agents there, change their files and stop them. The apps show nothing else to it.
- */
-export const LimitedRightsSchema = z.enum(['chats', 'projects']);
-export type LimitedRights = z.infer<typeof LimitedRightsSchema>;
+const LimitedRightsSchema = z.object({
+  kind: z.enum(['chats', 'projects']),
+  may: z.array(z.string()).readonly(),
+}) satisfies z.ZodType<LimitedRights>;
 
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),

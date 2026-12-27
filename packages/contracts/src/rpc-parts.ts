@@ -82,7 +82,7 @@ export class RefusedError extends Error {
 
 /** What one that may not do everything is told when it is refused. A person reads it where it was asked for. */
 export const MAY_ONLY = {
-  chats: 'This connection may only use the chats.',
+  chats: 'This connection may only do what it was set up for.',
   projects: 'This connection may only use its own projects.',
   oneChat: 'This connection is for one chat only.',
   read: 'This connection may only read.',

@@ -187,13 +187,12 @@ describe('regressions', () => {
       });
       expect(okStage.ok).toBe(true);
 
-      const deniedProof = await callRpc(daemon.url, nonAdminToken, 'contracts.verifyExecutionProof', {
+      const okProof = await callRpc<{ verified: boolean }>(daemon.url, nonAdminToken, 'contracts.verifyExecutionProof', {
         contractId,
         workspaceRoot: registeredRepo,
         touchedPaths: ['tracked.txt'],
       });
-      expect(deniedProof.ok).toBe(false);
-      expect(deniedProof.message ?? '').toMatch(/may only/);
+      expect(okProof.ok).toBe(true);
 
       // Area 6 R35 P1-3: hooks.dispatch now requires admin scope (non-admin device refused even inside workspace)
       const deniedHook = await callRpc(daemon.url, nonAdminToken, 'hooks.dispatch', {

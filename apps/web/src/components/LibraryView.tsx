@@ -15,6 +15,7 @@ import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
@@ -72,6 +73,14 @@ const TAB_MODULE: Record<LibraryTab, string> = {
   bookmarks: 'mod-bookmarks',
 };
 
+const TAB_CALLS: PageCalls<LibraryTab> = {
+  memory: 'memory.list',
+  knowledge: 'knowledge.list',
+  skills: 'full',
+  templates: 'templates.list',
+  bookmarks: 'full',
+};
+
 const WHEN_OFF: Record<LibraryTab, string> = {
   memory: 'The memory is switched off.',
   knowledge: 'Knowledge is switched off.',
@@ -94,7 +103,9 @@ export function LibraryView(props: {
   readonly onInsertPrompt: (text: string) => void;
 }) {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
-  const [tab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
+  const [wantedTab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
+  const isHere = pagesFor(state.rights, TAB_CALLS);
+  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
 
   const [memQuery, setMemQuery] = useState('');
   const [memTitle, setMemTitle] = useState('');
@@ -428,7 +439,11 @@ export function LibraryView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><BookOpen size={18} /> Library</h2>
-          <div className="gv-muted">What GoodVibes remembers and knows, skills, prompts you use again, and bookmarks.</div>
+          <div className="gv-muted">
+            {mayDoEverything(state.rights)
+              ? 'What GoodVibes remembers and knows, skills, prompts you use again, and bookmarks.'
+              : 'What GoodVibes remembers and knows, and prompts you use again.'}
+          </div>
         </div>
         <div className="gv-row-wrap">
           {([
@@ -437,7 +452,7 @@ export function LibraryView(props: {
             ['skills', 'Skills', Sparkles],
             ['templates', 'Templates', FileText],
             ['bookmarks', 'Bookmarks', Bookmark],
-          ] as const).map(([id, label, Icon]) => (
+          ] as const).filter(([id]) => isHere(id)).map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
             </button>

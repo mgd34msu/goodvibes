@@ -214,7 +214,7 @@ describe('regressions', () => {
         headless: true,
       });
       expect(launchRes.ok).toBe(false);
-      expect(launchRes.message ?? '').toMatch(/may only use the chats/);
+      expect(launchRes.message ?? '').toMatch(/may only do what it was paired for/);
       expect(existsSync(markerPath)).toBe(false);
 
       // Verify browser.launch IS still reachable by admin/owner (non-existent binary fails inside mod-browser, not auth gate)

@@ -1,6 +1,6 @@
 /** What the terminal app offers on a connection that may not do everything. GoodVibes refuses the rest there, so none of it is offered. */
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { LimitedRights } from '@goodvibes/contracts';
+import { mayCall, type CallOfPage, type LimitedRights } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from './commands.ts';
 
 type Rights = LimitedRights | undefined;
@@ -19,24 +19,75 @@ const ONLY_HERE = {
 export const keepOrSay = async (client: Pick<GoodVibesClient, 'call' | 'getState'>, key: keyof typeof ONLY_HERE, value: string): Promise<string | undefined> =>
   await keepChoice(client, key, value).then(() => undefined, (err: unknown) => whyNotDone(ONLY_HERE[key], err));
 
-/** For the chats themselves, and for this window. */
-const COMMANDS: ReadonlySet<string> = new Set([
-  'help', 'menu', 'new', 'sessions', 'switch', 'rename', 'delete', 'fork', 'compact', 'rewind', 'undo', 'redo', 'retry', 'steer',
-  'queue', 'copy', 'export', 'search', 'clear', 'tree', 'agent', 'fleet', 'delegate', 'driver', 'drivers', 'model', 'effort', 'diff',
-  'changes', 'checkpoint', 'worktrees', 'settings', 'theme', 'context', 'bookmarks', 'hosts', 'status', 'quit',
+/** What a command, screen or row needs. One with 'all' is about the chats themselves or about this window. */
+type Needs = CallOfPage | 'all';
+
+/** One that isn't in a table is only for a connection that may do everything. */
+const isOffered = (rights: Rights, needs: Needs | undefined): boolean =>
+  rights === undefined || needs === 'all' || (needs !== undefined && mayCall(rights, needs));
+
+const COMMANDS: ReadonlyMap<string, Needs> = new Map<string, Needs>([
+  ...[
+    'help', 'menu', 'new', 'sessions', 'switch', 'rename', 'delete', 'fork', 'compact', 'rewind', 'undo', 'redo', 'retry', 'steer',
+    'queue', 'copy', 'export', 'search', 'clear', 'tree', 'agent', 'fleet', 'delegate', 'driver', 'drivers', 'model', 'effort', 'diff',
+    'changes', 'checkpoint', 'worktrees', 'settings', 'theme', 'context', 'bookmarks', 'hosts', 'status', 'quit',
+  ].map((name) => [name, 'all'] as const),
+  ['approve', 'approval.resolve'],
+  ['deny', 'approval.resolve'],
+  ['usage', 'usage.history'],
+  ['work', 'contracts.list'],
+  ['providers', 'providers.list'],
+  ['modules', 'modules.list'],
+  ['mcp', 'mcp.servers.list'],
+  ['secret', 'secrets.list'],
+  ['memory', 'memory.list'],
+  ['knowledge', 'knowledge.list'],
+  ['workflows', 'workflows.list'],
+  ['schedules', 'schedules.list'],
+  ['templates', 'templates.list'],
+  ['tailscale', 'tailscale.status'],
+  ['panels', 'plugins.listPanels'],
+  ['bug', 'support.bundle'],
 ]);
-/** An agent of the projects waits for an answer, which such a connection may give. */
-const PROJECT_COMMANDS: ReadonlySet<string> = new Set(['approve', 'deny']);
 
-export const hasCommand = (rights: Rights, name: string): boolean =>
-  rights === undefined || COMMANDS.has(name) || (rights === 'projects' && PROJECT_COMMANDS.has(name));
+export const hasCommand = (rights: Rights, name: string): boolean => isOffered(rights, COMMANDS.get(name));
 
-const SCREENS: ReadonlySet<string> = new Set<WorkspaceModalKind>([
-  'context', 'compaction', 'changes', 'bookmarks', 'model', 'drivers', 'effort', 'settings', 'theme', 'sessions', 'hosts', 'help',
-  'checkpoints', 'worktrees', 'queue', 'fleet',
-]);
+const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
+  context: 'all',
+  compaction: 'all',
+  changes: 'all',
+  bookmarks: 'all',
+  model: 'all',
+  drivers: 'all',
+  effort: 'all',
+  settings: 'all',
+  theme: 'all',
+  sessions: 'all',
+  hosts: 'all',
+  help: 'all',
+  checkpoints: 'all',
+  worktrees: 'all',
+  queue: 'all',
+  fleet: 'all',
+  usage: 'usage.history',
+  work: 'contracts.list',
+  board: 'kanban.cards.list',
+  triggers: 'triggers.list',
+  workflows: 'workflows.list',
+  schedules: 'schedules.list',
+  memory: 'memory.list',
+  knowledge: 'knowledge.list',
+  templates: 'templates.list',
+  providers: 'providers.list',
+  mcp: 'mcp.servers.list',
+  modules: 'modules.list',
+  panels: 'plugins.listPanels',
+  tailscale: 'tailscale.status',
+  measurements: 'observe.otlp.status',
+  speech: 'voice.providers',
+};
 
-export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => rights === undefined || SCREENS.has(kind);
+export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => isOffered(rights, SCREENS[kind]);
 
 /** Rows of the menu that don't lead to a screen by its name. */
 const MENU_ROWS: ReadonlySet<string> = new Set(['diff', 'driver', 'blocks', 'shortcuts']);
@@ -46,12 +97,10 @@ export function hasMenuRow(rights: Rights, id: string, isOwnAgent: boolean): boo
   if (rights === undefined) return true;
   const name = id.slice(id.indexOf(':') + 1);
   if (name === 'effort' && isOwnAgent) return false;
-  return id.startsWith('cmd:') ? hasCommand(rights, name) : MENU_ROWS.has(name) || SCREENS.has(name);
+  return id.startsWith('cmd:') ? hasCommand(rights, name) : MENU_ROWS.has(name) || hasScreen(rights, name as WorkspaceModalKind);
 }
 
-/** Rows of the settings that are about the chat or about this window. The others are the settings of GoodVibes itself. */
-const SETTINGS: ReadonlySet<string> = new Set([
-  'open:model', 'cycle:driver', 'cycle:theme', 'open:context', 'open:compaction', 'open:changes', 'open:sessions', 'open:bookmarks',
-]);
-
-export const hasSetting = (rights: Rights, id: string): boolean => rights === undefined || SETTINGS.has(id);
+/** A row that opens a screen is there where the screen is. The others set something for all of GoodVibes, except these two. */
+export const hasSetting = (rights: Rights, id: string): boolean =>
+  rights === undefined || id === 'cycle:driver' || id === 'cycle:theme'
+  || (id.startsWith('open:') && hasScreen(rights, id.slice('open:'.length) as WorkspaceModalKind));

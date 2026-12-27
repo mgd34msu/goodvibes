@@ -32,6 +32,7 @@ import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
@@ -83,6 +84,21 @@ const AUTO_MOD: Record<AutomationSubTab, string> = {
   'azure-devops': 'forge-azure-devops',
   linear: 'tracker-linear',
   jira: 'tracker-jira',
+};
+
+const TAB_CALLS: PageCalls<AutomationSubTab> = {
+  workflows: 'workflows.list',
+  schedules: 'schedules.list',
+  triggers: 'triggers.list',
+  watchers: 'watchers.list',
+  ci: 'ci.watch.list',
+  hooks: 'full',
+  gitlab: 'full',
+  forgejo: 'full',
+  bitbucket: 'full',
+  'azure-devops': 'full',
+  linear: 'full',
+  jira: 'full',
 };
 
 const WHEN_OFF: Record<AutomationSubTab, string> = {
@@ -170,7 +186,9 @@ export function AutomationView(props: {
 }) {
   const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
-  const [tab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
+  const [wantedTab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
+  const isHere = pagesFor(state.rights, TAB_CALLS);
+  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
   /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
   const [offTab, setOffTab] = useState<AutomationSubTab>();
   const { readings, read } = useReadings(client);
@@ -341,7 +359,7 @@ export function AutomationView(props: {
           ['azure-devops', 'Azure DevOps', GitPullRequest],
           ['linear', 'Linear', Layers],
           ['jira', 'Jira', Bell],
-        ] as const).map(([id, label, Icon]) => (
+        ] as const).filter(([id]) => isHere(id)).map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
             <Icon size={13} /> {label}
           </button>

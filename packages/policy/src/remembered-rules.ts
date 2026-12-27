@@ -25,6 +25,7 @@ import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { realPathOf } from './shell-ast/walk-paths.ts';
 import type { PolicyRequest } from './policy-types.ts';
+import { inputWithPaths } from './tool-input.ts';
 import {
   expandCommandPathsForSensitiveCheck,
   expandShellCommandCandidates,
@@ -414,7 +415,7 @@ export function resolveRequestWorkspaceScope(
   | { readonly kind: 'outside' } {
   const roots = collectRequestWorkspaceRoots(req);
   if (roots.length === 0) return { kind: 'outside' };
-  const rawExtracted = extractRawInputPaths(req.rawInput);
+  const rawExtracted = extractRawInputPaths(inputWithPaths(req));
   const baseForRelative = rawExtracted.workingDirs[0]
     ? (normalizeCandidatePath(rawExtracted.workingDirs[0], req.workspaceRoot, homeDir) ?? req.workspaceRoot)
     : req.workspaceRoot;
@@ -515,7 +516,7 @@ export function matchRulesFromList<
 
   const getDenyTargetPaths = (): readonly string[] => {
     if (denyTargetPaths === undefined) {
-      const direct = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
+      const direct = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, inputWithPaths(req));
       const rawCmds = [
         ...(req.command ? [req.command] : []),
         ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
@@ -621,7 +622,7 @@ export function matchRulesFromList<
       if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) continue;
       if (rule.scope === 'workspace' && rule.workspaceRoot) {
         const { lex: wsLex, real: wsReal } = canonicalizeWorkspaceRoot(rule.workspaceRoot);
-        const rawExtracted = extractRawInputPaths(req.rawInput);
+        const rawExtracted = extractRawInputPaths(inputWithPaths(req));
         const baseForPaths = rawExtracted.workingDirs[0]
           ? (normalizeCandidatePath(rawExtracted.workingDirs[0], req.workspaceRoot, homeDir) ?? req.workspaceRoot)
           : req.workspaceRoot;
@@ -739,7 +740,7 @@ export function matchRulesFromList<
         // An answer the user kept is for the file with that real path, by whatever name: not for the one a link in its place
         // leads to by now.
         if (rule.covers !== undefined && !isPathEqual(normPrefix, inRealWorkspace(rule.pathPrefix, rule.workspaceRoot ?? req.workspaceRoot), isCaseInsensitivePlatform())) continue;
-        const rawExtracted = extractRawInputPaths(req.rawInput);
+        const rawExtracted = extractRawInputPaths(inputWithPaths(req));
         const baseDirs = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
         const cmdScope = extractCommandPathsForWorkspaceScope(req, baseDirs[0] ?? req.workspaceRoot);
         if (cmdScope.opaque) continue;

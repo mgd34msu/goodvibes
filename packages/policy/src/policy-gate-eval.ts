@@ -34,6 +34,7 @@ import {
   type PolicyRequest,
   type RememberedRule,
 } from './policy-types.ts';
+import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
 import { checkInThread } from './never-run-thread.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './plain-command.ts';
@@ -1027,7 +1028,7 @@ async function decideByRules(
     }
   }
 
-  const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
+  const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, inputWithPaths(req));
   const expandedCmdPaths = plainCommands.length > 0
     ? expandCommandPathsForSensitiveCheck(plainCommands, req.workspaceRoot, req.rawInput, knownFolders)
     : [];

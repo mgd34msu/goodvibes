@@ -106,7 +106,13 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
       </Tab>
       <Tab id="channels" shown={tab}><Channels {...part} changes={state.channelChanges} projects={projects} /></Tab>
       <Tab id="remote" shown={tab}>
-        <RemoteAccess {...part} changes={state.listChanges?.devices} savedKeyChanges={state.listChanges?.savedKeys} onError={tellError} />
+        <RemoteAccess
+          {...part}
+          changes={state.listChanges?.devices}
+          accessKeyChanges={state.listChanges?.accessKeys}
+          savedKeyChanges={state.listChanges?.savedKeys}
+          onError={tellError}
+        />
       </Tab>
       <Tab id="phone" shown={tab}>
         <PhoneNodeView

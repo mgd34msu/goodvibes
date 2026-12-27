@@ -1,6 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
-  begunMention,
   DeviceRemovedError,
   isUnknownMethod,
   limitedLine,
@@ -13,6 +12,7 @@ import {
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
+  begunMention,
   DRIVER_IDS,
   HISTORY_AS_TEXT,
   isHistoryTokens,

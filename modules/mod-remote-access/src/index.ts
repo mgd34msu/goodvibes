@@ -1689,7 +1689,11 @@ export function createRemoteAccessModule(
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_REMOTE_ACCESS_OWNED_TABLES);
       const svc = getService();
       onServiceReady?.(svc);
-      unsubDevices = svc.authority.onChange(() => ctx.listChanged?.('devices'));
+      const tellOfDevices = (): void => ctx.listChanged?.('devices');
+      unsubDevices = svc.authority.onChange(tellOfDevices);
+      // The open pages say that this is switched off, until they read the devices again
+      tellOfDevices();
+      svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {

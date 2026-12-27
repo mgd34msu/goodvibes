@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel, type SavedTemplate } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
   hiddenPartLine,
@@ -575,7 +575,7 @@ async function readResourceInspector(
       };
     }
     case 'templates': {
-      const { templates } = await callAutoEnableRpc<{ templates: SavedTemplate[] }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
+      const templates = await listTemplates((method, params) => callAutoEnableRpc(tui, 'mod-templates', method, params)).catch(otherwise([]));
       return {
         title: 'Templates',
         emptyMessage: 'There are no templates yet.',

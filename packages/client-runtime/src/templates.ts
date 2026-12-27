@@ -1,6 +1,7 @@
-/** Saving a message to use again, from both apps. The person is asked first where another text would go. */
+/** The messages to use again, for both apps: all of them, and saving one. The person is asked first where another text would go. */
 import type { ProgramRpcCall } from './program-models.ts';
 import { isRefused } from './rpc-error.ts';
+import { readWholeList } from './whole-list.ts';
 
 export interface SavedTemplate {
   readonly id: string;
@@ -12,6 +13,16 @@ export interface SavedTemplate {
   readonly variables: readonly string[];
   readonly updatedAt: number;
 }
+
+/** With a project only its own and those of all projects. */
+export const listTemplates = (call: ProgramRpcCall, projectId?: string): Promise<SavedTemplate[]> => readWholeList(async (offset) => {
+  const page = await call('templates.list', { limit: 500, offset, ...(projectId ? { projectId } : {}) }) as {
+    readonly templates: readonly SavedTemplate[];
+    /** Missing from a service up to 4.5.0, which gives the newest only. */
+    readonly total?: number;
+  };
+  return { items: page.templates, total: page.total ?? 0 };
+});
 
 /** A new one, or with an `id` what becomes of one there is. */
 export interface TemplateToSave {

@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import {
+  listTemplates,
   readWholeList,
   saveTemplate,
   type ClientRuntimeState,
@@ -202,7 +203,7 @@ export function LibraryView(props: {
     },
   );
   const bookmarkList = bookmarks.list;
-  const { readings, load, read } = useReadings(client);
+  const { readings, load } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
   const shown = client && isTabOff ? undefined : tab;
 
@@ -274,9 +275,12 @@ export function LibraryView(props: {
     }, why);
   };
 
-  const readTemplates = (why: WhyRead): Promise<void> => (
-    read<{ templates: readonly SavedTemplate[] }>('templates', 'templates.list', {}, (res) => setTemplates(res.templates), why)
-  );
+  const readTemplates = (why: WhyRead): Promise<void> => load('templates', async (from, isNewest) => {
+    const all = await listTemplates((method, params, options) => from.call(method, params, options));
+    if (!isNewest()) return false;
+    setTemplates(all);
+    return true;
+  }, why);
   /** Any two entries can be linked, whatever the list shows at the moment. */
   const readTitles = (why: WhyRead): Promise<void> => load('titles', async (from, isNewest) => {
     const titles = await readWholeList(async (offset) => {
@@ -345,14 +349,18 @@ export function LibraryView(props: {
     );
     setSavingTpl(undefined);
   };
-  const saveEdit = (edit: TemplateEdit): void => {
+  const saveEdit = useStableCallback((edit: TemplateEdit) => {
     const { template: { id, projectId, updatedAt }, name, body } = edit;
     void saveTpl({ id, projectId, updatedAt, name: name.trim(), body }, (saved) => setTplEdits((all) => editsAfter(all, edit, saved)));
-  };
-  const changeEdit = (edit: TemplateEdit): void => setTplEdits((all) => ({ ...all, [edit.template.id]: edit }));
-  const closeEdit = (id: string): void => setTplEdits(({ [id]: _, ...others }) => others);
+  });
+  const changeEdit = useStableCallback((edit: TemplateEdit) => setTplEdits((all) => ({ ...all, [edit.template.id]: edit })));
+  const closeEdit = useStableCallback((id: string) => setTplEdits(({ [id]: _, ...others }) => others));
+  const beginEdit = useStableCallback((template: SavedTemplate) => {
+    setBegunTpl(template.id);
+    changeEdit(editOf(template));
+  });
   /** Sends it, once what is to be filled in was asked. */
-  const sendTpl = (template: SavedTemplate): void => {
+  const sendTpl = useStableCallback((template: SavedTemplate) => {
     const { id, variables, projectId } = template;
     if (variables.length > 0) {
       renderModalGenRef.current += 1;
@@ -367,8 +375,8 @@ export function LibraryView(props: {
       (c) => c.call<{ rendered: string }>('templates.render', { nameOrId: id, values: {}, ...(projectId ? { projectId } : {}) }),
       ({ rendered }) => onInsertPrompt(rendered),
     );
-  };
-  const confirmDeleteTpl = ({ id, name }: SavedTemplate): void => setConfirmAction({
+  });
+  const confirmDeleteTpl = useStableCallback(({ id, name }: SavedTemplate) => setConfirmAction({
     title: 'Delete Template?',
     message: `The template "${name}" is deleted for good.`,
     confirmLabel: 'Delete Template',
@@ -380,7 +388,7 @@ export function LibraryView(props: {
         return loadActive();
       },
     ),
-  });
+  }));
   /** Those with changes that were typed before they were deleted elsewhere. */
   const deletedTpls = isRead(readings['templates'])
     ? Object.values(tplEdits).filter((edit) => isTouched(edit) && templates.every(({ id }) => id !== edit.template.id)).map(({ template }) => template)
@@ -837,15 +845,12 @@ export function LibraryView(props: {
                       isDeleted={at < deletedTpls.length}
                       isBegun={begunTpl === t.id}
                       isSaving={savingTpl === t.id}
-                      onSend={() => sendTpl(t)}
-                      onEdit={() => {
-                        setBegunTpl(t.id);
-                        changeEdit(editOf(t));
-                      }}
-                      onDelete={() => confirmDeleteTpl(t)}
+                      onSend={sendTpl}
+                      onEdit={beginEdit}
+                      onDelete={confirmDeleteTpl}
                       onChange={changeEdit}
                       onSave={saveEdit}
-                      onCancel={() => closeEdit(t.id)}
+                      onCancel={closeEdit}
                     />
                   );
                 })}

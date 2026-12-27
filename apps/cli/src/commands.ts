@@ -8,6 +8,7 @@ import {
   COMMIT_NOT_BEGUN,
   foundText,
   isUnknownMethod,
+  listTemplates,
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
@@ -2094,14 +2095,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('templates');
           return;
         }
-        const res = await callWithAutoEnable<{
-          templates: Array<{ id: string; name: string; scope?: string; projectId?: string; variables: readonly string[] }>;
-        }>(ctx, 'mod-templates', 'templates.list', {
-          ...(activeSessionProjectId ? { projectId: activeSessionProjectId } : {}),
-        });
-        if (res.templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
-        for (const t of res.templates) {
-          const scopeTag = t.scope === 'project' && t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
+        const templates = await listTemplates((method, params) => callWithAutoEnable(ctx, 'mod-templates', method, params), activeSessionProjectId);
+        if (templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
+        for (const t of templates) {
+          const scopeTag = t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
           ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)}${scopeTag} (${t.variables.map(sanitizeDisplayText).join(', ') || 'nothing to fill in'})\n`);
         }
       },

@@ -1,4 +1,5 @@
 /** A saved template in the list of the library: sending it, changing it in its row, and deleting it. */
+import { memo } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import type { SavedTemplate } from '@goodvibes/client-runtime';
 
@@ -30,16 +31,18 @@ interface RowProps {
   /** Its form was opened with a press just now. */
   readonly isBegun: boolean;
   readonly isSaving: boolean;
-  readonly onSend: () => void;
-  readonly onEdit: () => void;
-  readonly onDelete: () => void;
+  readonly onSend: (template: SavedTemplate) => void;
+  readonly onEdit: (template: SavedTemplate) => void;
+  readonly onDelete: (template: SavedTemplate) => void;
   readonly onChange: (edit: TemplateEdit) => void;
   readonly onSave: (edit: TemplateEdit) => void;
-  readonly onCancel: () => void;
+  readonly onCancel: (id: string) => void;
 }
 
-export function TemplateRow(props: RowProps) {
-  const { template: { id, name, projectId, body, variables }, edit, isDeleted } = props;
+/** Drawn again only when something about it changes: there can be many of them, and each letter that is typed on the page asks for it. */
+export const TemplateRow = memo(function TemplateRow(props: RowProps) {
+  const { template, edit, isDeleted } = props;
+  const { id, name, projectId, body, variables } = template;
   return (
     <div className="gv-card" data-row={id}>
       {isDeleted ? (
@@ -51,18 +54,18 @@ export function TemplateRow(props: RowProps) {
             {projectId && <span className="gv-pill">This Project</span>}
           </div>
           <div className="gv-row">
-            <button type="button" className="gv-btn" onClick={props.onSend}>{variables.length > 0 ? 'Fill In and Send' : 'Send in Chat'}</button>
+            <button type="button" className="gv-btn" onClick={() => props.onSend(template)}>{variables.length > 0 ? 'Fill In and Send' : 'Send in Chat'}</button>
             {!edit && (
-              <button type="button" className="gv-icon-btn" title="Edit template" aria-label={`Edit template ${name}`} onClick={props.onEdit}><Pencil size={13} /></button>
+              <button type="button" className="gv-icon-btn" title="Edit template" aria-label={`Edit template ${name}`} onClick={() => props.onEdit(template)}><Pencil size={13} /></button>
             )}
-            <button type="button" className="gv-icon-btn" title="Delete template" aria-label={`Delete template ${name}`} onClick={props.onDelete}><Trash2 size={13} /></button>
+            <button type="button" className="gv-icon-btn" title="Delete template" aria-label={`Delete template ${name}`} onClick={() => props.onDelete(template)}><Trash2 size={13} /></button>
           </div>
         </div>
       )}
       {edit ? <TemplateForm {...props} edit={edit} /> : <pre className="gv-code">{body}</pre>}
     </div>
   );
-}
+});
 
 function TemplateForm({ edit, isBegun, isSaving, onChange, onSave, onCancel }: Pick<RowProps, 'isBegun' | 'isSaving' | 'onChange' | 'onSave' | 'onCancel'> & { readonly edit: TemplateEdit }) {
   const { template, name, body } = edit;
@@ -74,7 +77,7 @@ function TemplateForm({ edit, isBegun, isSaving, onChange, onSave, onCancel }: P
         <button type="button" className="gv-btn gv-btn-accent" disabled={isSaving || !isTouched(edit) || !name.trim() || !body.trim()} onClick={() => onSave(edit)}>
           {isSaving ? 'Saving…' : 'Save Changes'}
         </button>
-        <button type="button" className="gv-btn" onClick={onCancel}>Cancel</button>
+        <button type="button" className="gv-btn" onClick={() => onCancel(template.id)}>Cancel</button>
       </div>
     </div>
   );

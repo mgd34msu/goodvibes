@@ -90,6 +90,15 @@ export interface TemplateRecord {
   readonly updatedAt: number;
 }
 
+/** Which of the saved ones to list. */
+export interface TemplatesWanted {
+  readonly scope?: TemplateScope | undefined;
+  /** Only this one's, beside those of all projects. */
+  readonly projectId?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly offset?: number | undefined;
+}
+
 export interface ParsedTemplateFrontmatter {
   readonly description?: string | undefined;
   readonly argumentHint?: string | undefined;
@@ -531,11 +540,12 @@ export class TemplateStore {
     };
   }
 
-  list(opts?: {
-    readonly scope?: TemplateScope | undefined;
-    readonly projectId?: string | undefined;
-    readonly limit?: number | undefined;
-  }): TemplateRecord[] {
+  list(opts?: TemplatesWanted): TemplateRecord[] {
+    return this.page(opts).templates;
+  }
+
+  /** Those that were changed last first. */
+  page(opts?: TemplatesWanted): { readonly templates: TemplateRecord[]; readonly total: number } {
     const requestedProjectId = opts?.projectId?.trim() || undefined;
     const rawLimit = opts?.limit ?? DEFAULT_LIST_LIMIT;
     const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(Number.isFinite(rawLimit) ? rawLimit : DEFAULT_LIST_LIMIT)));
@@ -550,10 +560,10 @@ export class TemplateStore {
       params.push(requestedProjectId);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    params.push(limit);
+    const total = this.db.query<{ cnt: number }, Array<string | number>>(`SELECT COUNT(*) AS cnt FROM mod_templates ${whereSql}`).get(...params)?.cnt ?? 0;
     const rows = this.db.query<RawTemplateRow, Array<string | number>>(
-      `SELECT id, name, scope, project_id, body, updated_at FROM mod_templates ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
-    ).all(...params);
+      `SELECT id, name, scope, project_id, body, updated_at FROM mod_templates ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(...params, limit, opts?.offset ?? 0);
     const projectTemplateNames = [...new Set(rows.filter((r) => r.scope === 'project').map((r) => r.name))];
     const globalNames = new Set<string>();
     if (projectTemplateNames.length > 0) {
@@ -563,7 +573,7 @@ export class TemplateStore {
       ).all(...projectTemplateNames);
       for (const g of globals) globalNames.add(g.name);
     }
-    return rows.map((r) => this.rowToRecord(r, globalNames));
+    return { templates: rows.map((r) => this.rowToRecord(r, globalNames)), total };
   }
 
   /**
@@ -685,16 +695,17 @@ export function createTemplatesModule(
       ctx.registerRpc({
         method: 'templates.list',
         riskClass: 'read',
-        description: 'List saved templates with scope and shadowing metadata',
+        description: 'List saved templates with scope and shadowing metadata, the ones that were changed last first, and how many there are',
         inputSchema: z.object({
           scope: z.enum(['global', 'project']).optional(),
           projectId: z.string().trim().min(1).max(MAX_TEMPLATE_PROJECT_ID_CHARS).optional(),
           limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
+          offset: z.number().int().min(0).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           chats.ofCall(p?.sessionId);
-          return { templates: assertActive().list(p) };
+          return assertActive().page(p);
         },
       });
       ctx.registerRpc({

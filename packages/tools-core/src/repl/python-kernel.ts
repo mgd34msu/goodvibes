@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { firstChars, unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import {
+  askGitBeforehand,
   carryOverNewFiles,
   ContainmentUnavailableError,
   freeMemory,
@@ -364,7 +365,7 @@ export class PythonPtcKernelManager {
       if (ctx.signal.aborted) return notRun(ABORTED, true);
 
       const session = await this.getOrCreateSession(ctx, input);
-      if (!session.ok) return notRun(session.error);
+      if (!session.ok) return notRun(session.error, ctx.signal.aborted);
 
       const kernel = session.session;
 
@@ -435,6 +436,7 @@ export class PythonPtcKernelManager {
     input: PythonPtcEvalInput,
   ): Promise<{ readonly ok: true; readonly session: KernelSession } | { readonly ok: false; readonly error: string }> {
     let resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
+    let hasAskedGit = false;
     for (;;) {
       const { containment: { blockedError }, desiredPosture: wanted } = resolved;
       if (blockedError) {
@@ -442,7 +444,14 @@ export class PythonPtcKernelManager {
         return { ok: false, error: blockedError };
       }
       const existing = this.sessions.get(keyOf(ctx.sessionId, wanted.isolateNetwork ? 'offline' : 'online'));
-      if (!existing) break;
+      if (!existing) {
+        if (hasAskedGit || !resolved.containment.useSandbox) break;
+        hasAskedGit = true;
+        await askGitBeforehand({ cwd: resolved.safeWorkspace, ...resolved.binds, sessionFolder: this.folderOf(ctx.sessionId) }, ctx.signal);
+        if (ctx.signal.aborted) return { ok: false, error: ABORTED };
+        resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
+        continue;
+      }
       const why = whyNewProgram(existing.posture, wanted);
       // While other scripts use it, this one waits for its turn and then looks again.
       if (!why || existing.users > 0) {

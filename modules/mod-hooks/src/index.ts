@@ -19,6 +19,7 @@ import type { RuleWarning } from '@goodvibes/policy';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
+  afterAskingGit,
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
@@ -377,7 +378,18 @@ export type HookCommandRunnerFn = (
 
 const runHookCommandWithStdin: HookCommandRunnerFn = async (command, stdinPayload, options) => {
   await untilSandboxIsKnown();
-  if (options.signal?.aborted) {
+  const sanitizedEnv = buildSanitizedEnv(process.env, options.env);
+  const proc = await afterAskingGit(() => (options.signal?.aborted ? undefined : spawnContainedProcess(resolveShellCommandArgv(command), {
+    cwd: options.cwd,
+    env: sanitizedEnv,
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    sandboxPolicy: 'contain',
+    boundary: options.boundary ?? 'host-allowed',
+    sessionFolder: options.sessionFolder,
+  })), options.signal);
+  if (!proc) {
     return {
       exitCode: -1,
       stdout: '',
@@ -388,17 +400,6 @@ const runHookCommandWithStdin: HookCommandRunnerFn = async (command, stdinPayloa
       stderrTruncated: false,
     };
   }
-  const sanitizedEnv = buildSanitizedEnv(process.env, options.env);
-  const proc = spawnContainedProcess(resolveShellCommandArgv(command), {
-    cwd: options.cwd,
-    env: sanitizedEnv,
-    stdin: 'pipe',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    sandboxPolicy: 'contain',
-    boundary: options.boundary ?? 'host-allowed',
-    sessionFolder: options.sessionFolder,
-  });
   const giveInput = async (): Promise<void> => {
     await proc.stdin?.write(stdinPayload);
     await proc.stdin?.end?.();

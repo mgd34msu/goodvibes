@@ -14,10 +14,14 @@ import {
   buildSanitizedEnv,
   IncomingMessage,
   inputOf,
+  isLongJson,
   letFinish,
   OUT_OF_MEMORY,
+  Pace,
+  parseLongJson,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  readJsonLine,
   removeIfPossible,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
@@ -176,6 +180,9 @@ interface JsonRpcMessage {
   readonly result?: unknown;
   readonly error?: { readonly code?: number | undefined; readonly message?: string | undefined; readonly data?: unknown } | undefined;
 }
+
+/** Reads the JSON of a message. A long one, with a film in it for example, is read in steps, so that everything else goes on. */
+const readMessage = async (json: string): Promise<unknown> => (isLongJson(json) ? parseLongJson(json, parseJsonExactly) : parseJsonExactly(json));
 
 /** What a tool returns keeps all digits of its numbers. Code reads the rest, the schemas of the tools for example, and needs JavaScript's. */
 const resultOf = (method: string, result: unknown): unknown => (method === 'tools/call' ? result : roundLongNumbers(result));
@@ -835,11 +842,14 @@ async function readBody(resp: Response, { id, roomFor }: McpServerConfig): Promi
   const body = new IncomingMessage(roomFor);
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
+  const pace = new Pace();
   try {
     while (!body.tooLarge) {
       const { value, done } = await reader.read();
       if (done) break;
       body.add(decoder.decode(value, { stream: true }));
+      // What comes quickly would leave no turn to anything else.
+      if (pace.isDue()) await pace.rest();
     }
   } finally {
     await reader.cancel().catch(() => {});
@@ -1114,16 +1124,9 @@ export class McpStdioPluginClient extends McpClientBase {
     return `${how}${said ? `: ${said}` : ''}${isOutOfMemory ? `. ${OUT_OF_MEMORY}` : ''}`;
   }
 
-  private handleLine(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, line: string): void {
-    let msg: JsonRpcMessage;
-    try {
-      const parsed = parseJsonExactly(line);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-      msg = parsed as JsonRpcMessage;
-    } catch {
-      // What a program prints besides its messages.
-      return;
-    }
+  private handleMessage(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, parsed: unknown): void {
+    if (this.closed || this.proc !== proc || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const msg = parsed as JsonRpcMessage;
     this.hear(msg);
     if (isValidJsonRpcRequest(msg)) {
       if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
@@ -1166,6 +1169,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     const message = new IncomingMessage(this.config.roomFor);
+    const pace = new Pace();
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -1177,11 +1181,17 @@ export class McpStdioPluginClient extends McpClientBase {
         for (const line of lines) {
           message.add(line);
           const whole = message.take();
-          if (typeof whole !== 'string') refuseTooLarge(this.config.id, this.pending, whole);
-          else if (whole.trim()) this.handleLine(proc, whole);
+          if (typeof whole !== 'string') {
+            refuseTooLarge(this.config.id, this.pending, whole);
+            continue;
+          }
+          // What a program prints besides its messages is passed over.
+          const reading = readJsonLine(whole, (parsed) => this.handleMessage(proc, parsed), undefined, parseJsonExactly);
+          if (reading) await reading;
         }
         message.add(rest);
         refuseTooLarge(this.config.id, this.pending, message.tooLarge);
+        if (pace.isDue()) await pace.rest();
       }
     } catch {
       // stream closed on kill or plugin exit
@@ -1459,16 +1469,19 @@ export class McpHttpSseClient extends McpClientBase {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     const parser = new SseFrameParser(this.config.roomFor);
+    const pace = new Pace();
     let resolvedEndpoint = false;
-    const handleEvent = ({ event, data, tooLarge }: ParsedSseEvent): void => {
+    /** A promise while a long message is read: what comes after it has to wait. */
+    const handleEvent = ({ event, data, tooLarge }: ParsedSseEvent): Promise<void> | undefined => {
       if (tooLarge) {
         refuseTooLarge(this.config.id, this.pending, tooLarge);
       } else if (event === 'endpoint' && !resolvedEndpoint) {
         resolvedEndpoint = true;
         onEndpoint(data.trim());
       } else {
-        this.handleSsePayload(data);
+        return readJsonLine(data, (parsed) => this.handleMessage(parsed), undefined, parseJsonExactly);
       }
+      return undefined;
     };
     try {
       while (!this.closed && !abort.signal.aborted) {
@@ -1476,10 +1489,14 @@ export class McpHttpSseClient extends McpClientBase {
         if (done) break;
         if (!value) continue;
         this.heard();
-        for (const evt of parser.push(decoder.decode(value, { stream: true }))) handleEvent(evt);
+        for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
+          const reading = handleEvent(evt);
+          if (reading) await reading;
+        }
         refuseTooLarge(this.config.id, this.pending, parser.tooLarge);
+        if (pace.isDue()) await pace.rest();
       }
-      for (const evt of parser.flush()) handleEvent(evt);
+      for (const evt of parser.flush()) await handleEvent(evt);
       if (!resolvedEndpoint) {
         onEndpointError(new Error(`MCP server "${this.config.id}" ended the connection before it was ready`));
       }
@@ -1504,16 +1521,8 @@ export class McpHttpSseClient extends McpClientBase {
     }
   }
 
-  private handleSsePayload(rawData: string): void {
-    const trimmed = rawData.trim();
-    if (!trimmed || trimmed === '[DONE]') return;
-    let parsed: unknown;
-    try {
-      parsed = parseJsonExactly(trimmed);
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  private handleMessage(parsed: unknown): void {
+    if (this.closed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as JsonRpcMessage;
     this.hear(msg);
     if (isValidJsonRpcRequest(msg)) {
@@ -1671,7 +1680,7 @@ export class McpHttpSseClient extends McpClientBase {
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (resp.status === 200 && ct.includes('application/json')) {
       try {
-        const parsedRaw = parseJsonExactly((await readBody(resp, this.config)) || '{}');
+        const parsedRaw = await readMessage((await readBody(resp, this.config)) || '{}');
         if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
           const parsed = parsedRaw as JsonRpcMessage;
           if (parsed.id === id && isValidJsonRpcResponse(parsed)) {
@@ -1905,6 +1914,7 @@ export class McpHttpClient extends McpClientBase {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     const parser = new SseFrameParser(this.config.roomFor);
+    const pace = new Pace();
     let matched: JsonRpcMessage | undefined;
     let tooLarge: Error | undefined;
     let lastEventId: string | undefined;
@@ -1923,7 +1933,7 @@ export class McpHttpClient extends McpClientBase {
       if (!payload || payload === '[DONE]') return;
       let parsed: unknown;
       try {
-        parsed = parseJsonExactly(payload);
+        parsed = await readMessage(payload);
       } catch {
         return;
       }
@@ -1951,6 +1961,7 @@ export class McpHttpClient extends McpClientBase {
           if (matched) break;
         }
         refuseIfAnswer(parser.tooLarge);
+        if (pace.isDue()) await pace.rest();
       }
       if (!matched) {
         for (const evt of parser.flush()) {
@@ -2155,7 +2166,7 @@ export class McpHttpClient extends McpClientBase {
     const isNoMcp = `What is at the address of the MCP server "${this.config.id}" doesn't answer as an MCP server ("${method}")`;
     let parsedRaw: unknown;
     try {
-      parsedRaw = parseJsonExactly(trimmed);
+      parsedRaw = await readMessage(trimmed);
     } catch {
       throw new Error(isNoMcp);
     }
@@ -2370,8 +2381,8 @@ export class McpHttpClient extends McpClientBase {
           const trimmed = evt.data.trim();
           if (!trimmed) return;
           try {
-            const parsed = parseJsonExactly(trimmed);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+            const parsed = await readMessage(trimmed);
+            if (this.closed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
             const msg = parsed as JsonRpcMessage;
             this.hear(msg);
             if (isValidJsonRpcRequest(msg)) {

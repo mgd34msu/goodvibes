@@ -2,7 +2,7 @@ import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileS
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
-  everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
+  escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
   withoutPersonalHooks,
 } from '@goodvibes/sandbox';
 import { isClosed } from './closed-places.ts';
@@ -1066,8 +1066,7 @@ function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
   return (
     Boolean(rel)
     && rel !== '.'
-    && !rel.startsWith('..')
-    && !isAbsolute(rel)
+    && !escapesRelative(rel)
     && !rel.split(/[\\/]+/).includes('.git')
   );
 }

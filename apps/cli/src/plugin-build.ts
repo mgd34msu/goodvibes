@@ -12,7 +12,7 @@ import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hasMoreRows, type PanelTablePart } from '@goodvibes/contracts';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { escapesRelative, removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
   assertNoPluginImportMacros,
@@ -137,12 +137,12 @@ export interface PluginBuildResult {
 
 function isPathInsideOrSame(parentAbs: string, candidateAbs: string): boolean {
   const rel = relative(parentAbs, candidateAbs);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !escapesRelative(rel);
 }
 
 function isStrictlyInside(parentAbs: string, candidateAbs: string): boolean {
   const rel = relative(parentAbs, candidateAbs);
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel);
+  return rel.length > 0 && !escapesRelative(rel);
 }
 
 function assertNoSymlinksOrNodeModules(rootDir: string): void {

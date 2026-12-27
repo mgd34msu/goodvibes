@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import {
   acpSelection,
   addCosts,
@@ -65,7 +65,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  assertLeadsWhereAdded, escapesRelative, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -534,8 +534,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const hasSubdir =
             relSubdir.length > 0
             && relSubdir !== '.'
-            && !relSubdir.startsWith('..')
-            && !isAbsolute(relSubdir);
+            && !escapesRelative(relSubdir);
           const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
           const branch = `gv/subagent-${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);

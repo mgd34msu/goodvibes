@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
-import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
+import { basename, dirname, join, relative } from 'node:path';
+import { escapesRelative, removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 
 /** Bun names the module each part of `index.js` came from, so every built plugin carries this. */
@@ -66,7 +66,7 @@ function filesOfEarlierBuild(
     // GoodVibes 4.3.0 kept no record. A folder inside the source that holds the same pack is its `dist`.
     const inSource = relative(srcDir, outDir);
     const id = idOfBundleIn(outDir);
-    if (inSource && !inSource.startsWith('..') && !isAbsolute(inSource) && id !== undefined && id === idOfBundleIn(srcDir)) {
+    if (inSource && !escapesRelative(inSource) && id !== undefined && id === idOfBundleIn(srcDir)) {
       for (const file of newFiles) earlier.add(file);
     }
   }

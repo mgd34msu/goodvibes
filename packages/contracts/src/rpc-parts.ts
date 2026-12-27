@@ -89,6 +89,12 @@ export const MAY_ONLY = {
 
 export const notAllowed = (why: string): RefusedError => new RefusedError('FORBIDDEN', why);
 
+/** For a chat that was deleted meanwhile, and for an ID that no chat has. */
+export const noSuchChat = (): RefusedError => new RefusedError('SESSION_NOT_FOUND', 'There is no such chat here. It may have been deleted.');
+
+export const CHAT_IS_CLOSED = 'This chat is closed.';
+export const NO_LONGER_WAITS = 'This message no longer waits. It has been sent or removed.';
+
 /**
  * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
  * the connection broke. The client gives each call an id of its own for this.

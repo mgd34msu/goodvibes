@@ -2,7 +2,7 @@
  * Which program answers a turn. The turn itself, the managed-policy check before a message is accepted
  * and the OpenAI-style address all ask here, so they cannot disagree.
  */
-import { PROGRAM_NAMES, shownMessage, type DriverId, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { CHAT_IS_CLOSED, PROGRAM_NAMES, shownMessage, type DriverId, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { isListedModel, type AgentDriver } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { UNNAMED_SESSION } from '@goodvibes/kernel';
@@ -32,7 +32,7 @@ export const CHAT_IS_PAUSED = 'This chat is paused. Resume it first.';
 
 /** Why the messages of a chat stay as they are for now, when it isn't idle. */
 export const whyNotIdle = ({ status }: Pick<SessionRecord, 'status'>): string =>
-  (status === 'closed' ? 'This chat is closed.' : 'A reply is still running in this chat. Stop it first, or wait until it has ended.');
+  (status === 'closed' ? CHAT_IS_CLOSED : 'A reply is still running in this chat. Stop it first, or wait until it has ended.');
 
 /** Who a card of an external program says is asking. */
 export function programAsking(driverId: DriverId): string {

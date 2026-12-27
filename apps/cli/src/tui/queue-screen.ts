@@ -1,5 +1,5 @@
 /** The messages of a chat that wait for the reply to end, as pages of the terminal app: read one, change it or take it back. */
-import { shownMessage, withOtherText, type QueuedMessageRecord } from '@goodvibes/contracts';
+import { NO_LONGER_WAITS, shownMessage, withOtherText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { oneLine } from './modals/mail.ts';
 import { PagesScreen, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
@@ -12,7 +12,6 @@ type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const TEXT_CHARS = 200;
-const WAITS_NO_MORE = 'This message does not wait any more. It has been sent or removed.';
 
 class QueueScreen extends PagesScreen<Page> {
   readonly name = 'Waiting to Be Sent';
@@ -51,7 +50,7 @@ class QueueScreen extends PagesScreen<Page> {
     const waiting = this.waiting();
     const at = waiting.findIndex((message) => message.id === id);
     const message = waiting[at];
-    if (!message) return { title: 'Message', lines: [{ text: WAITS_NO_MORE }], rows: [] };
+    if (!message) return { title: 'Message', lines: [{ text: NO_LONGER_WAITS }], rows: [] };
     const files = message.attachments ?? [];
     return {
       title: `#${at + 1} of ${waiting.length}`,
@@ -80,7 +79,7 @@ class QueueScreen extends PagesScreen<Page> {
   private remove(id: string): void {
     this.attempt(async () => {
       const { deleted } = await this.call('queue.delete', { sessionId: this.sessionId, itemId: id }) as { readonly deleted: boolean };
-      if (!deleted) throw new Error(WAITS_NO_MORE);
+      if (!deleted) throw new Error(NO_LONGER_WAITS);
       if (!this.isOver() && this.page.at === 'message') this.back();
     }, 'The message is not sent.');
   }

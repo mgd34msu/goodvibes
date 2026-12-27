@@ -1127,7 +1127,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       sessionId: 'sess_does_not_exist',
     });
     expect(readMissingSess.body['ok']).toBe(false);
-    expect(String(readMissingSess.body['message'] ?? '')).toMatch(/Session not found/i);
+    expect(String(readMissingSess.body['message'] ?? '')).toMatch(/no such chat/);
 
     const callMissingSess = await callRpc(daemon.url, ownerAuth, 'mcp.apps.callTool', {
       serverName: 'srv',
@@ -1135,7 +1135,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       sessionId: 'sess_does_not_exist',
     });
     expect(callMissingSess.body['ok']).toBe(false);
-    expect(String(callMissingSess.body['message'] ?? '')).toMatch(/Session not found/i);
+    expect(String(callMissingSess.body['message'] ?? '')).toMatch(/no such chat/);
 
     // /mcp/up/:name rejects forwarded headers even from loopback
     const fwdResp = await fetch(`${daemon.url}/mcp/up/test`, {

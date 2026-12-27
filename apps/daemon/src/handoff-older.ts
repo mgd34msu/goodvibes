@@ -12,6 +12,7 @@ import {
   MAX_HANDOFF_SUBAGENT_DEPTH,
   MAX_SESSION_NOTES,
   MessageRecordSchema,
+  noSuchChat,
   QueuedMessageRecordSchema,
   SessionNoteSchema,
   SessionRecordSchema,
@@ -123,7 +124,7 @@ export async function chatForOlder(
   const all = sink.listSessions();
   const sessions = handoffTree(all, sessionId, MAX_HANDOFF_SUBAGENT_DEPTH);
   const [root] = sessions;
-  if (!root) throw new Error(`Session not found: ${sessionId}`);
+  if (!root) throw noSuchChat();
 
   const hash = createHash('sha256');
   let left = MAX_BYTES - ROOM_BESIDE;

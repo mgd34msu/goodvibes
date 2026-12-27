@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { firstChars, RefusedError, unrefTimer, type HandoffContextEdit } from '@goodvibes/contracts';
+import { firstChars, noSuchChat, unrefTimer, type HandoffContextEdit } from '@goodvibes/contracts';
 import { redactExportInSteps, redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 import { doInSteps, removeTree } from '@goodvibes/sandbox';
 import { packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
@@ -131,7 +131,7 @@ export function createChatSaves(daemon: DaemonContext): ChatSaves {
     save: async (sessionId, { includeGit, signal }) => {
       const sessions = handoffTree(sink.listSessions(), sessionId);
       const [root] = sessions;
-      if (!root) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${sessionId}`);
+      if (!root) throw noSuchChat();
       await isCleared;
 
       const file = randomUUID();

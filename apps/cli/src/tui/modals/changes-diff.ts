@@ -8,8 +8,10 @@ import {
   clipText,
   computeModalFrameLayout,
   drawList,
+  drawNarrowList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -18,7 +20,6 @@ import {
   scrollCountText,
   searchRow,
   typedText,
-  wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
@@ -26,7 +27,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { failedNotice, noticeLine } from './notice.ts';
+import { failedNotice, narrowNoticeRows, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
@@ -129,15 +130,7 @@ const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading�
 const noticeOf = (input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): string | undefined =>
   (input.commit?.run ? `• ${commitRunLine(input.commit.run)}` : input.statusNotice);
 
-/** A text in at most so many rows. The last one ends with "…" when there is more. */
-function rowsOf(text: string, width: number, most: number): string[] {
-  const rows = wrapLines(sanitizeModalInput(text), width);
-  return rows.length > most ? [...rows.slice(0, most - 1), clipText(rows.slice(most - 1).join(' '), width)] : rows;
-}
-
-/** The notice above the list of a narrow window: one row where there is little room, at most three. */
-const narrowNoticeRows = (notice: string | undefined, width: number, room: number): string[] =>
-  (!notice || room < 1 ? [] : rowsOf(notice, width, Math.max(1, Math.min(3, Math.floor(room / 5)))));
+const rowsOf = (text: string, width: number, most: number): string[] => firstLines(sanitizeModalInput(text), width, most);
 
 /** What stands above the changed lines of a file, as rows. */
 function headOfFile(focused: ChangedFileEntry | undefined, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
@@ -219,7 +212,7 @@ export function measureChangesDiffMaxScroll(input: {
     wrapW = Math.max(1, insetW - 4);
     roomLines = Math.max(1, insetRoom - headOfFile(focused, notice, wrapW).length);
   } else {
-    const curTop = bodyTop + narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length;
+    const curTop = bodyTop + (notice ? narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length : 0);
     const availH = Math.max(0, listBottom - curTop + 1);
     if (availH >= 7) {
       const fileCount = Math.max(1, input.files.length);
@@ -341,9 +334,9 @@ export function buildChangesModal(input: {
     } else {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
-      const isProblem = notice === undefined && input.problem !== undefined && input.files.length === 0;
-      for (const row of narrowNoticeRows(isProblem ? input.problem : notice, innerW, listBottom - bodyTop + 1)) {
-        frame.canvas.put(frame.l, curTop, row, isProblem ? { fg: tokens.error } : noticeStyle);
+      const said = notice ?? (input.files.length === 0 ? input.problem : undefined);
+      for (const row of said ? narrowNoticeRows(said, innerW, listBottom - bodyTop + 1) : []) {
+        frame.canvas.put(frame.l, curTop, row, notice ? noticeStyle : { fg: tokens.error });
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);
@@ -460,8 +453,10 @@ export function buildBookmarksModal(input: {
       : [{ text: 'What a bookmark is about stands here.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, bodyTop, focused && {
+      text: focused.savedPath ? `Saved file: ${focused.savedPath}` : focused.label,
+      style: { fg: tokens.textMuted },
+    });
   }
   return finishModal(frame);
 }

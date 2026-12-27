@@ -213,8 +213,9 @@ export function wrapLines(text: string, width: number): string[] {
 
 /** As much of a text as `count` lines hold; the last one says when it goes on. */
 export function firstLines(text: string, width: number, count: number): string[] {
+  if (count < 1) return [];
   const lines = wrapLines(text, width);
-  return lines.length <= count ? lines : lines.slice(0, count).map((line, at) => (at === count - 1 ? `${clipText(line, width - 1)}…` : line));
+  return lines.length > count ? [...lines.slice(0, count - 1), clipText(lines.slice(count - 1).join(' '), width)] : lines;
 }
 
 export function scrollCountText(above: number, below: number): string {
@@ -756,6 +757,11 @@ export function insetLines(
     }
   }
   const room = Math.max(0, p.bottom - y + 1);
+  if (room === 1 && lines.length > 1) {
+    const { text, style } = lines[0]!;
+    canvas.put(x, y, clipText(`${text} …`, maxW), { ...style, bg: p.bg });
+    return y + 1;
+  }
   const overflow = lines.length > room;
   const shown = overflow ? lines.slice(0, Math.max(0, room - 1)) : lines;
   let yy = y;
@@ -858,20 +864,26 @@ export interface KitListResult {
   readonly rendered: number;
 }
 
-export function drawList(
-  canvas: SurfaceCanvas,
-  opts: {
-    readonly rows: readonly KitRow[];
-    readonly top: number;
-    readonly bottom: number;
-    readonly x0: number;
-    readonly x1: number;
-  },
-): KitListResult {
+interface KitList {
+  readonly rows: readonly KitRow[];
+  readonly top: number;
+  readonly bottom: number;
+  readonly x0: number;
+  readonly x1: number;
+}
+
+export function drawList(canvas: SurfaceCanvas, opts: KitList): KitListResult {
   const safeBottom = Math.min(opts.bottom, canvas.height - 2);
   const capacity = Math.max(0, safeBottom - opts.top + 1);
   if (capacity === 0 || opts.top < 1 || opts.rows.length === 0) {
     return { above: 0, below: opts.rows.filter((r) => r.header === undefined).length, rendered: 0 };
+  }
+  const only = opts.rows.length === 1 ? opts.rows[0] : undefined;
+  if (only?.label && only.muted && !only.hitId) {
+    // The sentence in place of an empty list is there to be read whole.
+    const lines = firstLines(only.label, opts.x1 - opts.x0 + 1, capacity);
+    lines.forEach((label, at) => drawRow(canvas, opts.top + at, { ...only, label }, opts.x0, opts.x1));
+    return { above: 0, below: 0, rendered: lines.length };
   }
   const selIdx = opts.rows.findIndex((r) => r.selected === true);
   let start = 0;
@@ -896,6 +908,17 @@ export function drawList(
     below: countItems(opts.rows.slice(end)),
     rendered,
   };
+}
+
+/** The list of a narrow window, and below it what the row of the selected one has no room for. */
+export function drawNarrowList(frame: ModalFrame, rows: readonly KitRow[], top: number, about?: InsetLine | undefined): void {
+  const most = Math.floor((frame.bottom - top + 1) / 3);
+  const lines = about?.text ? firstLines(about.text, Math.max(1, frame.r - frame.l + 1), most) : [];
+  // Two rows also for a short text, so that the list doesn't change its height with every row that is chosen.
+  const bottom = lines.length > 0 ? frame.bottom - Math.max(lines.length, Math.min(2, most)) - 1 : frame.bottom;
+  const { above, below } = drawList(frame.canvas, { rows, top, bottom, x0: frame.l, x1: frame.r });
+  lines.forEach((line, at) => frame.canvas.put(frame.l, bottom + 2 + at, line, about?.style));
+  frame.hintRight = scrollCountText(above, below);
 }
 
 /** Paint horizontal tab pills (active tab carries the `brand -> brandEnd` gradient). */

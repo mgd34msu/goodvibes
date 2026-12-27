@@ -162,7 +162,7 @@ export class KeybindingsManager {
   private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
 
-  constructor(private readonly filePath?: string | undefined) {
+  constructor(readonly filePath?: string | undefined) {
     this.registerContext(DEFAULT_GLOBAL_KEY_CONTEXT);
     for (const ctx of MODAL_KEY_CONTEXTS) {
       this.registerContext(ctx);

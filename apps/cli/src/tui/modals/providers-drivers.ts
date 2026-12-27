@@ -53,6 +53,7 @@ import {
   beginModal,
   clipText,
   drawList,
+  drawNarrowList,
   drawTabs,
   finishModal,
   firstLines,
@@ -74,7 +75,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 import { dayOrTime } from './mail.ts';
-import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
+import { failedNotice, NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -190,14 +191,8 @@ export function buildMcpWorkspaceModal(input: {
         const p = inset(frame.canvas, frame.l, cardTop, innerW, cardH);
         insetLines(frame.canvas, p, p.l, p.top, [notice]);
       } else {
-        const noticeRow = Math.min(frame.bottom, formBottom + 1);
-        const wrapped = wrapLines(notice.text, innerW);
-        let y = noticeRow;
-        for (const wl of wrapped) {
-          if (y > frame.bottom) break;
-          frame.canvas.put(frame.l, y, clipText(wl, innerW), notice.style);
-          y += 1;
-        }
+        firstLines(notice.text, innerW, frame.bottom - formBottom)
+          .forEach((line, at) => frame.canvas.put(frame.l, formBottom + 1 + at, line, notice.style));
       }
     }
     return finishModal(frame);
@@ -759,19 +754,16 @@ export function buildProvidersModal(input: {
           ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
         ];
       }
-      const urlDisplay = oi.authorizationUrl
-        ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
-        : '';
       return [
         { text: 'Sign in on the page that opened in your browser.', style: { fg: tokens.brand, bold: true } },
-        ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
+        { text: 'Address or code:', typed: typedHidden(input.codeDraft ?? '', input.cursor), style: { fg: tokens.text } },
         {
           text: oi.localCallbackListening
             ? 'This window notices when you are done. If it does not, paste the address the browser ended on, and press Enter.'
             : 'Then paste the address the browser ended on, and press Enter.',
           style: { fg: tokens.textFaint },
         },
-        { text: 'Address or code:', typed: typedHidden(input.codeDraft ?? '', input.cursor), style: { fg: tokens.text } },
+        ...(oi.authorizationUrl ? [{ text: sanitizeDisplayText(oi.authorizationUrl), style: { fg: tokens.textMuted } }] : []),
       ];
     }
     return [];
@@ -871,7 +863,7 @@ export function buildProvidersModal(input: {
     }
     if (submodeLines.length > 0 && curTop <= frame.bottom) {
       const room = frame.bottom - curTop + 1;
-      const lineCount = submodeLines.reduce((count, { text }) => count + wrapLines(text, Math.max(1, innerW - 2 * INSET_PAD_X)).length, 0);
+      const lineCount = submodeLines.reduce((count, { text, typed }) => count + wrapLines(text, Math.max(1, innerW - 2 * INSET_PAD_X)).length + (typed ? 1 : 0), 0);
       // The address of a sign-in page can take many rows.
       const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, lineCount + 2), room);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
@@ -1059,21 +1051,17 @@ export function buildDriversModal(input: {
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    let curTop = frame.top;
+    let curTop = input.statusNotice ? putNarrowNotice(frame, frame.top, noticeLine(input.statusNotice, tokens)) : frame.top;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
+    let left = Math.max(2, Math.floor((frame.bottom - curTop + 1) / 3));
+    for (const { text, style } of setupLines) {
+      for (const line of firstLines(text, innerW, Math.min(left, frame.bottom - curTop))) {
+        frame.canvas.put(frame.l, curTop, line, style);
+        curTop += 1;
+        left -= 1;
+      }
     }
-    // Two lines are enough for the version and what is being done about it.
-    for (const line of setupLines.slice(0, 2)) {
-      if (curTop >= frame.bottom) break;
-      frame.canvas.put(frame.l, curTop, clipText(line.text, innerW), line.style ?? {});
-      curTop += 1;
-    }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-    frame.hintRight = scrollCountText(res.above, res.below);
+    drawNarrowList(frame, rows, curTop);
   }
   return finishModal(frame);
 }
@@ -1272,13 +1260,8 @@ export function buildPermissionsModal(input: {
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    let curTop = bodyTop;
+    const curTop = statusNotice ? putNarrowNotice(frame, bodyTop, noticeLine(statusNotice, tokens)) : bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
-      curTop += 1;
-    }
     if (input.addingNeverRun && curTop <= frame.bottom) {
       const promptLines: InsetLine[] = [
         { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
@@ -1293,8 +1276,15 @@ export function buildPermissionsModal(input: {
         frame.hintRight = scrollCountText(res.above, res.below);
       }
     } else {
-      const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-      frame.hintRight = scrollCountText(res.above, res.below);
+      const rule = input.tab === 'rules' ? input.rules[clamped] : undefined;
+      const never = input.tab === 'never-run' ? input.neverRun[clamped] : undefined;
+      const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
+      drawNarrowList(frame, rows, curTop, {
+        text: rule ? `${rule.toolName}: ${ruleLine(rule)}`
+          : never ? [never.pattern, never.label].filter(Boolean).join(' · ')
+          : read ? `${read.origin} · ${read.surface}` : '',
+        style: { fg: tokens.textMuted },
+      });
     }
   }
   return finishModal(frame);

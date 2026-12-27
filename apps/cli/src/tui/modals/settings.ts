@@ -9,14 +9,17 @@ import {
   drawMeter,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   gradientAt,
   inset,
+  INSET_PAD_X,
   insetLines,
   NARROW_MODAL_BREAKPOINT,
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  wrapLines,
   type InsetLine,
   type KitRow,
 } from '../surface-kit.ts';
@@ -483,15 +486,18 @@ export function buildSettingsModal(input: {
         }
         if (input.statusNotice && y <= p.bottom) {
           const notice = noticeLine(input.statusNotice, pt);
-          frame.canvas.put(p.l, y, clipText(notice.text, p.r - p.l + 1), { ...notice.style, bg: pt.backgroundPanel });
+          firstLines(notice.text, p.r - p.l + 1, p.bottom - y + 1)
+            .forEach((line, at) => frame.canvas.put(p.l, y + at, line, { ...notice.style, bg: pt.backgroundPanel }));
         }
       } else {
         const p = inset(frame.canvas, cardX, cardTop, cardW, Math.min(availCardH, 9));
         let y = p.top;
         if (input.statusNotice && y <= p.bottom) {
           const notice = noticeLine(input.statusNotice, tokens);
-          frame.canvas.put(p.l, y, clipText(notice.text, p.r - p.l + 1), { ...notice.style, bg: p.bg });
-          y += 1;
+          for (const line of firstLines(notice.text, p.r - p.l + 1, Math.ceil((p.bottom - y + 1) / 2))) {
+            frame.canvas.put(p.l, y, line, { ...notice.style, bg: p.bg });
+            y += 1;
+          }
         }
         let showedWidget = false;
         if (focused?.id === 'cycle:autonomy' && live?.autonomyLevel && y + 2 <= p.bottom) {
@@ -500,8 +506,8 @@ export function buildSettingsModal(input: {
           const used = drawAutonomyBar(frame.canvas, p.l, y, p.r - p.l + 1, idx, live.spinnerTick ?? 0, tokens, p.bg, true);
           y += used + 1;
           const line = live.decisionModel && decisionModelLine(live.decisionModel, tokens);
-          if (line && y <= p.bottom) {
-            frame.canvas.put(p.l, y, clipText(line.text, p.r - p.l + 1), { fg: line.fg, bold: line.bold, bg: p.bg });
+          for (const text of line ? firstLines(line.text, p.r - p.l + 1, Math.ceil((p.bottom - y + 1) / 2)) : []) {
+            frame.canvas.put(p.l, y, text, { fg: line?.fg, bold: line?.bold, bg: p.bg });
             y += 1;
           }
         } else if ((focused?.id === 'cycle:compact' || focused?.id === 'open:context') && typeof live?.contextWindow === 'number' && y + 1 <= p.bottom) {
@@ -594,17 +600,20 @@ export function buildSettingsModal(input: {
       drawTabs(frame.canvas, frame.l, bodyTop, visibleTabs, frame.r);
       listTop = Math.min(frame.bottom, bodyTop + 2);
     }
-    const docH = focused || input.statusNotice ? 4 : 0;
+    const about: readonly InsetLine[] = [
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
+      ...(focused ? [{ text: focused.description, style: { fg: tokens.textMuted } }] : []),
+    ];
+    const aboutW = Math.max(1, frame.r - frame.l + 1 - 2 * INSET_PAD_X);
+    const needed = about.reduce((count, { text }) => count + wrapLines(text, aboutW).length, 0) + 2;
+    const docH = about.length > 0 ? Math.max(4, Math.min(needed, Math.floor((frame.bottom - listTop + 1) / 2))) : 0;
     const listBottom = Math.max(listTop, frame.bottom - (docH > 0 ? docH + 1 : 0));
     const res = drawList(frame.canvas, { rows: rowItems, top: listTop, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
     const cardTop = Math.min(listBottom + 1, listTop + Math.max(1, res.rendered) + 1);
-    if ((focused || input.statusNotice) && cardTop + 2 <= frame.bottom) {
-      const p = inset(frame.canvas, frame.l, cardTop, frame.r - frame.l + 1, Math.min(4, frame.bottom - cardTop + 1));
-      insetLines(frame.canvas, p, p.l, p.top, [
-        ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
-        ...(focused ? [{ text: focused.description, style: { fg: tokens.textMuted } }] : []),
-      ]);
+    if (about.length > 0 && cardTop + 2 <= frame.bottom) {
+      const p = inset(frame.canvas, frame.l, cardTop, frame.r - frame.l + 1, Math.min(docH, frame.bottom - cardTop + 1));
+      insetLines(frame.canvas, p, p.l, p.top, about);
     }
   }
   return finishModal(frame);
@@ -665,6 +674,10 @@ export function buildAutonomyModal(input: {
   }));
 
   const modelLine = input.decisionModel && decisionModelLine(input.decisionModel, tokens);
+  const confirmation: InsetLine = {
+    text: '▲ Press Enter again to confirm YOLO!, or Esc to leave it. Then you are only asked about purchases. Commands that never run stay refused.',
+    style: { fg: tokens.error, bold: true },
+  };
   const twoCol = !frame.canvas.compact && innerW >= 68;
   if (twoCol) {
     const listX1 = frame.l + Math.floor(innerW * 0.42);
@@ -673,46 +686,27 @@ export function buildAutonomyModal(input: {
     const lines: InsetLine[] = [
       { text: focused.label, style: { fg: stopColors[clamped] ?? tokens.brand, bold: true } },
       ...(input.confirmingYolo
-        ? [{ text: '▲ Press Enter again to confirm YOLO!, or Esc to leave it. Then you are only asked about purchases. Commands that never run stay refused.', style: { fg: tokens.error, bold: true } }]
+        ? [confirmation]
         : []),
       { text: focused.description, style: { fg: tokens.text } },
       ...(modelLine ? [{ text: '' }, { text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const listBottom = Math.max(bodyTop, frame.bottom - 2);
-    drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    if (frame.bottom - 1 > listBottom && modelLine) {
-      if (input.confirmingYolo) {
-        frame.canvas.put(frame.l, frame.bottom - 1, clipText(modelLine.text, innerW), {
-          fg: modelLine.fg,
-          bold: modelLine.bold,
-        });
-        frame.canvas.put(frame.l, frame.bottom, clipText('▲ Confirm YOLO! Press Enter again or Esc to cancel.', innerW), {
-          fg: tokens.error,
-          bold: true,
-        });
-      } else {
-        frame.canvas.put(frame.l, frame.bottom - 1, clipText(focused.description, innerW), {
-          fg: tokens.textMuted,
-        });
-        frame.canvas.put(frame.l, frame.bottom, clipText(modelLine.text, innerW), {
-          fg: modelLine.fg,
-          bold: modelLine.bold,
-        });
-      }
-    } else {
-      const isWarned = input.decisionModel?.fallbackActive === true && modelLine !== undefined;
-      const statusMsg = input.confirmingYolo
-        ? '▲ Confirm YOLO! Press Enter again or Esc to cancel.'
-        : isWarned
-          ? modelLine.text
-          : focused.description;
-      frame.canvas.put(frame.l, frame.bottom, clipText(statusMsg, innerW), {
-        fg: input.confirmingYolo ? tokens.error : isWarned ? tokens.warning : tokens.textMuted,
-        bold: input.confirmingYolo === true || isWarned,
-      });
-    }
+    const texts: readonly InsetLine[] = input.confirmingYolo ? [confirmation] : [
+      { text: focused.description, style: { fg: tokens.textMuted } },
+      ...(modelLine ? [{ text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
+    ];
+    // Below the levels, and at least as many rows as there are texts, however low the window is.
+    let left = Math.max(2, frame.bottom - bodyTop - rows.length);
+    const lines = texts.flatMap(({ text, style }, at): InsetLine[] => {
+      const shown = firstLines(text, innerW, left - (texts.length - 1 - at));
+      left -= shown.length;
+      return shown.map((line) => ({ text: line, style }));
+    });
+    const textTop = Math.max(bodyTop + 1, frame.bottom - lines.length + 1);
+    drawList(frame.canvas, { rows, top: bodyTop, bottom: textTop - 1, x0: frame.l, x1: frame.r });
+    lines.forEach(({ text, style }, at) => { if (textTop + at <= frame.bottom) frame.canvas.put(frame.l, textTop + at, text, style); });
   }
   return finishModal(frame);
 }

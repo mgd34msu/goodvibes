@@ -4,7 +4,6 @@
 
 export {
   type SurfaceModalBuildOptions,
-  computeModalBodyHeight,
   measureSurfaceModalScroll,
   buildSurfaceModalLayer,
   NARROW_MODAL_BREAKPOINT,
@@ -25,8 +24,6 @@ export {
 
 export {
   type ContextMessageSummary,
-  contextInspectorHeaderLines,
-  computeContextInspectorMaxScrollBack,
   measureContextInspectorScroll,
   buildContextInspectorModal,
   type CompactionHistoryEntry,

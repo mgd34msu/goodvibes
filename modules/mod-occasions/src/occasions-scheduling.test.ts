@@ -88,8 +88,8 @@ describe('mod-occasions', () => {
     expect(aliceDue?.cadenceStage).toBe('order_gift'); // 6 days out -> order_gift
 
     // P2-3: acknowledge, recordGift validate occasionId exists; savePlan validates ISO timestamps & ordering
-    expect(() => store.acknowledge('occ_missing', 2026)).toThrow(/Unknown occasion/i);
-    expect(() => store.recordGift({ occasionId: 'occ_missing', year: 2026, item: 'Mug' })).toThrow(/Unknown occasion/i);
+    expect(() => store.acknowledge('occ_missing', 2026)).toThrow(/date was deleted/i);
+    expect(() => store.recordGift({ occasionId: 'occ_missing', year: 2026, item: 'Mug' })).toThrow(/date was deleted/i);
     expect(() => store.savePlan({ title: 'Bad Start', startIso: 'not-a-date' })).toThrow(/Invalid plan startIso/i);
     expect(() => store.savePlan({ title: 'Reversed', startIso: '2026-10-10', endIso: '2026-10-01' })).toThrow(/cannot precede/i);
 
@@ -421,7 +421,7 @@ describe('mod-occasions', () => {
       const changing = [...rpcRisks].filter(([method, risk]) => risk !== 'read' && method !== 'occasions.shown').map(([method]) => method);
       expect(changing.sort()).toEqual([
         'occasions.ack', 'occasions.classify', 'occasions.delete', 'occasions.edit', 'occasions.gifts.add',
-        'occasions.plans.delete', 'occasions.plans.save', 'occasions.save',
+        'occasions.gifts.delete', 'occasions.gifts.edit', 'occasions.plans.delete', 'occasions.plans.edit', 'occasions.plans.save', 'occasions.save',
       ]);
 
       // Direct OccasionStore enforces isNonOwnerSession
@@ -453,8 +453,11 @@ describe('mod-occasions', () => {
       await expect(rpcs.get('occasions.sweepDue')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.gifts.add')!({ occasionId: saved.id, year: 2026, item: 'Watch', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.gifts.edit')!({ id: 'gift_1', item: 'Watch', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.gifts.delete')!({ id: 'gift_1', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.gifts.list')!({ occasionId: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.plans.save')!({ title: 'X', startIso: '2026-08-01T00:00:00Z', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.plans.edit')!({ id: plan.id, title: 'X', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.plans.list')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.plans.delete')!({ id: plan.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);

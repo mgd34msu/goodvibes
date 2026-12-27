@@ -12,7 +12,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { archivedToShow, hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { archivedToShow, isSearching, screenRows, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -625,7 +625,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: shownSessions(wm),
-      hasHandoverRow: hasHandoverRow(wm),
+      screens: screenRows(wm),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),
@@ -885,7 +885,8 @@ function drawFrame(s: TuiSessionState): void {
     fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,
     troubles: [
-      ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),
+      // In a row of its own: a long reason would push it off the screen.
+      ...(trouble ? [trouble, 'More in the menu under Accounts of Other Programs.'] : []),
       ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
       ...s.dateReminders.lines,
     ],

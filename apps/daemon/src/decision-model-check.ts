@@ -33,7 +33,9 @@ export async function checkDecisionModel({ target, decisionModel, storedKey, tim
   const { address, model } = decisionModel.toAsk(target);
   await checkAddress(address);
   const { host } = new URL(address);
-  const key = target.key === null ? undefined : target.key?.trim() || await storedKey(address);
+  const key = target.key === null
+    ? undefined
+    : target.key?.trim() || await storedKey(address) || (target.keyFrom ? await storedKey(target.keyFrom) : undefined);
   if (!key && isAtServerOf(address, HOSTED_BASE_URL)) return { works: false, message: `${host} needs a key.` };
   const ask = (format: DecisionFormat): Promise<TargetAnswer> => {
     const { adapter } = decisionModel.toAsk({ ...target, format });

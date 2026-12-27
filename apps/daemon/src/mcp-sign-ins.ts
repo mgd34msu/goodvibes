@@ -12,7 +12,7 @@ import {
   type SignInReturn,
   type SignInStage,
 } from '@goodvibes/driver-core';
-import { ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
+import { CloudAddressError, ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
   assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
@@ -32,7 +32,7 @@ import {
   type McpOAuthTokenRecord,
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
-import { savedValues, withoutAuthorization } from './mcp-keys.ts';
+import { withoutAuthorization } from './mcp-keys.ts';
 import { mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
@@ -68,8 +68,6 @@ function assertRunning({ live, daemonShutdownAbort, sink }: DaemonContext): void
   if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('Daemon shutting down');
 }
 
-const metadataHostText = (url: string): string => `GoodVibes doesn't sign in at the metadata address of a cloud: ${url}`;
-
 /** Where a server is; nothing when there is none of this name. A running one may still be where it was before a change. */
 function serverAt({ mcpClients, sink }: DaemonContext, id: string): { readonly transport?: string | undefined; readonly url?: string | undefined } | undefined {
   const saved = sink.db
@@ -89,7 +87,7 @@ async function refusalWithoutSignIn(
   try {
     const running = mcpClients.get(id)?.client.config;
     const headers = (running?.url === url ? running.headers : undefined)
-      ?? await resolveMcpRecordSecretRefs(secrets, id, savedValues(secrets, id, 'headers', url).values, 'header');
+      ?? await resolveMcpRecordSecretRefs(secrets, id, parseSaved(secrets.get(`mcp.${id}.headers`)), 'header');
     client = new McpHttpClient({
       id,
       transport,
@@ -145,9 +143,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
   let approvedPrivateHosts: ReadonlySet<string> | undefined;
   if (p.allowPrivateHost) {
     const serverHost = new URL(p.serverUrl).hostname.toLowerCase();
-    if (isCloudMetadataHost(serverHost)) {
-      throw new Error(metadataHostText(p.serverUrl));
-    }
+    if (isCloudMetadataHost(serverHost)) throw new CloudAddressError(serverHost, undefined, 'the address of the MCP server');
     approvedPrivateHosts = new Set<string>([serverHost]);
   }
   const fetchOpts = {
@@ -264,9 +260,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     let approvedPrivateHosts: ReadonlySet<string> | undefined = meta?.approvedPrivateHosts;
     if (!approvedPrivateHosts && p.allowPrivateHost) {
       const resourceHost = new URL(pending.serverUrl).hostname.toLowerCase();
-      if (isCloudMetadataHost(resourceHost)) {
-        throw new Error(metadataHostText(pending.serverUrl));
-      }
+      if (isCloudMetadataHost(resourceHost)) throw new CloudAddressError(resourceHost, undefined, 'the address of the MCP server');
       approvedPrivateHosts = new Set<string>([resourceHost]);
     }
     const token = await exchangeMcpOAuthCode(
@@ -287,13 +281,12 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     assertStillThatServer(daemon, pending);
     const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-    const place = serverAt(daemon, pending.serverId)?.url ?? pending.serverUrl;
-    const { values: headers, isForAnother } = savedValues(secrets, pending.serverId, 'headers', place);
+    const headers = parseSaved(secrets.get(`mcp.${pending.serverId}.headers`));
     secrets.setAll({
       [`GOODVIBES_MCP_OAUTH_${oauthSuffix}`]: JSON.stringify(token),
       // It takes the place of a key that is sent in the same header.
-      [`mcp.${pending.serverId}.headers`]: headers ? JSON.stringify(withoutAuthorization(headers)) : isForAnother ? null : undefined,
-    }, place);
+      [`mcp.${pending.serverId}.headers`]: headers ? JSON.stringify(withoutAuthorization(headers)) : undefined,
+    });
     return {
       ok: true,
       serverId: pending.serverId,

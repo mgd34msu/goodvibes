@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { NoAnswerError } from '@goodvibes/sandbox';
+import { BlockedAddressError, NoAnswerError } from '@goodvibes/sandbox';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
@@ -252,7 +252,7 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   }
   const isNetwork = err instanceof NoAnswerError
     ? WORTH_ANOTHER_TRY.has(err.code)
-    : /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message);
+    : !(err instanceof BlockedAddressError) && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message);
   if (statusCode === undefined && isNetwork) {
     return { category: 'network', retryable: true, message };
   }

@@ -141,7 +141,7 @@ export async function verifyOperation(
     let tokenToSend: string | null = cleanString(input.workerClientToken) || null;
     let resp: Response | undefined;
     try {
-      const normalizedBase = assertSafeServiceBaseUrl(targetWorkerBaseUrl, 'Cloudflare Worker base URL');
+      const normalizedBase = assertSafeServiceBaseUrl(targetWorkerBaseUrl, 'the address of the Cloudflare Worker');
       const parsedBase = assertSafePublicHttpsUrl(normalizedBase);
       const healthUrl = new URL(`${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, '')}/batch/health`);
       const verifiedHealthUrl = assertSafePublicHttpsUrl(healthUrl.toString());
@@ -149,7 +149,7 @@ export async function verifyOperation(
       if (!tokenToSend && cleanString(config.workerBaseUrl)) {
         try {
           const configuredOrigin = new URL(
-            assertSafeServiceBaseUrl(config.workerBaseUrl, 'Configured Cloudflare Worker base URL'),
+            assertSafeServiceBaseUrl(config.workerBaseUrl, 'the address of the Cloudflare Worker'),
           ).origin;
           if (configuredOrigin === verifiedHealthUrl.origin) {
             tokenToSend = (await resolveWorkerClientToken(buildTokenResolverContext(ctx))).value;

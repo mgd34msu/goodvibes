@@ -4,7 +4,7 @@
  * of it as its model has room for, and its tool for reading and its commands get to the rest.
  */
 import { createHash } from 'node:crypto';
-import { constants, mkdirSync } from 'node:fs';
+import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
@@ -47,11 +47,31 @@ function fileSafe(text: string): string {
   return letters.join('');
 }
 
+const filesPath = (dataDir: string, sessionId: string): string => join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`);
+
 /** The folder a session's attachments are kept in, made if it is not there. */
 export function attachmentFilesDir(dataDir: string, sessionId: string): string {
-  const dir = join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`);
+  const dir = filesPath(dataDir, sessionId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
+}
+
+/**
+ * Keeps the notes about the user in a file for the outside program of a session, and gives its path. Without notes the
+ * file goes: nothing of them stays where the session isn't told them any more.
+ */
+export function keepNotesFile(dataDir: string, sessionId: string, notes: string | undefined): string | undefined {
+  const path = join(filesPath(dataDir, sessionId), 'notes-about-the-user.txt');
+  if (notes === undefined) {
+    rmSync(path, { force: true });
+    return undefined;
+  }
+  attachmentFilesDir(dataDir, sessionId);
+  if (statSync(path, { throwIfNoEntry: false }) === undefined || readFileSync(path, 'utf8') !== notes) {
+    writeFileSync(unfinishedPath(path), notes, { mode: 0o600 });
+    renameSync(unfinishedPath(path), path);
+  }
+  return path;
 }
 
 /** How the hash of a file begins in its name. */
@@ -465,5 +485,5 @@ export async function earlierMessages(
 }
 
 export async function removeAttachmentFiles(dataDir: string, sessionId: string): Promise<void> {
-  await removeTree(join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`));
+  await removeTree(filesPath(dataDir, sessionId));
 }

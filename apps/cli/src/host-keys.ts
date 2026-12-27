@@ -1,4 +1,4 @@
-import { keyForAddress, type HostKey, type NamedHost } from '@goodvibes/client-runtime/hosts';
+import type { HostKey, NamedHost } from '@goodvibes/client-runtime/hosts';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
 interface HostOfKey extends NamedHost {
@@ -7,16 +7,8 @@ interface HostOfKey extends NamedHost {
 
 const VAULT = 'vault:';
 const VARIABLE = 'env:';
-/** Only what was stored for a host is ever sent to one. */
+/** How the names begin that pairing stores a key under. */
 const KEY_OF_HOSTS = 'host.';
-
-const vaultName = (host: HostOfKey): string | undefined => {
-  const name = host.tokenRef?.startsWith(VAULT) ? host.tokenRef.slice(VAULT.length) : undefined;
-  if (name !== undefined && !name.startsWith(KEY_OF_HOSTS)) {
-    throw new Error(`The key of “${host.label}” has to be stored under a name that begins with "${KEY_OF_HOSTS}".`);
-  }
-  return name;
-};
 
 /** The vault of this computer. The service may have it open too. */
 export async function openVault(dataDir: string): Promise<EncryptedSecretsStore> {
@@ -38,11 +30,11 @@ export async function withWayOut(err: unknown, dataDir: string, copiedTo = dataD
   return new Error(whyItWaits(dataDir, { why: err.message.replaceAll(copiedTo, dataDir), wayOut: 'without-secrets' }));
 }
 
-/** What was stored under a name by hand is the key itself, without an address. */
-function readKept(kept: string): HostKey & { readonly address?: string | undefined } {
+/** What was stored under a name by hand is the key itself. */
+function readKept(kept: string): HostKey {
   if (!kept.startsWith('{')) return { token: kept.trim() };
   try {
-    const read = JSON.parse(kept) as Partial<Record<'token' | 'deviceId' | 'relay' | 'address', string>>;
+    const read = JSON.parse(kept) as Partial<HostKey>;
     return { ...read, token: read.token ?? '' };
   } catch {
     // The reason would show a part of the key.
@@ -58,16 +50,15 @@ export async function readHostKey(dataDir: string, host: HostOfKey): Promise<Hos
     if (!token) throw new Error(`The key of “${host.label}” is to come from the variable ${name}, and that isn't set here.`);
     return { token };
   }
-  const name = vaultName(host);
-  if (name === undefined) return undefined;
-  const kept = (await openVault(dataDir)).get(name);
+  if (!host.tokenRef?.startsWith(VAULT)) return undefined;
+  const kept = (await openVault(dataDir)).get(host.tokenRef.slice(VAULT.length));
   const key = kept === undefined ? undefined : readKept(kept);
-  return key?.token ? keyForAddress(host, key) : undefined;
+  return key?.token ? key : undefined;
 }
 
-/** Stores the key of a host for its address. The answer is what the saved host names it with. */
+/** Stores the key of a host. The answer is what the saved host names it with. */
 export function storeHostKey(secrets: EncryptedSecretsStore, host: HostOfKey, key: HostKey): string {
-  secrets.set(`host.${host.id}.token`, JSON.stringify({ ...key, address: host.url }), 'daemon-needed');
+  secrets.set(`host.${host.id}.token`, JSON.stringify(key), 'daemon-needed');
   return `${VAULT}host.${host.id}.token`;
 }
 

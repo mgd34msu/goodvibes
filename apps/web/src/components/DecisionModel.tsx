@@ -142,7 +142,12 @@ interface TargetFieldProps {
   readonly onChange: (change: DecisionChange) => void;
 }
 
-function AddressField({ draft, placeholder, help, onChange }: TargetFieldProps & { readonly placeholder: string; readonly help?: string | undefined }) {
+function AddressField({ draft, placeholder, usual, help, onChange }: TargetFieldProps & {
+  readonly placeholder: string;
+  /** Where it is while the field is empty. */
+  readonly usual?: string | undefined;
+  readonly help?: string | undefined;
+}) {
   return (
     <Field label="Address" help={help}>
       <input
@@ -152,7 +157,7 @@ function AddressField({ draft, placeholder, help, onChange }: TargetFieldProps &
         inputMode="url"
         placeholder={placeholder}
         value={draft.address}
-        onChange={(event) => onChange(anotherAddress(event.target.value))}
+        onChange={(event) => onChange(anotherAddress(draft, event.target.value, usual))}
       />
     </Field>
   );
@@ -269,6 +274,7 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
       <AddressField
         draft={main}
         placeholder={usual.address}
+        usual={usual.address}
         help={`On this computer, in your network or on the internet. Empty: ${usual.address}`}
         onChange={changeMain}
       />

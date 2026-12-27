@@ -1,61 +1,82 @@
 import { useState } from 'react';
-import { Pencil, Plus } from 'lucide-react';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
 import {
+  aboutEnding,
   contractChange,
   contractRounds,
   draftOfCriteria,
+  isContractOver,
   unchangeableReason,
   type ChangeableContract,
+  type ContractAbout,
   type ContractChange as Change,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
+import { ConfirmDialog } from './Overlays.tsx';
 
-/** The criteria of a contract, and changing them. */
+/** What a contract is about and its criteria, changing them, and ending it. */
 export function ContractChange(props: {
   readonly contract: ChangeableContract;
   /** Whether it was saved. */
   readonly onSave: (change: Change) => Promise<boolean>;
+  readonly onEnd: (how: 'cancel' | 'delete') => Promise<void>;
 }) {
-  const { contract, onSave } = props;
+  const { contract, onSave, onEnd } = props;
   const [draft, setDraft] = usePlaceState<readonly CriterionDraft[] | undefined>(`typed.contracts.criteria ${contract.id}`, undefined);
+  const [about, setAbout] = usePlaceState<ContractAbout>(`typed.contracts.about ${contract.id}`, contract);
   const rows = useRowKeys(draft?.length ?? 0);
   // As it was when the change began: what is changed elsewhere in the meantime stays.
   const [before, setBefore] = usePlaceState(`typed.contracts.before ${contract.id}`, contract);
   const [isSaving, setIsSaving] = useState(false);
+  const [asked, setAsked] = useState<'cancel' | 'delete'>();
+  const [isEnding, setIsEnding] = useState(false);
   const reason = unchangeableReason(contract);
   const isUsedUp = contract.fixRounds >= contract.maxFixRounds;
-  const change = draft && contractChange(before, draft);
+  const change = draft && contractChange(before, draft, about);
   const edit = (at: number, patch: Partial<CriterionDraft>): void => {
     setDraft((now) => now?.map((criterion, idx) => (idx === at ? { ...criterion, ...patch } : criterion)));
   };
 
   return (
-    <section className="gv-dest-stack" aria-label="Criteria of the contract">
+    <section className="gv-dest-stack" aria-label="The contract">
       <div className="gv-row-between">
-        <div className="gv-section-label">Criteria ({contract.structuredCriteria.length})</div>
-        <div className="gv-row-wrap">
+        <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{contract.title}</strong>
+        <div className="gv-row">
           <span className={`gv-pill ${isUsedUp && !reason ? 'gv-pill-warn' : ''}`}>{contractRounds(contract)}</span>
+          <button type="button" className="gv-icon-btn" aria-label="Delete Contract" title="Delete Contract" disabled={isEnding} onClick={() => setAsked('delete')}>
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </div>
+      {!isContractOver(contract) && (
+        <div className="gv-row-wrap">
           {!draft && !reason && (
             <button
               type="button"
               className="gv-btn"
               onClick={() => {
                 setBefore(contract);
+                setAbout({ title: contract.title, goal: contract.goal });
                 setDraft(draftOfCriteria(contract));
               }}
             >
               <Pencil size={13} /> Change contract
             </button>
           )}
+          <button type="button" className="gv-btn" disabled={isEnding} onClick={() => setAsked('cancel')}>Cancel Contract</button>
         </div>
-      </div>
+      )}
       {reason && <div className="gv-muted">{reason}</div>}
       {!draft && (
-        <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: 'anywhere' }}>
-          {contract.structuredCriteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
-        </ul>
+        <>
+          <div style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{contract.goal}</div>
+          <div className="gv-section-label">Criteria ({contract.structuredCriteria.length})</div>
+          <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: 'anywhere' }}>
+            {contract.structuredCriteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
+          </ul>
+        </>
       )}
       {draft && change && (
         <form
@@ -70,7 +91,25 @@ export function ContractChange(props: {
             });
           }}
         >
-          <div className="gv-muted">Saving gives the contract new rounds. Attempts that passed are judged again by criteria that are new or reworded.</div>
+          <div className="gv-muted">Saving gives the contract new rounds. Attempts that passed are judged again by criteria that are new or reworded. Attempts at work go on with what they were told.</div>
+          <input
+            className="gv-input"
+            aria-label="Title of the contract"
+            placeholder="Title"
+            disabled={isSaving}
+            value={about.title}
+            onChange={(e) => setAbout({ ...about, title: e.target.value })}
+          />
+          <textarea
+            className="gv-input"
+            rows={3}
+            aria-label="Goal of the contract"
+            placeholder="What is to be reached"
+            disabled={isSaving}
+            value={about.goal}
+            onChange={(e) => setAbout({ ...about, goal: e.target.value })}
+          />
+          <div className="gv-section-label">Criteria ({draft.filter(({ isDropped }) => !isDropped).length})</div>
           {draft.map((criterion, idx) => (
             <div key={criterion.id ?? rows.keys[idx]} className="gv-row">
               <textarea
@@ -114,6 +153,21 @@ export function ContractChange(props: {
           </div>
         </form>
       )}
+      <ConfirmDialog
+        open={asked !== undefined}
+        danger
+        title={asked === 'cancel' ? 'Cancel Contract' : 'Delete Contract'}
+        message={asked ? aboutEnding(contract, asked) : ''}
+        confirmLabel={asked === 'cancel' ? 'Cancel It' : 'Delete It'}
+        dismissLabel="Keep It"
+        onCancel={() => setAsked(undefined)}
+        onConfirm={() => {
+          if (!asked) return;
+          setAsked(undefined);
+          setIsEnding(true);
+          void onEnd(asked).finally(() => setIsEnding(false));
+        }}
+      />
     </section>
   );
 }

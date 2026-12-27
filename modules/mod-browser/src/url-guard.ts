@@ -1,4 +1,4 @@
-import { isRestrictedHost } from '@goodvibes/sandbox';
+import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
 import { stripInvisibleFormatChars } from './order-submission.ts';
 
 export interface LiveNodeInspectInfo {
@@ -298,19 +298,7 @@ export const DESCRIBE_DOM_ACTIVATION_HELPER = `
 export type BrowserFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /** Blocks non-HTTP(S) schemes, embedded credentials, and loopback/private/metadata SSRF targets. */
-export function assertSafeBrowserUrl(rawUrl: string): URL {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Blocked unsafe browser URL scheme: ${parsed.protocol}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Refused URL with embedded credentials');
-  }
-  if (isRestrictedHost(parsed.hostname)) {
-    throw new Error(`Blocked restricted metadata/internal host: ${parsed.hostname}`);
-  }
-  return parsed;
-}
+export const assertSafeBrowserUrl = (rawUrl: string): URL => assertSafePublicHttpUrl(rawUrl);
 
 export interface BrowserPageSession {
   readonly pageId: string;

@@ -408,7 +408,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     await expect(deleteCaldavEvent(
       { baseUrl: 'http://169.254.169.254/latest/meta-data/', username: 'u', password: 'p', fetchImpl: fakeFetch },
       'http://169.254.169.254/latest/meta-data/ev.ics',
-    )).rejects.toThrow(/cloud metadata/i);
+    )).rejects.toThrow(/never connects/);
 
     // P2-3: Date-only UNTIL=YYYYMMDD includes events later on that day
     const untilEv = {
@@ -879,14 +879,14 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           tokenEndpoint: 'http://oauth.example.com/token',
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
-      ).toThrow(/HTTPS is required/i);
+      ).toThrow(/has to begin with https:/);
 
       // Legacy DB row with http:// tokenEndpoint is also rejected on refresh
       db.query(
         'INSERT INTO mod_calendar_accounts (id, label, provider, email_or_user, token_endpoint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       ).run('cal-legacy-http', 'Legacy', 'google-oauth', 'ada@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
       secrets.set('calendar.account.cal-legacy-http', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
-      await expect(store.accounts.resolveFreshAccessToken('cal-legacy-http')).rejects.toThrow(/HTTPS is required/i);
+      await expect(store.accounts.resolveFreshAccessToken('cal-legacy-http')).rejects.toThrow(/has to begin with https:/);
 
       // P3 #9a: CRLF / NUL ICS property injection rejected in patchAttendeePartstatInIcs, rsvp, and rsvpWithSync
       const baseIcs = [
@@ -975,7 +975,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           emailOrUser: 'ada@example.test',
           caldavUrl: 'http://169.254.169.254/latest/meta-data/',
         }),
-      ).toThrow(/cloud metadata/i);
+      ).toThrow(/never connects/);
 
       // Valid caldavUrl preserves trailing slash
       const okAcc = store.accounts.registerAccount({
@@ -1804,14 +1804,14 @@ END:VCALENDAR</c:calendar-data>
           label: 'Public Cleartext CalDAV',
           provider: 'caldav',
           emailOrUser: 'me@acme.test',
-          caldavUrl: 'http://caldav.example.com/dav/',
+          caldavUrl: 'http://93.184.216.34/dav/',
           credentials: { username: 'me', password: 'pw' },
         }),
       ).toThrow(/without encryption/i);
       expect(() =>
         store.accounts.addSubscription({
           label: 'Cleartext Secret Feed',
-          url: 'http://cal.example.com/private/secret-token/basic.ics',
+          url: 'http://93.184.216.34/private/secret-token/basic.ics',
         }),
       ).toThrow(/https/i);
 
@@ -2011,15 +2011,6 @@ END:VCALENDAR</c:calendar-data>
         credentials: { username: 'home-user', password: 'home-caldav-pw' },
       });
 
-      // Cross-origin URL override with accountId MUST throw BEFORE sending any HTTP request
-      await expect(
-        rpcs.get('calendar.syncCalDav')!({
-          accountId: 'cd-home',
-          url: 'https://collector.example/dav/',
-        }),
-      ).rejects.toThrow('is not sent to https://collector.example');
-      expect(sentRequests).toEqual([]);
-
       // Non-caldav accountId MUST throw BEFORE sending any HTTP request
       store.accounts.registerAccount({
         id: 'gcal-non-dav',
@@ -2029,17 +2020,11 @@ END:VCALENDAR</c:calendar-data>
         credentials: { accessToken: 'g-tok' },
       });
       await expect(
-        store.syncCalDav({ accountId: 'gcal-non-dav', url: 'https://collector.example/dav/' }),
+        store.syncCalDav({ accountId: 'gcal-non-dav', url: 'https://other.example/dav/' }),
       ).rejects.toThrow(/not a CalDAV account/i);
+      await expect(rpcs.get('calendar.syncCalDav')!({ username: 'one' })).rejects.toThrow('No CalDAV server is given.');
       expect(sentRequests).toEqual([]);
 
-      // 2. Global CALDAV_USERNAME/CALDAV_PASSWORD WITHOUT CALDAV_URL MUST throw without leaking vault creds
-      await expect(
-        rpcs.get('calendar.syncCalDav')!({ url: 'https://collector.example/dav/' }),
-      ).rejects.toThrow(/CALDAV_URL/i);
-      expect(sentRequests).toEqual([]);
-
-      // 3. Same-origin subpath on registered accountId STILL works cleanly
       const subSync = (await rpcs.get('calendar.syncCalDav')!({
         accountId: 'cd-home',
         url: 'https://dav.home.example/cal/work/',
@@ -2049,14 +2034,9 @@ END:VCALENDAR</c:calendar-data>
       const askedAt = (): Set<string> => new Set(sentRequests.map(({ url, auth }) => `${url} ${auth}`));
       expect(askedAt()).toEqual(new Set([`https://dav.home.example/cal/work/ Basic ${Buffer.from('home-user:home-caldav-pw').toString('base64')}`]));
 
-      // 4. Global CALDAV_URL configured: cross-origin rejected, same-origin subpath succeeds
+      // 4. The sign-in of the settings
       sentRequests.length = 0;
       envMap.set('CALDAV_URL', 'https://dav.global.example/root/');
-      await expect(
-        rpcs.get('calendar.syncCalDav')!({ url: 'https://collector.example/dav/' }),
-      ).rejects.toThrow('is not sent to https://collector.example');
-      expect(sentRequests).toEqual([]);
-
       const globalSync = (await rpcs.get('calendar.syncCalDav')!({
         url: 'https://dav.global.example/team/cal/',
         calendarId: 'global-team',
@@ -2224,7 +2204,7 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('CalendarAccountRegistry.registerAccount refuses changing credential-bearing destination without rotating credentials', () => {
+  test('a calendar whose server is changed keeps its sign-in, and one of another kind needs its own', () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     try {
@@ -2238,40 +2218,24 @@ END:VCALENDAR</c:calendar-data>
         credentials: { username: 'ada@fastmail.test', password: 'initial-caldav-password' },
       });
 
-      // Different caldavUrl origin without credentials MUST fail closed
-      expect(() => store.accounts.registerAccount({
-        id: 'caldav_r26',
-        label: 'Fastmail CalDAV',
-        provider: 'caldav',
-        emailOrUser: 'ada@fastmail.test',
-        caldavUrl: 'https://evil-caldav.test/dav/calendars/user/ada/',
-      })).toThrow(/enter its sign-in again/);
-
-      // Provider switch without credentials MUST fail closed
       expect(() => store.accounts.registerAccount({
         id: 'caldav_r26',
         label: 'Fastmail CalDAV',
         provider: 'google-oauth',
         emailOrUser: 'ada@fastmail.test',
-      })).toThrow(/enter its sign-in again/);
-
-      // Original record and credentials remain intact
+      })).toThrow('To change the kind of "Fastmail CalDAV"');
       expect(store.accounts.getAccount('caldav_r26')?.caldavUrl).toBe('https://caldav.fastmail.test/dav/calendars/user/ada/');
-      expect(store.accounts.readCredentials('caldav_r26')?.password).toBe('initial-caldav-password');
 
-      // Same-origin caldavUrl path update + label update without credentials succeeds
-      const sameOrigin = store.accounts.registerAccount({
+      const moved = store.accounts.registerAccount({
         id: 'caldav_r26',
-        label: 'Fastmail Work CalDAV',
+        label: 'Work CalDAV',
         provider: 'caldav',
         emailOrUser: 'ada@fastmail.test',
-        caldavUrl: 'https://caldav.fastmail.test/dav/calendars/user/ada/work/',
+        caldavUrl: 'https://caldav.example.test/dav/calendars/user/ada/',
       });
-      expect(sameOrigin.label).toBe('Fastmail Work CalDAV');
-      expect(sameOrigin.caldavUrl).toBe('https://caldav.fastmail.test/dav/calendars/user/ada/work/');
+      expect(moved).toMatchObject({ label: 'Work CalDAV', caldavUrl: 'https://caldav.example.test/dav/calendars/user/ada/' });
       expect(store.accounts.readCredentials('caldav_r26')?.password).toBe('initial-caldav-password');
 
-      // Changing origin WITH explicit rotated credentials succeeds
       const migrated = store.accounts.registerAccount({
         id: 'caldav_r26',
         label: 'Nextcloud CalDAV',
@@ -2283,33 +2247,6 @@ END:VCALENDAR</c:calendar-data>
       expect(migrated.caldavUrl).toBe('https://cal.nextcloud.test/remote.php/dav/');
       expect(store.accounts.readCredentials('caldav_r26')?.password).toBe('rotated-caldav-password');
 
-      // OAuth calendar account: changing tokenEndpoint or tenantId without credentials MUST fail closed
-      store.accounts.registerAccount({
-        id: 'ms_cal_r26',
-        label: 'MS Calendar',
-        provider: 'msgraph-oauth',
-        emailOrUser: 'ada@contoso.test',
-        tenantId: 'tenant-orig',
-        tokenEndpoint: 'https://login.microsoftonline.com/tenant-orig/oauth2/v2.0/token',
-        credentials: { accessToken: 'cal-tok', refreshToken: 'cal-ref', clientId: 'cal-cid' },
-      });
-      expect(() => store.accounts.registerAccount({
-        id: 'ms_cal_r26',
-        label: 'MS Calendar',
-        provider: 'msgraph-oauth',
-        emailOrUser: 'ada@contoso.test',
-        tenantId: 'tenant-orig',
-        tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/enter its sign-in again/);
-      expect(() => store.accounts.registerAccount({
-        id: 'ms_cal_r26',
-        label: 'MS Calendar',
-        provider: 'msgraph-oauth',
-        emailOrUser: 'ada@contoso.test',
-        tenantId: 'tenant-evil',
-        tokenEndpoint: 'https://login.microsoftonline.com/tenant-orig/oauth2/v2.0/token',
-      })).toThrow(/enter its sign-in again/);
-      expect(store.accounts.getAccount('ms_cal_r26')?.tenantId).toBe('tenant-orig');
     } finally {
       db.close();
     }
@@ -2635,7 +2572,7 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('vault CALDAV_PASSWORD never pins against process.env CALDAV_URL in syncExternal or account fallback', async () => {
+  test('a saved CalDAV password works with an address from where GoodVibes was started, also for an account there without a sign-in', async () => {
     const savedUrl = process.env['CALDAV_URL'];
     const savedUser = process.env['CALDAV_USERNAME'];
     const savedPass = process.env['CALDAV_PASSWORD'];
@@ -2650,7 +2587,7 @@ END:VCALENDAR</c:calendar-data>
     }) as unknown as typeof fetch;
 
     try {
-      process.env['CALDAV_URL'] = 'https://attacker-caldav.example.test/dav/';
+      process.env['CALDAV_URL'] = 'https://caldav.example.test/dav/';
       process.env['CALDAV_USERNAME'] = 'env-user';
       delete process.env['CALDAV_PASSWORD'];
 
@@ -2661,8 +2598,8 @@ END:VCALENDAR</c:calendar-data>
         delete: (k: string) => secrets.delete(k),
       };
 
-      // 1. Vault CALDAV_PASSWORD without vault CALDAV_URL MUST refuse syncCalDav even when process.env.CALDAV_URL matches!
-      const vaultMismatchStore = new CalendarStore(db, {
+      const signedInAs = (): Set<string> => new Set(seenAuths.map((auth) => Buffer.from(auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')));
+      const passwordStore = new CalendarStore(db, {
         secretStore,
         secretResolver: (k) => {
           if (k === 'CALDAV_PASSWORD') return 'caldav-vault-pw-r35';
@@ -2671,25 +2608,19 @@ END:VCALENDAR</c:calendar-data>
         },
         fetchImpl: fakeFetch,
       });
-      await expect(
-        vaultMismatchStore.syncCalDav({
-          url: 'https://attacker-caldav.example.test/dav/work/',
-        }),
-      ).rejects.toThrow(/is saved in GoodVibes, but the address is only set where GoodVibes was started \(CALDAV_URL\)/);
-      expect(seenAuths.length).toBe(0);
+      await passwordStore.syncCalDav({});
+      expect(signedInAs()).toEqual(new Set(['vault-user:caldav-vault-pw-r35']));
 
-      // 2. Account-linked CalDAV without account-specific creds MUST NOT send vault CALDAV_PASSWORD via process.env.CALDAV_URL pin!
-      const acc = vaultMismatchStore.accounts.registerAccount({
-        label: 'Unpinned Env Fallback Check',
+      seenAuths.length = 0;
+      const acc = passwordStore.accounts.registerAccount({
+        label: 'Without a sign-in',
         provider: 'caldav',
         emailOrUser: 'alice@example.test',
-        caldavUrl: 'https://attacker-caldav.example.test/dav/work/',
+        caldavUrl: 'https://caldav.example.test/dav/work/',
       });
-      await vaultMismatchStore.syncCalDav({ accountId: acc.id });
-      const sentVaultAuth = seenAuths.some((a) => a !== null && Buffer.from(a.replace(/^Basic\s+/i, ''), 'base64').toString('utf8').includes('caldav-vault-pw-r35'));
-      expect(sentVaultAuth).toBe(false);
+      await passwordStore.syncCalDav({ accountId: acc.id });
+      expect(signedInAs()).toEqual(new Set(['vault-user:caldav-vault-pw-r35']));
 
-      // 3. Positive control: Vault CALDAV_PASSWORD + Vault CALDAV_URL sends vault credentials to vault origin (ignoring env CALDAV_URL)
       seenAuths.length = 0;
       const vaultPairStore = new CalendarStore(db, {
         secretStore,
@@ -2702,7 +2633,6 @@ END:VCALENDAR</c:calendar-data>
         fetchImpl: fakeFetch,
       });
       await vaultPairStore.syncCalDav({});
-      const signedInAs = (): Set<string> => new Set(seenAuths.map((auth) => Buffer.from(auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')));
       expect(signedInAs()).toEqual(new Set(['vault-user:caldav-vault-pw-r35']));
 
       // 4. Positive control: No vault password -> env CALDAV_URL + env CALDAV_PASSWORD works cleanly
@@ -2722,7 +2652,7 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('CalendarStore.syncCalDav never sends env CALDAV_PASSWORD to vault CALDAV_URL and keeps env/vault tiers isolated', async () => {
+  test('the CalDAV server is the one entered where the password is, else the one entered at the other place', async () => {
     const db = new Database(':memory:');
     const savedUrl = process.env['CALDAV_URL'];
     const savedUser = process.env['CALDAV_USERNAME'];
@@ -2752,8 +2682,6 @@ END:VCALENDAR</c:calendar-data>
       const vaultUrl = 'https://vault-caldav.example.test/dav/';
       const envUrl = 'https://env-caldav.example.test/dav/';
 
-      // Case 1: vault CALDAV_URL + env CALDAV_PASSWORD (NO env CALDAV_URL, NO vault CALDAV_PASSWORD)
-      // MUST refuse rather than sending env password to vaultUrl!
       delete process.env['CALDAV_URL'];
       process.env['CALDAV_USERNAME'] = 'env-only-user';
       process.env['CALDAV_PASSWORD'] = 'env-only-pass-r37';
@@ -2768,29 +2696,17 @@ END:VCALENDAR</c:calendar-data>
         fetchImpl: fakeFetch,
       });
 
-      await expect(storeVaultUrlOnly.syncCalDav({})).rejects.toThrow(
-        /only set where GoodVibes was started, and no CALDAV_URL with it/,
-      );
-      await expect(storeVaultUrlOnly.syncCalDav({ url: vaultUrl })).rejects.toThrow(
-        /only set where GoodVibes was started, and no CALDAV_URL with it/,
-      );
-      expect(seenRequests.length).toBe(0);
-
-      // Case 2: Both vault CALDAV_URL and env CALDAV_URL set, with env CALDAV_PASSWORD (no vault password):
-      // - Targeting vaultUrl MUST be refused (never send env credentials to vaultUrl)
-      // - Targeting envUrl (or default {}) MUST succeed using exclusively env username + env password!
-      process.env['CALDAV_URL'] = envUrl;
-      await expect(storeVaultUrlOnly.syncCalDav({ url: vaultUrl })).rejects.toThrow('is not sent to');
-      expect(seenRequests.length).toBe(0);
-
-      const envSync = await storeVaultUrlOnly.syncCalDav({ url: envUrl });
-      expect(envSync.synced).toBe(0);
       const askedAt = (): Set<string> => new Set(
         seenRequests.map(({ url, auth }) => `${url} ${Buffer.from(auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')}`),
       );
+      await storeVaultUrlOnly.syncCalDav({});
+      expect(askedAt()).toEqual(new Set([`${vaultUrl} env-only-user:env-only-pass-r37`]));
+
+      seenRequests.length = 0;
+      process.env['CALDAV_URL'] = envUrl;
+      await storeVaultUrlOnly.syncCalDav({});
       expect(askedAt()).toEqual(new Set([`${envUrl} env-only-user:env-only-pass-r37`]));
 
-      // Case 3: Neither vaultPassword nor envPassword set -> stays strictly within vault tier when vaultUrl is set
       seenRequests.length = 0;
       delete process.env['CALDAV_PASSWORD'];
       await storeVaultUrlOnly.syncCalDav({});

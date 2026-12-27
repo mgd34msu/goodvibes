@@ -1,5 +1,5 @@
 /**
- * Which server an address is at: a key that was given for one is sent to no other.
+ * Which server an address is at.
  * Without zod, so the web app's first load stays small.
  */
 
@@ -22,9 +22,4 @@ export function isAtServerOf(address: string, other: string | undefined): boolea
     return to !== undefined && (serverOf(to) === serverOf(from)
       || (to.protocol === 'https:' && from.protocol === 'http:' && to.host === from.host && !to.port));
   });
-}
-
-/** What becomes of a key when the address it was given for is changed. */
-export function keyIsForLine(address: string): string {
-  return `The key was given for ${read(address.trim())?.origin ?? address} and is not sent to another server.`;
 }

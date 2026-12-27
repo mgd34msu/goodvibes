@@ -14,8 +14,6 @@ export interface SavedKeys {
   readonly get: (key: string) => string | undefined;
   /** Also true for one that can't be read. */
   readonly isSaved: (key: string) => boolean;
-  /** The server that it was saved for, where that is noted. */
-  readonly savedFor: (key: string) => string | undefined;
 }
 
 export const GITHUB_COM: GitHubServer = { apiBaseUrl: 'https://api.github.com', ownHost: undefined };
@@ -29,7 +27,7 @@ const ADDRESS = 'GITHUB_API_BASE';
 export function readGitHubAddress(typed: string): GitHubServer {
   if (/[\r\n\0]/.test(typed)) throw new SignInNeededError(hasLineBreak(ADDRESS));
   if (!/^https?:/i.test(typed.trim()) || !URL.canParse(typed.trim())) throw new SignInNeededError(hasToLookLike(ADDRESS));
-  const { protocol, hostname, port, pathname } = new URL(assertSafeServiceBaseUrl(typed, 'GitHub address'));
+  const { protocol, hostname, port, pathname } = new URL(assertSafeServiceBaseUrl(typed, 'the address of GitHub'));
   const host = hostname.replace(/\.+$/, '');
   if (/^(?:(?:www|api|uploads)\.)?github\.com$/.test(host)) {
     if (protocol !== 'https:') throw new SignInNeededError(notEncrypted('GITHUB_TOKEN', host));

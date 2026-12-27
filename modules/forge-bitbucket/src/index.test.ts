@@ -172,7 +172,7 @@ describe('forge-bitbucket', () => {
       async () => new Response('{}', { status: 200 }),
       { BITBUCKET_TOKEN: 'bb-synthetic-token-002', BITBUCKET_API_BASE: 'http://169.254.169.254/latest' },
     );
-    await expect(metadataSvc.listPullRequests('acme', 'app')).rejects.toThrow(/metadata|restricted|blocked/i);
+    await expect(metadataSvc.listPullRequests('acme', 'app')).rejects.toThrow(/never connects/);
 
     const publicHttpSvc = new BitbucketForgeService(
       async () => new Response('{}', { status: 200 }),
@@ -239,9 +239,8 @@ describe('forge-bitbucket', () => {
     await expect(svcBlockedToken.listPullRequests('acme', 'app')).rejects.toThrow('is not entered yet (BITBUCKET_TOKEN)');
   });
 
-  test('a Data Center is asked by its own paths for every page, and only with the token that was entered for it', async () => {
+  test('a Data Center is asked by its own paths for every page', async () => {
     const vault = new Map<string, string>();
-    let isFor = 'https://bitbucket.org';
     const asked: string[] = [];
     const svc = new BitbucketForgeService(async (input, init) => {
       const url = new URL(String(input));
@@ -250,15 +249,10 @@ describe('forge-bitbucket', () => {
       if (url.pathname.endsWith('/commits')) return Response.json({ values: [{ id: 'c'.repeat(40) }], isLastPage: false, nextPageStart: 1 });
       if (url.pathname.includes('/build-status/')) return Response.json({ values: [{ key: 'one', state: 'SUCCESSFUL' }, { key: 'two', state: 'CANCELLED' }], isLastPage: true });
       return Response.json({ values: [{ id: 2 - start, title: 'One', state: 'OPEN' }], isLastPage: start > 0, nextPageStart: start > 0 ? null : 1 });
-    }, {}, { secretStore: storeOf(vault), savedFor: () => isFor });
+    }, {}, { secretStore: storeOf(vault) });
 
-    svc.configure({ token: 'for-bitbucket-org' });
-    svc.configure({ apiBase: 'https://bb.example.test' });
-    await expect(svc.listPullRequests('~me', 'app')).rejects.toThrow('was saved for https://bitbucket.org and is not sent to https://bb.example.test');
-    expect(asked).toEqual([]);
-
-    svc.configure({ token: 'for-mine', apiBase: 'https://bb.example.test/tools/' });
-    isFor = 'https://bb.example.test';
+    svc.configure({ token: 'for-mine' });
+    svc.configure({ apiBase: 'https://bb.example.test/tools/' });
     expect((await svc.listPullRequests('~me', 'app')).map(({ id }) => id)).toEqual([2, 1]);
     expect(await svc.getChecks('KEY', 'app')).toEqual([{ name: 'one', state: 'success' }, { name: 'two', state: 'cancelled' }]);
     const before = asked.length;

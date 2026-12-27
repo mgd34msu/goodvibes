@@ -88,10 +88,6 @@ export interface EmailTransportOptions {
   /** Calls `listener` when `outsideKey` can say something else than before, until what it returns is called. */
   readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
-  /** The server that a saved password was saved for. Refuses while another password manager has not given its address. */
-  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
-  /** The same for where there is time to wait for that one. */
-  readonly serverOfTokenAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;

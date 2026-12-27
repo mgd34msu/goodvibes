@@ -119,7 +119,7 @@ function validateBitbucketBaseUrl(raw: string): string {
     throw new SignInNeededError(cantBeRead('BITBUCKET_API_BASE'));
   }
   if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('BITBUCKET_API_BASE'));
-  const safe = assertSafeServiceBaseUrl(raw, 'Bitbucket address');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Bitbucket');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -157,7 +157,6 @@ export interface BitbucketForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: BitbucketSecretStorePort | undefined;
   readonly stop?: AbortSignal | undefined;
 }
@@ -198,8 +197,8 @@ export class BitbucketForgeService {
   }
 
   private get entered(): EnteredKeys {
-    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
-    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
+    const { vaultSecretResolver, hasVaultKey, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey };
   }
 
   private access(): Access {
@@ -209,7 +208,7 @@ export class BitbucketForgeService {
 
   private async resolveDestination(base: string): Promise<ResolvedDestination> {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(base, 'Bitbucket address', { dnsLookupFn: this.options?.dnsLookupFn, signal: this.options?.stop });
+      return resolveSafeServiceDestination(base, 'the address of Bitbucket', { dnsLookupFn: this.options?.dnsLookupFn, signal: this.options?.stop });
     }
     return { url: new URL(base), addresses: [] };
   }

@@ -5,23 +5,14 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
-import { serverKeyPart } from '@goodvibes/policy';
-import { assertSafeServiceBaseUrl, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { asRecord } from './wire-shared.ts';
 
-/**
- * What follows `provider.connection.` in the name of a stored key: the connection, and with an address the server
- * there. A connection that has had more than one address may have a key for each.
- */
-export function connectionKeyPart(id: string, address?: string): string {
+/** The name under which the key of a connection is stored. */
+export function connectionKeyName(id: string): `provider.connection.${string}` {
   // An id written by hand may have characters or a length that no stored name can have.
-  const part = /^[a-z0-9._-]{1,64}$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
-  return `${part}:${address === undefined ? '' : serverKeyPart(address)}`;
-}
-
-export function connectionKeyName(id: string, address?: string): string {
-  return `provider.connection.${connectionKeyPart(id, address)}`;
+  return `provider.connection.${/^[a-z0-9._-]{1,64}$/.test(id) ? id : createHash('sha256').update(id).digest('hex')}`;
 }
 
 /** An address as it was typed, whose server has not said yet how it has to be written. Kept in the file, so that a restart doesn't lose it. */
@@ -69,7 +60,7 @@ export function addressProblem(address: string): string | undefined {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'An address begins with http:// or https://.';
   if (url.username || url.password) return 'An address has no user name or password in it. The key has a field of its own.';
   if (url.search || url.hash) return 'An address has no ? or # in it.';
-  if (isCloudMetadataHost(url.hostname)) return `${url.hostname} gives out the credentials of a cloud machine and is never asked.`;
+  if (isCloudMetadataHost(url.hostname)) return new CloudAddressError(url.hostname).message;
   return undefined;
 }
 
@@ -132,7 +123,7 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
     const format = formatOf(entry['protocol']);
     const name = text(entry['displayName']) || id || `Entry ${index + 1}`;
     const named = text(entry['apiKeyEnv']);
-    const keyName = named === '' || named.startsWith(connectionKeyName(id)) ? undefined : named;
+    const keyName = named === '' || named === connectionKeyName(id) ? undefined : named;
     const written = Array.isArray(entry['defaultModels'])
       ? entry['defaultModels'].filter((model): model is string => typeof model === 'string' && model.trim() !== '').map((model) => model.trim())
       : [];
@@ -149,12 +140,12 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
         id,
         displayName: name,
         protocol: format,
-        defaultBaseUrl: assertSafeServiceBaseUrl(address, `Connection "${name}"`),
+        defaultBaseUrl: assertSafeServiceBaseUrl(address, `the address of the connection "${name}"`),
         ...(keyName ? { apiKeyEnv: keyName } : {}),
         defaultModels: models.map((model) => `${id}/${model}`),
         localOnly: entry['localOnly'] === true,
         isConnection: true,
-        keySecret: connectionKeyName(id, address),
+        keySecret: connectionKeyName(id),
       },
     };
   });
@@ -270,7 +261,7 @@ export function nameStoredKey(path: string, id: string, isStored: (keyName: stri
   const index = entries.findIndex((entry) => entry.id === id);
   const raw = asRecord(read?.list[index]);
   if (!read || !raw) return;
-  const keyName = connectionKeyName(id, entries[index]!.address);
+  const keyName = connectionKeyName(id);
   if (text(raw['apiKeyEnv']) === keyName || !isStored(keyName)) return;
   save(path, read, read.list.map((item, at) => (at === index ? { ...raw, apiKeyEnv: keyName } : item)));
 }

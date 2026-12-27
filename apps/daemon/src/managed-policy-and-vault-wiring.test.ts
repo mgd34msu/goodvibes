@@ -294,25 +294,25 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         driverId: 'codex',
       });
       expect(badCreate.ok).toBe(false);
-      expect(badCreate.message ?? '').toMatch(/prohibits driver "codex"/i);
+      expect(badCreate.message ?? '').toMatch(/does not allow Codex\./);
 
       const badUpdate = await callRpc(daemon.url, daemon.token, 'session.update', {
         sessionId: sess.result!.id,
         driverId: 'claude-code',
       });
       expect(badUpdate.ok).toBe(false);
-      expect(badUpdate.message ?? '').toMatch(/prohibits driver "claude-code"/i);
+      expect(badUpdate.message ?? '').toMatch(/does not allow Claude Code\./);
 
       const badDefault = await callRpc(daemon.url, daemon.token, 'drivers.setDefault', { driverId: 'codex' });
       expect(badDefault.ok).toBe(false);
-      expect(badDefault.message ?? '').toMatch(/prohibits driver "codex"/i);
+      expect(badDefault.message ?? '').toMatch(/does not allow Codex\./);
 
       const badProvider = await callRpc(daemon.url, daemon.token, 'drivers.setProvider', {
         provider: 'openai',
         driverId: 'codex',
       });
       expect(badProvider.ok).toBe(false);
-      expect(badProvider.message ?? '').toMatch(/prohibits driver "codex"/i);
+      expect(badProvider.message ?? '').toMatch(/does not allow Codex\./);
 
       // Pre-existing session with disallowed driver persisted in SQLite MUST be blocked on turn.send
       const legacySession = daemon.engine.createSession({
@@ -325,7 +325,7 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         content: 'hello',
       });
       expect(badTurn.ok).toBe(false);
-      expect(badTurn.message ?? '').toMatch(/prohibits driver "codex"/i);
+      expect(badTurn.message ?? '').toMatch(/does not allow Codex\./);
 
       // 4. allowLocalBrowser: false blocks enabling mod-browser (via modules.setEnabled AND settings.set)
       const browserEnable = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {

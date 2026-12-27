@@ -30,6 +30,6 @@ describe('mod-cloudflare', () => {
       CLOUDFLARE_API_TOKEN: token,
       CLOUDFLARE_API_BASE: 'http://[::ffff:169.254.169.254]/latest',
     });
-    await expect(ssrfSvc.listTunnels('acc_123')).rejects.toThrow(/Blocked cloud metadata/);
+    await expect(ssrfSvc.listTunnels('acc_123')).rejects.toThrow(/never connects/);
   });
 });

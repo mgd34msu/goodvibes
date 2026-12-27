@@ -32,6 +32,8 @@ export const CHANGING_LISTS = [
   'sshHosts',
   /** The names of the stored keys and passwords. Another value under the same name is no change. */
   'savedKeys',
+  /** Also how each one stands: it starts, ends, comes back, or is signed in to. */
+  'mcpServers',
   /** Those of the providers, and why one of these could not be read. */
   'models',
   /** What someone staged, committed or took back in one of the apps, and the worktrees they made or removed there. */

@@ -69,6 +69,11 @@ export class SignInFlows {
   private readonly flows = new Map<string, Flow>();
   private isDisposed = false;
 
+  constructor(
+    /** Called when a sign-in begins, goes on to another step, or is over. */
+    private readonly onMoved: () => void = () => {},
+  ) {}
+
   start(method: string, message: string, run: SignInRun): DriverAuthFlowSnapshot {
     if (this.isDisposed) throw new Error('GoodVibes is stopping. Start the sign-in again afterwards.');
     const flowId = `sign_in_${randomUUID()}`;
@@ -83,6 +88,7 @@ export class SignInFlows {
       secrets: new Set(),
     };
     this.flows.set(flowId, flow);
+    this.onMoved();
     this.limit(flow, SIGN_IN_LIMIT_MS);
     void run(this.stageOf(flow)).then(
       () => stop.signal.throwIfAborted(),
@@ -117,6 +123,7 @@ export class SignInFlows {
       flow.takeAnswer = undefined;
       this.limit(flow, ms);
       flow.snapshot = { flowId, method, startedAt, endsAt: Date.now() + ms, ...next };
+      this.onMoved();
     };
     return {
       signal,
@@ -148,6 +155,7 @@ export class SignInFlows {
     const { flowId, method, startedAt } = flow.snapshot;
     flow.takeAnswer = undefined;
     flow.snapshot = { flowId, method, startedAt, ...outcome };
+    this.onMoved();
   }
 
   get(flowId: string): DriverAuthFlowSnapshot | undefined {

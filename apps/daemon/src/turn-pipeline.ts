@@ -1102,7 +1102,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...resolveChildWorktreeMeta(),
           };
         }
-        const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
         // The reply of an agent on another machine is no turn of this one.
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
         return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
@@ -1126,9 +1125,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const onAbort = (): void => {
             finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
           };
-          const timer = setTimeout(() => {
+          const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
             finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
-          }, timeoutMs);
+          }, req.timeoutMs);
           unrefTimer(timer);
           const unsub = sink.subscribe((env) => {
             if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;

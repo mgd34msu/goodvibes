@@ -1625,7 +1625,7 @@ export function createBuiltinCoreTools(options?: {
     description: 'Wait for a delegated child subagent session to finish and return its final assistant response.',
     inputSchema: z.object({
       childSessionId: z.string().trim().min(1).describe('Session ID returned by the delegate tool'),
-      timeoutMs: z.number().int().positive().max(600_000).optional().describe('Max wait time in ms (default 120000)'),
+      timeoutMs: z.number().int().positive().optional().describe('Stop waiting after this many milliseconds; the subagent goes on. Without it the call waits until the subagent is done'),
     }),
     describeActivity(input) {
       return { label: `Awaiting subagent ${input.childSessionId.slice(0, 12)}`, detail: input.childSessionId };
@@ -1637,7 +1637,7 @@ export function createBuiltinCoreTools(options?: {
       const res = await options.onDelegateWait({
         parentSessionId: ctx.sessionId,
         childSessionId: input.childSessionId,
-        timeoutMs: input.timeoutMs ?? 120_000,
+        ...timeLimit(input.timeoutMs),
         signal: ctx.signal,
       });
       const content = res.content || '(empty subagent output)';
@@ -1649,7 +1649,8 @@ export function createBuiltinCoreTools(options?: {
         ok: res.status !== 'failed' && res.status !== 'timeout',
         output: `[subagent ${res.sessionId} status=${res.status}${wtMeta}]\n${content}`,
         summary: `${res.status} (${content.length} chars)`,
-        ...(res.status === 'failed' || res.status === 'timeout' ? { error: `Subagent ${res.status}` } : {}),
+        ...(res.status === 'failed' ? { error: 'Subagent failed' } : {}),
+        ...(res.status === 'timeout' ? { error: `The subagent still works after timeoutMs (${input.timeoutMs}). Without timeoutMs the call waits until it is done.` } : {}),
       };
     },
   };

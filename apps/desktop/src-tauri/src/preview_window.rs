@@ -1,7 +1,7 @@
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::discovery::is_valid_loopback_url;
-use crate::sanitize_notification_text;
+use crate::{sanitize_notification_text, tell_of_preview_window};
 
 pub const PREVIEW_WINDOW_LABEL: &str = "goodvibes-preview";
 
@@ -79,6 +79,7 @@ pub(crate) fn open_preview_window_blocking(
         .map_err(|e| format!("Failed creating preview window: {e}"))?;
     let _ = win.show();
     let _ = win.set_focus();
+    tell_of_preview_window(app, true);
     Ok(PREVIEW_WINDOW_LABEL.to_string())
 }
 

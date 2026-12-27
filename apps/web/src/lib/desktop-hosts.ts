@@ -78,7 +78,11 @@ export const useHostsView = (): HostsView => useSyncExternalStore(
     return () => { listeners.delete(listener); };
   },
   hostsView,
+  hostsView,
 );
+
+/** Whether this is a window of the desktop app that shows the computer it runs on, so that the files and ports shown are here. */
+export const useIsOnThisComputer = (): boolean => useHostsView().shownId === THIS_COMPUTER;
 
 /** A host the way the desktop app stores it. */
 interface StoredHost {

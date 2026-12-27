@@ -3,12 +3,12 @@
  * settings with the method, and GoodVibes' own record of a sign-in that has worked. The sign-in itself
  * stays with `agy`.
  */
-import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { SignInMethod } from '@goodvibes/contracts';
 import { readStoredModels, type DriverModelInfo } from '@goodvibes/driver-core';
+import { writeWholeIn, type HeldFolder } from '@goodvibes/sandbox';
 import { AntigravityError } from './error.ts';
+import { inOwnFolder, readFileIn, readOwnFile, removeOwnFile } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 export const ANTIGRAVITY_AUTH_METHODS = ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'] as const;
@@ -92,45 +92,28 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined;
 }
 
-function readIfPresent(path: string): string | undefined {
+type Paths = Pick<AntigravityProfilePaths, 'appDataDir' | 'profileDir'>;
+
+const SETTINGS = 'settings.json';
+const STATE = 'account.json';
+
+function parseRecord(content: Buffer | undefined): Record<string, unknown> | undefined {
+  if (content === undefined) return undefined;
   try {
-    return readFileSync(path, 'utf8');
+    return asRecord(JSON.parse(content.toString('utf8')));
   } catch {
     return undefined;
   }
 }
 
-function readRecord(path: string): Record<string, unknown> | undefined {
-  try {
-    return asRecord(JSON.parse(readFileSync(path, 'utf8')));
-  } catch {
-    return undefined;
-  }
-}
-
-/** Only the user can read it, and nobody ever finds half of it. */
-function writePrivately(path: string, content: string): void {
-  const fresh = `${path}.${randomUUID()}`;
-  try {
-    writeFileSync(fresh, content, { mode: 0o600 });
-    renameSync(fresh, path);
-  } catch (err) {
-    rmSync(fresh, { force: true });
-    throw err;
-  }
-}
-
-function settingsFile(paths: Pick<AntigravityProfilePaths, 'appDataDir'>): string {
-  return join(paths.appDataDir, 'settings.json');
-}
-
-function stateFile(paths: Pick<AntigravityProfilePaths, 'profileDir'>): string {
-  return join(paths.profileDir, 'account.json');
+/** Only the user can read it, and nobody ever finds half of it. A link in its place goes, and what it leads to stays. */
+function writePrivately(folder: HeldFolder, name: string, content: Buffer): void {
+  writeWholeIn(folder, name, content, 0o600);
 }
 
 /** The method the profile is set to, with its project. The key is never in there. */
-export function readAntigravitySettings(paths: Pick<AntigravityProfilePaths, 'appDataDir'>): AntigravityAuthConfig | undefined {
-  const settings = readRecord(settingsFile(paths));
+export function readAntigravitySettings({ profileDir, appDataDir }: Paths): AntigravityAuthConfig | undefined {
+  const settings = parseRecord(readOwnFile(profileDir, join(appDataDir, SETTINGS)));
   const method = asRecord(settings?.['auth'])?.['type'];
   if (!isAntigravityAuthMethod(method)) return undefined;
   const place = asRecord(settings?.['gcp']);
@@ -138,51 +121,52 @@ export function readAntigravitySettings(paths: Pick<AntigravityProfilePaths, 'ap
 }
 
 /** Tells `agy` how the profile signs in. Whatever else is in its settings stays. */
-export function writeAntigravitySettings(paths: Pick<AntigravityProfilePaths, 'appDataDir'>, auth: AntigravityAuthConfig): void {
-  const { auth: _auth, gcp: _gcp, ...others } = readRecord(settingsFile(paths)) ?? {};
-  const { method, project, location } = auth;
-  writePrivately(settingsFile(paths), `${JSON.stringify({
-    ...others,
-    auth: { type: method },
-    ...(project && location ? { gcp: { project, location } } : {}),
-  }, null, 2)}\n`);
+export function writeAntigravitySettings({ profileDir, appDataDir }: Paths, { method, project, location }: AntigravityAuthConfig): void {
+  inOwnFolder(profileDir, appDataDir, (folder) => {
+    const { auth, gcp, ...others } = parseRecord(readFileIn(folder, SETTINGS)) ?? {};
+    const own = { auth: { type: method }, ...(project && location ? { gcp: { project, location } } : {}) };
+    // Mostly it is as it was at the last start, and to write it takes its time.
+    if (JSON.stringify({ auth, gcp }) === JSON.stringify(own)) return;
+    writePrivately(folder, SETTINGS, Buffer.from(`${JSON.stringify({ ...others, ...own }, null, 2)}\n`));
+  });
 }
 
 /** The sign-in that has worked in this profile, or nothing. */
-export function readAntigravityState(paths: Pick<AntigravityProfilePaths, 'profileDir'>): AntigravityState | undefined {
-  const stored = readRecord(stateFile(paths));
+export function readAntigravityState({ profileDir }: Pick<Paths, 'profileDir'>): AntigravityState | undefined {
+  const stored = parseRecord(readOwnFile(profileDir, join(profileDir, STATE)));
   const method = stored?.['method'];
   if (stored?.['signedIn'] !== true || !isAntigravityAuthMethod(method)) return undefined;
   const defaultModel = text(stored['defaultModel']);
   return { signedIn: true, method, models: readStoredModels(stored['models']), ...(defaultModel ? { defaultModel } : {}) };
 }
 
-export function writeAntigravityState(paths: Pick<AntigravityProfilePaths, 'profileDir'>, state: AntigravityState): void {
+export function writeAntigravityState({ profileDir }: Pick<Paths, 'profileDir'>, state: AntigravityState): void {
   try {
-    writePrivately(stateFile(paths), `${JSON.stringify(state)}\n`);
+    inOwnFolder(profileDir, profileDir, (folder) => writePrivately(folder, STATE, Buffer.from(`${JSON.stringify(state)}\n`)));
   } catch (err) {
     console.warn(`[goodvibes] Could not record that Antigravity is signed in: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-export function removeAntigravityState(paths: Pick<AntigravityProfilePaths, 'profileDir'>): void {
-  rmSync(stateFile(paths), { force: true });
+export function removeAntigravityState({ profileDir }: Pick<Paths, 'profileDir'>): void {
+  removeOwnFile(profileDir, join(profileDir, STATE));
 }
 
 /** Keeps the two files as they are now, and returns what puts them back. */
-export function keepAntigravityFiles(paths: Pick<AntigravityProfilePaths, 'appDataDir' | 'profileDir'>): (options: { readonly withState: boolean }) => void {
-  const settings = readIfPresent(settingsFile(paths));
-  const state = readIfPresent(stateFile(paths));
-  const putBack = (path: string, content: string | undefined): void => {
+export function keepAntigravityFiles({ profileDir, appDataDir }: Paths): (options: { readonly withState: boolean }) => void {
+  const [settingsFile, stateFile] = [join(appDataDir, SETTINGS), join(profileDir, STATE)];
+  const settings = readOwnFile(profileDir, settingsFile);
+  const state = readOwnFile(profileDir, stateFile);
+  const putBack = (file: string, content: Buffer | undefined): void => {
     try {
-      if (content === undefined) rmSync(path, { force: true });
-      else writePrivately(path, content);
+      if (content === undefined) removeOwnFile(profileDir, file);
+      else inOwnFolder(profileDir, dirname(file), (folder) => writePrivately(folder, basename(file), content));
     } catch (err) {
-      console.warn(`[goodvibes] Could not put back ${path}: ${err instanceof Error ? err.message : String(err)}`);
+      console.warn(`[goodvibes] Could not put back ${file}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
   return ({ withState }) => {
-    putBack(settingsFile(paths), settings);
-    putBack(stateFile(paths), withState ? state : undefined);
+    putBack(settingsFile, settings);
+    putBack(stateFile, withState ? state : undefined);
   };
 }

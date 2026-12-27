@@ -1030,6 +1030,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
+      toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {

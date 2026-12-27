@@ -24,12 +24,18 @@ export interface OnePasswordRefVerification {
   readonly fingerprint: string;
 }
 
-export type OpCliRunner = (args: readonly string[]) => Promise<{
+interface OpAnswer {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
   readonly truncated?: boolean | undefined;
-}>;
+  readonly timedOut?: boolean | undefined;
+}
+
+export type OpCliRunner = (args: readonly string[], signal?: AbortSignal) => Promise<OpAnswer>;
+
+/** 1Password may ask the user to unlock it, and gives up by itself when nobody does. Its program can also hang for good. */
+const ANSWERS_WITHIN_MS = 120_000;
 
 /** A name that 1Password can read in a reference. Any other stands there as its ID. */
 const NAME_IN_REFERENCE_RE = /^[A-Za-z0-9 ._-]+$/;
@@ -79,7 +85,8 @@ export function validateOpSecretRef(raw: string): string {
 }
 
 /** Why the program of 1Password failed, in its own words. */
-function said({ exitCode, stdout, stderr }: { readonly exitCode: number; readonly stdout: string; readonly stderr: string }, secrets: readonly string[]): string {
+function said({ exitCode, stdout, stderr, timedOut }: OpAnswer, secrets: readonly string[]): string {
+  if (timedOut) return '1Password did not answer for two minutes. Unlock it if it is locked, and try again.';
   const words = redactLocalText(stderr || stdout, secrets).trim();
   return words ? `1Password says: ${words}` : `The program of 1Password ended with ${exitCode} and said nothing.`;
 }
@@ -99,7 +106,7 @@ export class OnePasswordService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: OnePasswordServiceOptions,
   ) {
-    this.runner = runner ?? (async (args) => {
+    this.runner = runner ?? (async (args, signal) => {
       if (Bun.which('op', { PATH: process.env['PATH'] ?? '' }) === null) {
         throw new Error('The program of 1Password for the terminal, op, is not installed on this computer.');
       }
@@ -153,7 +160,8 @@ export class OnePasswordService {
       const res = await runContained(['op', ...args], {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-1password'),
         env: opEnv,
-        timeoutMs: 15_000,
+        timeoutMs: ANSWERS_WITHIN_MS,
+        signal,
         // Each entry in the list takes a few hundred bytes, and a vault can have many thousands.
         maxOutputBytes: 32 * 1024 * 1024,
         allowSecretEnvKeys: [],
@@ -163,6 +171,7 @@ export class OnePasswordService {
         stdout: res.stdout,
         stderr: res.stderr,
         truncated: res.truncated,
+        timedOut: res.timedOut,
       };
     });
   }
@@ -225,7 +234,7 @@ export class OnePasswordService {
   }
 
   /** Lists item metadata ONLY (never fetches or exposes secret field values). */
-  async listItems(vault?: string): Promise<OnePasswordItemSummary[]> {
+  async listItems(vault?: string, signal?: AbortSignal): Promise<OnePasswordItemSummary[]> {
     this.validateConnectHost();
     const args = ['item', 'list', '--format', 'json'];
     if (vault !== undefined && vault.trim()) {
@@ -233,7 +242,7 @@ export class OnePasswordService {
       args.push(`--vault=${vault.trim()}`);
     }
     const secrets = this.getRedactionSecrets();
-    const res = await this.runner(args);
+    const res = await this.runner(args, signal);
     if (res.exitCode !== 0) {
       throw new Error(said(res, secrets));
     }
@@ -263,11 +272,11 @@ export class OnePasswordService {
    * Server-side runtime secret resolver.
    * NEVER logs, caches on disk, or exposes plaintext over operator RPCs.
    */
-  async readSecret(rawRef: string): Promise<string> {
+  async readSecret(rawRef: string, signal?: AbortSignal): Promise<string> {
     this.validateConnectHost();
     const ref = validateOpSecretRef(rawRef);
     const secrets = this.getRedactionSecrets();
-    const res = await this.runner(['read', '--no-newline', '--', ref]);
+    const res = await this.runner(['read', '--no-newline', '--', ref], signal);
     if (res.exitCode !== 0) {
       const unread = namesIn(ref).find((name) => !NAME_IN_REFERENCE_RE.test(name));
       throw new Error([said({ ...res, stdout: '' }, secrets), ...(unread === undefined ? [] : [needsItsId(unread)])].join('\n'));
@@ -279,9 +288,9 @@ export class OnePasswordService {
   }
 
   /** Safe RPC verification: checks whether an op:// ref resolves without ever returning plaintext. */
-  async verifyRef(rawRef: string): Promise<OnePasswordRefVerification> {
+  async verifyRef(rawRef: string, signal?: AbortSignal): Promise<OnePasswordRefVerification> {
     const ref = validateOpSecretRef(rawRef);
-    const value = await this.readSecret(ref);
+    const value = await this.readSecret(ref, signal);
     // Domain-separate by `ref` so identical secrets across different items cannot be correlated via fingerprint.
     const fingerprint = createHmac('sha256', EPHEMERAL_HMAC_KEY)
       .update(ref)
@@ -340,14 +349,14 @@ export function createOnePasswordModule(
         riskClass: 'admin',
         description: 'List 1Password vault item metadata (owner/admin only; never returns secret values)',
         inputSchema: z.object({ vault: z.string().trim().min(1).optional() }).optional(),
-        handler: async (p) => ({ items: await service.listItems(p?.vault) }),
+        handler: async (p, call) => ({ items: await service.listItems(p?.vault, call?.signal) }),
       });
       ctx.registerRpc({
         method: 'onepassword.verifyRef',
         riskClass: 'admin',
         description: 'Verify an op://vault/item/field reference resolves without returning plaintext (owner/admin only)',
         inputSchema: z.object({ ref: z.string().min(6) }),
-        handler: async (p) => service.verifyRef(p.ref),
+        handler: async (p, call) => service.verifyRef(p.ref, call?.signal),
       });
     },
     dispose() {

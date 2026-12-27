@@ -190,7 +190,15 @@ const REOPEN_CUT_OFF_ORDERS_SQL = `
   WHERE state = 'aborted_on_boot' AND id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1);
 `;
 
-const WINDOW_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+// `card_goes_to` is the payment service or other host of the shop whose frame takes the card, as the question before the
+// purchase names it; `card_went_to` is the one that got it. Empty when the shop's page itself takes the card, or when it
+// wasn't known yet.
+const MOD_PAYMENTS_CHECKOUT_V4_DDL = `
+  ALTER TABLE mod_payment_windows ADD COLUMN card_goes_to TEXT;
+  ALTER TABLE mod_payment_windows ADD COLUMN card_went_to TEXT;
+`;
+
+const WINDOW_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
   ['amount_usd', 'REAL NOT NULL DEFAULT 0'],
   ['fx_rate_to_usd', 'REAL'],
   ['verification_id', 'TEXT'],
@@ -244,6 +252,14 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       for (const [pattern, note] of PLAIN_NOTES) {
         db.query('UPDATE mod_payment_windows SET resolution_note = ? WHERE resolution_note LIKE ?').run(note, pattern);
       }
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_payments_checkout_v4_who_gets_the_card',
+    checksumSource: MOD_PAYMENTS_CHECKOUT_V4_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_PAYMENTS_CHECKOUT_V4_DDL);
     },
   },
 ];

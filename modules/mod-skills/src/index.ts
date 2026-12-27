@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
+import { textsInHead } from '@goodvibes/contracts/file-head';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -923,10 +924,7 @@ function stripMatchedQuotes(val: string): string {
   return val;
 }
 
-/**
- * Two-tier lightweight YAML frontmatter parser supporting scalars, flow lists (`[a, b]`),
- * and multi-line `- item` YAML lists for progressive disclosure.
- */
+/** What the head of a skill says about it. A list stands in one line, `[a, b]`, or has a line `- a` for each item. */
 export function parseSkillFrontmatter(rawContent: string): {
   readonly name?: string | undefined;
   readonly description?: string | undefined;
@@ -939,8 +937,9 @@ export function parseSkillFrontmatter(rawContent: string): {
   const m = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content);
   if (!m) return { triggers: [], tags: [], requiresEnv: [], requiresCommands: [] };
 
-  let name: string | undefined;
-  let description: string | undefined;
+  const texts = textsInHead(m[1]!);
+  const name = texts.get('name');
+  const description = texts.get('description');
   const lists = new Map<string, string[]>([
     ['triggers', []],
     ['tags', []],
@@ -983,13 +982,7 @@ export function parseSkillFrontmatter(rawContent: string): {
       } else {
         targetList.push(stripMatchedQuotes(rawVal));
       }
-      continue;
     }
-
-    if (!rawVal || rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') continue;
-    const v = stripMatchedQuotes(rawVal);
-    if (key === 'name' && v) name = v;
-    if (key === 'description' && v) description = v;
   }
 
   return {
@@ -1304,7 +1297,7 @@ export class SkillRegistry {
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
-  private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  private readonly isKeySaved?: ((key: string) => boolean) | undefined;
   private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   private readonly getProjectRoots: () => readonly string[];
   readonly ledger: SkillLedger;
@@ -1315,7 +1308,8 @@ export class SkillRegistry {
   constructor(
     db?: Database,
     options?: {
-      readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+      /** Whether a value is saved under a name. */
+      readonly isKeySaved?: ((key: string) => boolean) | undefined;
       readonly dataDir?: string | undefined;
       readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
       readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -1323,7 +1317,7 @@ export class SkillRegistry {
   ) {
     this.db = db;
     this.getProjectRoots = options?.getProjectRoots ?? (() => []);
-    this.secretResolver = options?.secretResolver;
+    this.isKeySaved = options?.isKeySaved;
     this.isWorkspaceTrusted = options?.isWorkspaceTrusted;
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
@@ -2303,7 +2297,7 @@ export class SkillRegistry {
     }
     const missingEnv = skill.requiresEnv.filter((k) => {
       if (!isAllowedSkillEnvKey(k)) return true;
-      return !env[k]?.trim() && !this.secretResolver?.(k)?.trim();
+      return !env[k]?.trim() && !this.isKeySaved?.(k);
     });
     const missingCommands = skill.requiresCommands.filter((c) => {
       if (!SAFE_SKILL_COMMAND_RE.test(c) || c === '.' || c === '..') return true;
@@ -2420,7 +2414,7 @@ export function createSkillsModule(
   registryOrDb?: SkillRegistry | Database,
   options?: {
     readonly db?: Database | undefined;
-    readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+    readonly isKeySaved?: ((key: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;

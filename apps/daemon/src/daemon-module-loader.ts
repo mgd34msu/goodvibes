@@ -84,6 +84,7 @@ import type {
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
+import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
@@ -1431,35 +1432,9 @@ export async function registerCoreAndBuiltinModules(deps: {
       (method) => method.startsWith('git.'),
     ),
   );
-  const rawGithubModule = createForgeGitHubModule(github);
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
-      {
-        manifest: rawGithubModule.manifest,
-        ...(rawGithubModule.dispose ? { dispose: () => rawGithubModule.dispose!() } : {}),
-        setup: (ctx) =>
-          rawGithubModule.setup({
-            ...ctx,
-            registerRpc: (reg) => {
-              ctx.registerRpc({
-                ...reg,
-                handler: async (input, call) => {
-                  await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
-                  return reg.handler(input, call);
-                },
-              });
-            },
-            registerTool: (tool) => {
-              ctx.registerTool?.({
-                ...tool,
-                execute: async (input, toolCtx) => {
-                  await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
-                  return tool.execute(input, toolCtx);
-                },
-              });
-            },
-          }),
-      },
+      afterKeys(createForgeGitHubModule(github), () => fetchKeys(secrets, READ_AT_ONCE.github)),
       (method) => method === 'github.commit' || method === 'github.push',
     ),
   );

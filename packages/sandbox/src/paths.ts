@@ -1056,6 +1056,15 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
 /** Without the folders of browsers, see `closedInHome`. */
 export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   '.ssh',
+  // Password managers that are an SSH agent as well have their socket there. Which of them it is stands in `~/.ssh/config`.
+  '.1password',
+  '.bitwarden-ssh-agent.sock',
+  'snap/bitwarden',
+  '.var/app/com.bitwarden.desktop',
+  '.goldwarden-ssh-agent.sock',
+  'Library/Group Containers/2BUA8C4S2C.com.1password',
+  'Library/Containers/com.bitwarden.desktop',
+  'Library/Containers/com.maxgoedjen.Secretive.SecretAgent',
   '.aws',
   '.gnupg',
   '.kube',
@@ -1242,7 +1251,7 @@ const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
  * variables (`GNUPGHOME`, `KUBECONFIG`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
  * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
- * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`, `SSH_AUTH_SOCK`) so both Linux `bwrap` and macOS Seatbelt deny them.
  * `allBrowsersOf`: see `browserFoldersIn`.
  */
 export function collectRelocatedSensitiveEnvPaths(
@@ -1291,6 +1300,10 @@ export function collectRelocatedSensitiveEnvPaths(
   for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
     add(resolveEnvTarget(env[fileVar]), 'file');
   }
+  // The socket of the SSH agent. Whoever knows its path signs in with the keys of the person. Those in `/tmp` and `/run/user` are
+  // out of reach anyway. One that has ended can have taken its folder along, and that isn't to be made anew.
+  const agent = resolveEnvTarget(env['SSH_AUTH_SOCK']);
+  if (agent && pathEntryLstat(dirname(agent))) for (const path of [agent, resolveRealOrParent(agent)]) add(path, 'file');
   const rawKube = env['KUBECONFIG']?.trim();
   if (rawKube) {
     for (const part of rawKube.split(delimiter)) {

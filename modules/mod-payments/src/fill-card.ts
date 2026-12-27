@@ -1,11 +1,14 @@
 import { registrableDomain as pslRegistrableDomain } from '@goodvibes/policy';
 import type { CardMaterialStore } from './card-material.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
+import { isOtherService, receiverOf, type CardReceiver, type FrameOnPage, type NoReceiver } from './payment-services.ts';
 
 export interface SecretFillTargetSpec {
   readonly fieldName: string;
   readonly selector: string;
   readonly value: string;
+  /** Set for a field in a frame: its ref, and the address the frame had when it was looked at. */
+  readonly frame?: { readonly ref: string; readonly url: string } | undefined;
 }
 
 export interface SecretFillExecutionResult {
@@ -14,6 +17,8 @@ export interface SecretFillExecutionResult {
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
   readonly typedAny?: boolean | undefined;
+  /** Of a field in a frame: the frame shows another page by now, or nobody can see the field. */
+  readonly problem?: 'moved' | 'unseen' | undefined;
 }
 
 /**
@@ -50,8 +55,15 @@ export interface CheckoutBrowserEngine {
       readonly autocomplete?: string | undefined;
       /** Set when the control is in a frame from another site. */
       readonly frame?: string | undefined;
+      readonly place?: 'screen' | 'hidden' | undefined;
     }>;
   }>;
+  /** The pages that are open in a chat, each with when it was last looked at. */
+  list?(sessionId: string): ReadonlyArray<{ readonly pageId: string; readonly url: string; readonly updatedAt: number }>;
+  /** Where the frame is that a control of the last snapshot lies in. */
+  frameOfControl?(pageId: string, ref: string): FrameOnPage | undefined;
+  /** The frames of a page that have a field for a card in them. */
+  framesWithCardFields?(pageId: string, sessionId: string): Promise<readonly FrameOnPage[]>;
   /**
    * Non-RPC in-process capability for `BrowserCheckoutDriver`: enforces session ownership
    * and returns scrubbed checkout text on secret-contained pages strictly for internal verification.
@@ -114,6 +126,8 @@ export interface ApprovedCheckoutDecision {
   readonly currency: string;
   readonly expiresAt: number;
   readonly active: boolean;
+  /** Who gets the card, when the question before the purchase named somebody other than the shop's own address. */
+  readonly cardGoesTo?: string | undefined;
 }
 
 export interface CardFieldSelectors {
@@ -134,6 +148,10 @@ export interface FillCardResult {
   /** What still stands in the way of the order although the card was filled in. */
   readonly note?: string | undefined;
   readonly mayHaveTyped?: boolean | undefined;
+  /** Who got the card, when it went into a frame and not into the shop's page itself. */
+  readonly wentTo?: string | undefined;
+  /** Who would get it on this page, when that is another service than the user was asked with. */
+  readonly wouldGoTo?: string | undefined;
 }
 
 /**
@@ -249,7 +267,6 @@ export interface CardTargetControlInfo {
 }
 
 /**
- * Payment-input identity check lifted from `main@0793f5bee:browser-secret-fill.ts` (`cardMaterialMayGoInto`).
  * Ensures PAN, CVV, and expiry values can NEVER be typed into search boxes, comments, hidden fields,
  * textareas, or non-payment inputs even on the approved merchant domain.
  */
@@ -284,8 +301,88 @@ function isCvvField(control: CardTargetControlInfo & { readonly autocomplete?: s
   return /\b(?:cvv2?|cvc2?|csc|cid|security code|card code|card verification)\b/.test(words);
 }
 
+type PageControl = CardTargetControlInfo & {
+  readonly ref: string;
+  readonly autocomplete?: string | undefined;
+  readonly frame?: string | undefined;
+  readonly place?: 'screen' | 'hidden' | undefined;
+};
+
+/** A field of the page, in the shop's own page or in a frame that the card may go into. */
+interface FoundField {
+  readonly control: PageControl;
+  readonly frame?: { readonly ref: string; readonly url: string } | undefined;
+  readonly receiver?: CardReceiver | undefined;
+}
+
+const SHOW_IT_FIRST = ' If the shop shows it only after a choice, such as paying by card, make that choice first and look at the page again.';
+
+/** The fields of a page as the card is filled in: which ones there are, and which of them may get it. */
+class CardFields {
+  constructor(
+    private readonly controls: readonly PageControl[],
+    private readonly frameOf: (ref: string) => FrameOnPage | undefined,
+    private readonly shopDomain: string,
+  ) {}
+
+  /** The field that a selector or ref names, or why nothing goes into it. */
+  find(wanted: string): FoundField | { readonly refused: string } | undefined {
+    const named = this.controls.filter(({ selector, ref }) => selector === wanted || ref === wanted);
+    // Of the shop's own page as well as of a frame: the shop's own.
+    const own = named.find(({ frame }) => frame === undefined);
+    if (own) return { control: own };
+    const [control, ...others] = named;
+    if (!control) return undefined;
+    if (others.length > 0) return { refused: `${named.length} fields in the frames of this page have the selector "${wanted}".${this.list()}` };
+    const frame = this.frameOf(control.ref);
+    if (!frame) return { refused: this.sayRefused(control.ref, { refused: 'notSeen', host: control.frame }) };
+    const receiver = receiverOf(frame, this.shopDomain);
+    if ('refused' in receiver) return { refused: this.sayRefused(control.ref, receiver) };
+    if (control.place === 'hidden') return { refused: `${control.ref} can't be seen on the page, so nothing goes into it.${this.list() || SHOW_IT_FIRST}` };
+    return { control, frame: { ref: control.ref, url: frame.url }, receiver };
+  }
+
+  /** Whether the page has a field for the CVV that the card may go into. */
+  hasCvvField(): boolean {
+    return this.controls.some((each) => isCvvField(each) && (each.frame === undefined || (each.place !== 'hidden' && this.mayGetCard(each))));
+  }
+
+  /** The card fields that can be filled in, for the agent. Empty when there are none. */
+  list(): string {
+    const fields = this.controls.filter((each) => each.cardField && each.place !== 'hidden' && this.mayGetCard(each));
+    return fields.length === 0
+      ? ''
+      : ` The card fields of this page are ${fields.map(({ ref, name, selector }) => `${ref} "${name || selector}"`).join(', ')}. Name them by these refs.`;
+  }
+
+  private mayGetCard({ frame, ref }: PageControl): boolean {
+    const where = frame === undefined ? undefined : this.frameOf(ref);
+    return frame === undefined || (where !== undefined && 'to' in receiverOf(where, this.shopDomain));
+  }
+
+  private sayRefused(ref: string, { refused, host, around }: NoReceiver): string {
+    const others = this.list();
+    const next = others || ' Tell the user to buy it in the shop themselves.';
+    switch (refused) {
+      case 'notSecure': return `${ref} is in a frame without a secure connection (https), so the card doesn't go there.${next}`;
+      case 'notSeen': return `It isn't known yet what is around the frame of ${host} that ${ref} is in. Look at the page again with browser_snapshot, then fill in the card.`;
+      case 'inStranger': return `${ref} is in a frame of ${host} that lies in a frame of ${around === undefined ? 'an unknown page' : `"${around}"`}, which isn't the shop's. So the card doesn't go there.${next}`;
+      case 'unknown': return others
+        ? `${ref} is in a frame of "${host}", which isn't the shop's and isn't known as a payment service. So the card doesn't go there.${others}`
+        : `The shop takes the card in a frame of "${host}", which isn't known as a payment service. The card goes only to the shop and to known payment services, so nothing was filled in.${next}`;
+    }
+  }
+}
+
+function sayNotFilled(field: string | undefined, problem: SecretFillExecutionResult['problem'], others: string): string {
+  if (field === undefined) return 'Card fields could not be filled on this checkout.';
+  if (problem === 'moved') return `The frame with the "${field}" field shows another page than the one that was looked at, so nothing was typed into it. Look at the page again with browser_snapshot, then fill in the card again.`;
+  if (problem === 'unseen') return `The field for "${field}" can't be seen on the page, so nothing was typed into it.${others || SHOW_IT_FIRST}`;
+  return `The "${field}" field could not be filled on this checkout.`;
+}
+
 /**
- * Isolated payment card autofill lifted from v3 `platform/payments/fill-card.ts`.
+ * Isolated payment card autofill.
  * Enforces ALL FOUR hard refusals before touching a single DOM input:
  * 1. An active, unexpired, owner-approved checkout decision must exist for `(sessionId, profileId)`.
  * 2. Current browser page registrable domain MUST match `decision.approvedDomain`.
@@ -431,6 +528,9 @@ export async function fillCard(params: {
   }
   let pinnedUrl = currentUrl;
   let note: string | undefined;
+  let fields: CardFields | undefined;
+  /** Who gets the card, when its fields are in a frame. */
+  let receiver: CardReceiver | undefined;
   let resolvedEntries: Array<{ readonly entry: SecretFillTargetSpec; readonly isMonthInput: boolean }> = entries.map((entry) => ({
     entry,
     isMonthInput: false,
@@ -453,22 +553,38 @@ export async function fillCard(params: {
       };
     }
     pinnedUrl = snap.url;
-    if (!selectors.securityCode && snap.controls.some((c) => c.frame === undefined && isCvvField(c))) {
+    fields = new CardFields(snap.controls, (ref) => engine.frameOfControl?.(pageId, ref), approvedReg);
+    if (!selectors.securityCode && fields.hasCvvField()) {
       note = material.securityCode
         ? 'This page has a field for the CVV (security code), which was left empty. The CVV is stored with the card: name that field in selectors.securityCode and fill the card in again.'
         : `This page has a field for the CVV (security code). It was left empty, because none is stored for this card. ${enterCvv} Name that field in selectors.securityCode.`;
     }
     resolvedEntries = [];
     for (const entry of entries) {
-      // The card only goes into the shop's own page: a field in a frame from another site is never a target.
-      const matched = snap.controls.find((c) => c.frame === undefined && (c.selector === entry.selector || c.ref === entry.selector));
+      const found = fields.find(entry.selector);
+      if (found && 'refused' in found) {
+        return { ok: false, filled: [], failedField: entry.fieldName, reason: `Refused card fill: ${found.refused}` };
+      }
+      const matched = found?.control;
+      const frame = found?.frame;
+      if (found?.receiver) {
+        if (receiver && receiver.to !== found.receiver.to) {
+          return {
+            ok: false,
+            filled: [],
+            failedField: entry.fieldName,
+            reason: `Refused card fill: these fields are in frames of ${receiver.to} and of ${found.receiver.to}, and the card goes to one of them only.${fields.list()}`,
+          };
+        }
+        receiver = found.receiver;
+      }
       if (SENSITIVE_CARD_FIELDS.has(entry.fieldName)) {
         if (!matched) {
           return {
             ok: false,
             filled: [],
             failedField: entry.fieldName,
-            reason: `Refused card fill: target selector for "${entry.fieldName}" was not found among verified payment controls on the page.`,
+            reason: `Refused card fill: target selector for "${entry.fieldName}" was not found among verified payment controls on the page.${fields.list()}`,
           };
         }
         if (
@@ -487,13 +603,21 @@ export async function fillCard(params: {
         const resolvedValue = isMonthInput
           ? `${yyyy.padStart(4, '0')}-${mm}`
           : entry.value;
-        resolvedEntries.push({ entry: { ...entry, selector: matched.selector, value: resolvedValue }, isMonthInput });
+        resolvedEntries.push({ entry: { ...entry, selector: matched.selector, value: resolvedValue, frame }, isMonthInput });
       } else {
         resolvedEntries.push({
-          entry: matched && matched.selector.trim() ? { ...entry, selector: matched.selector } : entry,
+          entry: matched && matched.selector.trim() ? { ...entry, selector: matched.selector, frame } : entry,
           isMonthInput: false,
         });
       }
+    }
+    if (isOtherService(decision.cardGoesTo, receiver)) {
+      return {
+        ok: false,
+        filled: [],
+        wouldGoTo: receiver!.to,
+        reason: `Refused card fill: the user was asked with ${decision.cardGoesTo} as the one that gets the card, and on this page it is ${receiver!.to}. Nothing was filled in. Open the purchase again with payments_window_open and replacesWindowId "${decision.decisionId}", so that the user is asked with the right one.`,
+      };
     }
   }
 
@@ -582,7 +706,7 @@ export async function fillCard(params: {
         break;
     }
     if (latestValue !== undefined) {
-      finalEntries.push({ fieldName: entry.fieldName, selector: entry.selector, value: latestValue });
+      finalEntries.push({ ...entry, value: latestValue });
     }
   }
 
@@ -640,15 +764,10 @@ export async function fillCard(params: {
       ok: res.ok,
       filled: safeFilled,
       ...(res.ok && note ? { note } : {}),
+      ...(res.ok && receiver ? { wentTo: receiver.to } : {}),
       ...(!res.ok ? { mayHaveTyped } : {}),
       ...(safeFailedField ? { failedField: safeFailedField } : {}),
-      ...(!res.ok
-        ? {
-            reason: safeFailedField
-              ? `The "${safeFailedField}" field could not be filled on this checkout.`
-              : 'Card fields could not be filled on this checkout.',
-          }
-        : {}),
+      ...(!res.ok ? { reason: sayNotFilled(safeFailedField, res.problem, fields?.list() ?? '') } : {}),
     };
   } catch {
     // Fail-closed: live PAN/CVV may already have been typed into the DOM before the driver threw.

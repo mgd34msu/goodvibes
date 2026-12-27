@@ -8,12 +8,15 @@ import {
   type BrowserHistoryItem,
   type BrowserHistoryProfile,
 } from './history-readers.ts';
+import { isFrameSeen } from './frames.ts';
 import {
   executeSecretFillBatch,
+  type FieldProblem,
+  type FrameOfField,
   type SecretFillBatchResult,
   type SecretFillTarget,
 } from './secret-fill.ts';
-import { FIND_ELEMENT_DEEP_HELPER } from './snapshot.ts';
+import { FIND_ELEMENT_DEEP_HELPER, SEEN_HELPER } from './snapshot.ts';
 import {
   isAllowedBrowserSecretKey,
   parsePinnedHttpsOrigin,
@@ -21,6 +24,59 @@ import {
   validateExpectedSite,
   type BrowserPageSession,
 } from './url-guard.ts';
+
+type FrameFieldAnswer = FieldProblem | 'missing' | 'found' | 'typed' | 'rejected';
+
+/** Card fields that take words. In all others it is the digits that count, however the field writes them. */
+const TEXT_FIELDS: ReadonlySet<string> = new Set(['cardholderName', 'postalCode']);
+
+/** How a value can be written, for fields that take it only in one way, such as a year with two digits. */
+function formsOf(fieldName: string | undefined, value: string): readonly string[] {
+  if (fieldName === 'expiry') return [value, value.replace('/', '')];
+  if (fieldName === 'expYear') return [value, value.slice(-2)];
+  return [value];
+}
+
+/**
+ * `typeInto(el, forms, byDigits)` types as a person does, so that a field which puts in spaces or keeps its content itself
+ * takes it, and looks whether it is there. A field that takes nothing that is typed gets it set.
+ */
+const TYPE_HELPER = `function typeInto(el, forms, byDigits) {
+    const digits = (text) => String(text || '').replace(/\\D+/g, '');
+    const tell = (type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+    if (el.tagName.toLowerCase() === 'select') {
+      const valueOf = (option) => Number(digits(option.value) || digits(option.text) || NaN);
+      const pick = Array.from(el.options).find((option) => !option.disabled && forms.some((form) => Number(digits(form)) === valueOf(option)));
+      if (!pick) return false;
+      el.selectedIndex = pick.index;
+      tell('input');
+      tell('change');
+      return true;
+    }
+    const has = (form) => {
+      if (!byDigits) return el.value.trim() !== '';
+      const now = digits(el.value);
+      const wanted = digits(form);
+      // "12/29" can stand there as "12 / 2029".
+      return now === wanted || (wanted.length === 4 && now === wanted.slice(0, 2) + '20' + wanted.slice(2));
+    };
+    const ways = [
+      (form) => { el.select(); el.ownerDocument.execCommand('insertText', false, form); },
+      (form) => { el.value = form; tell('input'); },
+    ];
+    for (const form of forms) {
+      if (byDigits && el.maxLength > 0 && form.length > el.maxLength) continue;
+      for (const write of ways) {
+        el.focus();
+        write(form);
+        if (!has(form)) continue;
+        tell('change');
+        el.blur();
+        return true;
+      }
+    }
+    return false;
+  }`;
 
 export async function fillSecretBatchImpl(
   host: BrowserControllerHost,
@@ -72,7 +128,7 @@ export async function fillSecretBatchImpl(
       }
       const liveOrigin = liveParsed.origin;
       const requestedOrigin = typeof sessionIdOrOpts === 'object' ? sessionIdOrOpts?.expectedOrigin : undefined;
-      let expectedOrigin = liveOrigin;
+      let pageOrigin = liveOrigin;
       if (requestedOrigin !== undefined) {
         const canonicalRequested = (() => {
           try {
@@ -91,7 +147,7 @@ export async function fillSecretBatchImpl(
             reason: 'Refused secret fill: live page origin drifted from expected origin.',
           };
         }
-        expectedOrigin = canonicalRequested;
+        pageOrigin = canonicalRequested;
       }
 
       const secretFieldNames = typeof sessionIdOrOpts === 'object' && sessionIdOrOpts?.secretFieldNames
@@ -151,7 +207,7 @@ export async function fillSecretBatchImpl(
         return { ok: false, filled: [], typedAny: false, reason: 'Refused secret fill: secret redaction guard is not active for this page.' };
       }
 
-      const buildSecretTargetCheckExpr = (selector: string, fieldName?: string): string => {
+      const buildSecretTargetCheckExpr = (selector: string, fieldName?: string, expectedOrigin = pageOrigin): string => {
         const isExplicitExpiryField = fieldName === 'expiry' || fieldName === 'expMonth' || fieldName === 'expYear';
         const allowSelectField = fieldName === 'expMonth' || fieldName === 'expYear';
         const hasExplicitFieldName = Boolean(fieldName);
@@ -204,53 +260,102 @@ export async function fillSecretBatchImpl(
       `;
       };
 
+      /**
+       * Looks at a field in a frame, and with `forms` types one of them into it. What it is allowed to go into is checked in the
+       * frame itself and in the same run: its address is the one that was looked at, and the field is there and can be seen.
+       */
+      const inFrame = async (frame: FrameOfField, fieldName: string | undefined, forms?: readonly string[]): Promise<FrameFieldAnswer> => {
+        const placed = host.controlFrames.get(pageId)?.get(frame.ref);
+        const selector = host.internalControlSelectors.get(pageId)?.get(frame.ref);
+        const origin = placed && parsePinnedHttpsOrigin(placed.url);
+        if (!placed || selector === undefined || !origin || placed.url !== frame.url) return 'moved';
+        if (forms === undefined && !await isFrameSeen(cdp, placed)) return 'unseen';
+        const expr = `(() => {
+          if (String(location.href).split('#')[0] !== ${JSON.stringify(placed.url)}) return 'moved';
+          const el = (() => {
+            ${buildSecretTargetCheckExpr(selector, fieldName, origin)}
+            return el;
+          })();
+          if (!el) return 'missing';
+          ${SEEN_HELPER}
+          if (!isSeen(el)) return 'unseen';
+          ${forms === undefined ? 'return \'found\';' : `${TYPE_HELPER} return typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))}) ? 'typed' : 'rejected';`}
+        })()`;
+        const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, placed.address);
+        if (frameUrl !== undefined && frameUrl !== placed.url) return 'moved';
+        return (evalRes['result'] as { value?: FrameFieldAnswer } | undefined)?.value ?? 'rejected';
+      };
+      /** What the frame says before anything is typed. A frame that is gone doesn't answer. */
+      const lookInFrame = (frame: FrameOfField, fieldName: string | undefined): Promise<FrameFieldAnswer> => inFrame(frame, fieldName).catch(() => 'moved');
+      const asProblem = (answer: FrameFieldAnswer): boolean | FieldProblem => (answer === 'moved' || answer === 'unseen' ? answer : answer === 'found' || answer === 'typed');
+
       let typedAny = false;
       try {
         const batchRes = await executeSecretFillBatch(
           {
-            probeSelector: async (selector, fieldName) => {
+            probeSelector: async (selector, fieldName, frame) => {
               if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp || cdp.isClosed()) {
                 return false;
               }
+              if (frame) return asProblem(await lookInFrame(frame, fieldName));
               const resolvedSel = host.resolvePossiblyRedactedSelector(pageId, selector);
               const expr = `(() => {
               ${buildSecretTargetCheckExpr(resolvedSel, fieldName)}
               return true;
             })()`;
               const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr);
-              if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== expectedOrigin) {
+              if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== pageOrigin) {
                 return false;
               }
               return Boolean((res['result'] as { value?: unknown } | undefined)?.value);
             },
-            typeIntoSelector: async (selector, value, fieldName) => {
+            typeIntoSelector: async (selector, value, fieldName, frame) => {
               if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp || cdp.isClosed()) {
                 return false;
               }
               if (requireArmedGuard && !host.guard.hasLiveMaterial(sid, pageId)) {
                 return false;
               }
-              const resolvedSel = host.resolvePossiblyRedactedSelector(pageId, selector);
+              const resolvedSel = frame
+                ? host.internalControlSelectors.get(pageId)?.get(frame.ref) ?? selector
+                : host.resolvePossiblyRedactedSelector(pageId, selector);
               // Re-verify Chromium's authoritative frame URL BEFORE typing into the isolated world
               const preFrame = await host.getAuthoritativeFrameInfo(cdp);
-              if (preFrame.url !== undefined && parsePinnedHttpsOrigin(preFrame.url) !== expectedOrigin) {
+              if (preFrame.url !== undefined && parsePinnedHttpsOrigin(preFrame.url) !== pageOrigin) {
                 return false;
               }
+              const look = frame && await lookInFrame(frame, fieldName);
+              if (look && look !== 'found') return asProblem(look);
+              const hadTyped = typedAny;
               typedAny = true;
               const filledSelectors = host.secretFilledSelectorsByPage.get(pageId) ?? new Set<string>();
               filledSelectors.add(selector);
               filledSelectors.add(resolvedSel);
               host.secretFilledSelectorsByPage.set(pageId, filledSelectors);
+              if (frame) {
+                const answer = await inFrame(frame, fieldName, formsOf(fieldName, value)).catch((): FrameFieldAnswer => 'rejected');
+                // The frame was gone or changed at the last moment, before anything was typed.
+                if (answer !== 'typed' && answer !== 'rejected') typedAny = hadTyped;
+                // A frame that is just leaving takes nothing any more.
+                return asProblem(answer === 'rejected' && await lookInFrame(frame, fieldName) === 'moved' ? 'moved' : answer);
+              }
+              const forms = formsOf(fieldName, value);
+              const short = forms.at(-1)!;
               const expr = `(() => {
               ${buildSecretTargetCheckExpr(resolvedSel, fieldName)}
+              if (el.tagName.toLowerCase() === 'select') {
+                ${TYPE_HELPER}
+                return typeInto(el, ${JSON.stringify(forms)}, true);
+              }
               el.focus();
               el.value = ${JSON.stringify(value)};
+              ${short === value ? '' : `if (el.maxLength > 0 && el.maxLength < ${value.length}) el.value = ${JSON.stringify(short)};`}
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
               return true;
             })()`;
               const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr);
-              if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== expectedOrigin) {
+              if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== pageOrigin) {
                 return false;
               }
               return Boolean((res['result'] as { value?: unknown } | undefined)?.value);

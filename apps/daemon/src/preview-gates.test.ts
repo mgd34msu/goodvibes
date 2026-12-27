@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { OpenedPreview } from '@goodvibes/preview';
 import { keepUsedPreviewNames } from './preview-addresses.ts';
-import { startDaemon, type DaemonHandle } from './server.ts';
+import { startDaemon, type RunningDaemon } from './server.ts';
 
 const TOKEN = 'preview-gates-token-1234567890';
 const dataDir = mkdtempSync(join(tmpdir(), 'preview-gates-'));
-let daemon: DaemonHandle;
+let daemon: RunningDaemon;
 let devServer: ReturnType<typeof Bun.serve>;
 
 const rpc = (method: string, params: unknown, headers: Record<string, string> = {}): Promise<Response> => fetch(`${daemon.url}/api/rpc`, {

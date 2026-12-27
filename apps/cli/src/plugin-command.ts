@@ -11,6 +11,8 @@ import {
   type BundleKind,
   type BundleManifestV1,
   BundlePinRefusal,
+  checkMinRuntimeVersion,
+  DEFAULT_PLUGIN_RUNTIME_VERSION,
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
@@ -440,6 +442,14 @@ export function loadedPluginText(res: Record<string, unknown>, id: string, shown
   return { isRunning, isWhole: isRunning && !why, text: sanitizeDisplayText(pluginStateSentence(shownName, String(state), why)) };
 }
 
+/** Says why a plugin with this trust will not run, as far as its manifest tells. */
+function heldBackText(shownName: string, manifest: BundleManifestV1, trustTier: PluginTrustTier): string | undefined {
+  const runtime = checkMinRuntimeVersion(DEFAULT_PLUGIN_RUNTIME_VERSION, manifest.minRuntimeVersion);
+  const { quarantine } = planBundleActivation(manifest, { trustTier });
+  const why = !runtime.ok ? runtime.reason : quarantine.required ? quarantine.reason : undefined;
+  return why === undefined ? undefined : sanitizeDisplayText(pluginStateSentence(shownName, 'quarantined', why));
+}
+
 /** What `plugins.unload` ended: `id` alone, or all of them. */
 function stoppedPluginsLine(stopped: readonly string[], id: string | undefined): string {
   if (stopped.length > 0) return `Stopped: ${stopped.join(', ')}.`;
@@ -566,13 +576,22 @@ export async function handlePluginSubcommand(input: {
     throw new Error(NEEDS_SERVICE);
   };
 
-  /** Tell what was changed with the installed plugins, once a running service goes by it. `isToRun`: also what of it doesn't work then. */
-  const emitPluginChange = async (id: string, value: Readonly<Record<string, unknown>>, text: string, isToRun = false): Promise<void> => {
+  /**
+   * Tell what was changed with the installed plugins, once a running service goes by it. With `isToRun` also what of it doesn't
+   * work then. `heldBack` is what is known of that without a service.
+   */
+  const emitPluginChange = async (
+    id: string,
+    value: Readonly<Record<string, unknown>>,
+    text: string,
+    { isToRun = false, heldBack = '' }: { readonly isToRun?: boolean; readonly heldBack?: string | undefined } = {},
+  ): Promise<void> => {
     let warning = '';
     try {
       const reloaded = await input.callRunningService?.<Record<string, unknown>>('plugins.reload', { id });
       const now = isToRun && reloaded ? loadedPluginText(reloaded.result, id) : undefined;
       if (now && !now.isWhole) warning = now.text;
+      if (!reloaded) warning = heldBack;
     } catch (err) {
       warning = `The running service does not go by it yet (${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}). Run "goodvibes plugin reload".`;
     }
@@ -1519,8 +1538,7 @@ export async function handlePluginSubcommand(input: {
 
     let mainFile: string | undefined;
     let manifestName: string | undefined;
-    let bundleManifestId: string | undefined;
-    let bundleManifestKind: string | undefined;
+    let bundleManifest: BundleManifestV1 | undefined;
     if (pluginDir) {
       const manifestPath = join(pluginDir, 'manifest.json');
       if (existsSync(manifestPath)) {
@@ -1567,10 +1585,11 @@ export async function handlePluginSubcommand(input: {
             'invalid_manifest',
           );
         }
-        bundleManifestId = parsedBundle.manifest.id;
-        bundleManifestKind = parsedBundle.manifest.kind;
+        bundleManifest = parsedBundle.manifest;
       }
     }
+    const bundleManifestId = bundleManifest?.id;
+    const bundleManifestKind = bundleManifest?.kind;
 
     if (pluginDir && tier !== 'untrusted' && manifestName === undefined && bundleManifestId === undefined) {
       return emitError(
@@ -1685,7 +1704,7 @@ export async function handlePluginSubcommand(input: {
         id,
         { ok: true, record },
         `"${sanitizeDisplayText(id)}" is ${tier} now${record.contentDigest ? ', as long as its files stay as they are' : ''}.`,
-        tier !== 'untrusted',
+        { isToRun: tier !== 'untrusted', heldBack: bundleManifest && tier !== 'untrusted' ? heldBackText(id, bundleManifest, tier) : undefined },
       );
       return 0;
     } catch (err) {

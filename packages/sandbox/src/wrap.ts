@@ -59,6 +59,7 @@ import type { GitSettingsCopy } from './git-settings.ts';
 import { closedInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
+import { explainRefusedChanges, type FoldersNotToChange } from './refused-changes.ts';
 import { runLaterPlaces } from './run-later.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
@@ -1587,6 +1588,7 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const notToChange: FoldersNotToChange[] = [];
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1603,6 +1605,10 @@ export function wrapContainedCommand(
           ...closedTrees,
         ],
         helper: landlockHelper,
+        // What a Git can't change in its own folder is told by `git-steps.ts`.
+        tellFolders: ({ held, ...more }) => {
+          notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });
+        },
         worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
         gitFolders: gitFolders.flatMap((git) => (git.writable ? [git.path] : [])),
         gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: [...closedIn(git), ...closedTrees] }] : [])),
@@ -1629,6 +1635,7 @@ export function wrapContainedCommand(
         {
           cmd,
           ...release,
+          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, said))],
           sandboxedWithBwrap: false,
           processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
           sandboxBackend: 'landlock',

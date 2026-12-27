@@ -5,7 +5,17 @@ export interface SecretFillTarget {
   readonly fieldName: string;
   readonly selector: string;
   readonly value: string;
+  /** Set for a field in a frame of the page: its ref in the last snapshot, and the address the frame had when it was looked at. */
+  readonly frame?: FrameOfField | undefined;
 }
+
+export interface FrameOfField {
+  readonly ref: string;
+  readonly url: string;
+}
+
+/** Of a field in a frame: the frame shows another page by now, or nobody can see the field. */
+export type FieldProblem = 'moved' | 'unseen';
 
 export interface SecretFillBatchResult {
   readonly ok: boolean;
@@ -13,11 +23,12 @@ export interface SecretFillBatchResult {
   readonly typedAny?: boolean | undefined;
   readonly failedField?: string | undefined;
   readonly reason?: string | undefined;
+  readonly problem?: FieldProblem | undefined;
 }
 
 export interface SecretFillDriver {
-  probeSelector(selector: string, fieldName?: string): Promise<boolean>;
-  typeIntoSelector(selector: string, value: string, fieldName?: string): Promise<boolean>;
+  probeSelector(selector: string, fieldName?: string, frame?: FrameOfField): Promise<boolean | FieldProblem>;
+  typeIntoSelector(selector: string, value: string, fieldName?: string, frame?: FrameOfField): Promise<boolean | FieldProblem>;
 }
 
 /**
@@ -36,9 +47,9 @@ export async function executeSecretFillBatch(
 
   // Phase 1: Preflight probe every selector before typing any character
   for (const entry of entries) {
-    let found = false;
+    let found: boolean | FieldProblem = false;
     try {
-      found = await driver.probeSelector(entry.selector, entry.fieldName);
+      found = await driver.probeSelector(entry.selector, entry.fieldName, entry.frame);
     } catch {
       return {
         ok: false,
@@ -48,13 +59,14 @@ export async function executeSecretFillBatch(
         reason: `Target input for "${entry.fieldName}" could not be probed`,
       };
     }
-    if (!found) {
+    if (found !== true) {
       return {
         ok: false,
         filled: [],
         typedAny: false,
         failedField: entry.fieldName,
         reason: `Target input for "${entry.fieldName}" was not found on page`,
+        ...(found ? { problem: found } : {}),
       };
     }
   }
@@ -63,14 +75,15 @@ export async function executeSecretFillBatch(
   const filled: string[] = [];
   for (const entry of entries) {
     try {
-      const ok = await driver.typeIntoSelector(entry.selector, entry.value, entry.fieldName);
-      if (!ok) {
+      const typed = await driver.typeIntoSelector(entry.selector, entry.value, entry.fieldName, entry.frame);
+      if (typed !== true) {
         return {
           ok: false,
           filled,
           typedAny: true,
           failedField: entry.fieldName,
           reason: `Target input for "${entry.fieldName}" rejected fill`,
+          ...(typed ? { problem: typed } : {}),
         };
       }
       filled.push(entry.fieldName);

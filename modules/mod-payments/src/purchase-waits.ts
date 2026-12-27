@@ -8,6 +8,7 @@ import {
   type PurchaseWindowRecord,
 } from './checkout-flow.ts';
 import { formatMinorUnits } from './money.ts';
+import { sayWhoGetsCard } from './payment-services.ts';
 
 /**
  * The one question every purchase of the agent begins with. Low, Medium and High buy only what the user confirms. Max
@@ -303,7 +304,8 @@ export class PurchaseWaits {
   private question(win: PurchaseWindowRecord): string {
     const card = this.limits.cardOf(win.profileId);
     const total = formatMinorUnits(win.totalMinor, win.currency);
-    const what = `Buy at ${win.merchantName} (${win.merchantDomain}): ${win.summary.replace(/[.\s]+$/, '')}. Total ${total}${card ? `, card •••• ${card.last4}` : ''}.`;
+    const receiver = win.cardGoesTo === undefined ? '' : ` ${sayWhoGetsCard(win.cardGoesTo, win.merchantDomain)}`;
+    const what = `Buy at ${win.merchantName} (${win.merchantDomain}): ${win.summary.replace(/[.\s]+$/, '')}. Total ${total}${card ? `, card •••• ${card.last4}` : ''}.${receiver}`;
     const buysAt = this.buysAt(win);
     if (buysAt !== undefined) return `${what} If you don't answer by ${this.host.timeOf(buysAt)}, the agent buys it by itself.`;
     const rule = buysWithoutAnswer(this.host.levelOf(win.sessionId)) ? this.exceededRule(win) : null;

@@ -1,6 +1,7 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
 import { stateWords } from '@goodvibes/client-runtime';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
+import { watchEndText, type WatchEnd } from '@goodvibes/client-runtime/watched-checks';
 import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -199,6 +200,8 @@ export interface WatchedChecks extends InProject {
   readonly repo: string;
   readonly ref: string;
   readonly lastStatus: string;
+  /** Why the watch has ended, when that isn't because everything has passed. */
+  readonly endedBy?: WatchEnd;
   readonly failingChecks?: readonly string[] | undefined;
   /** Why they could not be read the last time. */
   readonly lastError?: string | undefined;
@@ -207,9 +210,11 @@ export interface WatchedChecks extends InProject {
 const CHECKS: Readonly<Record<string, string>> = { pending: 'not finished', passing: 'passed', failing: 'failed' };
 
 export const watchedChecksLines = (watched: readonly WatchedChecks[]): string =>
-  linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, failingChecks = [], lastError, project }) => [
+  linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, endedBy, failingChecks = [], lastError, project }) => [
     id,
-    `${owner}/${repo} ${ref}: ${CHECKS[lastStatus] ?? lastStatus}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`,
+    `${owner}/${repo} ${ref}: ${endedBy
+      ? `${watchEndText(endedBy)}, so the watch has ended`
+      : `${CHECKS[lastStatus] ?? lastStatus}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`}`,
     inProject(project),
     lastError ? `The last look failed: ${lastError}` : '',
   ]);
@@ -219,4 +224,6 @@ export interface ReadCheck { readonly name: string; readonly status: string; rea
 /** The checks of one branch, below how they stand together. */
 export const checkLines = ({ target, checks }: { readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }): string =>
   watchedChecksLines([{ ...target, failingChecks: [] }])
-  + linesOf(checks, 'There are no checks yet.', ({ name, status, conclusion }) => [`${name}: ${status === 'completed' ? conclusion ?? 'done' : 'not finished'}`]);
+  + (target.endedBy && checks.length === 0
+    ? ''
+    : linesOf(checks, 'There are no checks yet.', ({ name, status, conclusion }) => [`${name}: ${status === 'completed' ? conclusion ?? 'done' : 'not finished'}`]));

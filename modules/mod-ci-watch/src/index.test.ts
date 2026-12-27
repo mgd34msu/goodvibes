@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { BranchNotThereError } from '@goodvibes/contracts';
 import { GitHubForgeService, type GitHubFetchLike } from '@goodvibes/forge-github';
 import { readCommand, resolveGitPushTarget } from './auto-watch.ts';
 import {
@@ -230,6 +231,37 @@ describe('mod-ci-watch', () => {
       svc = new CiWatchService(undefined, db);
       expect(isTold(3, 1, 'b')).toBe(false);
       expect(isTold(4, 1, 'c')).toBe(true);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a watch outlives a branch that is deleted and pushed anew, also over a restart, and ends with one that stays deleted', async () => {
+    const db = new Database(':memory:');
+    try {
+      let isThere = true;
+      const open = (): CiWatchService => new CiWatchService(undefined, db, {
+        forgeCheckFetcher: async () => {
+          if (!isThere) throw new BranchNotThereError('GitHub', 'fix');
+          return [{ name: 'ci/test', status: 'in_progress', conclusion: null }];
+        },
+      });
+      let svc = open();
+      const { id } = svc.add('acme', 'app', 'fix', { autoRetire: false });
+      const ended = async (): Promise<string | undefined> => (await svc.check(id).catch(() => undefined))?.target.endedBy;
+      expect(await ended()).toBeUndefined();
+      isThere = false;
+      expect(await ended()).toBeUndefined();
+      isThere = true;
+      expect(await ended()).toBeUndefined();
+      isThere = false;
+      expect(await ended()).toBeUndefined();
+      svc.dispose();
+      svc = open();
+      expect(await ended()).toBeUndefined();
+      expect(await ended()).toBe('gone');
+      expect(svc.list()).toEqual([]);
       svc.dispose();
     } finally {
       db.close();

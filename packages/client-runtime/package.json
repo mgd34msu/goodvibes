@@ -18,7 +18,8 @@
     "./sandbox-html": "./src/sandbox-html.ts",
     "./tailscale": "./src/tailscale.ts",
     "./turn-failure": "./src/turn-failure.ts",
-    "./usage-history": "./src/usage-history.ts"
+    "./usage-history": "./src/usage-history.ts",
+    "./watched-checks": "./src/watched-checks.ts"
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",

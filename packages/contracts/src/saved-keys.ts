@@ -176,10 +176,10 @@ export class ServiceRefusedError extends RefusedError {
   }
 }
 
-/** A branch that is asked for is only on this computer so far. */
+/** A branch that is asked for is only on this computer so far, or no longer there. */
 export class BranchNotThereError extends RefusedError {
-  constructor(service: string, branch: string) {
-    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} yet.`);
+  constructor(readonly service: string, readonly branch: string, wasThere = false) {
+    super('BRANCH_NOT_THERE', `${service} doesn't have ${branch} ${wasThere ? 'any more' : 'yet'}.`);
   }
 }
 

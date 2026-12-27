@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { watchEndText, type WatchEnd } from '@goodvibes/client-runtime/watched-checks';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -115,6 +116,7 @@ interface CiTargetView {
   readonly lastStatus?: 'pending' | 'passing' | 'failing';
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
+  readonly endedBy?: WatchEnd;
   readonly updatedAt?: number;
   readonly lastError?: string;
 }
@@ -789,12 +791,14 @@ export function AutomationView(props: {
                   <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
                     <div style={{ minWidth: 0 }}>
                       <strong>{t.owner}/{t.repo}</strong> @ <code>{t.ref}</code>{' '}
-                      <span className={`gv-pill ${t.lastStatus === 'passing' ? 'gv-pill-ok' : t.lastStatus === 'failing' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
-                        {ciStatusText(t.lastStatus, ciChecks[t.id])}
-                      </span>
+                      {(!t.endedBy || t.lastStatus === 'failing') && (
+                        <span className={`gv-pill ${t.lastStatus === 'passing' ? 'gv-pill-ok' : t.lastStatus === 'failing' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
+                          {ciStatusText(t.lastStatus, ciChecks[t.id])}
+                        </span>
+                      )}
                       {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />}
                       <div className="gv-muted" style={{ fontSize: 11 }}>
-                        {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
+                        {t.retiredAt ? `${watchEndText(t.endedBy)}, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
                       {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
@@ -815,8 +819,10 @@ export function AutomationView(props: {
                               setCiChecks((prev) => ({ ...prev, [t.id]: [...checks].sort((a, b) => Number(a.conclusion === 'success') - Number(b.conclusion === 'success')) }));
                               const failed = target.failingChecks ?? [];
                               onNotify(
-                                `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${firstNames(failed, 3)})` : ''}`,
-                                target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
+                                `${t.owner}/${t.repo} @ ${t.ref}: ${target.endedBy
+                                  ? `${watchEndText(target.endedBy)}, so the watch has ended`
+                                  : `${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${firstNames(failed, 3)})` : ''}`}`,
+                                target.endedBy ? 'info' : target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
                               );
                               await loadTab();
                             },

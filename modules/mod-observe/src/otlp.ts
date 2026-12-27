@@ -1,6 +1,8 @@
+import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { cantBeRead, firstChars, hasLineBreak, notEncrypted } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { runStatements } from '@goodvibes/kernel';
 import { redactLocalText, redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -9,6 +11,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { MOD_OBSERVE_WAITING_DDL } from './migrations.ts';
+import { WaitingItems, type Signal, type WaitingItem } from './waiting.ts';
 
 /** The name of the secret that is sent as the Authorization header. */
 export const OTLP_HEADER_KEY = 'OTEL_EXPORTER_OTLP_AUTH_HEADER';
@@ -19,6 +23,7 @@ export interface OtlpConfig {
   readonly serviceName: string;
   readonly exportIntervalMs: number;
   readonly timeoutMs: number;
+  /** How many may wait, of the metrics and of the traces. */
   readonly maxQueueSize: number;
   readonly maxRetries: number;
 }
@@ -43,6 +48,7 @@ export interface OtlpStatusSnapshot {
   readonly queuedItems: number;
   readonly enqueuedTotal: number;
   readonly exportedTotal: number;
+  /** Those that the receiver refused for good. What could not be sent for another reason is among the `queuedItems`. */
   readonly failedTotal: number;
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
@@ -60,9 +66,48 @@ export interface OtlpConfigPatch {
   readonly maxQueueSize?: number | undefined;
   readonly maxRetries?: number | undefined;
 }
-interface QueuedExport {
-  readonly signal: 'metrics' | 'traces';
-  readonly payload: Record<string, unknown>;
+
+interface Flushed {
+  readonly exported: number;
+  /** Those that the receiver refused for good. */
+  readonly failed: number;
+}
+
+type Outcome = { readonly ok: true } | {
+  readonly ok: false;
+  readonly error: string;
+  /** The receiver would refuse it again. */
+  readonly isForGood?: true;
+};
+
+/** What is sent of one kind. Many receivers take only one of the two, so neither waits for the other. */
+interface Lane {
+  readonly signal: Signal;
+  /** One stays here until it is sent or refused for good. */
+  readonly waiting: WaitingItems;
+  /** How many of them go into the next request. */
+  atOnce: number;
+  /** Why the last sending did not get everything through. */
+  problem?: string | undefined;
+  sending?: { readonly stop: AbortSignal; readonly done: Promise<Flushed> } | undefined;
+}
+
+/** Weeks of work, about 80 MB. An address at which nobody ever answers does not fill the disk. */
+export const MOST_WAITING = 100_000;
+
+/** After some days there are thousands of them. With one request for each that would take hours over a slow line. */
+const MOST_AT_ONCE = 500;
+
+function inMemory(): Database {
+  const db = new Database(':memory:');
+  runStatements(db, MOD_OBSERVE_WAITING_DDL);
+  return db;
+}
+
+/** What each of them says, as the content of one request. */
+function together(signal: Signal, items: readonly WaitingItem[]): string {
+  const name = signal === 'metrics' ? 'resourceMetrics' : 'resourceSpans';
+  return JSON.stringify({ [name]: items.flatMap(({ payload }) => (JSON.parse(payload) as Record<string, readonly unknown[]>)[name] ?? []) });
 }
 
 const SAFE_SPAN_ATTR_KEYS = new Set([
@@ -371,16 +416,28 @@ function whyRefused({ host, href }: URL, status: number, hasHeader: boolean): st
   return status === 404 ? `There is nothing at ${href} (HTTP 404).` : `${host} did not take the measurements (HTTP ${status}).`;
 }
 
+/** The key or the address is wrong, and asking again at once changes nothing about that. */
+const NOT_LET_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+/** The receiver has too much to do just now. */
+const BUSY: ReadonlySet<number> = new Set([408, 429]);
+
+/** Whether a receiver that answers this will never take what it was sent. */
+const isRefusedForGood = (status: number): boolean =>
+  status === 500 || status === 501 || (status >= 400 && status < 500 && !NOT_LET_IN.has(status) && !BUSY.has(status));
+
+function noAnswerFor(host: string, ms: number): string {
+  const seconds = ms / 1_000;
+  return `${host} did not answer for ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
+}
+
 export class OtlpExporter {
   private config: OtlpConfig;
-  private readonly queue: QueuedExport[] = [];
+  private readonly lanes: Readonly<Record<Signal, Lane>>;
   private enqueuedTotal = 0;
   private exportedTotal = 0;
   private failedTotal = 0;
   private droppedTotal = 0;
   private lastExportAt: number | undefined;
-  private lastError: string | undefined;
-  private flushing = false;
   private disposed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopController: AbortController | null = null;
@@ -392,6 +449,8 @@ export class OtlpExporter {
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
 
   constructor(options?: {
+    /** With the tables of this module. Without it, what waits is gone when this process ends. */
+    readonly db?: Database | undefined;
     readonly config?: Partial<OtlpConfig> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
@@ -407,8 +466,13 @@ export class OtlpExporter {
       serviceName: options?.config?.serviceName ?? 'goodvibes-daemon',
       exportIntervalMs: clampFiniteIntRange(options?.config?.exportIntervalMs, 30_000, 1_000, MAX_OTLP_EXPORT_INTERVAL_MS),
       timeoutMs: clampFiniteIntRange(options?.config?.timeoutMs, 10_000, 500, 60_000),
-      maxQueueSize: clampFiniteIntRange(options?.config?.maxQueueSize, 200, 10, 2_000),
+      maxQueueSize: clampFiniteIntRange(options?.config?.maxQueueSize, MOST_WAITING, 10, MOST_WAITING),
       maxRetries: clampFiniteIntRange(options?.config?.maxRetries, 2, 0, 5),
+    };
+    const db = options?.db ?? inMemory();
+    this.lanes = {
+      metrics: { signal: 'metrics', waiting: new WaitingItems(db, 'metrics'), atOnce: MOST_AT_ONCE },
+      traces: { signal: 'traces', waiting: new WaitingItems(db, 'traces'), atOnce: MOST_AT_ONCE },
     };
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.getAuthHeader = options?.getAuthHeader;
@@ -443,7 +507,7 @@ export class OtlpExporter {
       serviceName: patch.serviceName ?? this.config.serviceName,
       exportIntervalMs: clampFiniteIntRange(patch.exportIntervalMs, this.config.exportIntervalMs, 1_000, MAX_OTLP_EXPORT_INTERVAL_MS),
       timeoutMs: clampFiniteIntRange(patch.timeoutMs, this.config.timeoutMs, 500, 60_000),
-      maxQueueSize: clampFiniteIntRange(patch.maxQueueSize, this.config.maxQueueSize, 10, 2_000),
+      maxQueueSize: clampFiniteIntRange(patch.maxQueueSize, this.config.maxQueueSize, 10, MOST_WAITING),
       maxRetries: clampFiniteIntRange(patch.maxRetries, this.config.maxRetries, 0, 5),
     };
     return this.config;
@@ -453,13 +517,14 @@ export class OtlpExporter {
     return this.config;
   }
 
-  enqueue(signal: 'metrics' | 'traces', payload: Record<string, unknown>): boolean {
+  enqueue(signal: Signal, payload: Record<string, unknown>): boolean {
     if (this.disposed || !this.config.enabled || !this.config.endpoint) return false;
-    if (this.queue.length >= this.config.maxQueueSize) {
+    const { waiting } = this.lanes[signal];
+    if (waiting.count >= this.config.maxQueueSize) {
       this.droppedTotal += 1;
       return false;
     }
-    this.queue.push({ signal, payload });
+    waiting.add(payload);
     this.enqueuedTotal += 1;
     return true;
   }
@@ -475,8 +540,8 @@ export class OtlpExporter {
     return redactLocalText(raw, extra.length > 0 ? extra : undefined);
   }
 
-  private async postItem(item: QueuedExport, stopSignal?: AbortSignal): Promise<{ readonly ok: boolean; readonly error?: string }> {
-    const targetUrl = resolveOtlpSignalUrl(this.config.endpoint, item.signal);
+  private async post(signal: Signal, body: string, stopSignal: AbortSignal): Promise<Outcome> {
+    const targetUrl = resolveOtlpSignalUrl(this.config.endpoint, signal);
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -503,7 +568,7 @@ export class OtlpExporter {
     let lastErr = '';
     const attempts = this.config.maxRetries + 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (stopSignal?.aborted) {
+      if (stopSignal.aborted) {
         return { ok: false, error: 'OTLP exporter stopped' };
       }
       // Re-validate DNS/SSRF on EVERY retry attempt and pin sockets to validated IPs to prevent DNS rebinding
@@ -514,7 +579,7 @@ export class OtlpExporter {
           signal: stopSignal,
         });
       } catch (err) {
-        if (stopSignal?.aborted) return { ok: false, error: 'OTLP exporter stopped' };
+        if (stopSignal.aborted) return { ok: false, error: 'OTLP exporter stopped' };
         return { ok: false, error: this.redactError(err instanceof Error ? err.message : String(err), auth) };
       }
       if (auth && dest.url.protocol === 'http:') {
@@ -526,10 +591,10 @@ export class OtlpExporter {
           };
         }
       }
+      const { timeoutMs } = this.config;
+      const timeoutSig = AbortSignal.timeout(timeoutMs);
       try {
-        const timeoutSig = AbortSignal.timeout(this.config.timeoutMs);
-        const combinedSignal = stopSignal ? AbortSignal.any([timeoutSig, stopSignal]) : timeoutSig;
-        const body = JSON.stringify(item.payload);
+        const combinedSignal = AbortSignal.any([timeoutSig, stopSignal]);
         const res = this.fetchImpl === fetch && dest.addresses.length > 0
           ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
               method: 'POST',
@@ -551,11 +616,12 @@ export class OtlpExporter {
         }
         if (res.ok) return { ok: true };
         lastErr = whyRefused(dest.url, res.status, auth !== undefined);
-        if (res.status < 500 && res.status !== 429) {
-          return { ok: false, error: lastErr };
-        }
+        if (isRefusedForGood(res.status)) return { ok: false, error: lastErr, isForGood: true };
+        if (NOT_LET_IN.has(res.status)) return { ok: false, error: lastErr };
       } catch (err) {
-        lastErr = this.redactError(err instanceof Error ? err.message : String(err), auth);
+        lastErr = timeoutSig.aborted
+          ? noAnswerFor(dest.url.host, timeoutMs)
+          : this.redactError(err instanceof Error ? err.message : String(err), auth);
       }
       if (attempt < attempts - 1) {
         try {
@@ -568,49 +634,52 @@ export class OtlpExporter {
     return { ok: false, error: lastErr };
   }
 
-  async flush(): Promise<{ readonly exported: number; readonly failed: number }> {
-    if (this.disposed || this.flushing || !this.config.enabled || !this.config.endpoint) {
-      return { exported: 0, failed: 0 };
+  /** Sends what waits. What does not get through goes on waiting, and is tried again with the next flush. */
+  async flush(): Promise<Flushed> {
+    const [metrics, traces] = await Promise.all([this.send(this.lanes.metrics), this.send(this.lanes.traces)]);
+    return { exported: metrics.exported + traces.exported, failed: metrics.failed + traces.failed };
+  }
+
+  /** Whoever asks while it is being sent already gets what comes of that. */
+  private async send(lane: Lane): Promise<Flushed> {
+    // One that was stopped, because the address was changed for example, leaves the rest to the next one.
+    while (lane.sending?.stop.aborted) await lane.sending.done;
+    if (this.disposed || !this.config.enabled || !this.config.endpoint) return { exported: 0, failed: 0 };
+    if (!lane.sending) {
+      this.stopController ??= new AbortController();
+      const { signal: stop } = this.stopController;
+      lane.sending = { stop, done: this.sendWaiting(lane, stop).finally(() => { lane.sending = undefined; }) };
     }
-    this.flushing = true;
-    const ctrl = (this.stopController && !this.stopController.signal.aborted)
-      ? this.stopController
-      : new AbortController();
-    this.stopController = ctrl;
+    return lane.sending.done;
+  }
+
+  private async sendWaiting(lane: Lane, stop: AbortSignal): Promise<Flushed> {
+    const { signal, waiting } = lane;
     let exported = 0;
     let failed = 0;
-    try {
-      while (this.queue.length > 0 && !ctrl.signal.aborted && !this.disposed) {
-        const item = this.queue.shift()!;
-        const res = await this.postItem(item, ctrl.signal);
-        if (this.disposed) break;
-        if (ctrl.signal.aborted) {
-          if (res.ok) {
-            exported += 1;
-            this.exportedTotal += 1;
-            this.lastExportAt = Date.now();
-            this.lastError = undefined;
-          } else if (this.queue.length < this.config.maxQueueSize) {
-            // Re-queue the interrupted item at the front so stop/reconfigure never silently drops telemetry
-            this.queue.unshift(item);
-          } else {
-            this.droppedTotal += 1;
-          }
-          break;
-        }
-        if (res.ok) {
-          exported += 1;
-          this.exportedTotal += 1;
-          this.lastExportAt = Date.now();
-          this.lastError = undefined;
-        } else {
-          failed += 1;
-          this.failedTotal += 1;
-          this.lastError = res.error !== undefined ? this.redactError(res.error) : undefined;
-        }
+    let problem: string | undefined;
+    for (let next = waiting.first(lane.atOnce); next.length > 0 && !stop.aborted; next = waiting.first(lane.atOnce)) {
+      const outcome = await this.post(signal, together(signal, next), stop);
+      // Being stopped says nothing about the receiver.
+      if (this.disposed || (stop.aborted && !outcome.ok)) break;
+      if (outcome.ok) {
+        waiting.remove(next);
+        exported += next.length;
+        this.exportedTotal += next.length;
+        this.lastExportAt = Date.now();
+        lane.atOnce = Math.min(MOST_AT_ONCE, lane.atOnce * 2);
+        lane.problem = problem;
+        continue;
       }
-    } finally {
-      this.flushing = false;
+      // Fewer may be small enough for it, or done in time. Which of them it refuses shows with only one.
+      lane.atOnce = Math.ceil(next.length / 2);
+      if (outcome.isForGood && next.length > 1) continue;
+      problem = this.redactError(outcome.error);
+      lane.problem = problem;
+      if (!outcome.isForGood) break;
+      waiting.remove(next);
+      failed += 1;
+      this.failedTotal += 1;
     }
     return { exported, failed };
   }
@@ -660,21 +729,24 @@ export class OtlpExporter {
   dispose(): void {
     this.disposed = true;
     this.stop();
-    this.queue.length = 0;
   }
 
   status(): OtlpStatusSnapshot {
+    const { metrics, traces } = this.lanes;
+    // Mostly the same for both.
+    const problems = [...new Set([metrics.problem, traces.problem])].filter((problem) => problem !== undefined);
     return {
       enabled: this.config.enabled,
       endpoint: this.config.endpoint,
       serviceName: this.config.serviceName,
-      queuedItems: this.queue.length,
+      // What is left then waits for the next start.
+      queuedItems: this.disposed ? 0 : metrics.waiting.count + traces.waiting.count,
       enqueuedTotal: this.enqueuedTotal,
       exportedTotal: this.exportedTotal,
       failedTotal: this.failedTotal,
       droppedTotal: this.droppedTotal,
       ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
-      ...(this.lastError !== undefined ? { lastError: this.redactError(this.lastError) } : {}),
+      ...(problems.length > 0 ? { lastError: this.redactError(problems.join(' ')) } : {}),
     };
   }
 }

@@ -1247,6 +1247,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       live: {
         optInRuntimes: createEmptyOptInRuntimes(),
         secretListeners: new Set(),
+        outsideKeyListeners: new Set(),
         hooksEngine: null,
         contractsEngine: null,
         skillsRegistry: null,

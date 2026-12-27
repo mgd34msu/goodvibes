@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, type KeyPlaces, type OutsideKey } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -242,6 +242,7 @@ export class EmailAccountRegistry {
     private readonly dnsLookupFn?: DnsLookupFn,
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
+    private readonly outsideKey?: ((ref: string) => OutsideKey | undefined) | undefined,
   ) {
     runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
@@ -549,6 +550,19 @@ export class EmailAccountRegistry {
     }
   }
 
+  /** What is known of the parts of a sign-in that another password manager keeps, without waiting for that one. */
+  keysOutside(id: string): readonly OutsideKey[] {
+    const { outsideKey } = this;
+    const account = this.getAccount(id);
+    // As when they are read: for any other server nothing is asked.
+    if (!outsideKey || !account || account.provider === 'imap-smtp' || account.tokenEndpoint) return [];
+    return Object.values(this.readRawCredentials(id) ?? {}).flatMap((part: unknown) => {
+      const kept = typeof part === 'string' ? part.trim() : '';
+      const ref = EmailAccountRegistry.ALLOWED_OP_REF_RE.test(kept) ? kept : EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(kept)?.[2];
+      return (ref === undefined ? undefined : outsideKey(ref)) ?? [];
+    });
+  }
+
   private sanitizeSyncCredentialField(value: string | undefined): string | undefined {
     if (value === undefined) return undefined;
     const trimmed = value.trim();
@@ -702,7 +716,7 @@ export class EmailAccountRegistry {
     }
     const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
     if (unresolvedFields.includes('accessToken')) {
-      throw new Error(partsNotRead('this mailbox', ['accessToken']));
+      throw new Error(partsNotRead('this mailbox', ['accessToken'], this.keysOutside(accountId)));
     }
     const { accessToken, expiresAt } = creds;
     const canRenew = Boolean(creds.refreshToken && creds.clientId);
@@ -785,7 +799,7 @@ export class EmailAccountRegistry {
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
-    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this mailbox', refreshUnresolved));
+    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this mailbox', refreshUnresolved, this.keysOutside(accountId)));
     if (!creds.refreshToken || !creds.clientId) {
       throw new SignInOverError(`The access token of ${SIGN_IN_AT[provider]} for this mailbox has run out. Sign in again with a refresh token and its client ID: they keep it signed in.`);
     }

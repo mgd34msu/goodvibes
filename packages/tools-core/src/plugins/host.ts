@@ -98,7 +98,7 @@ export class PluginRuntimeHost {
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
-  private readonly asking: PluginHostLifecycleContext['asking'] = new Map();
+  private readonly beside: PluginHostLifecycleContext['beside'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
   private readonly valuesInMemory = new ValuesInMemory();
@@ -165,7 +165,7 @@ export class PluginRuntimeHost {
       statuses: this.statuses,
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
-      asking: this.asking,
+      beside: this.beside,
       replacing: this.replacing,
       saving: this.saving,
       hostEventListeners: this.hostEventListeners,
@@ -331,10 +331,10 @@ export class PluginRuntimeHost {
     }
   }
 
-  /** Whether one of the plugins that are still being loaded can have one of these capabilities. Nothing waits for one that asks the user something. */
+  /** Whether one of the plugins that are still being loaded can have one of these capabilities. Nothing waits for one that goes on beside the others. */
   isLoadingAnyWith(capabilities: readonly PluginCapability[]): boolean {
     return [...this.capabilitiesToCome].some(([id, own]) =>
-      this.statuses.get(id)?.state === 'loading' && !this.asking.has(id) && own.some((capability) => capabilities.includes(capability)));
+      this.statuses.get(id)?.state === 'loading' && !this.beside.has(id) && own.some((capability) => capabilities.includes(capability)));
   }
 
   /** Whether a plugin with one of these capabilities, or any, is gone only until its new version has begun. */
@@ -394,15 +394,25 @@ export class PluginRuntimeHost {
     only?: string,
     askedFor: 'all' | readonly string[] = wanted,
   ): Promise<readonly PluginRuntimeStatus[]> {
+    const { statuses } = await this.beginReload(wanted, only, askedFor);
+    return statuses;
+  }
+
+  /** The same. Settles when the next ones can be loaded, which don't wait until a plugin has saved what it wants to keep. */
+  async beginReload(
+    wanted: 'all' | readonly string[],
+    only: string | undefined,
+    askedFor: 'all' | readonly string[],
+  ): Promise<{ readonly statuses: Promise<readonly PluginRuntimeStatus[]> }> {
     this.want(wanted);
     const isMeant = (key: string): boolean => only === undefined || isNamed(key, only);
     const isAskedFor = (key: string): boolean => askedFor === 'all' || askedFor.some((id) => isNamed(key, id));
     const run = this.pendingOp.then(async () => {
       const ran = [...this.activePlugins.keys()];
-      const statuses = await performPluginReload(this.internalCtx, isMeant, isAskedFor);
+      const goingOn = await performPluginReload(this.internalCtx, isMeant, isAskedFor);
       this.tellEnded(ran);
       this.hotReloadWatcher?.syncWatches();
-      return statuses;
+      return { statuses: Promise.all(goingOn).then(() => this.getStatus()) };
     });
     this.pendingOp = run.then(
       () => undefined,
@@ -443,11 +453,11 @@ export class PluginRuntimeHost {
       }));
       this.tellEnded(plugins);
       for (const key of running) if (pluginIdOf(key) === undefined) await performUnloadPlugin(this.internalCtx, key);
-      await ending;
+      return { ending };
     });
-    // What is loaded after this waits for it.
+    // What is loaded after this waits for it, but not until they have saved.
     this.pendingOp = Promise.allSettled([this.pendingOp, run]).then(() => undefined);
-    await run;
+    await (await run).ending;
     // It may have been stopped before and still save.
     await Promise.all([...this.saving].map(([active, saved]) => (id === undefined || isNamed(`plugin:${active.id}`, id) ? saved : undefined)));
     return ended;

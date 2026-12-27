@@ -4,8 +4,11 @@
  */
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { cutAt } from '@goodvibes/contracts';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { doInSteps } from '@goodvibes/sandbox';
 import type { EmailMessageRecord } from './headers-and-attachments.ts';
+import type { StoredText } from './long-texts.ts';
 
 const SENT_MAILS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_email_sendings (
@@ -31,11 +34,24 @@ export const SENT_MAILS_MIGRATION: SchemaMigrationSpec = {
   },
 };
 
+/** So much of a text is gone through at once, which takes less than a millisecond. */
+const CHARS_AT_ONCE = 64 * 1024;
+
 /** What a draft says and has attached, to be compared with another one. */
-export function lookOfDraft(
+export async function lookOfDraft(
   { toAddr, subject, body, inReplyTo }: Pick<EmailMessageRecord, 'toAddr' | 'subject' | 'body' | 'inReplyTo'>, fileIds: readonly string[],
-): string {
-  return createHash('sha256').update(JSON.stringify([toAddr.trim(), subject.trim(), body, inReplyTo ?? '', [...fileIds].sort()])).digest('base64url');
+): Promise<string> {
+  // All of it as one list in JSON
+  const look = createHash('sha256').update(`[${JSON.stringify(toAddr.trim())},${JSON.stringify(subject.trim())},"`);
+  await doInSteps((function* () {
+    for (let at = 0; at < body.length;) {
+      const end = cutAt(body, at + CHARS_AT_ONCE);
+      look.update(JSON.stringify(body.slice(at, end)).slice(1, -1));
+      at = end;
+      yield;
+    }
+  })());
+  return look.update(`",${JSON.stringify(inReplyTo ?? '')},${JSON.stringify([...fileIds].sort())}]`).digest('base64url');
 }
 
 /** The draft that a mail was sent from. */
@@ -47,13 +63,12 @@ export interface SentDraft {
   readonly look: string;
 }
 
-/** A mail that is handed over, with all it takes to keep it as sent. */
-export interface HandedOver {
+/** A mail that is handed over, with all it takes to keep it as sent. Its text is stored already. */
+export interface HandedOver extends StoredText {
   readonly messageId: string;
   readonly fromAddr: string;
   readonly toAddr: string;
   readonly subject: string;
-  readonly body: string;
   readonly accountId: string;
   readonly threadId?: string | undefined;
   readonly inReplyTo?: string | undefined;

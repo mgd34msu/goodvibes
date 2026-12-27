@@ -36,12 +36,18 @@ function expectedAt(issues: readonly z.ZodIssue[], found = new Map<string, Set<s
   return found;
 }
 
-/**
- * Reads the arguments of a call with the tool's schema. Numbers with more digits than JavaScript's (`LongNumber`) go to the
- * tool with all of them where the schema takes any value, and as text where it wants text. Where it wants a JavaScript
- * number, they are rounded.
- */
-export function parseToolInput<T>(schema: z.ZodType<T>, args: unknown): z.SafeParseReturnType<T, T> {
+/** What the schema refused, in words: the agent gets them, and the chat shows them. */
+function problemIn(issues: readonly z.ZodIssue[]): string {
+  const said = issues.map((issue) => {
+    if (issue.code === 'invalid_union') return [...new Set(issue.unionErrors.map((error) => problemIn(error.issues)))].join(', or ');
+    const name = issue.path.join('.');
+    if (!name) return issue.message;
+    return issue.code === 'invalid_type' && issue.received === 'undefined' ? `"${name}" is missing` : `"${name}": ${issue.message}`;
+  });
+  return [...new Set(said)].join('; ');
+}
+
+function parsedArgs<T>(schema: z.ZodType<T>, args: unknown): z.SafeParseReturnType<T, T> {
   let input = args;
   for (;;) {
     const parsed = schema.safeParse(input);
@@ -67,9 +73,23 @@ export function parseToolInput<T>(schema: z.ZodType<T>, args: unknown): z.SafePa
   }
 }
 
+export type ParsedToolInput<T> =
+  | { readonly success: true; readonly data: T }
+  | { readonly success: false; readonly problem: string };
+
+/**
+ * Reads the arguments of a call with the tool's schema. Numbers with more digits than JavaScript's (`LongNumber`) go to the
+ * tool with all of them where the schema takes any value, and as text where it wants text. Where it wants a JavaScript
+ * number, they are rounded.
+ */
+export function parseToolInput<T>(schema: z.ZodType<T>, args: unknown): ParsedToolInput<T> {
+  const parsed = parsedArgs(schema, args);
+  return parsed.success ? parsed : { success: false, problem: problemIn(parsed.error.issues) };
+}
+
 /** `parseToolInput`, with arguments the schema refuses as an error. */
 export function readToolInput<T>(schema: z.ZodType<T>, args: unknown): T {
   const parsed = parseToolInput(schema, args);
-  if (!parsed.success) throw parsed.error;
+  if (!parsed.success) throw new Error(`Invalid arguments: ${parsed.problem}`);
   return parsed.data;
 }

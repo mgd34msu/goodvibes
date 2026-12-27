@@ -7,7 +7,7 @@ import {
   isForbiddenMcpEnvName,
   type DriverMcpServerSpec,
 } from '@goodvibes/driver-core';
-import { isCloudMetadataHost } from '@goodvibes/sandbox';
+import { isCloudMetadataHost, JsonInOrder } from '@goodvibes/sandbox';
 import {
   ACP_PROTOCOL_VERSION,
   asRecord,
@@ -319,6 +319,7 @@ export function createAcpStdioHost(
 
   let nextServerReqId = 1;
   let disposed = false;
+  const messages = new JsonInOrder();
   const pendingClientResponses = new Map<string, PendingClientResponse>();
   const activePrompts = new Map<string, ActivePromptState>();
   const knownSessions = new Set<string>();
@@ -431,10 +432,12 @@ export function createAcpStdioHost(
       if (!trimmed) return;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(trimmed);
+        const read = messages.read(trimmed);
+        parsed = read instanceof Promise ? await read : read;
       } catch {
         return;
       }
+      if (disposed) return;
       const msg = asRecord(parsed);
       if (!msg) return;
       const id = msg['id'];

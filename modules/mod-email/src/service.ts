@@ -7,7 +7,7 @@ import {
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
-import { Pace } from '@goodvibes/sandbox';
+import { doInSteps, Pace } from '@goodvibes/sandbox';
 
 const MOD_EMAIL_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_emails (
@@ -126,7 +126,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -135,6 +135,7 @@ import {
   CLOCKS_APART_MS,
   LOCAL_THREAD,
   localThread,
+  mailSaysInSteps,
   referenceTo,
   whatMailSays,
   type MailThread,
@@ -160,6 +161,7 @@ import {
   type MailApi,
 } from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import { DRAFT_COPIES_MIGRATION, DraftCopies } from './draft-copies.ts';
 import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
 import {
   deleteGmailDraft,
@@ -198,9 +200,10 @@ import {
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
+import { withDrafts } from './imap-drafts.ts';
 import { fetchNewViaImap, walkInbox } from './imap-inbox.ts';
 import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
-import { appendDraftViaImap, withSentFolder } from './imap-session.ts';
+import { withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
@@ -320,11 +323,12 @@ interface LeftOfMail {
 function composedOf(
   { fromAddr, toAddr, subject, body, inReplyTo, references }: EmailMessageRecord,
   files: readonly OutgoingFile[],
+  signal: AbortSignal,
   sent: { readonly messageId?: string | undefined; readonly date?: Date } = {},
-): ComposedMail {
+): Promise<ComposedMail> {
   return composeRfc5322Message({
     ...sent, from: fromAddr, to: toAddr, subject, body, inReplyTo, references: references?.split(/\s+/).filter(Boolean), files,
-  });
+  }, signal);
 }
 
 function canSendMail(account: EmailAccountRecord): boolean {
@@ -433,7 +437,17 @@ export interface MailWithFilesToKeep extends MailToKeep {
   readonly syncRemote?: boolean | undefined;
 }
 
-export type SavedDraft = EmailMessageRecord & {
+/** A draft that was put into a mailbox on an IMAP server. */
+interface SyncedDraft {
+  readonly draftId: string;
+  readonly accountId: string;
+  readonly mailbox: string;
+  readonly appended: boolean;
+  /** Why the copy from before is still in the mailbox beside the new one. The next syncs try to delete it again. */
+  readonly earlierCopyStaysBecause?: string;
+}
+
+export type SavedDraft = EmailMessageRecord & Pick<SyncedDraft, 'earlierCopyStaysBecause'> & {
   readonly syncedMailbox?: string;
   /** The draft it was to replace says something else by now. It is still there, and this is another one. */
   readonly draftStays?: true;
@@ -462,6 +476,9 @@ interface DraftOfSent {
 }
 
 export type SentMail = EmailMessageRecord & DraftOfSent;
+
+/** A mail without its text, which can be long. */
+type MailHead = Omit<EmailMessageRecord, 'body'>;
 
 /** One page of a folder or a search. */
 interface WantedMails {
@@ -514,11 +531,12 @@ export class EmailService {
   private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly sentMails: SentMails;
-  /** Mailboxes in which the sent mails are being looked at. */
-  private readonly lookingAtSent = new Set<string>();
+  /** Mailboxes in which the sent mails and the copies of drafts are being looked at. */
+  private readonly tidying = new Set<string>();
   /** When a sent mail is looked for or put into its mailbox again, by its id. */
   private readonly sentMailPauses = new GrowingPauses();
   private readonly goneDrafts: GoneDrafts;
+  private readonly draftCopies: DraftCopies;
   private readonly keptFiles: KeptFiles;
   private readonly longTexts: LongTexts;
   /** The files that wait for a mail that is still written. */
@@ -590,6 +608,7 @@ export class EmailService {
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
+    this.draftCopies = new DraftCopies(this.db);
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
     this.longTexts = new LongTexts(this.db, this.transport?.writeInSteps);
     this.addedFiles = new AddedFiles(this.db, this.keptFiles, this.transport?.writeLarge);
@@ -734,7 +753,11 @@ export class EmailService {
     if (!isStillThatOne() && this.accounts.getAccount(accountId)) await this.pollAccount(accountId);
   }
 
-  private mapEmailRow(r: MailRow): EmailMessageRecord {
+  private mapEmailRow(row: MailRow): EmailMessageRecord {
+    return { ...this.headOfRow(row), body: readWhole(this.db, row) };
+  }
+
+  private headOfRow(r: MailRow): MailHead {
     let flags: string[] | undefined;
     if (r.flags_json) {
       try {
@@ -749,7 +772,6 @@ export class EmailService {
       toAddr: r.to_addr,
       ...(r.reply_to ? { replyTo: r.reply_to } : {}),
       subject: r.subject,
-      body: readWhole(this.db, r),
       receivedAt: r.received_at,
       ...(r.account_id ? { accountId: r.account_id } : {}),
       ...(r.thread_id ? { threadId: r.thread_id } : {}),
@@ -921,7 +943,7 @@ export class EmailService {
   async ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): Promise<EmailMessageRecord> {
     const id = await this.storeInbound(input);
     this.mailsChanged();
-    return this.readRawRow(id!)!;
+    return (await this.wholeMail(id!))!;
   }
 
   /** Stores a mail unless it is here, and gives its id. Nothing is stored of a mailbox that is gone. */
@@ -1096,9 +1118,23 @@ export class EmailService {
     return at ? new Date(at).toISOString() : undefined;
   }
 
-  private readRawRow(id: string): EmailMessageRecord | null {
-    const row = this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
-    return row ? this.mapEmailRow(row) : null;
+  private rowOf(id: string): MailRow | null {
+    return this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
+  }
+
+  private headOf(id: string): MailHead | null {
+    const row = this.rowOf(id);
+    return row ? this.headOfRow(row) : null;
+  }
+
+  private draftOf(id: string): MailHead | undefined {
+    const mail = this.headOf(id);
+    return mail?.folder === 'drafts' ? mail : undefined;
+  }
+
+  private async wholeMail(id: string): Promise<EmailMessageRecord | null> {
+    const row = this.rowOf(id);
+    return row ? { ...this.headOfRow(row), body: await this.longTexts.read(row) } : null;
   }
 
   storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
@@ -1200,7 +1236,7 @@ export class EmailService {
   }
 
   /** The files of a draft before it leaves its account. What it has attached there is asked for now when that is not known yet. */
-  private async filesOfDraft({ id, accountId = 'default' }: EmailMessageRecord, signal: AbortSignal | undefined): Promise<readonly NamedFile[]> {
+  private async filesOfDraft({ id, accountId = 'default' }: MailHead, signal: AbortSignal | undefined): Promise<readonly NamedFile[]> {
     await this.completeMail(id, signal, true);
     signal?.throwIfAborted();
     const account = this.accounts.getAccount(accountId);
@@ -1212,12 +1248,12 @@ export class EmailService {
 
   /** The files of a draft as the sender has it before them. What was changed in it since then doesn't go out with this mail. */
   private async filesBeforeSender(
-    draft: EmailMessageRecord,
+    draft: MailHead,
     { draftSavedAt, draftFiles }: Pick<OutgoingMail, 'draftSavedAt' | 'draftFiles'>,
     signal: AbortSignal | undefined,
   ): Promise<readonly NamedFile[]> {
     if (draftSavedAt === undefined || draftFiles === undefined) return this.filesOfDraft(draft, signal);
-    const isAsBefore = (): boolean => this.readRawRow(draft.id)?.receivedAt === draftSavedAt;
+    const isAsBefore = (): boolean => this.headOf(draft.id)?.receivedAt === draftSavedAt;
     if (!isAsBefore()) return draftFiles;
     const files = await this.filesOfDraft(draft, signal);
     return isAsBefore() ? files : draftFiles;
@@ -1473,15 +1509,16 @@ export class EmailService {
       givenInReplyTo !== undefined || givenReferences !== undefined ? 1 : 0,
     );
     this.mailsChanged();
-    return this.readRawRow(id)!;
+    return { ...this.headOf(id)!, body: input.body };
   }
 
-  /** Sync a stored local draft to the remote IMAP server's `\Drafts` folder via RFC 3501 `APPEND`. */
-  async syncDraftToImap(
-    draftId: string,
-    accountId?: string,
-  ): Promise<{ readonly draftId: string; readonly accountId: string; readonly mailbox: string; readonly appended: boolean }> {
-    const draft = this.readRawRow(draftId);
+  /** Sync a stored local draft to the remote IMAP server's `\Drafts` folder via RFC 3501 `APPEND`, in place of its copy there. */
+  syncDraftToImap(draftId: string, accountId?: string): Promise<SyncedDraft> {
+    return this.draftCopies.inTurn(draftId, () => this.putDraftThere(draftId, accountId));
+  }
+
+  private async putDraftThere(draftId: string, accountId: string | undefined): Promise<SyncedDraft> {
+    const draft = await this.wholeMail(draftId);
     if (!draft || draft.folder !== 'drafts') {
       throw new Error('This draft is not in Drafts.');
     }
@@ -1520,17 +1557,27 @@ export class EmailService {
     const { signal } = this.disposeController;
     const { files, letGo } = await this.takeFiles(this.filesOf(draft.id), { draftId: draft.id, signal });
     try {
-      const res = await appendDraftViaImap({
+      const names = this.namesOf(resolvedAccountId);
+      const writtenAt = Math.floor(Date.now() / 1000) * 1000;
+      const mail = await composedOf(draft, files, signal, { date: new Date(writtenAt) });
+      return await withDrafts({
         host,
         port,
         user,
         pass,
-        mail: composedOf(draft, files),
         dnsLookupFn: this.transport?.dnsLookupFn,
         socketFactory: this.transport?.imapSocketFactory,
         signal,
+      }, async (drafts) => {
+        const mailbox = await drafts.folder();
+        const copy = { mailbox, messageId: mail.messageId, writtenAt, draftId, accountId: resolvedAccountId };
+        this.draftCopies.begin(copy);
+        this.draftCopies.arrived({ ...copy, number: await drafts.put(mailbox, mail) }, names);
+        // The draft is in the mailbox, whatever becomes of the copy before it
+        const problem = await this.draftCopies.settle(drafts, draftId, names)
+          .then(() => undefined, (err: unknown) => (err instanceof Error ? err.message : String(err)));
+        return { draftId, accountId: resolvedAccountId, mailbox, appended: true, ...(problem !== undefined ? { earlierCopyStaysBecause: problem } : {}) };
       });
-      return { draftId: draft.id, accountId: resolvedAccountId, mailbox: res.mailbox, appended: res.appended };
     } finally {
       letGo();
     }
@@ -1542,11 +1589,11 @@ export class EmailService {
     if (input.repliesTo !== undefined) await this.askForThread(this.answeredMail(input.repliesTo));
     let had = input.draftFiles;
     for (;;) {
-      const now = input.id === undefined ? null : this.readRawRow(input.id);
+      const now = input.id === undefined ? null : this.headOf(input.id);
       const draft = now?.folder === 'drafts' ? now : undefined;
       if (draft) had ??= this.filesOf(draft.id);
       const wasThere = input.draftSavedAt !== undefined || had !== undefined;
-      const saved = input.id === undefined || (draft ? !this.isAnotherByNow(draft, input, had ?? []) : !wasThere)
+      const saved = input.id === undefined || (draft ? !await this.isAnotherByNow(draft, input, had ?? []) : !wasThere)
         ? await this.saveInPlace(input, now)
         : await this.saveAsAnother(input, now, had ?? []);
       // While its files were brought here, the draft can have been changed, sent or deleted
@@ -1555,19 +1602,26 @@ export class EmailService {
   }
 
   /** Whether a draft was saved anew since the version that is gone on with, and says something else by now than what is to be saved. */
-  private isAnotherByNow(
-    draft: EmailMessageRecord,
+  private async isAnotherByNow(
+    draft: MailHead,
     { toAddr, subject, body, inReplyTo = draft.inReplyTo, accountId, draftSavedAt, files = [], takenOff = [] }: MailWithFilesToKeep,
     had: readonly NamedFile[],
-  ): boolean {
+  ): Promise<boolean> {
     if (draftSavedAt === undefined || draft.receivedAt === draftSavedAt) return false;
     if (accountId !== undefined && accountId !== (draft.accountId ?? 'default')) return true;
     const fileIds = new Set([...had, ...files].map((file) => file.id).filter((id) => !takenOff.includes(id)));
-    return lookOfDraft({ toAddr, subject, body, inReplyTo }, [...fileIds]) !== lookOfDraft(draft, this.filesOf(draft.id).map((file) => file.id));
+    return await lookOfDraft({ toAddr, subject, body, inReplyTo }, [...fileIds]) !== await this.lookNow(draft.id);
+  }
+
+  /** The `lookOfDraft` of a draft as it is stored now. */
+  private async lookNow(id: string): Promise<string | undefined> {
+    const fileIds = this.filesOf(id).map((file) => file.id);
+    const draft = await this.wholeMail(id);
+    return draft ? lookOfDraft(draft, fileIds) : undefined;
   }
 
   /** Stores a new draft, or `before` as it is now. Undefined when that isn't as it was any more. */
-  private async saveInPlace(input: MailWithFilesToKeep, before: EmailMessageRecord | null): Promise<SavedDraft | undefined> {
+  private async saveInPlace(input: MailWithFilesToKeep, before: MailHead | null): Promise<SavedDraft | undefined> {
     const { accountId, files = [], takenOff = [] } = input;
     if (before && accountId !== undefined && accountId !== (before.accountId ?? 'default')) {
       const all = await this.filesOfDraft(before, this.disposeController.signal);
@@ -1579,7 +1633,7 @@ export class EmailService {
   }
 
   /** Stores what goes on with a draft as one of its own. `before`: what is there now under the id of that draft. */
-  private async saveAsAnother(input: MailWithFilesToKeep, before: EmailMessageRecord | null, had: readonly NamedFile[]): Promise<SavedDraft | undefined> {
+  private async saveAsAnother(input: MailWithFilesToKeep, before: MailHead | null, had: readonly NamedFile[]): Promise<SavedDraft | undefined> {
     const { files = [], takenOff = [], accountId = before?.accountId } = input;
     const wanted = had.filter((file) => !takenOff.includes(file.id));
     const here = wanted.filter((file) => this.fileOrCopy(file.id) !== null);
@@ -1610,7 +1664,7 @@ export class EmailService {
     const { id, repliesTo, draftFiles = [], files = [] } = typed;
     const had = [...draftFiles, ...files];
     for (;;) {
-      const now = this.readRawRow(id ?? repliesTo ?? '');
+      const now = this.headOf(id ?? repliesTo ?? '');
       if (now && (id === undefined || now.folder === 'drafts')) return {};
       const folder = this.folderOfSame(typed, had);
       if (folder) return folder === 'sent' ? { isSent: true } : { isSaved: true };
@@ -1647,7 +1701,7 @@ export class EmailService {
   }
 
   private async saveWithFiles(
-    mail: MailToKeep & Pick<MailWithFilesToKeep, 'takenOff'>, before: EmailMessageRecord | null, files: readonly NamedFile[],
+    mail: MailToKeep & Pick<MailWithFilesToKeep, 'takenOff'>, before: MailHead | null, files: readonly NamedFile[],
   ): Promise<EmailMessageRecord | undefined> {
     const { takenOff = [] } = mail;
     const taken = await this.takeFiles(files, { signal: this.disposeController.signal });
@@ -1656,7 +1710,7 @@ export class EmailService {
       await taken.written;
       const held = text = await this.longTexts.keep(mail.body);
       return this.db.transaction(() => {
-        const now = before && this.readRawRow(before.id);
+        const now = before && this.headOf(before.id);
         if (now?.receivedAt !== before?.receivedAt || now?.folder !== before?.folder) return undefined;
         const saved = this.saveDraft(mail, held);
         for (const file of taken.files) this.listFile(saved.id, file);
@@ -1675,8 +1729,8 @@ export class EmailService {
       const account = this.accounts.getAccount(effectiveAccountId);
       const creds = account ? await this.accounts.readCredentialsAsync(effectiveAccountId) : null;
       if (account?.provider === 'imap-smtp' && account.imapHost && creds?.username && creds.password) {
-        const synced = await this.syncDraftToImap(draft.id, effectiveAccountId);
-        return { ...draft, syncedMailbox: synced.mailbox };
+        const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, effectiveAccountId);
+        return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
       }
     }
     return draft;
@@ -1726,7 +1780,7 @@ export class EmailService {
   }
 
   /** Takes a draft out that was sent or isn't wanted any more. One that came from Gmail is deleted there too, with `letGoOfDraft`. */
-  private takeDraftOut({ id, accountId = 'default', messageId }: EmailMessageRecord): LeftOfMail | undefined {
+  private takeDraftOut({ id, accountId = 'default', messageId }: MailHead): LeftOfMail | undefined {
     return this.db.transaction(() => {
       if (isDraftOfGmail(id)) this.goneDrafts.add({ id, accountId, messageId });
       return this.takeOut(id, 'drafts');
@@ -1737,11 +1791,12 @@ export class EmailService {
   private letGoOfDraft(id: string, left: LeftOfMail | undefined): void {
     if (left) this.letGoOf(left);
     if (isDraftOfGmail(id)) this.goneDrafts.deleteThem();
+    if (left) this.draftCopies.leave(id);
   }
 
   /** Deletes a draft, in Gmail as well when it came from there. `stillIn` says that this failed there. */
   async discardDraft(id: string): Promise<{ readonly deleted: boolean; readonly stillIn?: 'Gmail' }> {
-    const draft = this.readRawRow(id);
+    const draft = this.headOf(id);
     const left = draft?.folder === 'drafts' ? this.takeDraftOut(draft) : undefined;
     this.letGoOfDraft(id, left);
     return { deleted: left !== undefined, ...(await this.leftOfDraft(id)) };
@@ -1982,29 +2037,33 @@ export class EmailService {
       if (this.older.answersAgain(mailbox.key)) this.mailsChanged();
       return synced;
     } finally {
-      this.lookAtSent(mailbox);
+      this.tidyMailbox(mailbox);
     }
   }
 
   /**
    * After a sync, looks for mails of which it is not known whether they went out, and puts sent ones into their mailbox
    * that are missing there. That comes after the sync, and not with the sending, because some mail servers do it
-   * themselves a little later. Nothing waits for it.
+   * themselves a little later. It also deletes copies of drafts that are left there from before. Nothing waits for it.
    */
-  private lookAtSent(mailbox: ConnectedMailbox): void {
+  private tidyMailbox(mailbox: ConnectedMailbox): void {
     const { key, accountId } = mailbox;
-    if (this.disposed || this.lookingAtSent.has(key)) return;
+    if (this.disposed || this.tidying.has(key)) return;
     const isDue = (id: string): boolean => this.sentMailPauses.isDue(id);
-    const open = this.sentMails.openIn(this.namesOf(accountId)).filter(isDue);
+    const names = this.namesOf(accountId);
+    const open = this.sentMails.openIn(names).filter(isDue);
     const missing = mailbox.kind === 'imap' ? this.sentMails.copiesMissingIn(accountId).filter(({ mailId }) => isDue(mailId)) : [];
-    if (open.length === 0 && missing.length === 0) return;
-    this.lookingAtSent.add(key);
+    const drafts = mailbox.kind === 'imap' ? this.draftCopies.unsettledIn(names) : [];
+    if (open.length === 0 && missing.length === 0 && drafts.length === 0) return;
+    this.tidying.add(key);
+    const { signal } = this.disposeController;
     void (async () => {
       // When the server does not answer, the others are for the next sync
       let isAnswering = true;
       for (const messageId of open) isAnswering &&= !mailbox.isGone() && await this.lookForSending(mailbox, messageId);
       for (const copy of missing) isAnswering &&= mailbox.kind === 'imap' && !mailbox.isGone() && await this.bringCopy(mailbox.source.mailbox, copy);
-    })().catch(() => { /* The next sync tries it again */ }).finally(() => this.lookingAtSent.delete(key));
+      for (const id of drafts) isAnswering &&= mailbox.kind === 'imap' && !mailbox.isGone() && await this.draftCopies.settleIn({ ...mailbox.source.mailbox, signal }, id, names);
+    })().catch(() => { /* The next sync tries it again */ }).finally(() => this.tidying.delete(key));
   }
 
   /**
@@ -2015,7 +2074,7 @@ export class EmailService {
     const sending = this.sentMails.openSending(messageId);
     if (!sending || this.draftsOnTheWay.has(sending.draft.id)) return true;
     const { draft } = sending;
-    if (this.readRawRow(draft.id)?.folder !== 'drafts') {
+    if (!this.draftOf(draft.id)) {
       this.addedFiles.drop(this.sentMails.end(messageId));
       return true;
     }
@@ -2035,8 +2094,9 @@ export class EmailService {
       if (mailbox.kind === 'gmail') {
         // Its own copy is here already
         this.addedFiles.drop(this.sentMails.end(messageId));
-        const now = this.readRawRow(draft.id);
-        if (now?.folder === 'drafts' && !this.saysSomethingElse(draft)) this.letGoOfDraft(draft.id, this.takeDraftOut(now));
+        await this.withDraftNow(draft, (now, stays) => {
+          if (now && !stays) this.letGoOfDraft(draft.id, this.takeDraftOut(now));
+        });
       } else {
         const here = sending.files.filter(({ id }) => this.findAttachment(id) !== null);
         const { files, written, letGo } = await this.takeFiles(here, { draftId: draft.id, signal });
@@ -2055,15 +2115,20 @@ export class EmailService {
   }
 
   private async isAmongSent(mailbox: ConnectedMailbox, mail: HandedOver, signal: AbortSignal): Promise<boolean> {
-    const { messageId, toAddr, subject, body, writtenAt } = mail;
+    const { messageId, toAddr, subject, writtenAt } = mail;
     if (mailbox.kind === 'imap') return withSentFolder({ ...mailbox.source.mailbox, signal }, (folder) => folder.has(messageId));
     if (mailbox.kind === 'gmail') {
       // Gmail gives it another Message-ID, and what it sent comes here with the sync.
-      return this.db.query<{ to: string; body: string }, [string, number, string]>(
-        `SELECT to_addr AS "to", ${WHOLE_TEXT} AS body FROM mod_emails
+      const sent = this.db.query<StoredText & { readonly to: string }, [string, number, string]>(
+        `SELECT to_addr AS "to", body, text_rest FROM mod_emails
          WHERE account_id = ? AND received_at >= ? AND subject = ? AND folder = 'sent' AND id LIKE 'ext\\_%' ESCAPE '\\'`,
-      ).all(mailbox.accountId, writtenAt - CLOCKS_APART_MS, subject).some((sent) => whatMailSays(sent.to, sent.body) === whatMailSays(toAddr, body));
+      ).all(mailbox.accountId, writtenAt - CLOCKS_APART_MS, subject);
+      const says = async (to: string, text: StoredText): Promise<string> => doInSteps(mailSaysInSteps(to, await this.longTexts.read(text)));
+      const itSays = sent.length > 0 ? await says(toAddr, mail) : '';
+      for (const { to, ...text } of sent) if (await says(to, text) === itSays) return true;
+      return false;
     }
+    const body = await this.longTexts.read(mail);
     const api = mailApi('Outlook', await this.askerOf(mailbox, signal), signal);
     const to = parseRecipients(toAddr).mailboxes[0]!.address;
     return await askOutlookForSentId(api, { sentAt: writtenAt, to, subject, body }) !== undefined;
@@ -2071,9 +2136,9 @@ export class EmailService {
 
   /** Puts a sent mail into its mailbox unless it is there. False when that failed. */
   private async bringCopy(mailbox: ImapMailbox, { mailId, writtenAt }: MissingCopy): Promise<boolean> {
-    const mail = this.readRawRow(mailId);
     const { signal } = this.disposeController;
     try {
+      const mail = await this.wholeMail(mailId);
       if (mail?.messageId) {
         const { messageId } = mail;
         const date = new Date(writtenAt);
@@ -2081,7 +2146,7 @@ export class EmailService {
           if (await folder.has(messageId)) return;
           const { files, letGo } = await this.takeFiles(this.filesOf(mailId), { draftId: mailId, signal });
           try {
-            await folder.put(composedOf(mail, files, { messageId, date }), date);
+            await folder.put(await composedOf(mail, files, signal, { messageId, date }), date);
           } finally {
             letGo();
           }
@@ -2736,8 +2801,8 @@ export class EmailService {
     return account ? describeAccount(account) : undefined;
   }
 
-  private answeredMail(id: string): EmailMessageRecord {
-    const mail = this.readRawRow(id.trim());
+  private answeredMail(id: string): MailHead {
+    const mail = this.headOf(id.trim());
     if (!mail) throw new Error('This email is not here.');
     if (mail.folder === 'drafts') throw new Error(`"${id}" is a draft. Name the mail that is answered.`);
     return mail;
@@ -2747,7 +2812,7 @@ export class EmailService {
    * What an answered mail says about its conversation. The mail service is asked for what is not stored here: the
    * Message-ID Gmail and Outlook gave a mail sent from here, and what earlier versions left out.
    */
-  private async askForThread(mail: EmailMessageRecord): Promise<MailThread & { readonly accountId: string }> {
+  private async askForThread(mail: MailHead): Promise<MailThread & { readonly accountId: string }> {
     const accountId = mail.accountId ?? 'default';
     const provider = accountId === 'default' ? 'gmail-oauth' : this.accounts.getAccount(accountId)?.provider;
     const hasMadeUpId = mail.folder === 'sent' && isComposedMessageId(mail.messageId);
@@ -2812,7 +2877,7 @@ export class EmailService {
 
   private async handIn(input: OutgoingMail, { signal, onLastStep }: Sending): Promise<SentMail> {
     const { mailboxes, header: safeTo } = parseRecipients(assertNoHeaderInjection(input.to, 'to'));
-    const draft = input.draftId === undefined ? undefined : this.readRawRow(input.draftId);
+    const draft = input.draftId === undefined ? undefined : this.headOf(input.draftId);
     if (draft === null || (draft && draft.folder !== 'drafts')) {
       throw new Error('This draft is not in Drafts any more: it was sent, changed or deleted somewhere else. Save it again before you send it.');
     }
@@ -2858,9 +2923,12 @@ export class EmailService {
     const added = input.files ?? [];
     for (const file of added) if ('read' in file) assertTaken(targetAccount?.provider ?? (gmailToken ? 'gmail-oauth' : undefined), file);
     const { files, written, letGo } = await this.takeFiles([...ofDraft, ...added], { draftId: draft?.id, signal, others: given });
+    // Written in the meantime, like the files
+    const text = this.longTexts.keep(input.body);
+    text.catch(() => { /* whoever waits for it hears of it */ });
     try {
       const writtenAt = Date.now();
-      const mail = composeRfc5322Message({
+      const mail = await composeRfc5322Message({
         from: safeFrom,
         to: safeTo,
         subject: safeSubject,
@@ -2869,33 +2937,37 @@ export class EmailService {
         ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
         date: new Date(writtenAt),
         files,
-      });
-      const handedOver: HandedOver = {
-        messageId: mail.messageId,
-        fromAddr: safeFrom,
-        toAddr: safeTo,
-        subject: safeSubject,
-        body: input.body,
-        accountId: acctScope,
-        threadId: answeredThreadId,
-        inReplyTo: safeInReplyTo,
-        references: safeReferences?.join(' ') || undefined,
-        writtenAt,
-        ...(draft ? {
-          draft: {
-            id: draft.id,
-            savedAt: input.draftSavedAt ?? draft.receivedAt,
-            look: lookOfDraft({ toAddr: input.to, subject: safeSubject, body: input.body, inReplyTo: safeInReplyTo }, files.map(({ id }) => id)),
-          },
-        } : {}),
+      }, signal);
+      const sentDraft: SentDraft | undefined = draft && {
+        id: draft.id,
+        savedAt: input.draftSavedAt ?? draft.receivedAt,
+        look: await lookOfDraft({ toAddr: input.to, subject: safeSubject, body: input.body, inReplyTo: safeInReplyTo }, files.map(({ id }) => id)),
+      };
+      const handedOver = async (): Promise<HandedOver> => {
+        const { body, rest } = await text;
+        return {
+          messageId: mail.messageId,
+          fromAddr: safeFrom,
+          toAddr: safeTo,
+          subject: safeSubject,
+          body,
+          text_rest: rest,
+          accountId: acctScope,
+          threadId: answeredThreadId,
+          inReplyTo: safeInReplyTo,
+          references: safeReferences?.join(' ') || undefined,
+          writtenAt,
+          draft: sentDraft,
+        };
       };
       const sending: Sending = {
         signal,
         onLastStep: async () => {
           await written;
+          const noted = await handedOver();
           signal?.throwIfAborted();
           await onLastStep?.();
-          this.noteSending(handedOver, files);
+          this.noteSending(noted, files);
         },
       };
       /** Whether its mailbox is to have a copy, which SMTP doesn't see to. */
@@ -2971,15 +3043,16 @@ export class EmailService {
       }
       if (inGmail) result = { messageId: inGmail.id ?? mail.messageId };
       try {
-        const kept = await this.keepSent(handedOver, files, {
+        const kept = await this.keepSent(await handedOver(), files, {
           gmail: inGmail, threadId: inGmail?.threadId, needsCopy: await needsCopy,
         });
-        return { ...kept, ...(result?.messageId ? { relayMessageId: result.messageId } : {}) };
+        return { ...kept, body: input.body, ...(result?.messageId ? { relayMessageId: result.messageId } : {}) };
       } catch (err) {
         throw new Error(`The mail went out, but it could not be kept among the sent mails here: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
     } finally {
       letGo();
+      void text.then((held) => held.letGo(), () => {});
     }
   }
 
@@ -2998,10 +3071,17 @@ export class EmailService {
     })();
   }
 
-  /** Whether a draft was saved anew since it was sent, and says something else than the mail by now. */
-  private saysSomethingElse({ id, savedAt, look }: SentDraft): boolean {
-    const now = this.readRawRow(id);
-    return now?.folder === 'drafts' && now.receivedAt !== savedAt && lookOfDraft(now, this.filesOf(id).map((file) => file.id)) !== look;
+  /**
+   * Does something with the draft that a mail was sent from, if it is still there, as it is at that moment. `stays`: it
+   * was saved anew since then and says something else.
+   */
+  private async withDraftNow<T>(draft: SentDraft | undefined, use: (now: MailHead | undefined, stays: boolean) => T): Promise<T> {
+    if (!draft) return use(undefined, false);
+    for (;;) {
+      const now = this.draftOf(draft.id);
+      const stays = now !== undefined && now.receivedAt !== draft.savedAt && await this.lookNow(now.id) !== draft.look;
+      if (this.draftOf(draft.id)?.receivedAt === now?.receivedAt) return use(now, stays);
+    }
   }
 
   /** Keeps a mail that went out among the sent ones, and takes the draft away that it was sent from unless that says something else by now. */
@@ -3010,52 +3090,53 @@ export class EmailService {
     readonly gmail?: { readonly id?: string | undefined } | undefined;
     readonly threadId?: string | undefined;
     readonly needsCopy?: boolean | undefined;
-  } = {}): Promise<SentMail> {
+  } = {}): Promise<MailHead & DraftOfSent> {
     const { draft, accountId, subject, inReplyTo } = mail;
     /** For the files that the draft keeps. */
     const copies = new Map<string, FileOfMail>();
-    const text = await this.longTexts.keep(mail.body);
-    const held: Array<() => void> = [text.letGo];
-    try {
-      for (;;) {
-        const shared = draft &&this.saysSomethingElse(draft)
-          ? files.filter(({ id }) => !copies.has(id) && this.findAttachment(id)?.emailId === draft.id)
-          : [];
-        if (shared.length === 0) break;
-        const taken = await this.takeFiles(shared.map(({ id, filename }) => ({ id, name: filename })), {});
-        held.push(taken.letGo);
-        await taken.written;
-        shared.forEach(({ id }, i) => copies.set(id, taken.files[i]!));
-      }
+    const held: Array<() => void> = [];
+    const store = (goneDraft: MailHead | undefined, draftStays: boolean): MailHead & DraftOfSent => {
       const copyInGmail = gmail?.id ? gmailExternalId(accountId, gmail.id) : undefined;
       const gmailRowId = copyInGmail ? sentMailId(copyInGmail) : undefined;
       const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
       // A sync that ran in between can have fetched Gmail's own copy already
       if (copyInGmail) this.deleteMail(externalMailId(copyInGmail), 'sent');
-      const draftStays = draft !== undefined && this.saysSomethingElse(draft);
-      const goneDraft = draft && !draftStays ? this.readRawRow(draft.id) : null;
       const left = this.db.transaction(() => {
         this.db.query(
           `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, text_rest, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
            VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
-          rowId, mail.fromAddr, mail.toAddr, subject, text.body, text.rest, Date.now(), accountId,
+          rowId, mail.fromAddr, mail.toAddr, subject, mail.body, mail.text_rest ?? null, Date.now(), accountId,
           threadId ?? mail.threadId ?? localThread(accountId, inReplyTo || bareSubject(subject) || rowId),
           mail.messageId, inReplyTo ?? null, mail.references ?? null,
         );
         for (const file of files) this.listFile(rowId, copies.get(file.id) ?? file);
         if (needsCopy) this.sentMails.addMissingCopy({ mailId: rowId, writtenAt: mail.writtenAt });
         this.sentMails.end(mail.messageId);
-        return goneDraft?.folder === 'drafts' ? this.takeDraftOut(goneDraft) : undefined;
+        return goneDraft && this.takeDraftOut(goneDraft);
       })();
       // The mail is out, so the answer doesn't wait for Gmail to delete the draft
       if (goneDraft) this.letGoOfDraft(goneDraft.id, left);
       this.mailsChanged();
       return {
-        ...this.readRawRow(rowId)!,
+        ...this.headOf(rowId)!,
         ...(left && goneDraft && isDraftOfGmail(goneDraft.id) ? { stillIn: 'Gmail' as const } : {}),
         ...(draftStays ? { draftStays } : {}),
       };
+    };
+    try {
+      for (;;) {
+        let shared: readonly FileOfMail[] = [];
+        const kept = await this.withDraftNow(draft, (now, stays) => {
+          if (stays) shared = files.filter(({ id }) => !copies.has(id) && this.findAttachment(id)?.emailId === now?.id);
+          return shared.length > 0 ? undefined : store(stays ? undefined : now, stays);
+        });
+        if (kept) return kept;
+        const taken = await this.takeFiles(shared.map(({ id, filename }) => ({ id, name: filename })), {});
+        held.push(taken.letGo);
+        await taken.written;
+        shared.forEach(({ id }, i) => copies.set(id, taken.files[i]!));
+      }
     } finally {
       for (const letGo of held) letGo();
     }

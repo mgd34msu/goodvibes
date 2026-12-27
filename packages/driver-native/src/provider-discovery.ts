@@ -723,7 +723,7 @@ function withStatus(
     ? read
     : read.map((setting): ProviderSetting => (setting.key === VERTEX_PROJECT ? { ...setting, value: signedInTo, from: 'sign-in' } : setting));
   const held = keys?.held;
-  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value }) => value !== undefined));
+  const configured = keys?.isAwaited || (hasAccess && settings.every(({ value, problem }) => value !== undefined && problem === undefined));
   const place = keyPlace ?? (held && (held.name === spec.apiKeyEnv || held.name === spec.altApiKeyEnv) ? placeOf(env, held.name) : undefined);
   return {
     ...spec,

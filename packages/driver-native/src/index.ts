@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, saysProviderSetting, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   doneOrAborted,
   inferProviderFamily,
@@ -1236,7 +1236,8 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         // That no key was entered for another model says nothing about the one that was asked.
-        if (!endpoint && firstEndpointError instanceof Error && saysKeyNotGiven(firstEndpointError.message)) throw firstEndpointError;
+        if (!endpoint && firstEndpointError instanceof Error
+          && (saysKeyNotGiven(firstEndpointError.message) || saysProviderSetting(firstEndpointError.message))) throw firstEndpointError;
         if (!endpoint && firstWithoutKey !== undefined) {
           const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
           if (why) throw new Error(why);

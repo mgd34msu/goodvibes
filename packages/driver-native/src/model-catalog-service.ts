@@ -18,7 +18,7 @@ import { ConnectionListError, readConnectionModels, whySilent } from './connecti
 import knownModels from './known-models.json.gz' with { type: 'file' };
 import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
-import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
+import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import type { KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './saved-json.ts';

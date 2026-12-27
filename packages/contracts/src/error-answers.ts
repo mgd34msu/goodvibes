@@ -91,6 +91,19 @@ export const noProviderFor = (model: string): string =>
 
 export const saysNoProvider = (text: string): boolean => / belongs to a provider that is not set up here\. /.test(text);
 
+/** What a provider needs beside its key, such as a project, is missing. `what` is a sentence that says so. */
+export const settingMissing = (what: string): string => `${what} Enter it in the list of providers.`;
+
+/** The same for one that can't be right. */
+export const settingWrong = (what: string): string => `${what} Correct it in the list of providers.`;
+
+/** The provider doesn't let what signs in use this project, or doesn't know the project at all. */
+export const projectRefused = (who: string, project: string, status: number, said?: string): string =>
+  `${who} refused the request in the project "${project}"${said ? `: ${said.replace(/\.$/, '')}` : ''} (HTTP ${status}). If that is not the right project, correct it in the list of providers.`;
+
+/** Whether a text is one of these three. */
+export const saysProviderSetting = (text: string): boolean => / (?:enter|correct) it in the list of providers\./i.test(text);
+
 const TOOLS_FAILED = 'The agent stopped, because every tool it used failed, ';
 
 /** The agent got nowhere. `last` is why the last of its tools failed. */

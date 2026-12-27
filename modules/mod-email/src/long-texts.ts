@@ -153,7 +153,10 @@ export class LongTexts {
     }
   }
 
-  /** Takes away what no mail has any more. Nothing waits for it, and what is left over goes the next time. */
+  /**
+   * Takes away what no mail has any more, nor what was sent and may have gone out. Nothing waits for it, and what is left
+   * over goes the next time.
+   */
   clear(): void {
     if (this.isClearing) return;
     this.isClearing = true;
@@ -171,7 +174,8 @@ export class LongTexts {
          SELECT MIN(text_id) FROM mod_email_text_pieces
          UNION ALL SELECT (SELECT MIN(text_id) FROM mod_email_text_pieces WHERE text_id > texts.id) FROM texts WHERE texts.id IS NOT NULL
        )
-       SELECT id FROM texts WHERE id IS NOT NULL AND id NOT IN (SELECT text_rest FROM mod_emails WHERE text_rest IS NOT NULL)`,
+       SELECT id FROM texts WHERE id IS NOT NULL AND id NOT IN (SELECT text_rest FROM mod_emails WHERE text_rest IS NOT NULL)
+         AND id NOT IN (SELECT sending_json ->> 'text_rest' FROM mod_email_sendings WHERE sending_json ->> 'text_rest' IS NOT NULL)`,
     ).all().filter(({ id }) => !this.held.has(id));
     if (unused.length === 0) return;
     const removeOne = this.db.query(

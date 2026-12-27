@@ -72,8 +72,15 @@ export interface ProgramSignIn {
   readonly error?: string | undefined;
   readonly startedAt: number;
   readonly endsAt: number;
-  /** Another device started it: this one only learns that it runs. */
+  /** Another device started it: this one only learns that it runs, and can cancel it. */
   readonly isElsewhere?: boolean | undefined;
+}
+
+export const SIGN_IN_ELSEWHERE = 'A sign-in is running on another device.';
+
+/** The one that runs, when another device started it. */
+export function signInElsewhere({ signIn }: { readonly signIn?: ProgramSignIn | undefined }): ProgramSignIn | undefined {
+  return signIn?.isElsewhere && !isSignInOver(signIn) ? signIn : undefined;
 }
 
 export type SignInAnswer =
@@ -217,7 +224,7 @@ export function isMcpServerLeaving({ afterCalls }: Pick<McpServerStanding, 'afte
   return afterCalls === 'remove';
 }
 
-export function isSigningIn({ signIn }: McpServerSignIn): boolean {
+export function isSigningIn({ signIn }: { readonly signIn?: ProgramSignIn | undefined }): boolean {
   return signIn !== undefined && !isSignInOver(signIn);
 }
 
@@ -230,7 +237,7 @@ export function offersSignIn({ needsSignIn, signIn }: McpServerSignIn): boolean 
 export function mcpServerSignInLine(server: McpServerSignIn): string | undefined {
   const { needsSignIn, needsKey, signedIn, signIn } = server;
   if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
-  if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
+  if (signIn && isSigningIn(server)) return signIn.isElsewhere ? SIGN_IN_ELSEWHERE : signIn.message ?? 'Signing in…';
   if (needsKey === 'refused') return `The key was refused.${needsSignIn ? ' You can sign in instead.' : ''}`;
   if (needsKey) return needsSignIn ? 'Needs a sign-in or a key.' : 'Needs a key.';
   if (needsSignIn) return 'Needs a sign-in.';
@@ -342,6 +349,7 @@ export function isSignInOver(signIn: Pick<ProgramSignIn, 'state'>): boolean {
 
 /** One line on the account of a program. The email is left to the client, which shows it when asked. */
 export function programAccountLine(account: ProgramAccountStatus): string {
+  if (isSigningIn(account)) return signInElsewhere(account) ? SIGN_IN_ELSEWHERE : 'A sign-in is running.';
   switch (account.state) {
     case 'signed-in':
       return ['Signed in', account.plan ? `with ${account.plan}` : '', account.detail].filter(Boolean).join(' ');
@@ -363,6 +371,11 @@ export const ACCOUNT_STATE_LABELS: Record<ProgramAccountStatus['state'], string>
   unknown: 'not known',
   'not-installed': 'not installed',
 };
+
+/** The same in two or three words, for a list. */
+export function accountStateLabel(account: ProgramAccountStatus): string {
+  return isSigningIn(account) ? 'signing in' : ACCOUNT_STATE_LABELS[account.state];
+}
 
 /** A link a client may open or copy: a page on the web and nothing else. */
 export function isSignInLink(value: string): boolean {

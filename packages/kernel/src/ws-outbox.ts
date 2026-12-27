@@ -3,7 +3,7 @@
  * there soon, however slow its line is and however much is on its way to it. No client is let go for being slow, only one
  * that takes nothing at all any more.
  */
-import { unrefTimer, WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_CHUNKS, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS } from '@goodvibes/contracts';
+import { unrefTimer, WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_CHUNKS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
 import type { LongJson } from '@goodvibes/contracts/long-json';
 import { Pace } from '@goodvibes/sandbox';
 import { ClientPace, GONE_AFTER_MS, TOLD_SOON } from './client-pace.ts';
@@ -49,7 +49,7 @@ const LOOK_EVERY_MS = 10_000;
 
 /** In JSON a character takes six at most. */
 const mostCharsOf = (message: Message): number =>
-  (typeof message === 'string' ? message.length : Math.min(message.leastChars * 6, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS));
+  (typeof message === 'string' ? message.length : Math.min(message.leastChars * 6, WEBSOCKET_MAX_MESSAGE_CHARS));
 
 interface Waiting {
   /** Missing for one that waits on the disk. */

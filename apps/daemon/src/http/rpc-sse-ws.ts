@@ -7,7 +7,6 @@ import {
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
-  MAX_RPC_CALL_BYTES,
   STREAM_FILES_CHARS,
   unrefTimer,
   type EventDomain,
@@ -66,12 +65,11 @@ import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
-import { rpcParts, type RpcBody } from './rpc-parts.ts';
+import { callOfRequest, readCall, rpcParts, type ReadCall } from './rpc-parts.ts';
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
-  MAX_RPC_BODY_BYTES,
-  readBoundedRequestBytes,
+  readRequestPieces,
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
@@ -101,6 +99,9 @@ async function takesLongerThan(work: Promise<unknown>, ms: number): Promise<bool
     clearTimeout(timer);
   }
 }
+
+const tooLarge = (err: BodyTooLargeError): Response =>
+  Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413, headers: { connection: 'close' } });
 
 function* partsOf(head: string, json: string | LongJson): Generator<string> {
   yield head;
@@ -1174,15 +1175,16 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
-      // What came through the relay is whole already: it was put together before the checks there
-      const isWhole = requestRelayedStorage.getStore() === true;
-      let sent: Uint8Array;
+      // The checks of the relay saw the call as it is here
+      const relayed = callOfRequest.get(req);
+      let read: ReadCall;
       try {
-        sent = await readBoundedRequestBytes(req, isWhole ? MAX_RPC_CALL_BYTES : MAX_RPC_BODY_BYTES);
+        if (relayed !== undefined) read = { ok: true, call: relayed };
+        // Parts that are named here were not named to those checks
+        else if (requestRelayedStorage.getStore() === true) read = await readCall(await readRequestPieces(req));
+        else read = await rpcParts.read(await readRequestPieces(req));
       } catch (err) {
-        if (err instanceof BodyTooLargeError) {
-          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } }));
-        }
+        if (err instanceof BodyTooLargeError) return withCors(tooLarge(err));
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }
@@ -1201,14 +1203,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       let liveAuth = postBodyAuth;
       const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
       if (postBodyBadRelay) return withCors(postBodyBadRelay);
-      const call: RpcBody = isWhole ? { ok: true, body: sent } : rpcParts.read(sent);
-      if (!call.ok) return withCors(call.refusal);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(call.body));
-      } catch {
-        return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
-      }
+      if (!read.ok) return withCors(read.refusal);
+      const parsed = read.call;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
       }
@@ -1365,10 +1361,10 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     if (req.method === 'DELETE') return withCors(rpcParts.forget(id));
     if (req.method !== 'POST') return withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, POST, DELETE, OPTIONS' } }));
     try {
-      return withCors(rpcParts.add(id, part, Number(searchParams.get('of') ?? NaN), await readBoundedRequestBytes(req, MAX_RPC_BODY_BYTES)));
+      return withCors(rpcParts.add(id, part, Number(searchParams.get('of') ?? NaN), Buffer.concat(await readRequestPieces(req))));
     } catch (err) {
       return withCors(err instanceof BodyTooLargeError
-        ? Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } })
+        ? tooLarge(err)
         : Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
     }
   };

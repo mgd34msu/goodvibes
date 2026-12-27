@@ -94,6 +94,8 @@ export interface CarriedOut {
 const MAX_STEPS = 80_000;
 /** One that starts a script. What takes longer than that is gone through as a whole, which costs less, and what was done until then is lost. */
 const STEPS_FOR_A_SCRIPT = 5_000;
+/** What goes round gets half of what is left, but never less than that as long as there is more: what is nested is halved each time. */
+const LEAST_FOR_A_PART = 1_000;
 /** No script of more characters comes to its end that way, so that isn't tried. */
 const LONGEST_IN_STEPS = 100_000;
 const CHARS_A_STEP = 200;
@@ -796,9 +798,13 @@ class Reader {
   /** What takes more than half of the work that is left is broken off there, so that what stands behind it is still read. */
   private isEndless(it: string | ShellNode, run: () => void): boolean {
     const { limit } = this;
-    this.limit = Math.min(limit, (this.steps + limit) / 2);
+    this.limit = Math.min(limit, Math.max((this.steps + limit - this.forScripts) / 2, this.steps + LEAST_FOR_A_PART - this.forScripts));
     run();
-    if (this.isSpent) this.endless.add(it);
+    if (this.isSpent) {
+      this.endless.add(it);
+      // With the few steps that a script gets it was only long perhaps.
+      this.isCut ||= this.forScripts < 0;
+    }
     this.limit = limit;
     return this.endless.has(it);
   }

@@ -1996,7 +1996,12 @@ export function ChatView(props: {
                   </div>
                 ) : (
                   <>
-                    <span><strong>#{idx + 1}</strong> {shownMessage(item)}</span>
+                    <span>
+                      <strong>#{idx + 1}</strong> {shownMessage(item)}
+                      {item.attachments?.map(({ id, name }) => (
+                        <Fragment key={id}>{' '}<span className="gv-pill"><Paperclip size={11} /> {name}</span></Fragment>
+                      ))}
+                    </span>
                     <div className="gv-row">
                       {!item.ownTurn && <button
                         type="button"

@@ -206,18 +206,21 @@ function withRealFolder<T>(path: string, use: (at: string) => T): T {
 function removeSecondNames({ path, target }: StandInFolder): void {
   const names = namesIn(path);
   if (names.length === 0) return;
-  try {
-    withRealFolder(target, (real) => {
-      for (const name of names) {
-        for (const at of [path, real]) {
-          const second = join(at, `.${name}.from-command`);
-          const st = lstatOrNull(second);
-          if (!st?.isFile()) continue;
-          const files = [join(path, name), join(real, name)].map(lstatOrNull);
-          if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
-        }
+  const removeIn = (folders: readonly string[]): void => {
+    for (const name of names) {
+      for (const at of folders) {
+        const second = join(at, `.${name}.from-command`);
+        const st = lstatOrNull(second);
+        if (!st?.isFile()) continue;
+        const files = folders.map((folder) => lstatOrNull(join(folder, name)));
+        if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
       }
-    });
+    }
+  };
+  try {
+    // A command that has made nothing in a missing folder leaves none there.
+    if (lstatOrNull(target)) withRealFolder(target, (real) => removeIn([path, real]));
+    else removeIn([path]);
   } catch {
     // The folder can't be reached. Whoever carries the files over says so.
   }

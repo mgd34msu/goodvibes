@@ -6,14 +6,10 @@ import {
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
-import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
+import { usePinnedModels } from '../lib/use-pinned-models.ts';
 import { whenBack } from '../lib/when-back.ts';
 import { ListEnd } from './ListEnd.tsx';
-
-export const PINNED_MODELS_STORAGE_KEY = 'gv_pinned_models';
-export const RECENT_MODELS_STORAGE_KEY = 'gv_recent_models';
-const MAX_RECENT_MODELS = 8;
 
 const SUBSCRIPTION_PROVIDER_IDS = new Set([
   'anthropic',
@@ -54,26 +50,6 @@ export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id
       ? entry.name.trim()
       : '';
   return candidate || entry.id;
-}
-
-function loadStoredModelList(key: string): string[] {
-  const raw = safeGetLocalStorage(key);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of parsed) {
-      if (typeof item === 'string' && item.trim() && !seen.has(item.trim())) {
-        seen.add(item.trim());
-        out.push(item.trim());
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
 }
 
 function shouldAutoFocusModelSearch(): boolean {
@@ -124,8 +100,7 @@ export function ModelPicker(props: {
   const [isReading, setIsReading] = useState(false);
   const [lists, setLists] = useState<ModelLists>({});
   const [problem, setProblem] = useState<string | undefined>();
-  const [pinnedModels, setPinnedModels] = useState<string[]>(() => loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
-  const [recentModels, setRecentModels] = useState<string[]>(() => loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
+  const { pinned: pinnedModels, recent: recentModels, toggle: togglePinModel, noteChosen, problem: pinProblem } = usePinnedModels(client, open);
   /** Asking the providers anew is for a connection that may do everything. */
   const canRefresh = mayDoEverything(useRights());
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -135,29 +110,13 @@ export function ModelPicker(props: {
 
   const pinnedSet = useMemo(() => new Set(pinnedModels), [pinnedModels]);
 
-  const togglePinModel = useCallback((modelId: string): void => {
+  const recordAndSelectModel = (modelId: string): void => {
     const trimmed = modelId.trim();
     if (!trimmed) return;
-    setPinnedModels((prev) => {
-      const next = prev.includes(trimmed)
-        ? prev.filter((id) => id !== trimmed)
-        : [trimmed, ...prev];
-      safeSetLocalStorage(PINNED_MODELS_STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  const recordAndSelectModel = useCallback((modelId: string): void => {
-    const trimmed = modelId.trim();
-    if (!trimmed) return;
-    setRecentModels((prev) => {
-      const next = [trimmed, ...prev.filter((id) => id !== trimmed)].slice(0, MAX_RECENT_MODELS);
-      safeSetLocalStorage(RECENT_MODELS_STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
+    noteChosen(trimmed);
     onSelectModel(trimmed);
     onClose();
-  }, [onSelectModel, onClose]);
+  };
 
   /** Takes over the models of all providers. */
   const applyCatalog = useCallback(({ models, reports, modelsDevProblem, fetchedAt }: CatalogAnswer): void => {
@@ -193,8 +152,6 @@ export function ModelPicker(props: {
       setDiscovering(false);
       return undefined;
     }
-    setPinnedModels(loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
-    setRecentModels(loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
     if (!client) return undefined;
     const reqClient = client;
     let cancelled = false;
@@ -425,7 +382,7 @@ export function ModelPicker(props: {
 
   /** Which lists are not the ones there are now, and why. */
   const listNotice = activeProvider && listNotices(lists)[activeProvider.id.toLowerCase()];
-  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].filter(Boolean);
+  const missing = [problem, !(q && visibleModels.length > 0) && listNotice, !q && detailsNotice(lists)].flatMap((sentence) => sentence || []);
 
   const isAsking = discovering || isReading || !isLoaded;
 
@@ -578,6 +535,7 @@ export function ModelPicker(props: {
                 </button>
               )}
             </div>
+            {pinProblem && <div className="gv-banner-warn" role="alert">{pinProblem}</div>}
             <div className="gv-model-list">
               {!q && isUnlisted && (
                 <div className="gv-banner-warn" role="status">

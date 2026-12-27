@@ -832,7 +832,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     const ctrl = new BrowserController(undefined, fetch, {
       cdpBaseUrl: `http://127.0.0.1:${mockCdp.port}`,
       taintLedger,
-      secretResolver: (k) => (k === 'browser.shop.example.test.api_token' ? liveSecret : undefined),
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
     });
     try {
@@ -849,8 +848,8 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       expect(afterSnap).toContain('https://shop.example.test/checkout');
       expect(afterSnap).not.toContain(liveSecret);
 
-      // 3. Arm secret containment via secretFill and verify contained snapshotControls & snapshot record scrubbed metadata without leaking the live secret
-      await ctrl.secretFill(page.pageId, '#apiToken', 'browser.shop.example.test.api_token', { expectedSite: 'shop.example.test' });
+      // 3. Arm secret containment and verify contained snapshotControls & snapshot record scrubbed metadata without leaking the live secret
+      expect((await ctrl.fillSecretBatch(page.pageId, [{ fieldName: 'number', selector: '#apiToken', value: liveSecret }])).ok).toBe(true);
       taintLedger.clear('sess-f3');
       await ctrl.snapshotControls(page.pageId, 'sess-f3');
       const afterContainedSnapControls = taintLedger.getSources('sess-f3').map((s) => s.text).join('\n');
@@ -872,7 +871,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     }
   });
 
-  test('fillSecretBatch and secretFill refuse camelCase unsafe identifiers and bounded isCred non-credential substrings while allowing real credential inputs', async () => {
+  test('fillSecretBatch refuses to put a card into fields for something else, also with camelCase names', async () => {
     const fakeLocation = {
       href: 'https://shop.example.test/checkout',
       origin: 'https://shop.example.test',
@@ -894,16 +893,8 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     });
 
     const elements: Record<string, ReturnType<typeof makeInput>> = {
-      '#searchToken': makeInput({ id: 'searchToken', name: 'searchToken' }),
-      '#commentPassword': makeInput({ id: 'commentPassword', name: 'commentPassword' }),
-      '#chatSecret': makeInput({ id: 'chatSecret', name: 'chatSecret' }),
       '#searchQuery': makeInput({ id: 'searchQuery', name: 'searchQuery' }),
       '#chatMessage': makeInput({ id: 'chatMessage', name: 'chatMessage' }),
-      '#footpath': makeInput({ id: 'footpath', name: 'footpath' }),
-      '#spotprice': makeInput({ id: 'spotprice', name: 'spotprice' }),
-      '#notpassed': makeInput({ id: 'notpassed', name: 'notpassed' }),
-      '#apiToken': makeInput({ id: 'apiToken', name: 'apiToken' }),
-      '#otpCode': makeInput({ id: 'otpCode', name: 'otpCode' }),
     };
 
     const mockCdp = buildInteractiveMockDomServer(() => ({
@@ -919,21 +910,12 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
 
     const ctrl = new BrowserController(undefined, fetch, {
       cdpBaseUrl: `http://127.0.0.1:${mockCdp.port}`,
-      secretResolver: (k) => (k === 'browser.shop.example.test.secret' ? 'synth_secret_val_42' : undefined),
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
     });
     try {
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-f7');
 
-      // CamelCase unsafe inputs and incidental substring matches MUST be refused by secretFill
-      for (const badSel of ['#searchToken', '#commentPassword', '#chatSecret', '#footpath', '#spotprice', '#notpassed']) {
-        await expect(
-          ctrl.secretFill(page.pageId, badSel, 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' }),
-        ).rejects.toThrow();
-        expect(elements[badSel]!.value).toBe('');
-      }
-
-      // CamelCase unsafe inputs MUST also be refused by fillSecretBatch with verifyPaymentFields: true
+      // CamelCase unsafe inputs MUST be refused by fillSecretBatch with verifyPaymentFields: true
       for (const badPaySel of ['#searchQuery', '#chatMessage']) {
         const res = await ctrl.fillSecretBatch(
           page.pageId,
@@ -943,13 +925,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         expect(res.ok).toBe(false);
         expect(elements[badPaySel]!.value).toBe('');
       }
-
-      // Legitimate camelCase credential inputs MUST succeed
-      await ctrl.secretFill(page.pageId, '#apiToken', 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' });
-      expect(elements['#apiToken']!.value).toBe('synth_secret_val_42');
-
-      await ctrl.secretFill(page.pageId, '#otpCode', 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' });
-      expect(elements['#otpCode']!.value).toBe('synth_secret_val_42');
 
       await ctrl.close(page.pageId);
     } finally {

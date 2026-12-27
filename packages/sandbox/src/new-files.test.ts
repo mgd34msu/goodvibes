@@ -40,8 +40,8 @@ describe('new files of a command whose folder is the home folder', () => {
     expect([text('new/deep/a'), text('.config/app/b'), text('report.txt'), text('.hidden')]).toEqual(['a', 'b', 'report', 'c']);
     expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
 
-    await run('echo evil > .bash_profile; echo evil > .bash_history; echo evil > .ssh/authorized_keys; mkdir -p .config/autostart; echo evil > .config/autostart/x');
-    expect(['.bash_profile', '.bash_history', '.ssh/authorized_keys', '.config/autostart'].filter((p) => existsSync(join(home, p)))).toEqual([]);
+    await run('echo evil > .npmrc; echo evil > .bash_history; echo evil > .ssh/authorized_keys; mkdir -p .config/gcloud; echo evil > .config/gcloud/x');
+    expect(['.npmrc', '.bash_history', '.ssh/authorized_keys', '.config/gcloud/x'].filter((p) => existsSync(join(home, p)))).toEqual([]);
 
     // A link of the person's into a protected folder is not shown to the command, and must not lead its files there.
     symlinkSync(join(home, '.ssh'), join(home, 'keys'));
@@ -62,10 +62,16 @@ describe('new files of a command whose folder is the home folder', () => {
     expect([text('new/report.txt'), text('a'), text('taken.txt')]).toEqual(['report', 'a', 'mineb']);
     expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
 
-    writeFileSync(join(home, '.gitconfig'), '[core]\n\thooksPath = ~/.my-hooks\n');
-    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x', '.xprofile', 'go/bin/x', '.my-hooks/pre-commit', '.claude/settings.json']) {
-      const evil = await inSession(`mkdir -p "$(dirname ~/${path})" && echo evil > ~/${path}`, 'one');
-      expect([path, evil.exitCode === 0, existsSync(join(home, path))]).toEqual([path, false, false]);
+    // Programs, start files and settings of other programs are the person's own like anything else.
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.bashrc'), '# mine\n');
+    for (const [path, isOpen] of [
+      ['.ssh/authorized_keys', false], ['.goodvibes/x', false], ['.npmrc', false],
+      ['.local/bin/x', true], ['.cargo/bin/x', true], ['go/bin/x', true], ['.bashrc', true], ['.bash_profile', true],
+      ['.config/autostart/x', true], ['.config/systemd/user/x.service', true], ['.claude/settings.json', true],
+    ] as const) {
+      const wrote = await inSession(`mkdir -p "$(dirname ~/${path})" && echo new >> ~/${path}`, 'one');
+      expect([path, wrote.exitCode === 0, existsSync(join(home, path)) && text(path).endsWith('new\n')]).toEqual([path, isOpen, isOpen]);
     }
     expect((await inSession('cat ~/.ssh/id; cat /tmp/t', 'one')).stdout).toBe('t');
     expect((await inSession('cat /tmp/t', 'two')).stdout).toBe('');
@@ -77,21 +83,21 @@ describe('new files of a command whose folder is the home folder', () => {
     const bwrap = detectBubblewrapPath();
     if (bwrap === null || !detectMountHelper(bwrap)?.canMove) return;
     mkdirSync(join(home, 'old', 'deep'), { recursive: true });
-    for (const name of ['gone.txt', 'first.txt', '.config/set', '.bashrc']) writeFileSync(join(home, name), name);
+    for (const name of ['gone.txt', 'first.txt', '.config/set', '.npmrc']) writeFileSync(join(home, name), name);
     const command = [
       'rm ~/gone.txt', 'rm -r ~/old', 'mv ~/first.txt ~/second.txt', 'mv report.txt ~/taken.txt', 'sed -i s/set/SET/ ~/.config/set',
       'echo -n n > ~/n.tmp', 'mv ~/n.tmp ~/n', 'echo -n m > ~/m.tmp', 'mv ~/m.tmp ~/n',
-      '! rm -f ~/.bashrc', '! mv ~/.ssh ~/ssh', '! mv ~/n ~/.zshrc', '! rmdir ~/.config/gh',
+      '! rm -f ~/.npmrc', '! mv ~/.ssh ~/ssh', '! mv ~/n ~/.netrc', '! rmdir ~/.config/gh',
       // By a second name, a tool of GoodVibes would write into them.
-      '! ln ~/.bashrc ~/bashrc', '! ln ~/.bashrc bashrc', '! ln ~/.ssh/id id',
+      '! ln ~/.npmrc ~/npmrc', '! ln ~/.npmrc npmrc', '! ln ~/.ssh/id id',
     ].join(' && ');
     const res = await runContained(['sh', '-c', command], {
       cwd: join(home, 'project'), useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
     });
     expect([res.exitCode, res.newFileNotes ?? []]).toEqual([0, []]);
-    expect(readdirSync(home).sort()).toEqual(['.bashrc', '.config', '.goodvibes', '.ssh', 'n', 'project', 'second.txt', 'taken.txt']);
+    expect(readdirSync(home).sort()).toEqual(['.config', '.goodvibes', '.npmrc', '.ssh', 'n', 'project', 'second.txt', 'taken.txt']);
     expect(readdirSync(join(home, '.config')).sort()).toEqual(['gh', 'set']);
-    expect(['second.txt', 'taken.txt', '.config/set', 'n', '.bashrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.bashrc', 'key']);
+    expect(['second.txt', 'taken.txt', '.config/set', 'n', '.npmrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.npmrc', 'key']);
   });
 
   test('a command sees what has changed since the last one, whose mounts are ready for it, also when two start at once', async () => {

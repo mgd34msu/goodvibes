@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { notEntered, SignInNeededError } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import {
@@ -48,7 +49,6 @@ import {
   fillSecretBatchImpl,
   readHistoryImpl,
   screenshotImpl,
-  secretFillImpl,
   snapshotImpl,
 } from './controller-secrets.ts';
 import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
@@ -59,6 +59,7 @@ import {
   type SecretFillBatchResult,
   type SecretFillTarget,
 } from './secret-fill.ts';
+import type { SavedTexts } from './saved-texts.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type {
   BrowserFailureRemediationResult,
@@ -107,9 +108,7 @@ export class BrowserController {
   private readonly guard: CardFieldGuard;
   private readonly chromiumManager: ManagedChromiumManager;
   private configuredCdpBaseUrl?: string | undefined;
-  private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  private readonly whyNoSecret?: ((key: string) => string) | undefined;
+  private readonly savedTexts?: SavedTexts | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
@@ -123,10 +122,7 @@ export class BrowserController {
     private readonly fetchImpl: BrowserFetchLike = fetch,
     options?: {
       readonly cdpBaseUrl?: string | undefined;
-      readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-      readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-      /** Says for a person why the two above have nothing for a key. */
-      readonly whyNoSecret?: ((key: string) => string) | undefined;
+      readonly savedTexts?: SavedTexts | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       /** Whether a session's level runs an action without asking the user or the decision model. */
@@ -143,9 +139,7 @@ export class BrowserController {
     this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
-    this.secretResolver = options?.secretResolver;
-    this.secretResolverAsync = options?.secretResolverAsync;
-    this.whyNoSecret = options?.whyNoSecret;
+    this.savedTexts = options?.savedTexts;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
     this.runsWithoutAsking = options?.runsWithoutAsking;
@@ -193,7 +187,7 @@ export class BrowserController {
     const cleanUrl = this.scrubForPage(safe.toString(), pageId, sessionId);
     let markedUrl = cleanUrl;
     if (rawHasUserinfo) {
-      // Preserve a credential-free userinfo marker so secretFill / fillCard / checkout verification
+      // Preserve a credential-free userinfo marker so fillCard / checkout verification
       // fail closed on URLs carrying embedded userinfo without leaking real credentials.
       try {
         const marked = new URL(cleanUrl);
@@ -688,9 +682,6 @@ export class BrowserController {
       guard: this.guard,
       chromiumManager: this.chromiumManager,
       fetchImpl: this.fetchImpl,
-      secretResolver: this.secretResolver,
-      secretResolverAsync: this.secretResolverAsync,
-      whyNoSecret: this.whyNoSecret,
       judgmentPort: this.judgmentPort,
       runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
@@ -1061,21 +1052,22 @@ export class BrowserController {
       readonly sessionId?: string | undefined;
       readonly secretFieldNames?: readonly string[] | undefined;
       readonly verifyPaymentFields?: boolean | undefined;
-      readonly requireCredentialInput?: boolean | undefined;
       readonly expectedOrigin?: string | undefined;
     },
   ): Promise<SecretFillBatchResult> {
     return fillSecretBatchImpl(this.getHost(), pageId, entries, sessionIdOrOpts);
   }
 
-  async secretFill(
-    pageId: string,
-    selector: string,
-    secretKey: string,
-    options: { readonly expectedSite: string },
-  ): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
-    this.assertNotAtBank(pageId);
-    return secretFillImpl(this.getHost(), pageId, selector, secretKey, options);
+  /** The names of what the user has saved, for `typed`. */
+  savedNames(): readonly string[] {
+    return this.savedTexts?.names() ?? [];
+  }
+
+  /** What is to be typed: the text itself, or what the user has saved under a name. */
+  async typed({ text, saved }: { readonly text?: string | undefined; readonly saved?: string | undefined }): Promise<string | undefined> {
+    if (saved === undefined) return text;
+    if (!this.savedTexts) throw new SignInNeededError(notEntered(saved));
+    return this.savedTexts.find(saved);
   }
 
   async screenshot(pageId: string, readerSessionId?: string): Promise<{ readonly mimeType: string; readonly dataBase64: string }> {

@@ -25,7 +25,7 @@ import {
   type NewAgent,
   type OtherMachine,
 } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, isAtWork, type FleetNodeRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, isAtWork, mayCall, type FleetNodeRecord } from '@goodvibes/contracts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
 import { askFirst } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type Row, type View as PagesView } from './pages.ts';
@@ -157,7 +157,7 @@ class FleetScreen extends PagesScreen<Page> {
   private agentView(node: FleetNodeRecord): View {
     const { sessionId, status, label } = node;
     const elsewhere = sessionId === undefined ? undefined : elsewhereLine(this.client.getState(), sessionId);
-    const mayControl = this.client.getState().rights !== 'chats' && !isOnlyWatched(node);
+    const mayControl = mayCall(this.client.getState().rights, 'fleet.stop') && !isOnlyWatched(node);
     return {
       title: label,
       lines: [{ text: `${this.about(node)} · ${this.stateOf(node)}` }, ...(elsewhere ? [{ text: elsewhere }] : [])],

@@ -68,7 +68,6 @@ import {
   shortenCrashFile,
   StandInFolders,
   untilSandboxIsKnown,
-  useAgentFolders,
   verifyHomeCustody,
   whyNoRoom,
   writeFileAtomic,
@@ -201,6 +200,7 @@ import { mcpKeyPlaces } from './mcp-keys.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
+import { isOfPinnedModels } from './pinned-models.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { PreviewGates } from './preview-gates.ts';
 import { overTailscale } from './preview-over-tailscale.ts';
@@ -1229,11 +1229,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (existing.size === 0) settingSubscribers.delete(key);
       };
     };
+    const pinnedModelsNotice = new ChangeNotice(() => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'pinnedModels' });
+    });
     const notifySettingChanged = (key: string, newValue: unknown): void => {
       if (key === 'permissions.mode' || key === 'autonomy.level' || key.startsWith('cloudflare.')) {
         auth.invalidateAuthCache();
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
+      if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1311,7 +1315,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
-    cleanupRefs.forgetAgentFolders = useAgentFolders(() => programAccounts.agentFolders());
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
       programAccounts.noteWhatReferencesAreFor();

@@ -1,18 +1,11 @@
-import { PageTrail, readUtf8Or } from '@goodvibes/contracts';
-import { readBoundedJsonStrict, readFittingJson } from '@goodvibes/sandbox';
+import { charactersInSteps, PageTrail, readUtf8Or } from '@goodvibes/contracts';
+import { doInSteps, readBoundedJsonStrict, readFittingJson } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
 import type { EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
-import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
+import { DEEPEST_PART, readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
-import {
-  cutText,
-  MailTextError,
-  MAX_TEXT_BYTES,
-  noteMissing,
-  readLongTextJson,
-  type MissingText,
-} from './mail-text.ts';
+import { MailTextError, noteMissing, readLongTextJson, type MissingText } from './mail-text.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type ReceivedAttachment } from './received-attachments.ts';
 
@@ -98,10 +91,6 @@ interface GmailPart extends MailPart {
   readonly raw: GmailMessagePart;
 }
 
-const MAX_GMAIL_PART_DEPTH = 32;
-/** As base64 this is a little more than the longest text that is kept, so that a cut is noticed. */
-const MAX_BASE64_BYTES = Math.ceil(MAX_TEXT_BYTES / 3) * 4 + 1024;
-
 function headerOf(part: GmailMessagePart, name: string): string {
   return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
 }
@@ -121,7 +110,7 @@ function gmailPart(raw: GmailMessagePart, depth = 0): GmailPart {
     ...(raw.filename ? { filename: raw.filename } : {}),
     ...(/^\s*attachment\b/i.test(headerOf(raw, 'content-disposition')) ? { isAttached: true } : {}),
     ...(contentId ? { contentId } : {}),
-    ...(isWrapper ? { parts: depth < MAX_GMAIL_PART_DEPTH ? (raw.parts ?? []).map((child) => gmailPart(child, depth + 1)) : [] } : {}),
+    ...(isWrapper ? { parts: depth < DEEPEST_PART ? (raw.parts ?? []).map((child) => gmailPart(child, depth + 1)) : [] } : {}),
   };
 }
 
@@ -136,7 +125,7 @@ export async function readGmailContent(
   return readMailContent(gmailPart(payload), async ({ raw }) => {
     const data = raw.body?.data || (raw.body?.attachmentId ? await loadPart(raw.body.attachmentId) : '');
     // Gmail hands on most texts as UTF-8 and still names the character set they came in.
-    return data === undefined ? undefined : cutText(readUtf8Or(Buffer.from(data, 'base64url'), charsetOf(raw)));
+    return data === undefined ? undefined : { text: await doInSteps(charactersInSteps(Buffer.from(data, 'base64url'), charsetOf(raw), readUtf8Or)) };
   });
 }
 
@@ -203,11 +192,10 @@ export async function fetchGmailMail(
         await resp.body?.cancel().catch(() => {});
         throw new MailTextError('refused', resp.status === 429 || resp.status >= 500);
       }
-      return ((await readLongTextJson(resp, MAX_BASE64_BYTES)) as { data?: string }).data ?? '';
+      return ((await readLongTextJson(resp, 'Gmail')) as { data?: string }).data ?? '';
     } catch (err) {
-      const fault = err instanceof MailTextError ? err : undefined;
-      if (options.mayWait && fault?.mayPass !== false) throw err;
-      isIncomplete ||= fault?.missing !== 'too-long';
+      if (options.mayWait && !(err instanceof MailTextError && !err.mayPass)) throw err;
+      isIncomplete = true;
       return undefined;
     }
   };
@@ -224,7 +212,7 @@ export async function fetchGmailMail(
     isIncomplete = true;
   } else {
     try {
-      mail = (await readLongTextJson(resp, MAX_BASE64_BYTES)) as GmailMessageJson;
+      mail = (await readLongTextJson(resp, 'Gmail')) as GmailMessageJson;
       content = await readGmailContent(mail?.payload ?? {}, loadPart);
       if (content.isUnread && !content.hasText) missing = 'refused';
     } catch (err) {
@@ -232,7 +220,7 @@ export async function fetchGmailMail(
       // An answer that broke off early, or a mail that can wait for a better moment
       if ((!fault && !mail) || (fault?.mayPass !== false && options.mayWait)) return 'failed';
       missing = fault?.missing ?? 'refused';
-      isIncomplete = missing !== 'too-long';
+      isIncomplete = true;
     }
   }
   if (missing && !mail) {

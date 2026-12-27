@@ -55,8 +55,8 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer,
+  cleanRpcOutputForPrincipal,
   isAdminPrincipal, isPeerPrincipal,
-  isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
@@ -79,6 +79,7 @@ import {
 } from './mcp-manager.ts';
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
+import { pinModels, pinnedModels, takeChosenModels, unpinModels } from './pinned-models.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
   emitPluginChangedEvent,
@@ -99,6 +100,7 @@ const signedInTo = (service: string, key: string): string =>
 
 /** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
 const WAIT_FOR_PLUGINS = z.boolean().optional();
+const ModelIdSchema = z.string().trim().min(1);
 
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -247,19 +249,6 @@ export function registerProviderRpcs(
         })),
         ...pluginProviders,
       ];
-      if (isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) {
-        // Enough to choose a model. Addresses and keys are for who may set a provider up.
-        return {
-          providers: providers.map((p) => ({
-            id: p.id,
-            ...('displayName' in p ? { displayName: p.displayName } : { name: p.name }),
-            configured: p.configured,
-            defaultModels: p.defaultModels,
-            ...('localOnly' in p ? { localOnly: p.localOnly } : {}),
-            ...('accountModelsOnly' in p ? { accountModelsOnly: p.accountModelsOnly } : {}),
-          })),
-        };
-      }
       return { providers: providers.map((p) => (!p.configured || ('hold' in p && p.hold) ? p : { ...p, hold: nativeDriver?.keyHold(p.id) })) };
     },
   });
@@ -1166,8 +1155,8 @@ export function registerProviderRpcs(
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      assertPluginSurfaceCaller();
-      return {
+      const caller = assertPluginSurfaceCaller();
+      return cleanRpcOutputForPrincipal({
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
           panelId: panel.id,
@@ -1176,7 +1165,7 @@ export function registerProviderRpcs(
           ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
           ...(panel.description !== undefined ? { description: panel.description } : {}),
         })),
-      };
+      }, caller);
     },
   });
 
@@ -1254,9 +1243,9 @@ export function registerProviderRpcs(
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller();
+      const caller = assertPluginSurfaceCaller();
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
-      return sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
     },
   });
 
@@ -1270,8 +1259,8 @@ export function registerProviderRpcs(
       limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
     }),
     handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
-      assertPluginSurfaceCaller();
-      return { rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) };
+      const caller = assertPluginSurfaceCaller();
+      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
     },
   });
 
@@ -1418,6 +1407,31 @@ export function registerProviderRpcs(
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
       }, call?.signal);
       return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'models.pinned',
+    riskClass: 'read',
+    description: 'The models that are pinned, and those that were chosen last for a chat',
+    inputSchema: z.object({}).optional(),
+    handler: async () => pinnedModels(sink),
+  });
+
+  ctx.registerRpc({
+    method: 'models.pin',
+    riskClass: 'write',
+    description: 'Pin models, so that they stand first in the list of every app, or take them down from there',
+    inputSchema: z.object({
+      models: z.array(ModelIdSchema),
+      pinned: z.boolean(),
+      chosen: z.array(ModelIdSchema).optional().describe('Models that were chosen last, the newest first, where an app has kept them itself so far'),
+    }),
+    handler: async ({ models, pinned, chosen }) => {
+      if (pinned) pinModels(daemon, models);
+      else unpinModels(daemon, models);
+      if (chosen) takeChosenModels(daemon, chosen);
+      return pinnedModels(sink);
     },
   });
 

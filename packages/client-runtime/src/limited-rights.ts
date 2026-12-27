@@ -3,7 +3,7 @@ import { MAY_ONLY, type LimitedRights } from '@goodvibes/contracts';
 import type { GoodVibesClient } from './client.ts';
 import type { ClientRuntimeState } from './state-reducer.ts';
 
-export const limitedLine = (rights: LimitedRights): string => MAY_ONLY[rights];
+export const limitedLine = (rights: LimitedRights): string => MAY_ONLY[rights.kind];
 
 /** The state once the service has sent it. A connection is there a moment before that, when its rights aren't known yet. */
 export function whenLoaded(client: Pick<GoodVibesClient, 'getState' | 'subscribeState'>): Promise<ClientRuntimeState> {

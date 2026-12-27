@@ -585,6 +585,7 @@ export function populateOptInCatalog(deps: {
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringModels();
       authoritySync.applyClusterStateToLocal();
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {
@@ -716,12 +717,12 @@ export function populateOptInCatalog(deps: {
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;
-      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }, { adminOnly: true }); };
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
       eng.onRefused = ({ sessionId, note }) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
-    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }, { adminOnly: true }); },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
     onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(

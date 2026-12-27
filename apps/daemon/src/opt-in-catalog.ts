@@ -9,6 +9,7 @@ import {
   notEntered,
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
+  SignInNeededError,
   SPEECH_LANGUAGE_SETTING,
   whyNotRead,
   type GoodVibesModule,
@@ -27,7 +28,7 @@ import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
-import type { BrowserController } from '@goodvibes/mod-browser';
+import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
@@ -64,10 +65,10 @@ import type {
   WorkflowStepRunner,
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
-import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
+import { classifyCredentialScope, isBlockedInternalSecretRefKey, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
-import { canBeStoredAs, isUnresolvedSecretRefValue } from '@goodvibes/secrets';
+import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
@@ -80,8 +81,6 @@ import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import { workflowStarters } from './workflow-starters.ts';
 import { workingFolder } from './working-copies.ts';
-
-const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** Canonical encrypted-vault secret key for storing an outbound peer daemon bearer token. */
 export function peerOutboundTokenSecretKey(linkId: string): string {
@@ -121,248 +120,50 @@ function stripSecretUriPrefixes(raw: string): string {
   return cur;
 }
 
-function resolveAllowedBrowserSecretKey(key: string): string | undefined {
-  const trimmed = key.trim();
-  const canonical = stripSecretUriPrefixes(trimmed);
-  if (
-    !canonical
-    || /^[a-z][a-z0-9+.-]*:\/\//i.test(canonical)
-    || canonical.includes('://')
-    || /^(?:env|file):/i.test(canonical)
-    || !BROWSER_SECRET_KEY_RE.test(canonical)
-    || canonical === '__proto__'
-    || canonical === 'constructor'
-    || canonical === 'prototype'
-  ) {
-    return undefined;
-  }
-  const normalized = canonical.toLowerCase();
-  if (
-    normalized.startsWith('peer.')
-    || normalized.startsWith('peers.')
-    || normalized.startsWith('peer_link.')
-    || normalized.startsWith('cluster.')
-    || normalized.startsWith('oidc.')
-    || normalized.startsWith('payments.')
-    || normalized.startsWith('email.')
-    || normalized.startsWith('calendar.')
-    || normalized.startsWith('channels.')
-    || normalized.startsWith('hooks.')
-    || normalized.startsWith('push.')
-    || normalized.startsWith('mcp.')
-    || normalized.startsWith('provider.pool.')
-    || normalized.startsWith('provider.connection.')
-    || normalized.startsWith('gitlab.')
-    || normalized.startsWith('forgejo.')
-    || normalized.startsWith('bitbucket.')
-    || normalized.startsWith('azdo.')
-    || normalized.startsWith('azure_devops_')
-    || normalized.startsWith('bitbucket_')
-    || normalized.startsWith('modal_')
-    || normalized.startsWith('daytona_')
-    || normalized.startsWith('vercel_')
-    || normalized.startsWith('matrix_')
-    || normalized.startsWith('teams_')
-    || normalized.startsWith('mattermost_')
-    || normalized.startsWith('whatsapp.')
-    || normalized.startsWith('slack.')
-    || normalized.startsWith('discord.')
-    || normalized.startsWith('telegram.')
-    || normalized.startsWith('linear.')
-    || normalized.startsWith('jira.')
-    || normalized.startsWith('github.')
-    || normalized.startsWith('homeassistant.')
-    || normalized.startsWith('home_assistant.')
-    || normalized.startsWith('ha.')
-    || normalized.startsWith('stripe.')
-    || normalized.startsWith('aws.')
-    || normalized.startsWith('azure.')
-    || normalized.startsWith('gcp.')
-    || normalized.startsWith('google.')
-    || normalized.startsWith('anthropic.')
-    || normalized.startsWith('openai.')
-    || normalized.startsWith('gemini.')
-    || normalized.startsWith('elevenlabs.')
-    || normalized.startsWith('deepgram.')
-    || normalized.startsWith('cloudflare.')
-    || normalized.startsWith('tailscale.')
-    || normalized.startsWith('otel.')
-    || normalized.startsWith('goodvibes.')
-    || normalized.startsWith('embeddings.')
-    || normalized.startsWith('decision.')
-    || normalized.startsWith('goodvibes_')
-    || normalized.startsWith('otel_')
-    || normalized.startsWith('home_assistant_')
-    || normalized.startsWith('homeassistant_')
-    || normalized.startsWith('ha_')
-    || normalized.startsWith('gh_')
-    || normalized.startsWith('hf_')
-    || normalized.startsWith('smtp_')
-    || normalized.startsWith('imap_')
-    || normalized.startsWith('caldav_')
-    || normalized.startsWith('gmail_')
-    || normalized.startsWith('ntfy_')
-    || normalized.startsWith('copilot_')
-    || normalized.startsWith('searxng_')
-    || normalized.startsWith('aws_')
-    || normalized.startsWith('azure_')
-    || normalized.startsWith('gcp_')
-    || normalized.startsWith('google_')
-    || normalized.startsWith('anthropic_')
-    || normalized.startsWith('openai_')
-    || normalized.startsWith('gemini_')
-    || normalized.startsWith('github_')
-    || normalized.startsWith('gitlab_')
-    || normalized.startsWith('forgejo_')
-    || normalized.startsWith('linear_')
-    || normalized.startsWith('jira_')
-    || normalized.startsWith('op_')
-    || normalized.startsWith('stripe_')
-    || normalized.startsWith('slack_')
-    || normalized.startsWith('discord_')
-    || normalized.startsWith('telegram_')
-    || normalized.startsWith('whatsapp_')
-    || normalized.startsWith('elevenlabs_')
-    || normalized.startsWith('deepgram_')
-    || normalized.startsWith('cloudflare_')
-    || normalized.startsWith('tailscale_')
-    || /(?:^|[^a-z0-9])(?:api[-_]?key|secret[-_]?key|access[-_]?key|session[-_]?token|bot[-_]?token|app[-_]?token|app[-_]?secret|client[-_]?secret|webhook[-_]?secret|verify[-_]?token|service[-_]?account[-_]?token|auth[-_]?header|signing[-_]?secret|private[-_]?key|relay[-_]?identity|oauth[-_]?token|refresh[-_]?token)(?:$|[^a-z0-9])/.test(normalized)
-    || classifyCredentialScope(canonical)?.scope === 'daemon-needed'
-    || classifyCredentialScope(canonical.toUpperCase())?.scope === 'daemon-needed'
-    || classifyCredentialScope(normalized)?.scope === 'daemon-needed'
-  ) {
-    return undefined;
-  }
-  return canonical;
-}
-
 /**
- * Vault-only secret resolver for `mod-browser`:
- * - Strictly reads from `secretPort.get(canonical)` (NEVER falls back to `process.env`).
- * - Enforces valid vault key format, prototype-key guard, `isAllowedBrowserSecretKey`,
- *   internal prefix denylist (including `peer.*`/`peers.*`/`peer_link.*`), and case-insensitive
- *   `daemon-needed` scope rejection at EVERY hop of a bounded, cycle-checked internal ref chain.
+ * What the user has saved under Keys and Passwords, for the agent to type into pages, also where a password manager keeps
+ * it. The variables GoodVibes was started with are not among it.
  */
-export function createBrowserSecretResolver(
-  secretPort: { readonly get: (key: string) => string | undefined },
-): (key: string) => string | undefined {
-  return (key: string): string | undefined => {
-    const initialCanonical = resolveAllowedBrowserSecretKey(key);
-    if (!initialCanonical) return undefined;
-    const visited = new Set<string>([initialCanonical]);
-    let curKey = initialCanonical;
-    let authPrefix = '';
-    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
-      const raw = secretPort.get(curKey);
-      if (raw === undefined) return undefined;
-      const parsed = parseInternalVaultUriRef(raw);
-      if (!parsed) {
-        if (isSecretRefString(raw)) return undefined;
-        return `${authPrefix}${raw}`;
+export function createSavedTexts(store: {
+  readonly get: (key: string) => string | undefined;
+  readonly names: () => readonly string[];
+  /** Reads what a password manager keeps. */
+  readonly fetch?: ((place: string, isStillThere: () => boolean) => Promise<string | undefined>) | undefined;
+  readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
+}): SavedTexts {
+  // The keys GoodVibes itself uses are found too, but nobody types those into pages, so they are not offered.
+  const names = (): readonly string[] =>
+    store.names().filter((name) => classifyCredentialScope(name) === undefined && !isBlockedInternalSecretRefKey(name));
+  const find = async (asked: string): Promise<string> => {
+    const first = stripSecretUriPrefixes(asked);
+    const passed = new Set<string>();
+    let name = first;
+    let prefix = '';
+    for (;;) {
+      passed.add(name);
+      const lead = name === first ? '' : `${first} leads to ${name}. `;
+      const raw = canBeStoredAs(name) ? store.get(name) : undefined;
+      if (!raw) {
+        const saved = names();
+        const offer = saved.length === 0 ? '' : ` Saved are: ${saved.join(', ')}.`;
+        throw new SignInNeededError(`${lead}${notEntered(name)} Save it in the web app under Places, Keys and Passwords.${offer}`);
       }
-      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
-      if (isBlockedInternalVaultIndirection(raw)) return undefined;
-      const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
-      if (!nextCanonical || visited.has(nextCanonical)) return undefined;
-      visited.add(nextCanonical);
-      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
-      curKey = nextCanonical;
-    }
-    return undefined;
-  };
-}
-
-/**
- * Async vault-only secret resolver for `mod-browser` (`browser.secretFill`), applying the exact same
- * key validation, prefix denylist (including `peer.*`/`peers.*`/`peer_link.*`), and `daemon-needed`
- * scope blocks at EVERY hop of internal `secret://`/`goodvibes://` chains while asynchronously
- * dereferencing terminal vault-stored external refs (e.g. `op://`).
- */
-export function createBrowserSecretResolverAsync(
-  secretPort: {
-    readonly get: (key: string) => string | undefined;
-    readonly getAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-    readonly getRaw?: ((key: string) => string | undefined) | undefined;
-  },
-): (key: string) => Promise<string | undefined> {
-  return async (key: string): Promise<string | undefined> => {
-    const initialCanonical = resolveAllowedBrowserSecretKey(key);
-    if (!initialCanonical) return undefined;
-    const visited = new Set<string>([initialCanonical]);
-    let curKey = initialCanonical;
-    let authPrefix = '';
-    for (let hop = 0; hop <= MAX_VAULT_INDIRECTION_HOPS; hop += 1) {
-      if (secretPort.getRaw) {
-        const raw = secretPort.getRaw(curKey);
-        if (raw === undefined) return undefined;
-        const parsed = parseInternalVaultUriRef(raw);
-        if (!parsed) {
-          if (isSecretRefString(raw)) {
-            if (!secretPort.getAsync) return undefined;
-            const resolved = await secretPort.getAsync(curKey);
-            if (resolved === undefined || isSecretRefString(resolved)) return undefined;
-            return `${authPrefix}${resolved}`;
-          }
-          return `${authPrefix}${raw}`;
-        }
-        if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
-        if (isBlockedInternalVaultIndirection(raw)) return undefined;
-        const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
-        if (!nextCanonical || visited.has(nextCanonical)) return undefined;
-        visited.add(nextCanonical);
-        if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
-        curKey = nextCanonical;
+      const next = parseInternalVaultUriRef(raw);
+      if (next) {
+        prefix += next.prefix;
+        name = next.targetKey;
+        if (passed.has(name)) throw new SignInNeededError(`What is saved as ${first} leads back to ${name}. Save the password itself as ${first}.`);
         continue;
       }
-      const val = secretPort.getAsync ? await secretPort.getAsync(curKey) : secretPort.get(curKey);
-      if (val === undefined) return undefined;
-      const parsed = parseInternalVaultUriRef(val);
-      if (!parsed) {
-        if (isSecretRefString(val)) return undefined;
-        return `${authPrefix}${val}`;
-      }
-      if (hop >= MAX_VAULT_INDIRECTION_HOPS) return undefined;
-      if (isBlockedInternalVaultIndirection(val)) return undefined;
-      const nextCanonical = resolveAllowedBrowserSecretKey(parsed.targetKey);
-      if (!nextCanonical || visited.has(nextCanonical)) return undefined;
-      visited.add(nextCanonical);
-      if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
-      curKey = nextCanonical;
+      if (!isSecretRefString(raw)) return prefix + raw;
+      const isStillThere = (): boolean => store.get(name) === raw;
+      const fetched = await store.fetch?.(raw, isStillThere);
+      if (fetched !== undefined && !isSecretRefString(fetched)) return prefix + fetched;
+      if (!isStillThere()) return find(asked);
+      throw new SignInNeededError(`${lead}${whyNotRead(name, store.outsideKey?.(name))}`);
     }
-    return undefined;
   };
-}
-
-/** Why the two above find nothing for `key`: which saved key is missing, or what keeps the one it leads to from being used. */
-function whyNoBrowserSecret(
-  key: string,
-  secretPort: { readonly getRaw: (key: string) => string | undefined; readonly outsideKey: (key: string) => OutsideKey | undefined },
-): string {
-  const first = resolveAllowedBrowserSecretKey(key);
-  if (first === undefined) {
-    return `The password for a web page can't be saved as ${stripSecretUriPrefixes(key)}. Save it under a name such as site.shop.password.`;
-  }
-  const passed = new Set<string>();
-  let name = first;
-  for (;;) {
-    passed.add(name);
-    const lead = name === first ? '' : `${first} leads to ${name}. `;
-    const raw = secretPort.getRaw(name);
-    if (!raw?.trim()) return `${lead}${notEntered(name)} Save it in the web app under Places, Keys and Passwords.`;
-    const next = parseInternalVaultUriRef(raw)?.targetKey;
-    if (next === undefined) {
-      const kept = secretPort.outsideKey(name);
-      return kept || !isUnresolvedSecretRefValue(raw)
-        ? `${lead}${whyNotRead(name, kept)}`
-        : `${lead}What is saved as ${name} only says where the password is kept. Save the password itself, or its place in 1Password (op://…).`;
-    }
-    const allowed = isBlockedInternalVaultIndirection(raw) ? undefined : resolveAllowedBrowserSecretKey(next);
-    if (allowed === undefined) return `${name} leads to ${next}, and the password for a web page can't be saved under that name. Save the password itself as ${first}.`;
-    if (passed.has(allowed) || passed.size > MAX_VAULT_INDIRECTION_HOPS) {
-      return `${first} leads from one saved name to the next too often. Save the password itself as ${first}.`;
-    }
-    name = allowed;
-  }
+  return { names, find };
 }
 
 const SECRET_REF_STRING_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
@@ -721,8 +522,7 @@ export function createDefaultOptInCatalog(deps: {
   };
   // Vault-only resolver: NEVER reads `process.env` (preserving vault-vs-env tier separation),
   // walks internal `secret://` / `goodvibes://` chains (bounded, cycle-checked) enforcing
-  // `isBlockedInternalVaultIndirection` (and optional per-hop `allowHopTarget`) at EVERY hop,
-  // and dereferences terminal vault-stored external refs (e.g. `op://`) fail-closed.
+  // `isBlockedInternalVaultIndirection` at EVERY hop, and dereferences terminal vault-stored external refs (e.g. `op://`) fail-closed.
   const hasVaultKey = (key: string): boolean =>
     Boolean(deps.secretPort?.has?.(key) || deps.secretPort?.get(key) !== undefined);
   // What is saved comes first, so with that the variables of the same name count for nothing.
@@ -730,10 +530,7 @@ export function createDefaultOptInCatalog(deps: {
     if (isInternalVaultUriRef(key)) return undefined;
     return deps.secretsStore?.outsideKey?.(key, canBeStoredAs(key) && !hasVaultKey(key) ? process.env : {});
   };
-  const resolveVaultOnlyKey = (
-    key: string,
-    allowHopTarget?: (targetKey: string) => boolean,
-  ): string | undefined => {
+  const vaultSecretResolver = (key: string): string | undefined => {
     if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
       try {
@@ -774,17 +571,13 @@ export function createDefaultOptInCatalog(deps: {
       if (isBlockedInternalVaultIndirection(raw)) return undefined;
       const nextKey = parsed.targetKey.trim();
       if (!nextKey || visited.has(nextKey)) return undefined;
-      if (allowHopTarget && !allowHopTarget(nextKey)) return undefined;
       visited.add(nextKey);
       if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
       curKey = nextKey;
     }
     return undefined;
   };
-  const resolveVaultOnlyKeyAsync = async (
-    key: string,
-    allowHopTarget?: (targetKey: string) => boolean,
-  ): Promise<string | undefined> => {
+  const vaultSecretResolverAsync = async (key: string): Promise<string | undefined> => {
     if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
       const resolved = deps.secretsStore?.resolveSecretStringAsync
@@ -814,7 +607,7 @@ export function createDefaultOptInCatalog(deps: {
             : deps.secretsStore?.resolveRefAsync
               ? await deps.secretsStore.resolveRefAsync(raw, {})
               : await resolveSecretAsync(curKey);
-          if (resolved === undefined && !isStillThere()) return resolveVaultOnlyKeyAsync(key, allowHopTarget);
+          if (resolved === undefined && !isStillThere()) return vaultSecretResolverAsync(key);
           if (resolved === undefined || isSecretRefString(resolved)) return undefined;
           return `${authPrefix}${resolved}`;
         }
@@ -824,15 +617,12 @@ export function createDefaultOptInCatalog(deps: {
       if (isBlockedInternalVaultIndirection(raw)) return undefined;
       const nextKey = parsed.targetKey.trim();
       if (!nextKey || visited.has(nextKey)) return undefined;
-      if (allowHopTarget && !allowHopTarget(nextKey)) return undefined;
       visited.add(nextKey);
       if (parsed.prefix) authPrefix = `${authPrefix}${parsed.prefix}`;
       curKey = nextKey;
     }
     return undefined;
   };
-  const vaultSecretResolver = (key: string): string | undefined => resolveVaultOnlyKey(key);
-  const vaultSecretResolverAsync = (key: string): Promise<string | undefined> => resolveVaultOnlyKeyAsync(key);
   /** The tokens of the forges and the trackers. */
   const savedTokens = { vaultSecretResolver, hasVaultKey, savedFor: deps.serverOfToken };
   const resolvedSecretPort = deps.secretPort
@@ -889,24 +679,6 @@ export function createDefaultOptInCatalog(deps: {
       }
     };
   };
-  const browserSecretPort = deps.secretPort
-    ? {
-        get: (key: string): string | undefined =>
-          resolveVaultOnlyKey(key, (hopKey) => Boolean(resolveAllowedBrowserSecretKey(hopKey))),
-        getAsync: (key: string): Promise<string | undefined> =>
-          resolveVaultOnlyKeyAsync(key, (hopKey) => Boolean(resolveAllowedBrowserSecretKey(hopKey))),
-        getRaw: (key: string): string | undefined => deps.secretPort!.get(key),
-      }
-    : undefined;
-  const browserSecretResolver = browserSecretPort
-    ? createBrowserSecretResolver(browserSecretPort)
-    : undefined;
-  const resolveBrowserSecretAsync = browserSecretPort
-    ? createBrowserSecretResolverAsync(browserSecretPort)
-    : undefined;
-  const whyNoSecretForBrowser = browserSecretPort
-    ? (key: string): string => whyNoBrowserSecret(key, { ...browserSecretPort, outsideKey })
-    : undefined;
   // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
     deps.exposure.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
@@ -1228,10 +1000,15 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
+      const { secretPort } = deps;
+      const savedTexts = secretPort && createSavedTexts({
+        get: (key) => secretPort.get(key),
+        names: listVaultKeys,
+        fetch: async (place, isStillThere) => deps.secretsStore?.resolveSecretStringAsync?.(place, { isStillThere }),
+        outsideKey,
+      });
       return createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
-        secretResolver: browserSecretResolver,
-        secretResolverAsync: resolveBrowserSecretAsync,
-        whyNoSecret: whyNoSecretForBrowser,
+        savedTexts,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
         runsWithoutAsking: deps.runsWithoutAsking,
@@ -1410,6 +1187,7 @@ export function createDefaultOptInCatalog(deps: {
         onChanged: deps.onCalendarChanged,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-voice', async () => {
@@ -1618,7 +1396,7 @@ export function createDefaultOptInCatalog(deps: {
       );
       const resolveStoredPeerOutboundToken = async (link: PeerLinkRecord): Promise<string | undefined> => {
         for (const key of peerOutboundTokenCandidateKeys(link)) {
-          const val = (await resolveVaultOnlyKeyAsync(key))?.trim();
+          const val = (await vaultSecretResolverAsync(key))?.trim();
           if (val) return val;
         }
         return undefined;

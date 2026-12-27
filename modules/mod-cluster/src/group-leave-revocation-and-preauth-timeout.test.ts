@@ -436,11 +436,7 @@ describe('mod-cluster regression suite', () => {
       // Node C evicts Node A -> Node A receives authority.signed and self-evicts!
       const evictA = nodeC.forgetMember('node-a', 'retired-node');
       expect(evictA.ok).toBe(true);
-      const selfRevokeDeadline = performance.now() + 5_000;
-      while (!nodeA.isMemberRevoked('node-a') && performance.now() < selfRevokeDeadline) {
-        await new Promise<void>((resolveTick) => setImmediate(resolveTick));
-      }
-      expect(nodeA.isMemberRevoked('node-a')).toBe(true);
+      while (!nodeA.isMemberRevoked('node-a')) await new Promise<void>((resolveTick) => setImmediate(resolveTick));
 
       expect(meshA.outboundConnectionCount()).toBe(0);
       expect(meshA.inboundConnectionCount()).toBe(0);

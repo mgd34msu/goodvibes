@@ -65,7 +65,13 @@
 /* A long text, of which only the blocks in view are laid out */
 .gv-text-blocks > div {
   content-visibility: auto;
-  contain-intrinsic-size: auto 3000px;
+  contain-intrinsic-height: auto 3000px;
+}
+
+/* Half a line shows that there are more. */
+.gv-mail-receivers {
+  max-height: 4.5lh;
+  overflow-y: auto;
 }
 
 /* Diff Multibuffer */

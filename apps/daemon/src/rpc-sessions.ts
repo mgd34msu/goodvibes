@@ -87,6 +87,7 @@ import {
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
   isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
   linkSessionLimit,
   reclampSessionCeilingForLiveGlobal,
   cleanRpcOutputForPrincipal,
@@ -118,6 +119,7 @@ import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
+import { noteChosenModel } from './pinned-models.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { checkpointsMadeWith } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
@@ -570,6 +572,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      const chosen = p.model?.trim();
+      // A sign-in for one chat doesn't see which models were chosen, so what it chooses doesn't count either.
+      if (chosen && chosen.toLowerCase() !== 'auto' && nextDriverId === 'native' && !isSessionScopedPrincipal(caller)) noteChosenModel(daemon, chosen);
       if (p.title !== undefined && updated.title !== existing.title) {
         // One that does not run, or cannot be told, gets the title with its next start or message.
         void activeDriverSessions.get(p.sessionId)?.session.setTitle?.(updated.title).catch(() => {});

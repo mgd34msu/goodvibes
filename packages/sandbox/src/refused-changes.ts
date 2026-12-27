@@ -1,9 +1,8 @@
-import { dlopen, FFIType, type Pointer } from 'bun:ffi';
 import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
-import { constants as osConstants } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ClosedNames } from './git-steps.ts';
 import { realPath, remembered } from './paths.ts';
+import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refusedIn, wordsOfShell, type CommandWords } from './refused-names.ts';
 
 /** What is closed in the folders of a command that can make nothing directly in them. */
 export interface FoldersNotToChange {
@@ -17,31 +16,6 @@ export interface FoldersNotToChange {
 
 /** More names of closed places don't make it any clearer. */
 const NAMES = 3;
-/** Linux takes no longer one, and says something else of it. */
-const LONGEST_PATH = 4096;
-
-let refusals: readonly string[] | undefined;
-/** How programs say that they weren't allowed to: in English, and in the language of this computer. */
-function wordsOfRefusal(): readonly string[] {
-  if (refusals) return refusals;
-  const isMac = process.platform === 'darwin';
-  // The sandbox of macOS says the second one.
-  const words = new Set(['permission denied', ...(isMac ? ['operation not permitted'] : [])]);
-  try {
-    const { newlocale, strerror_l: errorIn } = dlopen(isMac ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
-      newlocale: { args: [FFIType.i32, FFIType.cstring, FFIType.ptr], returns: FFIType.ptr },
-      strerror_l: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.cstring },
-    }).symbols;
-    // The bit for the language of messages is this one on Linux and on macOS alike. An empty name is what the variables say.
-    const own = newlocale(1 << 5, Buffer.from('\0'), null);
-    const { EACCES, EPERM } = osConstants.errno;
-    if (own !== null) for (const number of isMac ? [EACCES, EPERM] : [EACCES]) words.add(String(errorIn(number, own as Pointer)).toLowerCase());
-  } catch {
-    // Then it is recognised in English only.
-  }
-  refusals = [...words];
-  return refusals;
-}
 
 const entryAt = (path: string): Stats | undefined => {
   try {
@@ -51,9 +25,9 @@ const entryAt = (path: string): Stats | undefined => {
   }
 };
 
-const isOpenToPerson = (path: string): boolean => {
+const isOpenToPerson = (path: string, rights: number): boolean => {
   try {
-    accessSync(path, constants.R_OK | constants.W_OK);
+    accessSync(path, rights);
     return true;
   } catch {
     return false;
@@ -79,31 +53,8 @@ function realPaths(): (path: string) => string | undefined {
   return realOf;
 }
 
-const OF_SHELL = /^[\w./-]*sh: /;
-/** From programs that make nothing themselves: they say it of a file that they couldn't start. */
-const OF_STARTER = /^(?:[^\s:]*\/)?(?:env|make(?:\[\d+\])?|nice|nohup|stdbuf|timeout|xargs): /;
-
-/** Not from the middle of a word, as in "can't open file 'a'". Python writes `b'a'`. */
-const IN_QUOTES = /(?:^|\W|\bb)'([^']+)'|"([^"]+)"|‘([^‘’]+)’|`([^'`]+)['`]|«([^«»]+)»|»([^«»]+)«|[„“]([^„“”]+)[“”]/g;
-
-/**
- * The names in a line that says that something was refused: those in quotes, and else what stands before that, as in
- * `bash: line 1: a: Permission denied` and `open a: permission denied`.
- */
-function namesIn(line: string): readonly string[] {
-  const lower = line.toLowerCase();
-  const words = wordsOfRefusal().find((each) => lower.includes(each));
-  // `git@example.com: Permission denied (publickey)` is what another computer says.
-  if (words === undefined || /^ \((?!os error)/.test(line.slice(lower.indexOf(words) + words.length)) || OF_STARTER.test(line)) return [];
-  const quoted = [...line.matchAll(IN_QUOTES)].flatMap((found) => found.slice(1).find((name) => name?.trim())?.trim() ?? []);
-  if (quoted.length > 0) return quoted;
-  const found = /(?:^|: )([^:]+): $/.exec(line.slice(0, lower.indexOf(words)));
-  const before = found?.[1] ?? '';
-  const name = before.replace(/^(?:cannot create|open|create|createtemp|mkdir|mkdirtemp|rename|link|symlink|remove|unlink|unlinkat) /, '');
-  // Several words are a sentence, unless they are a path. And a line begins with the program that says it: `docker: permission denied`.
-  const isPath = /^\.{0,2}\//.test(name);
-  return name === '' || (!isPath && (name.includes(' ') || (found?.index === 0 && name === before))) ? [] : [name];
-}
+/** `find` says this of a folder that it can't list, and of a program that it can't start. */
+const OF_FIND = /^find: ['"‘„«].*['"’“”»]: [^:]*$/;
 
 /** Programs that do everything in the folder they are started in, and say a name as they were given it. */
 const STAYING = new Set((
@@ -111,31 +62,31 @@ const STAYING = new Set((
   + 'echo printf true pwd sleep date test ['
 ).split(' '));
 
-/** What separates the words of a command, or belongs to its quotes. */
-const BETWEEN_WORDS = /[\s'"<>=;&|()]+/g;
+/** Those of them that show what is in a file, where others can have said something. */
+const SHOWING = new Set('tee dd cat head tail grep rg sort uniq cut tr diff'.split(' '));
 
 /**
  * Says of a name that isn't a full path whether it certainly means something seen from where the command started. After a `cd`,
- * and of a script, `make` or `git`, nobody knows in which folder it was by then. And a name that isn't in the command itself
- * can come from a file that it shows.
+ * and of a script, `make` or `git`, nobody knows in which folder it was by then. And a name that isn't in the command itself,
+ * or that comes in a line of a program that isn't, can come from a file that it shows.
  */
-function whetherFromStart(text: string): (name: string) => boolean {
+function whetherFromStart(text: string, { all, opened }: CommandWords): (name: string, line: string) => boolean {
   // Quotes are not looked at: at worst, a word in them is taken for a program that isn't known.
-  const programs = text.replace(/[<>]&|&>/g, ' ').split(/[;&|(){}`\n]/).flatMap((part) => part.trim().split(/\s/, 1)).filter((word) => word !== '');
-  if (!programs.every((word) => STAYING.has(word)) || /\s-(?:exec|ok)/.test(text)) return () => false;
-  const words = ` ${text.replace(BETWEEN_WORDS, ' ')} `;
-  const each = new Set(words.split(' '));
-  return (name) => {
-    if (each.has(name === '.' ? 'ls' : name)) return true;
-    let given = name.replace(BETWEEN_WORDS, ' ');
-    // `mkdir -p a/b` says `a`, and `mv x a` says `a/x`.
-    if (words.includes(` ${given}/`)) return true;
-    while (!words.includes(` ${given} `) && !words.includes(` ${given}/ `)) {
-      const end = given.lastIndexOf('/');
-      if (end <= 0) return false;
-      given = given.slice(0, end);
+  const programs = new Set(
+    text.replace(/[<>]&|&>|>\|/g, ' ').split(/[;&|(){}`\n]/).flatMap((part) => part.trim().split(/\s/, 1)).filter((word) => word !== ''),
+  );
+  if (![...programs].every((word) => STAYING.has(word)) || /\s-(?:exec|ok)/.test(text)) return () => false;
+  const canShowOthers = [...programs].some((word) => SHOWING.has(word));
+  const words = `\0${[...all].join('\0')}`;
+  return (name, line) => {
+    if (OF_SHELL.test(line) ? !opened.has(name) : canShowOthers && !programs.has(programOf(line))) return false;
+    // `ls` says `.` when it is given no name, and `mkdir -p a/b` says `a`.
+    if (all.has(name) || (name === '.' && all.has('ls')) || words.includes(`\0${name}/`)) return true;
+    // `mv x a` says `a/x`.
+    for (let end = name.lastIndexOf('/'); end > 0; end = name.lastIndexOf('/', end - 1)) {
+      if (all.has(name.slice(0, end)) || all.has(name.slice(0, end + 1))) return true;
     }
-    return true;
+    return false;
   };
 }
 
@@ -156,14 +107,18 @@ function isClosed(path: string, held: FoldersNotToChange['held']): boolean {
 
 /**
  * The folder in which this could not be made, renamed or deleted because of what else is in it, or which could not be listed
- * for that. Null when it is a link and that can be the folder of the link as well as what the link leads to.
+ * for that. Null when it is a link and that can be the folder of the link as well as what the link leads to, and when a file
+ * can't be started anyway and nothing says whether it should be (`isChange`: it shouldn't).
  */
-function folderFor(name: string, line: string, { held, canList, cwd }: FoldersNotToChange, realOf: (path: string) => string | undefined): string | null | undefined {
+function folderFor(
+  name: string, line: string, isChange: boolean, { held, canList, cwd }: FoldersNotToChange, realOf: (path: string) => string | undefined,
+): string | null | undefined {
   const path = isAbsolute(name) ? name : `${cwd}/${name}`;
   if (path.length >= LONGEST_PATH) return undefined;
   const target = realOf(path);
+  const isOfFind = OF_FIND.test(line);
   if (target === undefined) {
-    if (entryAt(path)) return undefined;
+    if (isOfFind || entryAt(path)) return undefined;
     // Of a longer way, the first folder that is missing had to be made.
     let above = dirname(path);
     while (realOf(above) === undefined) above = dirname(above);
@@ -174,10 +129,11 @@ function folderFor(name: string, line: string, { held, canList, cwd }: FoldersNo
   const listed = held.has(target) && !canList(target) ? target : undefined;
   if (listed !== undefined && !isLink) return listed;
   // A shell says this of a file that can't be started. And what is closed itself is refused for a reason of its own.
-  if (OF_SHELL.test(line) || !isOpenToPerson(path)) return undefined;
+  if (OF_SHELL.test(line) || isOfFind || !isOpenToPerson(path, constants.R_OK | constants.W_OK)) return undefined;
   const entry = isLink ? join(realOf(dirname(path)) ?? '', basename(path)) : target;
   const folder = dirname(entry);
   if (!held.has(folder) || held.get(folder)?.has(basename(entry))) return listed;
+  if (!isChange && !isOpenToPerson(path, constants.X_OK)) return entryAt(target)?.isDirectory() ? undefined : null;
   return isLink && (listed !== undefined || isClosed(target, held)) ? null : folder;
 }
 
@@ -205,7 +161,8 @@ function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): reado
  * `PATH` can save something in them: `files`.
  */
 export function explainRefusedSettings(files: readonly string[], cwd: string, said: string): readonly string[] {
-  const named = new Set(said.split('\n').flatMap(namesIn).map((name) => resolve(cwd, name).replace(/\.lock$/, '')));
+  const names = said.split('\n').flatMap((line) => refusedIn(line)?.names.flat() ?? []);
+  const named = new Set(names.map((name) => resolve(cwd, name).replace(/\.lock$/, '')));
   return files.filter((file) => named.has(file)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
     + 'can be saved there, but only by a Git that is called by its name, as in `git branch --set-upstream-to`.');
 }
@@ -219,27 +176,40 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   const found = new Set<string>();
   let isUnsure = false;
   const [shell = '', flag, script = ''] = command;
-  const text = command.length === 3 && flag === '-c' && /(?:^|\/)(?:ba|da|k|z)?sh$/.test(shell) ? script : command.join(' ');
-  let isFromStart: ((name: string) => boolean) | undefined;
+  const isScript = command.length === 3 && flag === '-c' && /(?:^|\/)(?:ba|da|k|z)?sh$/.test(shell);
+  const text = isScript ? script : command.join(' ');
+  let words: CommandWords | undefined;
+  const wordsOf = (): CommandWords => (words ??= isScript ? wordsOfShell(script) : commandWords(new Set(command)));
+  let isFromStart: ReturnType<typeof whetherFromStart> | undefined;
   let goneTo: readonly string[] | undefined;
   const realOf = realPaths();
-  for (const line of said.split('\n')) {
+  const lines = said.split('\n');
+  for (const [index, line] of lines.entries()) {
     const ofBun = OF_BUN.exec(line);
     const unlisted = ofBun && folderForBun(ofBun, text, folders, realOf);
     if (unlisted) found.add(unlisted);
-    const names = new Set(namesIn(line));
-    if (names.size === 0) continue;
-    const isMeantHere = [...names].some((name) => !isAbsolute(name) && (isFromStart ??= whetherFromStart(text))(name));
-    for (const name of names) {
-      const isKnown = isMeantHere || isAbsolute(name);
+    const refused = refusedIn(line, wordsOf);
+    const inPython = refused && isChangeInPython(lines, index);
+    if (!refused || inPython === false) continue;
+    const isChange = refused.isChange || inPython === true || (STAYING.has(programOf(line)) && !OF_FIND.test(line));
+    const isHere = (name: string): boolean => !isAbsolute(name) && name.length < LONGEST_PATH && (isFromStart ??= whetherFromStart(text, wordsOf()))(name, line);
+    const isMeantHere = refused.isClear && refused.names.some((ways) => ways.some(isHere));
+    for (const ways of refused.names) {
+      const isKnown = isMeantHere || (refused.isClear && ways.every((way) => isAbsolute(way)));
       // Of a way like `./gradlew`, a shell says it because the file can't be started, and in another folder nobody can look.
-      if (!isKnown && (isUnsure || (OF_SHELL.test(line) && name.includes('/')))) continue;
-      const folder = folderFor(name, line, folders, realOf);
+      if (!isKnown && (isUnsure || (OF_SHELL.test(line) && ways.some((way) => way.includes('/'))))) continue;
+      // As the command has it, if it does.
+      const given = ways.length > 1 ? ways.filter((way) => wordsOf().all.has(way)) : ways;
+      const folderFrom = (cwd: string): string | null | undefined => {
+        const all = new Set((given.length > 0 ? given : ways).map((way) => folderFor(way, line, isChange, { ...folders, cwd }, realOf)));
+        return all.size > 1 ? null : [...all][0];
+      };
+      const folder = folderFrom(folders.cwd);
       if (folder && isKnown) found.add(folder);
       else if (folder !== undefined) isUnsure = true;
       else if (!isKnown) {
         goneTo ??= foldersGoneTo(text, folders, realOf);
-        isUnsure = goneTo.some((cwd) => folderFor(name, line, { ...folders, cwd }, realOf) !== undefined);
+        isUnsure = goneTo.some((cwd) => folderFrom(cwd) !== undefined);
       }
     }
   }

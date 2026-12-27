@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto';
 
+/** A calendar with its files. The files are not kept, so the free memory sets no end: only an answer that never stops is longer. */
+export const MAX_ANSWER_BYTES = 4 * 1024 ** 3;
+
 /** The line of an event that holds a file: each ATTACH, and whatever else comes as base64, such as a picture. */
 const FILE_LINE_RE = /\n(?:ATTACH(?=[;:])|[A-Z0-9-]+;(?:"[^"\n]*"|[^":\n])*?ENCODING=BASE64(?=[;:]))/gi;
 /** It goes on over folded lines. */
@@ -15,8 +18,8 @@ function next(pattern: RegExp, text: string, from: number): number {
 }
 
 /**
- * Takes the files out of iCalendar text that arrives in pieces. An event stays as small as its own text that way, whatever
- * is attached to it.
+ * Takes the files out of iCalendar text that arrives in pieces. A calendar stays as small as its own text that way, whatever
+ * is attached to its events.
  */
 export class FilesTakenOut {
   /** What only the next piece can tell apart. */
@@ -25,11 +28,8 @@ export class FilesTakenOut {
   private readonly mark = `X-FILE-${randomBytes(12).toString('hex')}-`;
   private readonly files: string[][] = [];
 
-  /**
-   * `dropped` is for an XML answer with events. From the text of one event they are `kept`: each leaves a line in its place,
-   * and `putBack` brings it back.
-   */
-  constructor(private readonly how: 'kept' | 'dropped') {}
+  /** When they are `kept`, each leaves a line in its place, and `putBack` brings it back. `droppedFromXml` is for an XML answer with events. */
+  constructor(private readonly how: 'kept' | 'dropped' | 'droppedFromXml') {}
 
   /** The next piece without its files. A little of its end can come with the piece after it, or with `end`. */
   take(piece: string): string {
@@ -40,7 +40,7 @@ export class FilesTakenOut {
     let at = 0;
     while (at < text.length) {
       if (this.isInFile) {
-        const end = next(isKept ? FILE_END_RE : FILE_END_IN_XML_RE, text, at);
+        const end = next(this.how === 'droppedFromXml' ? FILE_END_IN_XML_RE : FILE_END_RE, text, at);
         // A line end that comes last, or the beginning of what ends the text.
         const open = text.endsWith(']]') ? 2 : /[\n\]<]/.test(text.at(-1)!) ? 1 : 0;
         const isOver = end >= 0 && end < text.length - 1;

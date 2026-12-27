@@ -228,9 +228,9 @@ export interface Mailbox {
 
 /**
  * What an address header consists of: names in quotes and names written in other letters, in which no sign means anything
- * for the header around them, and single signs.
+ * for the header around them, plain letters, and single signs. It can name thousands of people.
  */
-const HEADER_PIECES = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=|\\.|[^]/gi;
+const HEADER_PIECES = /"[^"\\]*(?:\\.[^"\\]*)*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=|\\.|[^"\\=()<>,;:@]+|[^]/gi;
 
 /**
  * The entries of an address header, one per person. `Example, Ann <ann@x.example>` is one, for the comma belongs to the

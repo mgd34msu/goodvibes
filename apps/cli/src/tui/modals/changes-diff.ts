@@ -1,5 +1,5 @@
 import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
-import type { CommitRun, CommitState, LimitedRights } from '@goodvibes/contracts';
+import { mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -115,7 +115,7 @@ export function commitViewOf(wm: {
     report,
     hooksNote: state ? commitHooksLine(state) : undefined,
     canTrust: rights === undefined && Boolean(state?.hooks.length) && !state?.isTrusted,
-    isOnlyShown: rights !== undefined,
+    isOnlyShown: !mayCall(rights, 'git.commit'),
   };
 }
 

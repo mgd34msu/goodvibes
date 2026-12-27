@@ -3,6 +3,7 @@
  * beginning. The files it names with an `@` are behind the words, and in the messages of services up to 4.4.0 before all
  * of it. The web app loads this with the first chat.
  */
+import { mentionsIn } from './mentions.ts';
 import { ownTurnText, type OwnTurnReason } from './own-turn.ts';
 import { foldSearchText, holdsEveryTerm } from './search-text.ts';
 
@@ -35,13 +36,18 @@ export interface SentParts {
 }
 
 const inAttribute = (text: string): string => text
-  .replace(/[\r\n]+/g, ' ')
   .replace(/&/g, '&amp;')
   .replace(/"/g, '&quot;')
   .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;');
+  .replace(/>/g, '&gt;')
+  .replace(/\n/g, '&#10;')
+  .replace(/\r/g, '&#13;');
+
+const onOneLine = (text: string): string => text.replace(/[\r\n]+/g, ' ');
 
 const fromAttribute = (text: string): string => text
+  .replace(/&#13;/g, '\r')
+  .replace(/&#10;/g, '\n')
   .replace(/&gt;/g, '>')
   .replace(/&lt;/g, '<')
   .replace(/&quot;/g, '"')
@@ -61,11 +67,11 @@ export const fileInMessage = (name: string, text: string, isCut = false): string
 export const fileAttached = (name: string): string => `${BEGIN}${inAttribute(name)}" attached="true"/>`;
 
 /** The same for one that is only named. */
-export const fileLeftOut = (name: string, why: string): string => `${BEGIN}${inAttribute(name)}" missing="${inAttribute(why)}"/>`;
+export const fileLeftOut = (name: string, why: string): string => `${BEGIN}${inAttribute(name)}" missing="${inAttribute(onOneLine(why))}"/>`;
 
 /** How the output of a command stands in a message. */
 export const outputInMessage = (command: string, exit: string, output: string): string =>
-  `<shell_context command="${inAttribute(command)}" exitCode="${inAttribute(exit)}">\n${output.replace(/<\/shell_context>/gi, '<\\/shell_context>')}\n</shell_context>`;
+  `<shell_context command="${inAttribute(onOneLine(command))}" exitCode="${inAttribute(onOneLine(exit))}">\n${output.replace(/<\/shell_context>/gi, '<\\/shell_context>')}\n</shell_context>`;
 
 /** The id of an attachment begins like this when an `@` in its message names the file. */
 export const NAMED_FILE = 'named-';
@@ -103,7 +109,10 @@ function blocksFrom(content: string, start: number): readonly Block[] {
 }
 
 /** What somebody pasted can look the same, but is not named in the message. */
-const isNamedIn = (text: string) => ({ name }: FileInMessage): boolean => text.includes(`@${name}`) || text.includes(`@"${name}"`);
+function isNamedIn(text: string): (file: FileInMessage) => boolean {
+  let named: ReadonlySet<string> | undefined;
+  return ({ name }) => text.includes(`@${name}`) || (named ??= new Set(mentionsIn(text).flat())).has(name);
+}
 
 /** The files behind a text, up to its end. */
 function filesBehind(content: string): readonly Block[] {

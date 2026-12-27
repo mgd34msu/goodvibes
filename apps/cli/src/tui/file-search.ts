@@ -1,5 +1,6 @@
 /** The files of the project that fit what is typed behind an `@`. */
-import { begunMention, completeMention, mentionOf, whyNotDone } from '@goodvibes/client-runtime';
+import { whyNotDone } from '@goodvibes/client-runtime';
+import { begunMention, completeMention, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
 import { findFilesHere, type FilePage } from '../mentioned-files.ts';
 import type { SlashCompletionOverlayState } from './compositor.ts';
 import { isAnswering, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
@@ -33,7 +34,7 @@ function wantedFiles(s: TuiSessionState): Wanted | undefined {
   const text = s.composer.getDisplayText();
   // In a command such as `!npm i @types/node`, it names no file.
   const begun = text.startsWith('!') ? undefined : begunMention(text, s.composer.getCursor());
-  return begun === undefined ? undefined : { host: s.hostGen, folder: sessionFolderHere(s), query: begun.replace(/^"/, '') };
+  return begun === undefined ? undefined : { host: s.hostGen, folder: sessionFolderHere(s), query: typedName(begun) };
 }
 
 const isSame = (one: Wanted | undefined, other: Wanted | undefined): boolean =>
@@ -112,18 +113,20 @@ export function moveInFiles(s: TuiSessionState, by: 1 | -1, actions: Actions): v
   actions.renderNow();
 }
 
-/** Puts a file in the place of what is typed of its name. */
-export function insertMention(s: TuiSessionState, path: string): void {
+/** Puts a file of the list in the place of what is typed of its name. False when it has none there. */
+export function insertFile(s: TuiSessionState, index: number): boolean {
+  const path = s.fileSearch.found?.files[index];
+  if (path === undefined) return false;
   const { text, cursor } = completeMention(s.composer.getDisplayText(), s.composer.getCursor(), mentionOf(path));
   s.composer.setValue(text, cursor);
+  return true;
 }
 
 /** Tab or Enter with the list as it is. Enter sends the message when the whole name stands there already. */
 function pickFrom(s: TuiSessionState, key: 'tab' | 'return', actions: Actions): boolean {
   const { files = [], query = '' } = s.fileSearch.found ?? {};
-  const file = files[s.slashCompletionIndex];
-  if (file === undefined || (key === 'return' && !s.slashSelectionMoved && !query.endsWith('/') && files.includes(query))) return false;
-  insertMention(s, file);
+  if (key === 'return' && !s.slashSelectionMoved && !query.endsWith('/') && files.includes(query)) return false;
+  if (!insertFile(s, s.slashCompletionIndex)) return false;
   actions.renderNow();
   return true;
 }
@@ -158,7 +161,7 @@ export function filesFound(s: TuiSessionState): SlashCompletionOverlayState | un
   if (!found) return pick ? { items: [], selectedIndex: 0, count: '', note: 'Looking through the project…' } : undefined;
   const { files, total, problem, isListing } = found;
   return {
-    items: files.map((path) => ({ command: `@${path}`, summary: path.endsWith('/') ? 'folder' : 'attach workspace file' })),
+    items: files.map((path) => ({ command: `@${listedAs(path)}`, summary: path.endsWith('/') ? 'folder' : 'attach workspace file' })),
     selectedIndex: s.slashCompletionIndex,
     count: files.length === 0 ? '' : total === undefined || total <= files.length ? count(files.length) : `${count(files.length)} of ${count(total)}`,
     note: problem ?? (isListing ? 'Looking through the project…' : undefined),

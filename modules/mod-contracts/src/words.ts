@@ -18,6 +18,7 @@ export function noRoundLeft(used: number | null, of: number | null): string {
 
 export const SWITCHED_OFF = 'The contracts were switched off meanwhile, or GoodVibes stopped.';
 export const CHANGED_WHILE_JUDGED = 'The contract was changed while it was judged. Judge it again.';
+export const ATTEMPT_CHANGED_WHILE_JUDGED = 'This attempt went on while it was judged. Judge it again.';
 export const CHANGED_WHILE_CHECKED = 'This was changed while it was checked. Check it again.';
 
 export const CHANGED_AFTER_JUDGING = 'The work of this attempt changed after it was judged. Judge it again, then take it.';

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Award, FileDiff, FileText, Scale } from 'lucide-react';
-import { comparableText, comparedLine, computeLineDiff, judgeLine, nameOfProgram, takeAttempt, whyNotTaken, type GoodVibesClient, type JudgeVerdict } from '@goodvibes/client-runtime';
+import {
+  comparableText, comparedLine, computeLineDiff, judgedWork, judgeLine, nameOfProgram, takeAttempt, whyNotTaken,
+  type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
+} from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -70,11 +73,12 @@ export function AttemptComparison(props: {
   readonly contractId: string;
   /** How far the contract is. */
   readonly status?: string | undefined;
+  readonly criteria?: readonly ContractCriterion[] | undefined;
   readonly attempts: readonly ContractAttemptView[];
   readonly onWinnerPicked: () => Promise<void>;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, contractId, status, attempts, onWinnerPicked, onNotify } = props;
+  const { client, contractId, status, criteria, attempts, onWinnerPicked, onNotify } = props;
   /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
   const [clickedId, setClickedId] = useState('');
   const [leftId, setLeftId] = useState<string>('');
@@ -87,7 +91,7 @@ export function AttemptComparison(props: {
   const promotingRef = useRef(false);
   const promoteGenRef = useRef(0);
   const [judgingIds, setJudgingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [verdicts, setVerdicts] = useState<Record<string, JudgeVerdict>>({});
+  const [verdicts, setVerdicts] = useState<Readonly<Record<string, JudgeVerdict & { readonly work: string }>>>({});
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -142,6 +146,7 @@ export function AttemptComparison(props: {
     const reqClient = client;
     const reqContractId = contractId;
     if (!reqClient || judgingIds.has(att.id)) return;
+    const work = judgedWork(att, criteria);
     setJudgingIds((prev) => {
       const next = new Set(prev);
       next.add(att.id);
@@ -153,8 +158,8 @@ export function AttemptComparison(props: {
         attemptId: att.id,
       });
       if (!isCurrentContext(reqClient, reqContractId)) return;
-      setVerdicts((prev) => ({ ...prev, [att.id]: res }));
-      onNotify(judgeLine(att.label, res), res.satisfied ? 'success' : 'info');
+      if (!res.modelFailed) setVerdicts((prev) => ({ ...prev, [att.id]: { ...res, work } }));
+      onNotify(judgeLine(att.label, res), res.satisfied ? 'success' : res.modelFailed ? 'error' : 'info');
     } catch (err) {
       if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {
         onNotify(errMsg(err), 'error');
@@ -184,7 +189,8 @@ export function AttemptComparison(props: {
       <div className="gv-attempt-grid" role="radiogroup" aria-label="Attempts to choose from">
         {attempts.map((att) => {
           const isSelected = att.id === chosenAttempt.id;
-          const verdict = verdicts[att.id];
+          const given = verdicts[att.id];
+          const verdict = given && given.work === judgedWork(att, criteria) ? given : undefined;
           const effectiveStatus = getAttemptEffectiveStatus(att);
           const isFailed = isAttemptFailed(att);
           const isPassed = isAttemptPassed(att);
@@ -278,10 +284,10 @@ export function AttemptComparison(props: {
                   <Scale size={12} /> {judgingIds.has(att.id) ? 'Judging…' : 'Ask the Judge'}
                 </button>
                 {verdict && (
-                  <span className={`gv-pill ${verdict.satisfied ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
-                    {verdict.evaluatedBy === 'system-one'
-                      ? (verdict.satisfied ? 'Judge: does what is asked' : 'Judge: look at it yourself')
-                      : 'Not judged'}
+                  <span className={`gv-pill ${verdict.satisfied ? 'gv-pill-ok' : verdict.checkResult === 'fail' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
+                    {verdict.evaluatedBy !== 'system-one' ? 'Not judged'
+                      : verdict.satisfied ? 'Judge: does what is asked'
+                        : verdict.checkResult === 'fail' ? 'Judge: doesn\'t do what is asked' : 'Judge: look at it yourself'}
                   </span>
                 )}
               </div>

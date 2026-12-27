@@ -49,7 +49,7 @@ import {
 import { buildHardenedGitArgs, commitStaged, execHardenedGit, sendLfsFiles, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, isOverPoints, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
-import { plainHost, readPushAddress, refusesPrivate, startsProgram } from './push-address.ts';
+import { plainHost, readPushAddress, refusesFolder, refusesPrivate, startsProgram } from './push-address.ts';
 import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
 
 export { ForgeGitHardeningError };
@@ -719,7 +719,8 @@ export class GitHubForgeService {
     for (const { written, address } of remotes) {
       if (address.kind === 'ssh') {
         // SSH refuses any other server than the one whose key the person has accepted for this name, so it needs no address from here.
-        const { host, port, isByOther } = await placeOfSshRemote(safeCwd, written, stop).catch(inWords);
+        const { host, port, isByOther, folder } = await placeOfSshRemote(safeCwd, written, stop).catch(inWords);
+        if (folder !== undefined) throw refusesFolder(safeRemote, ', because SSH leads back here');
         await findServer(host, port, isByOther);
         continue;
       }

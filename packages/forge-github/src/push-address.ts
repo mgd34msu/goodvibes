@@ -23,6 +23,8 @@ export const refusesPrivate = (remote: string, host: string): Error => refusal(
 const AMBIGUOUS = 'there are characters in its address that programs read in different ways';
 const ONLY_THESE = 'GoodVibes pushes only to servers, over HTTPS and SSH';
 
+export const refusesFolder = (remote: string, why = ''): Error => refusal(remote, `its address is a folder on this computer${why}, and ${ONLY_THESE}`);
+
 /** When the settings of the repository do that, and not the address. */
 export const startsProgram = (remote: string): Error => refusal(remote, `its settings have Git start a program for it ("remote.${remote}.vcs"), and ${ONLY_THESE}`);
 
@@ -61,7 +63,7 @@ export function readPushAddress(written: string, remote: string, ownHost?: strin
     return { kind: 'ssh' };
   }
   const scheme = /^([\w+.-]+):\/\//.exec(address)?.[1]?.toLowerCase();
-  if (scheme === undefined || scheme === 'file') throw refusal(remote, `its address is a folder on this computer, and ${ONLY_THESE}`);
+  if (scheme === undefined || scheme === 'file') throw refusesFolder(remote);
   if (scheme === 'ssh') throw refusal(remote, 'its address can\'t be read');
   throw refusal(remote, `its address begins with ${scheme}://, and ${ONLY_THESE}`);
 }

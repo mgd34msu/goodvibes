@@ -11,7 +11,7 @@ import {
   assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
-  type GitFilterPlan, type GitSettings, untilSandboxIsKnown,
+  type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
@@ -374,12 +374,17 @@ interface Run {
   readonly begun: (pid: number) => void;
 }
 
-/** For a run that goes to a server over SSH: Git never gets to the keys. It asks for it as a command of the agent does, see `openGitServers`. */
+/** For a Git of GoodVibes that goes to a server over SSH: it asks for that as a command of the agent does, and never gets to the keys. */
+async function openForSsh(safeCwd: string, mayPush: boolean): Promise<GitServers> {
+  const servers = await openGitServers({ folders: [safeCwd], mayPush: () => mayPush, namesGit: true, isOwn: true });
+  servers.addTo({}, { sandboxedWithBwrap: false, containmentStatus: 'active' });
+  return servers;
+}
+
 async function runOverSsh(safeCwd: string, args: readonly string[], options: GitExecOptions): Promise<GitExecResult> {
   forgetGitSettings();
-  const servers = await openGitServers({ folders: [safeCwd], mayPush: () => true, namesGit: true, isOwn: true });
+  const servers = await openForSsh(safeCwd, true);
   try {
-    servers.addTo({}, { sandboxedWithBwrap: false, containmentStatus: 'active' });
     const { folder, ssh = 'false' } = servers;
     const res = await runGitOnce(
       safeCwd, args, folder === undefined ? options : { ...options, extraRoBinds: [...options.extraRoBinds ?? [], folder] }, undefined,
@@ -422,7 +427,8 @@ async function runGitOnce(
   const when = partial ? needsContents(args, options) : false;
   const handed = again?.handed ?? (when === 'when it says so' && options.onOutput ? handOn(options.onOutput) : undefined);
   const contents = partial && (when === true || (when && again)) ? contentsOf(safeCwd, repository.layout, partial, keeper, elsewhere) : undefined;
-  if (typeof contents === 'object') delete env['GIT_NO_LAZY_FETCH'];
+  const servers = typeof contents === 'object' ? await openForSsh(safeCwd, false) : undefined;
+  if (servers) delete env['GIT_NO_LAZY_FETCH'];
   const flags = [
     ...(hookRun ? (isApart ? hookRun.asking.flags : hookRun.flags) : exactFiles ? OWN_INDEX_FLAGS : []),
     ...(needs?.stores.includes('refs') && !(needs.stores.includes('logs') && existsSync(join(repository.layout.commonDir ?? repository.layout.gitDir ?? '', 'logs'))) ? WITHOUT_NOTES : []),
@@ -440,9 +446,12 @@ async function runGitOnce(
     settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),
     // What signs in never sees the repository, so it is no part of what has to stay in the sandbox.
     ...(keeper === 'policy' && signIn ? { relay: { mergePrograms: [] } } : {}),
-    ...(typeof contents === 'object' ? { contents } : {}),
+    ...(typeof contents === 'object' ? { contents: { ...contents, env: { ...contents.env, GIT_SSH_COMMAND: servers?.ssh ?? 'false', GIT_SSH_VARIANT: 'ssh' } } } : {}),
     signIn,
     person: () => personFor(safeCwd, repository.layout),
+  }).catch((err: unknown) => {
+    servers?.end();
+    throw err;
   });
   const run: Run = {
     safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
@@ -465,6 +474,7 @@ async function runGitOnce(
       res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
     }
   } finally {
+    servers?.end();
     const { commonDir = repository.layout.gitDir } = repository.layout;
     const { contents: fetch } = filters;
     if (fetch && !res?.ok && commonDir !== undefined) await clearUnfinishedContents(commonDir, (name) => name.startsWith(fetch.unfinished)).catch(() => {});
@@ -477,7 +487,7 @@ async function runGitOnce(
   }
   if (res.ok && again?.handed?.hasChanged()) return { ...res, ok: false, exitCode: 1, stderr: 'Something changed in the project while Git was reading it. Try it again.' };
   if (res.ok || !partial || contents === undefined) return res;
-  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, repository.ways)), options);
+  const explained = await explainMissing(safeCwd, args, stderr, () => (typeof contents === 'string' ? contents : whyNotFetched(said, stderr, safeCwd, repository.ways, servers?.reasons())), options);
   return explained === undefined ? res : { ...res, stderr: explained };
 }
 

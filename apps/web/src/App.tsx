@@ -23,7 +23,7 @@ import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
-import { dropBegunLetter } from './lib/one-press.ts';
+import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -1291,6 +1291,7 @@ export function App() {
       if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
         shortcutKeyRef.current = e.code;
+        noteShortcut();
         if (e.key === 'Dead') dropBegunLetter();
         if (e.repeat) return;
       }

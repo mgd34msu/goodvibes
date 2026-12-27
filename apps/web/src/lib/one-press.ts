@@ -53,6 +53,10 @@ function noteChoice(control: Element | null): void {
 
 /** Whether the last key was one that ends what is typed into a field. */
 export const hasEndedTyping = (): boolean => lastKey === 'Enter' || lastKey === 'Escape';
+/** A shortcut was pressed. It ends that too: who makes a new chat goes on typing there. */
+export function noteShortcut(): void {
+  lastKey = 'Escape';
+}
 
 /** The focus went somewhere by itself, or something new stands under it. */
 export function noteNewPlace(): void {
@@ -98,10 +102,10 @@ function giveKeysBack(): void {
 
 function onKeyDown(event: KeyboardEvent): void {
   const { key, repeat, target } = event;
-  lastKey = key;
   beganBefore = beganOver;
   beganOver = undefined;
   if (!repeat) {
+    lastKey = key;
     countPress(false);
     giveKeysBack();
   }

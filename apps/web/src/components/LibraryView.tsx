@@ -95,7 +95,13 @@ export function LibraryView(props: {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [tab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
 
-  const [memQuery, setMemQuery] = useState('');
+  /** The search whose similar memories were asked for with a press. What is only typed is looked for by its words, which asks no model. */
+  const [similarTo, setSimilarTo] = useState('');
+  const similarToRef = useRef('');
+  const lookForSimilar = (query: string): void => {
+    similarToRef.current = query;
+    setSimilarTo(query);
+  };
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
 
@@ -179,12 +185,16 @@ export function LibraryView(props: {
   /** For each list another number whenever the agent, another app or the service changed something in it. */
   const news: NonNullable<ClientRuntimeState['listChanges']> = state.listChanges ?? {};
   const knowledgeChanges = knowledgeNonce + (news.knowledge ?? 0);
-  const memories = useListReading<MemoryItem>(client, isConnected && tab === 'memory', news.memory, async (call, { query, ...page }) => {
-    const res = await (query ? call('memory.search', { query, ...page }) : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
+  const memories = useListReading<MemoryItem, { readonly similarTo: string }>(client, isConnected && tab === 'memory', news.memory, async (call, { query, ...page }) => {
+    const isSimilar = query === similarToRef.current;
+    const res = await (query
+      ? call('memory.search', { query, ...page, ...(isSimilar ? {} : { mode: 'lexical' }) })
+      : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
     // A daemon up to 4.4.0 gives no total: of the list always the first 500, of a search the 100 best
-    return { items: res.memories, total: res.total ?? res.memories.length };
+    return { items: res.memories, total: res.total ?? res.memories.length, about: { similarTo: isSimilar ? query : '' } };
   });
   const memoryList = memories.list;
+  const isSearchingSimilar = similarTo !== '' && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
   const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', news.knowledge, async (call, page) => {
     const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
@@ -306,10 +316,7 @@ export function LibraryView(props: {
     else if (tab === 'templates') await readTemplates(why);
     else if (tab === 'bookmarks') await bookmarks.load({ isChanged: true });
     else if (tab === 'knowledge') await loadEntries(why);
-    else {
-      const wanted = memQuery.trim();
-      await memories.load(why, wanted === memoryList.shownQuery ? undefined : () => memoryList.search(wanted));
-    }
+    else await memories.load(why);
   };
 
   useEffect(() => {
@@ -478,6 +485,7 @@ export function LibraryView(props: {
                     async (_, emptied) => {
                       setMemTitle(emptied(memTitle));
                       setMemContent(emptied(memContent));
+                      memoryList.setQuery(emptied(memoryList.query));
                       await loadActive();
                       onNotify('Saved memory', 'success');
                     },
@@ -488,10 +496,35 @@ export function LibraryView(props: {
               </div>
 
               <div className="gv-card">
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="Search the memories" value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
-                  <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
-                </div>
+                <strong>Memories{countOf(memoryList.total, memoryList.shownQuery && ' found')}</strong>
+                <form
+                  className="gv-row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    lookForSimilar(memoryList.query.trim());
+                    void memories.load(undefined, () => memoryList.search(memoryList.query));
+                  }}
+                >
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    placeholder="Search the memories"
+                    aria-label="Search the memories"
+                    value={memoryList.query}
+                    onChange={(e) => {
+                      lookForSimilar('');
+                      memoryList.setQuery(e.target.value);
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="gv-btn"
+                    title="Finds the memories that have any of these words or are similar, best match first"
+                    disabled={!memoryList.query.trim() || similarTo === memoryList.query.trim()}
+                  >
+                    {isSearchingSimilar ? 'Searching…' : 'Find Similar'}
+                  </button>
+                </form>
                 <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
                 <div className="gv-long-list">
                   <EmptyList list={memoryList} isRead={isRead(memories.reading)} of="memories" />

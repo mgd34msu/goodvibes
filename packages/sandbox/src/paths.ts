@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { browserFoldersIn, isThere } from './browser-folders.ts';
@@ -1077,8 +1077,22 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   return verifiedFallback;
 }
 
+/**
+ * What GoodVibes keeps for programs such as Antigravity: their sign-in and settings, and copies of the programs themselves. It
+ * starts them outside the sandbox, and what stands there says what they run. Each program has a folder in it, with one in that
+ * for every profile, such as `antigravity/default`.
+ */
+export const HARNESS_PROFILES = '.cache/goodvibes-harness-profiles';
+
+/** For a program that is started in a sandbox: what belongs to it in `HARNESS_PROFILES`. The rest stays closed to it as well. */
+export interface OwnProfile {
+  readonly reads: readonly string[];
+  readonly writes: readonly string[];
+}
+
 /** Without the folders of browsers, see `closedInHome`. */
 export const CLOSED_HOME_SUBPATHS: readonly string[] = [
+  HARNESS_PROFILES,
   '.ssh',
   // Password managers that are an SSH agent as well have their socket there. Which of them it is stands in `~/.ssh/config`.
   '.1password',
@@ -1148,6 +1162,78 @@ export const CLOSED_HOME_SUBPATHS: readonly string[] = [
 /** Everything in this home folder that commands can't read or write, by its path there. */
 export function closedInHome(home: string, has = isThere): readonly string[] {
   return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home, '', undefined, has)];
+}
+
+export interface MovedProfile {
+  /** The link, by the real path of the folder it is in. */
+  readonly link: string;
+  /** Where it leads, by its real path. */
+  readonly path: string;
+  readonly kind: 'dir';
+  /** How many names of `HARNESS_PROFILES` still follow there: one after the folder of a program, none after a profile. */
+  readonly names: 0 | 1;
+}
+
+/** The real path of `HARNESS_PROFILES`, which need not be there. `undefined` where a link leads to itself. */
+function profilesIn(home: string): string | undefined {
+  try {
+    return resolveRealOrParent(join(home, HARNESS_PROFILES));
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the person has moved out of `HARNESS_PROFILES` and put a link there for, such as to another drive. `home` is a real path. */
+export function movedProfiles(home: string): readonly MovedProfile[] {
+  const top = home !== '' && isThere(join(home, HARNESS_PROFILES)) ? profilesIn(home) : undefined;
+  if (top === undefined) return [];
+  const entriesOf = (folder: string): readonly { readonly link: string; readonly path: string }[] => {
+    let names: string[];
+    try {
+      names = readdirSync(folder);
+    } catch {
+      return [];
+    }
+    return names.flatMap((name) => {
+      try {
+        return [{ link: join(folder, name), path: resolveEntry(folder, name) }];
+      } catch {
+        // A link that leads to itself.
+        return [];
+      }
+    });
+  };
+  const programs = entriesOf(top);
+  const moved = (entries: typeof programs, names: 0 | 1): readonly MovedProfile[] => entries.flatMap(({ link, path }) =>
+    (link === path || isPathAtOrInside(path, top) || isProtectedCoverRoot(path) || isPathAtOrInside(home, path) ? [] : [{ link, path, kind: 'dir', names }]));
+  return [...moved(programs.flatMap(({ path }) => entriesOf(path)), 0), ...moved(programs, 1)];
+}
+
+/** Every path that leads to something in `HARNESS_PROFILES` by the links of the person, the real one first. */
+export function pathsOfProfile(path: string, home: string): readonly string[] {
+  const usual = join(home, HARNESS_PROFILES);
+  const paths = [resolveRealOrParent(path)];
+  // From the inside out: what lies behind one link can be reached through another one above that.
+  for (const { link, path: folder } of [...movedProfiles(home), { link: usual, path: resolveRealOrParent(usual) }]) {
+    paths.push(...paths.filter((one) => isPathAtOrInside(one, folder)).map((one) => join(link, relative(folder, one))));
+  }
+  return [...new Set(paths)];
+}
+
+/** The folder of the profile in `HARNESS_PROFILES` that a path names. Its program can put links in there, also from a sandbox. */
+export function harnessProfileOf(path: string, home = process.env['HOME']?.trim() || homedir()): string | undefined {
+  const top = join(home, HARNESS_PROFILES);
+  const [program, profile] = isPathAtOrInside(path, top) ? relative(top, path).split(/[\\/]/) : [];
+  return program && profile ? join(top, program, profile) : undefined;
+}
+
+/** Whether this really is, or lies in, the folder of one profile in `HARNESS_PROFILES`. */
+export function isInHarnessProfile(path: string): boolean {
+  const home = resolveRealOrParent(process.env['HOME']?.trim() || homedir());
+  const real = resolveRealOrParent(path);
+  const top = profilesIn(home);
+  return [...(top === undefined ? [] : [{ path: top, names: 2 }]), ...movedProfiles(home)].some(({ path: folder, names }) =>
+    isPathAtOrInside(real, folder) && relative(folder, real).split('/').filter(Boolean).length >= names);
 }
 
 /**

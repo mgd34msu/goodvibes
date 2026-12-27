@@ -1,6 +1,6 @@
 /**
- * The folders GoodVibes keeps for Antigravity. What runs in a sandbox can write to them, and GoodVibes itself runs in none: a
- * link that was put there would lead it to files the sandbox keeps closed. So a folder is opened where it really is, the work
+ * The folders GoodVibes keeps for Antigravity. An Antigravity in a sandbox writes to its own, and GoodVibes itself runs in none:
+ * a link that was put there would lead it to files the sandbox keeps closed. So a folder is opened where it really is, the work
  * is done in what was opened, and no link in there is followed.
  */
 import { closeSync, fstatSync, readFileSync, readSync } from 'node:fs';
@@ -33,7 +33,7 @@ function placeOf(top: string): string {
   const real = resolvePathThroughSymlinks(top);
   const usual = join(resolvePathThroughSymlinks(join(top, '../../..')), ...top.split(sep).slice(-OWN_NAMES));
   if (real === usual || real === followed.get(top)) return real;
-  if (!canCommandsWriteTo(real)) throw notItsFolder(top);
+  if (!canCommandsWriteTo(real, { butProfiles: true })) throw notItsFolder(top);
   followed.set(top, real);
   return real;
 }

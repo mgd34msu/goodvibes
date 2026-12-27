@@ -8,6 +8,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./agent-elsewhere": {
+      "types": "./src/agent-elsewhere.ts",
+      "default": "./src/agent-elsewhere.ts"
+    },
     "./board": {
       "types": "./src/board.ts",
       "default": "./src/board.ts"

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { cutAt, lastChars, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import { cutAt, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
@@ -34,6 +34,7 @@ import {
 } from './posix-orphans.ts';
 import {
   type EscapeStripState,
+  lastOutput,
   sanitizeTerminalOutput,
   stripDangerousTerminalEscapesStreaming,
 } from './sanitizer.ts';
@@ -636,7 +637,7 @@ export class PtyManager {
       const chunk = stripDangerousTerminalEscapesStreaming(escapeState, decoded);
       if (!chunk) return;
       const prevTotal = entry.totalChars;
-      entry.buffer = lastChars(entry.buffer + chunk, this.maxBufferChars);
+      entry.buffer = lastOutput(entry.buffer + chunk, this.maxBufferChars);
       entry.totalChars += chunk.length;
       this.emitBoundedChunks(ptyId, prevTotal, chunk);
     };

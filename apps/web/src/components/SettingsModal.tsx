@@ -2,7 +2,6 @@ import { Suspense, useEffect, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import {
   listNotices,
-  nameOfProgram,
   programState,
   ruleLine,
   SPEECH_WORDS,
@@ -16,7 +15,6 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
-  DRIVER_IDS,
   KEEPS_CONVERSATIONS,
   mayCall,
   PERMISSION_MODE_MEANINGS,
@@ -59,6 +57,7 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -110,7 +109,6 @@ const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 /** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
 const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
-const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
 export function SettingsModal(props: {
@@ -696,22 +694,21 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Program for new chats</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>The one you choose in a chat becomes this one.</div>
-                  <select
-                    aria-label="Program for new chats"
-                    className="gv-select"
+                  <ProgramChoice
+                    label="Program for new chats"
+                    client={client}
+                    programs={state.drivers}
                     value={state.defaultDriver}
-                    disabled={!client || state.connection !== 'connected'}
-                    onChange={(e) => {
+                    isOff={!client || state.connection !== 'connected'}
+                    onChange={(driverId) => {
                       const reqClient = client;
                       if (!reqClient || state.connection !== 'connected') return;
                       const reqHostGen = hostGenRef.current;
-                      void callWithStepUp('drivers.setDefault', { driverId: e.target.value as DriverId }).catch((err) => {
+                      void callWithStepUp('drivers.setDefault', { driverId }).catch((err) => {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       });
                     }}
-                  >
-                    {PROGRAM_CHOICES}
-                  </select>
+                  />
                 </div>
 
                 <div className="gv-card">
@@ -722,22 +719,21 @@ export function SettingsModal(props: {
                   {PROVIDERS_WITH_A_PROGRAM.map(([prov, name]) => (
                     <div key={prov} className="gv-row-between">
                       <span>{name}</span>
-                      <select
-                        aria-label={`Program for ${name}`}
-                        className="gv-select"
+                      <ProgramChoice
+                        label={`Program for ${name}`}
+                        client={client}
+                        programs={state.drivers}
                         value={state.providerDrivers[prov] ?? 'native'}
-                        disabled={!client || state.connection !== 'connected'}
-                        onChange={(e) => {
+                        isOff={!client || state.connection !== 'connected'}
+                        onChange={(driverId) => {
                           const reqClient = client;
                           if (!reqClient || state.connection !== 'connected') return;
                           const reqHostGen = hostGenRef.current;
-                          void callWithStepUp('drivers.setProvider', { provider: prov, driverId: e.target.value as DriverId }).catch((err) => {
+                          void callWithStepUp('drivers.setProvider', { provider: prov, driverId }).catch((err) => {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           });
                         }}
-                      >
-                        {PROGRAM_CHOICES}
-                      </select>
+                      />
                     </div>
                   ))}
                 </div>

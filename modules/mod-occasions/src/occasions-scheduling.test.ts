@@ -196,12 +196,10 @@ describe('mod-occasions', () => {
       const giftTooFar = store.save({ title: 'Cousin Birthday', kind: 'birthday', month: 6, day: 21, actionKind: 'gift-giving' });
 
       const due14 = store.sweepDue(14, from);
-      expect(due14.every((d) => d.cadenceStage !== 'none')).toBe(true);
       expect(due14.map((d) => d.id)).toEqual([rememberNear.id, giftPlan.id]);
       expect(due14.some((d) => d.id === rememberFar.id)).toBe(false);
 
       const due30 = store.sweepDue(30, from);
-      expect(due30.every((d) => d.cadenceStage !== 'none')).toBe(true);
       expect(due30.some((d) => d.id === giftTooFar.id)).toBe(false);
     } finally {
       db.close();

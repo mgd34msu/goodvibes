@@ -383,6 +383,7 @@ const CHANGES = {
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
+  undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
 };
@@ -574,11 +575,11 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   click(hitId: string): void {
     const at = rowOfHit(hitId);
     if (this.screen.editor || at === undefined) return;
-    if (at !== this.screen.selectedIndex) {
-      this.isTouched = true;
-      this.screen.begunAt = undefined;
-    }
+    if (at !== this.screen.selectedIndex) this.isTouched = true;
     this.screen.selectedIndex = at;
+    // A click on what has only just come up doesn't get here: `handleTerminalEvent` looks at the place that was clicked.
+    this.screen.begunAt = undefined;
+    this.screen.underSelection = MOVED;
     this.press({ kind: 'key', name: 'return' }, 'choose');
   }
 

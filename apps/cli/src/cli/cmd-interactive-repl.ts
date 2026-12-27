@@ -27,6 +27,7 @@ import {
   fileSizeText,
   firstChars,
   getAutonomyLevelSpec,
+  isAtWork,
   MISSING_OWN_TURN_NOTE,
   NOTHING_SHOWN,
   PERMISSION_MODE_MEANINGS,
@@ -340,7 +341,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           autonomyLevel: getInlineAutonomyLevel(),
           themeId: state.themeId,
           gitBranch: s.branchName,
-          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+          // The line comes when a reply has ended, which this chat's own row may only say a moment later.
+          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running' && n.sessionId !== state.activeSessionId).length,
           pendingApprovals: st.approvals.filter((a) => a.sessionId === state.activeSessionId).length,
           queuedCount: (st.queuedBySession[state.activeSessionId] ?? []).length,
         },
@@ -370,7 +372,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (state.agentPaneOpen) {
     try {
       const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-      writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
+      writeInline(renderAgentCockpitPane(true, f.nodes.filter(isAtWork), { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
     } catch (err) {
       state.agentPaneOpen = false;
       writeInlineErr(failedLine(AGENTS_NOT_READ, err));
@@ -2036,7 +2038,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         state.agentPaneOpen = !state.agentPaneOpen;
         void activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {})
           .then((f) => {
-            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, f.nodes, { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
+            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, f.nodes.filter(isAtWork), { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
             safePrompt();
           })
           .catch((err: unknown) => {

@@ -8,19 +8,21 @@ import {
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
+  CHAT_IS_CLOSED,
   DriverIdSchema,
   failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
   MessageMarksSchema,
+  NO_LONGER_WAITS,
+  noSuchChat,
   notAllowed,
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
-  RefusedError,
   ReplyMarksSchema,
   sameValues,
   sentParts,
@@ -119,7 +121,7 @@ const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
-const ONLY_FOR_THE_CHAT = 'From here you can allow this once or for this chat, but not for more.';
+const ONLY_FOR_THE_CHAT ='From here you can allow this once or for this chat, but not for more.';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -348,7 +350,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
         assertSessionScope(p.sessionId);
         const existing = sink.getSession(p.sessionId);
-        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+        if (!existing) throw noSuchChat();
         if (existing.status === 'closed') {
           throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
         }
@@ -405,7 +407,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const existing = sink.getSession(p.sessionId);
-      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
       }
@@ -515,7 +517,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       const existing = sink.getSession(p.sessionId);
-      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
       }
@@ -672,7 +674,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
-      if (!source) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!source) throw noSuchChat();
       const forked = await forkSession(source, p);
       return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     }),
@@ -688,7 +690,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const caller = requestPrincipalStorage.getStore();
     if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
     const targetSession = sink.getSession(sessionId);
-    if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
+    if (!targetSession) throw noSuchChat();
     if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
       throw new Error(whyNotIdle(targetSession));
     }
@@ -752,7 +754,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const principal = requestPrincipalStorage.getStore();
       const detail = await sink.getSessionDetailAsync(p.sessionId);
-      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (!detail) throw noSuchChat();
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
@@ -870,7 +872,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
-      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (!detail) throw noSuchChat();
       if (p.before === undefined) {
         programAdditions.lookLater(p.sessionId);
         if (p.stream && caller) auth.eventStreams.loads(caller, p.stream, detail);
@@ -966,8 +968,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async ({ sessionId, ...piece }) => {
       assertSessionScope(sessionId);
       const session = sink.getSession(sessionId);
-      if (!session) throw new Error(`Session not found: ${sessionId}`);
-      if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+      if (!session) throw noSuchChat();
+      if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return addPiece(dataDir, sessionId, piece);
     },
   });
@@ -1007,7 +1009,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
       return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
     },
@@ -1098,7 +1100,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      if (!sink.getSession(p.sessionId)) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sink.getSession(p.sessionId)) throw noSuchChat();
       engine.addNote(p);
       return { ok: true };
     },
@@ -1149,8 +1151,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return (await readyToSend(targetSession, p))(p.sessionId);
     }),
   });
@@ -1174,7 +1176,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
       const at = messages.findIndex(({ id }) => id === p.messageId);
       const earlier = messages[at];
@@ -1199,7 +1201,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), messageId: z.string().min(1) }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      if (!sink.getSession(p.sessionId)) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (!sink.getSession(p.sessionId)) throw noSuchChat();
       return cleanRpcOutputForPrincipal(await turnOutcome(daemon, p.sessionId, p.messageId), requestPrincipalStorage.getStore(), buildExportRedactionContext());
     },
   });
@@ -1236,8 +1238,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
      const steered = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
-      if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!session) throw noSuchChat();
+      if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       if (pausedFleetSessions.has(p.sessionId)) {
         throw new Error(CHAT_IS_PAUSED);
       }
@@ -1280,10 +1282,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         assertNotStopped();
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (liveSessAfterHook.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(CHAT_IS_PAUSED);
@@ -1308,7 +1310,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (inPlaceSteerDelivered) {
           const freshSess = sink.isClosed() ? undefined : sink.getSession(p.sessionId);
           if (live.daemonStopped || sink.isClosed() || !freshSess) {
-            throw new Error(`Session not found: ${p.sessionId}`);
+            throw noSuchChat();
           }
           const now = Date.now();
           const steerMessageId = randomUUID();
@@ -1332,10 +1334,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         const liveAfterFallback = sink.getSession(p.sessionId);
         if (!liveAfterFallback) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (liveAfterFallback.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(CHAT_IS_PAUSED);
@@ -1365,17 +1367,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
       const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
-      if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
+      if (!item) throw new Error(NO_LONGER_WAITS);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const { attachments: before = [] } = item;
       const { content, attachments } = await withFilesNamed(targetSession, p.content, before);
       const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
-      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(`Queued message not found: ${p.itemId}`);
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(NO_LONGER_WAITS);
       return { ok: true };
     }),
   });
@@ -1388,8 +1390,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
       return { ok: true, deleted };
     }),
@@ -1496,9 +1498,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || sess.activeTurnId) {
-        throw new Error(`Cannot restore checkpoint while session "${p.sessionId}" is ${sess.status}`);
+        throw new Error(whyNotIdle(sess));
       }
       const primaryCwd = resolveSessionCwd(p.sessionId);
       if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
@@ -1670,7 +1672,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || sess.activeTurnId) {
         throw new Error(whyNotIdle(sess));
       }
@@ -1924,7 +1926,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       const mode = p.action ?? (p.operation !== undefined ? 'add' : 'list');
       const caller = requestPrincipalStorage.getStore();
       if (mode === 'list') {
@@ -2385,7 +2387,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
       }

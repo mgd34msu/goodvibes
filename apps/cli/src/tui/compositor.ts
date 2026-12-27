@@ -941,7 +941,7 @@ export interface CompositorHeaderState {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** This connection may not change the autonomy level. */
   readonly isLimited?: boolean | undefined;
-  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy'> | undefined;
+  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy' | 'fleet'> | undefined;
   readonly gitBranch?: string | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
@@ -1522,6 +1522,8 @@ export function buildScreenFrame(
   const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
   const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
+  /** Rows of them that open something when they are clicked. */
+  const openingRows: Array<{ readonly id: string; readonly offset: number }> = [];
 
   if (state.fleetPaneOpen) {
     const fleetBudget = height - headerRows.length - 1 - reservedNonFleetFooterPre - searchBarHeight - (composerChromeRows + 1) - 1;
@@ -1533,17 +1535,20 @@ export function buildScreenFrame(
       const capFg = fg(tokens.backgroundPanel);
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFg}${'▄'.repeat(fillW)}${rst}`, cols));
       const runCount = state.fleetNodes.filter((n) => n.status === 'running').length;
-      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
-      const hdrRight = `${renderKeycapPill('F2', tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}`;
+      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running${runCount < state.fleetNodes.length ? ` · ${state.fleetNodes.length - runCount} waiting` : ''}${rst}`;
+      const fleetKey = state.header.keys?.fleet ?? 'F2';
+      const hdrRight = fleetKey ? `${renderKeycapPill(fleetKey, tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}` : '';
       const hdrGap = innerW - getDisplayWidth(stripAnsi(hdrLeft)) - getDisplayWidth(stripAnsi(hdrRight));
       const hdr = hdrGap >= 2 ? `${hdrLeft}${' '.repeat(hdrGap)}${hdrRight}` : fitDisplayWidth(hdrLeft, innerW);
+      openingRows.push({ id: 'agent:', offset: footerPreRows.length });
       footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(hdr, innerW)}  ${rst}` : `  ┃  Fleet`, cols));
       if (state.fleetNodes.length === 0) {
         const emptyRow = fitDisplayWidth(`${fg(tokens.textFaint)}No agent is at work.${rst}`, innerW);
         footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${emptyRow}  ${rst}` : `  ┃  No agent is at work.`, cols));
       } else {
         const maxFleetRows = Math.min(4, Math.max(1, fleetBudget - 3));
-        for (const n of state.fleetNodes.slice(0, maxFleetRows)) {
+        const isEachShown = state.fleetNodes.length <= maxFleetRows;
+        for (const n of state.fleetNodes.slice(0, isEachShown ? maxFleetRows : Math.max(1, maxFleetRows - 1))) {
           const dot = n.status === 'running'
             ? `${fg(tokens.success)}●${rst}`
             : n.status === 'error'
@@ -1553,11 +1558,18 @@ export function buildScreenFrame(
             `${dot} ${fg(tokens.text, { bold: n.status === 'running' })}${singleLine(n.label)}${rst}  ${fg(tokens.brand)}${singleLine(n.driverId ? nameOfProgram(n.driverId) : AGENT_WORDS[n.kind])}${rst}  ${fg(tokens.textFaint)}${singleLine(stateWords(n.status))}${rst}`,
             innerW,
           );
+          openingRows.push({ id: `agent:${n.id}`, offset: footerPreRows.length });
           footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${content}  ${rst}` : `  ┃  ${singleLine(n.label)} [${singleLine(stateWords(n.status))}]`, cols));
+        }
+        if (!isEachShown && maxFleetRows > 1) {
+          const more = `and ${state.fleetNodes.length - maxFleetRows + 1} more, under Fleet in the menu`;
+          openingRows.push({ id: 'agent:', offset: footerPreRows.length });
+          footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(`${fg(tokens.textFaint)}${more}${rst}`, innerW)}  ${rst}` : `  ┃  ${more}`, cols));
         }
       }
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╹${rst}${capFg}${'▀'.repeat(fillW)}${rst}`, cols));
     } else if (fleetBudget >= 1) {
+      openingRows.push({ id: 'agent:', offset: footerPreRows.length });
       footerPreRows.push(
         fitDisplayWidth(
           `   ${fg(tokens.primary)}▸ Fleet (${state.fleetNodes.length})${rst} ${fg(tokens.textFaint)}make the window higher to see them${rst}`,
@@ -1584,8 +1596,9 @@ export function buildScreenFrame(
       .slice(0, 2)
       .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(shownMessage(q)), 36)}`)
       .join(' · ');
+    openingRows.push({ id: 'waiting', offset: footerPreRows.length });
     footerPreRows.push(
-      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
+      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Waiting to be sent (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
   }
 
@@ -1991,9 +2004,10 @@ export function buildScreenFrame(
     col: Math.max(1, Math.min(cols, Math.min(Math.max(1, cols - 3), 6 + wrappedComposer.cursorCol))), // "  ┃  " = 5 cols -> 1-based col 6
     visible: !state.modal && !state.search?.active,
   };
-  const secretRowY = secretRow && secretRow.offset >= trimmedBottomCount
-    ? headerRows.length + fittedViewportRows.length + secretRow.offset - trimmedBottomCount - trimmedTopCount
-    : -1;
+  /** Where a row of `footerPreRows` stands on the screen; below 0 when there was no room for it. */
+  const screenRowOf = (offset: number): number =>
+    (offset >= trimmedBottomCount ? headerRows.length + fittedViewportRows.length + offset - trimmedBottomCount - trimmedTopCount : -1);
+  const secretRowY = secretRow ? screenRowOf(secretRow.offset) : -1;
   if (secretRow && secretRowY >= 0 && state.secretPrompt?.inField) {
     cursor = { ...cursor, row: secretRowY + 1, col: Math.min(cols, secretRow.cursorCol) };
   }
@@ -2148,6 +2162,12 @@ export function buildScreenFrame(
 
   if (secretRow && secretRowY >= 0 && !state.modal && !state.search?.active) {
     for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
+  }
+  if (!state.modal && !state.search?.active) {
+    for (const { id, offset } of openingRows) {
+      const y = screenRowOf(offset);
+      if (y >= 0) modalHitTargets.push({ id, x: 0, y, width: cols, height: 1 });
+    }
   }
 
   if (!state.modal) {

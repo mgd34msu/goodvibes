@@ -22,9 +22,11 @@ const SMALL = { fontSize: 12 } as const;
 
 const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-export function DaemonOpsPanel({ client, connected, onNotify }: {
+export function DaemonOpsPanel({ client, connected, undelivered, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
+  /** How often what was not delivered has changed. */
+  readonly undelivered: number | undefined;
   readonly onNotify: Notify;
 }) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -58,7 +60,7 @@ export function DaemonOpsPanel({ client, connected, onNotify }: {
           </div>
         )}
       </div>
-      <OutboxList list="failed" client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      <OutboxList list="failed" changes={undelivered} client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
       <PowerControls client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
       <StepUpVerificationModal
         open={pendingPrompt !== null}

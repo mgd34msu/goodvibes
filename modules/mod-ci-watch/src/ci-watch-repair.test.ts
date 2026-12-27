@@ -264,7 +264,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       const delCheckPromise = svc.check(delTarget.id);
       expect(svc.remove(delTarget.id)).toBe(true);
       releaseCheck!();
-      await expect(delCheckPromise).rejects.toThrow(/Unknown CI watch target/);
+      await expect(delCheckPromise).rejects.toThrow(/Nothing is watched here/);
       expect(svc.get(delTarget.id)).toBeUndefined();
       const dbDelRow = db.query<{ id: string }, [string]>('SELECT id FROM mod_ci_watch_targets WHERE id = ?').get(delTarget.id);
       expect(dbDelRow).toBeNull();

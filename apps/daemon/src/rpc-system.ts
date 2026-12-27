@@ -7,6 +7,7 @@ import {
   AUTONOMY_LEVEL_SPECS,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
+  agentRows,
   DriverIdSchema,
   getAutonomyLevelSpec,
   HISTORY_AS_TEXT,
@@ -1752,7 +1753,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : isPeer
             ? [...pausedFleetSessions].filter((sid) => nodes.some((n) => n.sessionId === sid))
             : [...pausedFleetSessions];
-      return { nodes, aggregate, pausedSessions };
+      return { nodes: agentRows(nodes), aggregate, pausedSessions };
     },
   });
 }

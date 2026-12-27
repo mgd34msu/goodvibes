@@ -38,6 +38,7 @@ import {
   DRIVER_IDS,
   eachListPage,
   hookTimeoutOf,
+  isAtWork,
   keyHoldLine,
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
@@ -266,6 +267,8 @@ export type WorkspaceModalKind =
   | 'tailscale'
   | 'measurements'
   | 'outbox'
+  | 'queue'
+  | 'fleet'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -819,6 +822,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('The waiting message is changed.\n');
           return;
         }
+        if (args.length === 0 && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('queue');
+          return;
+        }
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No message waits to be sent.\n'); return; }
         for (const [idx, item] of items.entries()) {
@@ -939,19 +946,23 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
         const open = ctx.toggleAgentPane();
-        ctx.write(renderAgentCockpitPane(open, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(open, res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
       name: 'fleet',
       category: 'fleet',
-      summary: 'The agents that work right now (--all shows what runs in the background too)',
+      summary: 'The agents that work right now (--all shows those that have ended and what runs in the background too)',
       usage: '/fleet [--all]',
       complete: (a) => (a.length <= 1 ? ['--all'] : []),
       async run(args, ctx) {
         const includeBackground = args.includes('--all');
+        if (!includeBackground && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('fleet');
+          return;
+        }
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-        ctx.write(renderAgentCockpitPane(true, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(true, includeBackground ? res.nodes : res.nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({

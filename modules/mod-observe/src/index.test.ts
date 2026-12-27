@@ -13,7 +13,8 @@ import { UsageLedger } from '@goodvibes/usage-history/ledger';
 import {
   buildOtlpDeltaMetricsPayload,
   computeJudgmentAccuracy,
-  extractLoggedReadings,
+  LoggedDecisions,
+  loggedReading,
   ObserveService,
 } from './index.ts';
 import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
@@ -60,7 +61,7 @@ describe('mod-observe', () => {
     }
   });
 
-  test('extractLoggedReadings & computeJudgmentAccuracy include together-rerank batteries (memory-usage) and buildOtlpDeltaMetricsPayload emits goodvibes.cost.usd as monotonic DELTA sum', () => {
+  test('loggedReading & computeJudgmentAccuracy include together-rerank batteries (memory-usage) and buildOtlpDeltaMetricsPayload emits goodvibes.cost.usd as monotonic DELTA sum', () => {
     // M-13: together: true rerank entry (`{ none, top: [{ id, share, verdict }] }`)
     const togetherEntry: AnsweredEntry = {
       id: 'dec_mem_usage_1' as DecisionId,
@@ -91,13 +92,12 @@ describe('mod-observe', () => {
         },
       ],
     };
-    const extracted = extractLoggedReadings([togetherEntry]);
-    expect(extracted).toHaveLength(1);
-    expect(extracted[0]!.battery).toBe('engine.state.memory-usage');
-    expect(extracted[0]!.got).toBe('mem_0');
-    expect(extracted[0]!.signal).toBeCloseTo(0.85, 5);
+    const extracted = loggedReading(togetherEntry);
+    expect(extracted?.battery).toBe('engine.state.memory-usage');
+    expect(extracted?.got).toBe('mem_0');
+    expect(extracted?.signal).toBeCloseTo(0.85, 5);
 
-    const accuracy = computeJudgmentAccuracy([togetherEntry], new Map([['engine.state.memory-usage', 0.88]]));
+    const accuracy = computeJudgmentAccuracy(new LoggedDecisions([togetherEntry]), new Map([['engine.state.memory-usage', 0.88]]));
     expect(accuracy.batteries).toHaveLength(1);
     expect(accuracy.batteries[0]!.battery).toBe('engine.state.memory-usage');
     expect(accuracy.batteries[0]!.accuracy).toBe(0);
@@ -125,7 +125,7 @@ describe('mod-observe', () => {
     expect(costMetric.sum?.dataPoints[0]?.asDouble).toBe(0.042);
   });
 
-  test('extractLoggedReadings decodes live defineCounter logs ({ count, uncertain: number[] }) and all canonical structured pattern schemas', async () => {
+  test('loggedReading decodes live defineCounter logs ({ count, uncertain: number[] }) and all canonical structured pattern schemas', async () => {
     // 1. Live defineCounter invocation recording `{ count: 1, uncertain: [1] }`
     const recordedEntries: AnsweredEntry[] = [];
     const counter = defineCounter({
@@ -185,7 +185,7 @@ describe('mod-observe', () => {
     expect(countResult.count).toBe(1);
     expect(countResult.uncertain).toEqual([1]);
 
-    const liveExtracted = extractLoggedReadings(recordedEntries);
+    const liveExtracted = recordedEntries.flatMap((entry) => loggedReading(entry) ?? []);
     expect(liveExtracted).toHaveLength(1);
     expect(liveExtracted[0]!.battery).toBe('fruit-counter');
     expect(liveExtracted[0]!.outcome).toBe('escalate');
@@ -248,7 +248,7 @@ describe('mod-observe', () => {
       }),
     ];
 
-    const decoded = extractLoggedReadings(structuredEntries);
+    const decoded = structuredEntries.flatMap((entry) => loggedReading(entry) ?? []);
     expect(decoded.map((r) => r.id)).toEqual(structuredEntries.map((e) => e.id));
 
     const byId = new Map(decoded.map((r) => [r.id, r]));

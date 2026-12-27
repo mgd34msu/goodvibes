@@ -87,7 +87,7 @@ describe('fleet', () => {
       expect(kNode.state).toBe('killed');
       expect(kNode.capabilities.resumable).toBe(false);
       expect(kNode.capabilities.steerable).toBe(false);
-      expect(() => fleet.resumeNode(sub.id)).toThrow(/only paused nodes/i);
+      expect(() => fleet.resumeNode(sub.id)).toThrow(/is not paused/);
 
       // Graceful interrupt succeeds when callback succeeds
       shouldFailStop = false;
@@ -104,16 +104,16 @@ describe('fleet', () => {
       });
       const nDone = fleetTerm.upsertNode({ label: 'Done Node', kind: 'subagent', driverId: 'native', state: 'running' });
       fleetTerm.finishNode(nDone.id, 'done');
-      expect(() => fleetTerm.interruptNode(nDone.id)).toThrow(/terminal node/i);
-      expect(() => fleetTerm.killNode(nDone.id)).toThrow(/terminal node/i);
+      expect(() => fleetTerm.interruptNode(nDone.id)).toThrow(/has ended already/);
+      expect(() => fleetTerm.killNode(nDone.id)).toThrow(/has ended already/);
       expect(fleetTerm.getProcessNode(nDone.id)?.state).toBe('done');
       expect(callbackCount).toBe(0);
 
       const nKilled = fleetTerm.upsertNode({ label: 'Killed Node', kind: 'subagent', driverId: 'native', state: 'running' });
       fleetTerm.killNode(nKilled.id);
       expect(callbackCount).toBe(1);
-      expect(() => fleetTerm.interruptNode(nKilled.id)).toThrow(/terminal node/i);
-      expect(() => fleetTerm.killNode(nKilled.id)).toThrow(/terminal node/i);
+      expect(() => fleetTerm.interruptNode(nKilled.id)).toThrow(/has ended already/);
+      expect(() => fleetTerm.killNode(nKilled.id)).toThrow(/has ended already/);
       expect(fleetTerm.getProcessNode(nKilled.id)?.state).toBe('killed');
       expect(callbackCount).toBe(1);
     } finally {
@@ -215,7 +215,7 @@ describe('fleet', () => {
       const noHandlers = new FleetCoordinator(sink);
       const n1 = noHandlers.upsertNode({ label: 'Unpausable', kind: 'subagent', driverId: 'native', state: 'running' });
       expect(noHandlers.getProcessNode(n1.id)?.capabilities.pausable).toBe(false);
-      expect(() => noHandlers.pauseNode(n1.id)).toThrow(/not pausable/i);
+      expect(() => noHandlers.pauseNode(n1.id)).toThrow(/can't be paused/);
       expect(noHandlers.getProcessNode(n1.id)?.state).toBe('running');
 
       // onPauseNode wired, onResumeNode NOT wired: pause succeeds once, second pause refuses, resume refuses and stays paused
@@ -230,9 +230,9 @@ describe('fleet', () => {
       expect(paused.capabilities.resumable).toBe(false);
       expect(pauseCalls).toBe(1);
 
-      expect(() => pauseOnly.pauseNode(n2.id)).toThrow(/not pausable/i);
+      expect(() => pauseOnly.pauseNode(n2.id)).toThrow(/can't be paused/);
       expect(pauseCalls).toBe(1);
-      expect(() => pauseOnly.resumeNode(n2.id)).toThrow(/not resumable/i);
+      expect(() => pauseOnly.resumeNode(n2.id)).toThrow(/can't be resumed/);
       expect(pauseOnly.getProcessNode(n2.id)?.state).toBe('paused');
     } finally {
       sink.close();
@@ -659,8 +659,8 @@ describe('fleet', () => {
 
         // Existing sibling subagent bound to killed S1 immediately becomes non-steerable
         expect(fleet.getProcessNode(sub.id)?.capabilities.steerable).toBe(false);
-        await expect(fleet.steerNodeAsync(sub.id, 'bypass')).rejects.toThrow(/terminated session|not steerable/i);
-        expect(() => fleet.steerNode(sub.id, 'bypass')).toThrow(/terminated session|not steerable/i);
+        await expect(fleet.steerNodeAsync(sub.id, 'bypass')).rejects.toThrow(/has ended already|takes no messages/);
+        expect(() => fleet.steerNode(sub.id, 'bypass')).toThrow(/has ended already|takes no messages/);
         expect(steerCalls).toBe(0);
 
         // setAttention on already-terminal killed/done nodes MUST NOT stamp needsAttention

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  agentRows,
   defineModule,
   DriverIdSchema,
   firstChars,
@@ -141,6 +142,15 @@ function assertNotWatchedProgram(node: { readonly id: string; readonly kind: str
     throw new Error(`"${node.label}" was started outside GoodVibes, which only watches it. Stop it where it was started.`);
   }
 }
+
+// Why something can't be done with an agent, for the person who asked for it.
+interface Named { readonly label: string }
+const hasEnded = ({ label }: Named): Error => new Error(`"${label}" has ended already.`);
+const cannotBePaused = ({ label }: Named): Error => new Error(`"${label}" can't be paused.`);
+const cannotBeResumed = ({ label }: Named): Error => new Error(`"${label}" can't be resumed.`);
+const isNotPaused = ({ label }: Named): Error => new Error(`"${label}" is not paused.`);
+export const takesNoMessages = ({ label }: Named): Error => new Error(`"${label}" takes no messages.`);
+const BEING_CHANGED = 'This is being paused, resumed or stopped right now. Try again in a moment.';
 
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
@@ -1209,7 +1219,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot ${verb} terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const prevState = meta.state;
@@ -1267,7 +1277,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot interrupt terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
@@ -1443,7 +1453,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot kill terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
@@ -1612,11 +1622,11 @@ export class FleetCoordinator {
     }
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot pause terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     if (!projected.capabilities.pausable || !this.handlers.onRemoteControl) {
-      throw new Error(`Node ${nodeId} is not pausable`);
+      throw cannotBePaused(existing);
     }
     const prevState = meta.state;
     const prevStatus = existing.status;
@@ -1661,13 +1671,13 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot pause terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!remote) assertNotWatchedProgram(projected);
     if (!projected.capabilities.pausable || (!remote && !this.handlers.onPauseNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not pausable`);
+      throw cannotBePaused(existing);
     }
     const prevState = meta.state;
     const prevStatus = existing.status;
@@ -1766,19 +1776,19 @@ export class FleetCoordinator {
    */
   resumeNode(nodeId: string): FleetProcessNode | undefined {
     if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
-      throw new Error(`Control operation already in progress for node ${nodeId}`);
+      throw new Error(BEING_CHANGED);
     }
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     this.reconcileMetaWithStatus(nodeId, existing.status, meta);
     if (meta.state !== 'paused') {
-      throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
+      throw isNotPaused(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.resumable || (!remote && !this.handlers.onResumeNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not resumable`);
+      throw cannotBeResumed(existing);
     }
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
@@ -1943,19 +1953,19 @@ export class FleetCoordinator {
    */
   async resumeNodeAsync(nodeId: string): Promise<FleetProcessNode | undefined> {
     if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
-      throw new Error(`Control operation already in progress for node ${nodeId}`);
+      throw new Error(BEING_CHANGED);
     }
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     this.reconcileMetaWithStatus(nodeId, existing.status, meta);
     if (meta.state !== 'paused') {
-      throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
+      throw isNotPaused(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.resumable || (!remote && !this.handlers.onResumeNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not resumable`);
+      throw cannotBeResumed(existing);
     }
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
@@ -2131,12 +2141,12 @@ export class FleetCoordinator {
     const meta = this.ensureMeta(existing);
     const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
     if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
-      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.steerable || (!remote && !this.handlers.onSteerNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not steerable`);
+      throw takesNoMessages(existing);
     }
     // Fence steering with `controlGen` + `steerSeq` (NOT coarse `generation`) so normal
     // `idle -> running` / `running -> running` transitions emitted by `onSteerNode` itself
@@ -2165,12 +2175,12 @@ export class FleetCoordinator {
     const meta = this.ensureMeta(existing);
     const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
     if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
-      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.steerable || (!remote && !this.handlers.onSteerNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not steerable`);
+      throw takesNoMessages(existing);
     }
     const opControlGen = meta.controlGen;
     meta.steerSeq += 1;
@@ -2225,7 +2235,7 @@ export class FleetCoordinator {
 
   /**
    * Prune all in-memory metadata, termination tombstones, and archived entries belonging to
-   * `sessionId` (including `session:<id>`, `sub_<id>`, and any `turn_*`/custom nodes tracked
+   * `sessionId` (including `session:<id>`, `sub_<id>`, and any custom nodes tracked
    * with `sessionId`), even after SQLite `fleet_nodes` rows have already been deleted by `session.deleted`.
    */
   pruneBySessionId(sessionId: string): number {
@@ -2299,16 +2309,15 @@ export function createFleetModule(
       ctx.registerRpc({
         method: 'fleet.list',
         riskClass: 'read',
-        description: 'List active fleet nodes (hiding background services unless requested)',
-        inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
+        description: 'List the agents, those that have ended too (hiding background services unless requested). With includeResting also the row of every chat, whether or not something goes on in it',
+        inputSchema: z.object({ includeBackground: z.boolean().optional(), includeResting: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          return {
-            nodes: readFilter
-              ? fleet.listNodesForPrincipal(includeBackground, readFilter)
-              : fleet.listNodes(includeBackground),
-          };
+          const nodes = readFilter
+            ? fleet.listNodesForPrincipal(includeBackground, readFilter)
+            : fleet.listNodes(includeBackground);
+          return { nodes: p?.includeResting ? nodes : agentRows(nodes) };
         },
       });
       ctx.registerRpc({
@@ -2319,13 +2328,10 @@ export function createFleetModule(
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          if (readFilter) {
-            return fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
-          }
-          return {
-            nodes: fleet.listProcessNodes(includeBackground),
-            aggregate: fleet.getAggregateUsage(includeBackground),
-          };
+          const { nodes, aggregate } = readFilter
+            ? fleet.listProcessNodesForPrincipal(includeBackground, readFilter)
+            : { nodes: fleet.listProcessNodes(includeBackground), aggregate: fleet.getAggregateUsage(includeBackground) };
+          return { nodes: agentRows(nodes), aggregate };
         },
       });
       const filterProcessNode = (node: FleetProcessNode | undefined): FleetProcessNode | undefined => {

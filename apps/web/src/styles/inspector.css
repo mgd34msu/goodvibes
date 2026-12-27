@@ -1,6 +1,6 @@
 /* Right Developer Cockpit (harmonized with v3 design tokens) */
 .gv-inspector {
-  width: 420px;
+  width: var(--inspector-width);
   border-left: 1px solid var(--line);
   background: var(--sidebar);
   display: flex;

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { homedir, userInfo } from 'node:os';
-import type { AnsweredEntry, DecisionEntry, DecisionId, DecisionLog, DecisionVolumeEntry } from '@goodvibes/judgment';
+import { isoTime, SqliteDecisionLog, type AnsweredEntry, type DecisionEntry, type DecisionId, type DecisionLog, type DecisionVolumeEntry } from '@goodvibes/judgment';
 import {
   buildOtlpDeltaMetricsPayload,
   buildOtlpTracesPayload,
@@ -9,14 +9,31 @@ import {
   computeJudgmentDrift,
   createObserveModule,
   evaluateVolumeBreaches,
-  extractLoggedReadings,
   JudgmentVolumeMonitor,
+  LoggedDecisions,
+  loggedReading,
   ObserveService,
   OTLP_HEADER_KEY,
   OtlpExporter,
   sanitizeTelemetryAttributes,
   type JudgmentVolumeAlert,
 } from './index.ts';
+
+const ASKED_AT = Date.parse('2026-12-01T12:20:00.000Z');
+
+/** A record of so many decisions, all of them at that time, and each of them sent twice. */
+function volumeLog(count: () => number): Pick<DecisionLog, 'query' | 'queryVolume'> {
+  const at = isoTime(new Date(ASKED_AT));
+  return {
+    query: () => [],
+    queryVolume: ({ since = '', until = '' } = {}) => Array.from({ length: at >= since && at < until ? count() : 0 }, (_, i) => ({
+      id: `v_${i}` as DecisionId,
+      at,
+      context: { battery: 'policy.gate', site: 'daemon' },
+      volume: { targetAttempts: 1, wireAttempts: 2, unknownDispatchAttempts: 0, callsWithoutAttemptEvidence: 0 },
+    })),
+  };
+}
 
 function makeAnsweredEntry(params: {
   readonly id: string;
@@ -166,7 +183,8 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
 
     const floors = new Map<string, number>([['policy.gate', 0.85]]);
-    const acc = computeJudgmentAccuracy(entries, floors);
+    const decisions = new LoggedDecisions(entries);
+    const acc = computeJudgmentAccuracy(decisions, floors);
     expect(acc.truthCheckedEntries).toBe(12);
     expect(acc.batteries).toHaveLength(1);
     const gate = acc.batteries[0]!;
@@ -176,7 +194,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     expect(gate.brier).not.toBeNull();
     expect(gate.sweep.length).toBeGreaterThan(0);
 
-    const drift = computeJudgmentDrift(entries, { windowMs: 86_400_000, minReadings: 5 });
+    const drift = computeJudgmentDrift(decisions, { windowMs: 86_400_000, minReadings: 5 });
     expect(drift.anyDrift).toBe(true);
     const gateDrift = drift.batteries[0]!;
     expect(gateDrift.changed).toBe(true);
@@ -190,57 +208,84 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     expect(w2.reasons.some((r) => r.includes('model-b'))).toBe(true);
   });
 
-  test('JudgmentVolumeMonitor detects breaches, deduplicates alerts, detects incomplete windows, and emits recovery', () => {
+  test('JudgmentVolumeMonitor detects breaches, deduplicates alerts, and emits recovery', async () => {
     let entriesCount = 0;
     const alerts: JudgmentVolumeAlert[] = [];
-    const fakeLog: Pick<DecisionLog, 'query' | 'queryVolume'> = {
-      query: () => [],
-      queryVolume: () => Array.from({ length: entriesCount }, (_, i) => ({
-        id: `v_${i}` as AnsweredEntry['id'],
-        context: { battery: 'policy.gate', site: 'daemon' },
-        volume: { targetAttempts: 1, wireAttempts: 2, unknownDispatchAttempts: 0, callsWithoutAttemptEvidence: 0 },
-      })),
-    };
-
     const monitor = new JudgmentVolumeMonitor({
-      log: fakeLog,
+      log: volumeLog(() => entriesCount),
       settings: {
         enabled: true,
         budgets: [{ name: 'gate-hourly', scope: 'battery', match: 'policy.gate', kind: 'wireAttempts', maximum: 10 }],
-        limit: 20,
       },
       notify: (a) => alerts.push(a),
+      now: () => ASKED_AT + 1_000,
     });
 
     // Healthy start -> no spurious recovered alert emitted
     entriesCount = 2; // 4 wireAttempts <= 10
-    expect(monitor.check().kind).toBe('recovered');
+    expect((await monitor.check()).kind).toBe('recovered');
     expect(alerts).toHaveLength(0);
 
     // Breach! (7 * 2 = 14 > 10)
     entriesCount = 7;
-    const b1 = monitor.check();
+    const b1 = await monitor.check();
     expect(b1.kind).toBe('budget-exceeded');
     expect(alerts).toHaveLength(1);
 
     // Same breach again -> deduplicated!
-    monitor.check();
+    await monitor.check();
     expect(alerts).toHaveLength(1);
-
-    // Incomplete window (> limit=20)
-    entriesCount = 21;
-    expect(monitor.check().kind).toBe('incomplete-window');
-    expect(alerts).toHaveLength(2);
 
     // Recovery -> emits 'recovered'
     entriesCount = 1;
-    expect(monitor.check().kind).toBe('recovered');
-    expect(alerts).toHaveLength(3);
-    expect(alerts[2]!.kind).toBe('recovered');
+    expect((await monitor.check()).kind).toBe('recovered');
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]!.kind).toBe('recovered');
     monitor.dispose();
   });
 
-  test('ObserveService persists spans, OTLP config, and volume monitor settings across instances', () => {
+  test('counts every decision of a long time once: read in parts, asked again, and with one more by then', async () => {
+    const log = new SqliteDecisionLog(':memory:');
+    let now = Date.parse('2026-12-01T12:20:00.000Z');
+    const decide = (at: number, battery: string): void => {
+      log.record({
+        at: isoTime(new Date(at)), status: 'failed', requestedModel: 'm', questions: [], latencyMs: 1, requestId: undefined, context: { battery },
+        error: { kind: 'unavailable', message: 'gone' }, lineage: { logicalRequestId: crypto.randomUUID(), attempts: [] },
+      });
+    };
+    try {
+      // 1,200 in four and a half hours, many of them in the same moment, and one before that time.
+      for (let i = 0; i < 1_200; i++) decide(now - 1 - Math.floor(i / 7) * 94_000, i % 3 === 0 ? 'policy.gate' : 'policy.taint');
+      const windowMs = Math.floor(1_199 / 7) * 94_000 + 1;
+      decide(now - windowMs - 1, 'policy.gate');
+      const monitor = new JudgmentVolumeMonitor({
+        log,
+        settings: {
+          windowMs,
+          budgets: [
+            { name: 'all', scope: 'total', kind: 'decisions', maximum: 0 },
+            { name: 'gate', scope: 'battery', match: 'policy.gate', kind: 'decisions', maximum: 0 },
+          ],
+        },
+        now: () => now,
+      });
+      const counted = async (): Promise<unknown> => {
+        const alert = await monitor.check();
+        return alert.kind === 'budget-exceeded' ? alert.breaches.map(({ actual }) => actual) : alert;
+      };
+      expect(await counted()).toEqual([1_200, 400]);
+      expect(await counted()).toEqual([1_200, 400]);
+      decide(now, 'policy.gate');
+      now += 1;
+      // The three oldest are out of the time now.
+      expect(await counted()).toEqual([1_200 - 3 + 1, 400 - 1 + 1]);
+      monitor.dispose();
+    } finally {
+      log.close();
+    }
+  });
+
+  test('ObserveService persists spans, OTLP config, and volume monitor settings across instances', async () => {
     const db = new Database(':memory:');
     const svc1 = new ObserveService(db);
     const sp = svc1.recordSpan({
@@ -263,7 +308,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     const svc2 = new ObserveService(db);
     expect(svc2.listSpans(10)).toHaveLength(1);
     expect(svc2.getOtlpStatus().serviceName).toBe('gv-persisted');
-    expect(svc2.checkJudgmentVolume().settings.budgets).toHaveLength(1);
+    expect((await svc2.checkJudgmentVolume()).settings.budgets).toHaveLength(1);
     svc2.dispose();
     db.close();
   });
@@ -386,7 +431,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
         VALUES (1, 1, '{"bad":true}', 60000, 3600000, 10000)
       `).run();
       const nonArrSvc = new ObserveService(db, { decisionLog: () => emptyLog });
-      const nonArrStatus = nonArrSvc.checkJudgmentVolume();
+      const nonArrStatus = await nonArrSvc.checkJudgmentVolume();
       expect(nonArrStatus.settings.enabled).toBe(false);
       expect(nonArrStatus.settings.budgets).toEqual([]);
       nonArrSvc.dispose();
@@ -398,7 +443,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
         VALUES (1, 1, '[{"name":"broken","scope":"battery","kind":"decisions","maximum":5}]', 60000, 3600000, 10000)
       `).run();
       const invalidBudgetSvc = new ObserveService(db, { decisionLog: () => emptyLog });
-      const invalidStatus = invalidBudgetSvc.checkJudgmentVolume();
+      const invalidStatus = await invalidBudgetSvc.checkJudgmentVolume();
       expect(invalidStatus.settings.enabled).toBe(false);
       expect(invalidStatus.settings.budgets).toEqual([]);
       invalidBudgetSvc.dispose();
@@ -410,7 +455,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
         VALUES (1, 1, '[{not-json', 60000, 3600000, 10000)
       `).run();
       const malformedSvc = new ObserveService(db, { decisionLog: () => emptyLog });
-      expect(malformedSvc.checkJudgmentVolume().settings.enabled).toBe(false);
+      expect((await malformedSvc.checkJudgmentVolume()).settings.enabled).toBe(false);
       malformedSvc.dispose();
     } finally {
       db.close();
@@ -476,27 +521,18 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
   });
 
-  test('Round-6 audit regression: JudgmentVolumeMonitor.check retries alert notification after a transient notify throw', () => {
+  test('Round-6 audit regression: JudgmentVolumeMonitor.check retries alert notification after a transient notify throw', async () => {
     let entriesCount = 7;
     let throwNext = true;
     let notifyAttempts = 0;
     const delivered: JudgmentVolumeAlert[] = [];
 
-    const fakeLog: Pick<DecisionLog, 'query' | 'queryVolume'> = {
-      query: () => [],
-      queryVolume: () => Array.from({ length: entriesCount }, (_, i) => ({
-        id: `vr6_${i}` as AnsweredEntry['id'],
-        context: { battery: 'policy.gate', site: 'daemon' },
-        volume: { targetAttempts: 1, wireAttempts: 2, unknownDispatchAttempts: 0, callsWithoutAttemptEvidence: 0 },
-      })),
-    };
-
     const monitor = new JudgmentVolumeMonitor({
-      log: fakeLog,
+      log: volumeLog(() => entriesCount),
+      now: () => ASKED_AT + 1_000,
       settings: {
         enabled: true,
         budgets: [{ name: 'gate-hourly', scope: 'battery', match: 'policy.gate', kind: 'wireAttempts', maximum: 10 }],
-        limit: 20,
       },
       notify: (alert) => {
         notifyAttempts += 1;
@@ -509,29 +545,29 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     });
 
     // Check #1: breach detected, notify throws -> monitor survives without suppressing future retries
-    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect((await monitor.check()).kind).toBe('budget-exceeded');
     expect(notifyAttempts).toBe(1);
     expect(delivered).toHaveLength(0);
 
     // Check #2: breach persists -> retried and delivered!
-    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect((await monitor.check()).kind).toBe('budget-exceeded');
     expect(notifyAttempts).toBe(2);
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.kind).toBe('budget-exceeded');
 
     // Check #3: same breach persists after successful delivery -> deduplicated
-    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect((await monitor.check()).kind).toBe('budget-exceeded');
     expect(notifyAttempts).toBe(2);
     expect(delivered).toHaveLength(1);
 
     // Check #4 & #5: transient throw on recovery also retries cleanly
     entriesCount = 1;
     throwNext = true;
-    expect(monitor.check().kind).toBe('recovered');
+    expect((await monitor.check()).kind).toBe('recovered');
     expect(notifyAttempts).toBe(3);
     expect(delivered).toHaveLength(1);
 
-    expect(monitor.check().kind).toBe('recovered');
+    expect((await monitor.check()).kind).toBe('recovered');
     expect(notifyAttempts).toBe(4);
     expect(delivered).toHaveLength(2);
     expect(delivered[1]!.kind).toBe('recovered');
@@ -949,6 +985,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
   test('regression: evaluateVolumeBreaches deduplicates logicalRequestId and tallies lineage/callsWithoutAttemptEvidence accurately', () => {
     const vol1: DecisionVolumeEntry = {
       id: 'dec_v1' as DecisionId,
+      at: isoTime(new Date(ASKED_AT)),
       context: { battery: 'bat_a', site: 'site_1' },
       volume: {
         logicalRequestId: 'req_dup',
@@ -960,6 +997,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     };
     const volDup: DecisionVolumeEntry = {
       id: 'dec_v2' as DecisionId,
+      at: isoTime(new Date(ASKED_AT)),
       context: { battery: 'bat_a', site: 'site_1' },
       volume: {
         logicalRequestId: 'req_dup',
@@ -1032,7 +1070,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     ]);
   });
 
-  test('regression: ObserveService.dispose() prevents OTLP/volume timer resurrection and post-dispose enqueues', () => {
+  test('regression: ObserveService.dispose() prevents OTLP/volume timer resurrection and post-dispose enqueues', async () => {
     const db = new Database(':memory:');
     const origSetInterval = globalThis.setInterval;
     const origClearInterval = globalThis.clearInterval;
@@ -1067,7 +1105,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       expect(() => svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' })).toThrow(/disposed/i);
       expect(() => svc.configureVolumeMonitor({ enabled: true })).toThrow(/disposed/i);
 
-      const volCheck = svc.checkJudgmentVolume();
+      const volCheck = await svc.checkJudgmentVolume();
       expect(volCheck.alert).toEqual({ kind: 'unavailable', reason: 'ObserveServiceDisposed' });
 
       const statusBefore = svc.getOtlpStatus();
@@ -1167,7 +1205,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
   });
 
-  test('8 regression: OtlpExporter.flush() stopped/disposed mid-flight does not pollute failedTotal or lastError, and extractLoggedReadings requires canonical readings', async () => {
+  test('8 regression: OtlpExporter.flush() stopped/disposed mid-flight does not pollute failedTotal or lastError, and loggedReading requires canonical readings', async () => {
     let enteredFetch!: () => void;
     const fetchStarted = new Promise<void>((r) => { enteredFetch = r; });
 
@@ -1221,7 +1259,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     expect(exp2.status().lastError).toBeUndefined();
     exp2.dispose();
 
-    // 3. extractLoggedReadings ignores entries without canonical leaf readings (no flat fallback)
+    // 3. loggedReading ignores entries without canonical leaf readings (no flat fallback)
     const canonicalEntry = makeAnsweredEntry({
       id: 'dec_canon_1',
       battery: 'canon-bat',
@@ -1236,7 +1274,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       id: 'dec_flat_1' as DecisionId,
       notes: [{ kind: 'readings', readings: { outcome: 'act', signal: 0.99 } }],
     };
-    const extracted = extractLoggedReadings([canonicalEntry, malformedFlatEntry]);
-    expect(extracted.map((r) => r.id)).toEqual(['dec_canon_1']);
+    expect(loggedReading(canonicalEntry)?.id).toBe('dec_canon_1');
+    expect(loggedReading(malformedFlatEntry)).toBeUndefined();
   });
 });

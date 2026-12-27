@@ -6,7 +6,9 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./agents-at-work": "./src/agents-at-work.ts",
     "./chat-handover": "./src/chat-handover.ts",
+    "./check-words": "./src/check-words.ts",
     "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./large-files": "./src/large-files.ts",
@@ -18,8 +20,7 @@
     "./sandbox-html": "./src/sandbox-html.ts",
     "./tailscale": "./src/tailscale.ts",
     "./turn-failure": "./src/turn-failure.ts",
-    "./usage-history": "./src/usage-history.ts",
-    "./watched-checks": "./src/watched-checks.ts"
+    "./usage-history": "./src/usage-history.ts"
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",

@@ -222,6 +222,7 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
+import { openFleetScreen } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
@@ -231,6 +232,7 @@ import { openMeasurementScreen } from './measurement-screen.ts';
 import { openOutboxScreen } from './outbox-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
+import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
@@ -1295,6 +1297,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
+    if (kind === 'queue') { openQueueScreen(tui, actions); return; }
+    if (kind === 'fleet') { openFleetScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
@@ -2536,7 +2540,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette', 'queue', 'fleet',
     ]);
     const { rights } = tui.client.getState();
     const items: PickerItem[] = [
@@ -2579,7 +2583,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
-      { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+      { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
+      { id: '__modal:queue', label: 'Waiting to Be Sent (/queue)', category: 'Screen', detail: 'The messages of this chat that go out when the reply has ended: change or remove them' },
       { id: '__modal:outbox', label: 'Cut Off or Not Delivered', category: 'Screen', detail: 'Replies, messages and notifications that a restart cut off or that failed at every try' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
@@ -2711,11 +2716,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (picked.id === '__modal:effort') { await pickEffort(); return; }
-    if (picked.id === '__modal:fleet') {
-      tui.fleetPaneOpen = !tui.fleetPaneOpen;
-      renderNow();
-      return;
-    }
+    if (picked.id === '__modal:fleet') { await openWorkspaceModal('fleet'); return; }
+    if (picked.id === '__modal:queue') { await openWorkspaceModal('queue'); return; }
     if (picked.id.startsWith('cmd:')) {
       const cmdName = picked.id.slice(4);
       if (PARAMETERIZED_SLASH_COMMANDS.has(cmdName)) {

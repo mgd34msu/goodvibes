@@ -3,7 +3,9 @@ import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  CHAT_IS_CLOSED,
   METHOD_FIELD,
+  noSuchChat,
   unrefTimer,
   type PermissionMode,
 } from '@goodvibes/contracts';
@@ -35,6 +37,7 @@ import {
 import {
   detectObservedExternalProcesses,
   FleetCoordinator,
+  takesNoMessages,
   type FleetRemoteControlHandler,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -1132,14 +1135,10 @@ export function createDaemonFleetCoordinator(deps: {
       const goesOn = engine.drainSessionQueue(sid) || Boolean(sink.getSession(sid)?.activeTurnId);
       fleet.showPause(sid, goesOn ? 'running' : 'idle', { exceptNodeId: node.id });
       live.contractsEngine?.noteSessionChange(sid);
-      // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
-      // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
-      return goesOn && !node.id.startsWith('turn_');
+      return goesOn;
     },
     onSteerNode: async (node, message) => {
-      if (!node.sessionId) {
-        throw new Error(`Fleet node "${node.id}" is not bound to a conversational session`);
-      }
+      if (!node.sessionId) throw takesNoMessages(node);
       const targetSessionId = node.sessionId;
       // Counted from before any wait: a Stop from here on also holds for this steer.
       const stops = engine.stopCount(targetSessionId);
@@ -1149,12 +1148,8 @@ export function createDaemonFleetCoordinator(deps: {
       return withKeyedLock(sessionMutationLocks, targetSessionId, async () => {
         if (live.daemonStopped || sink.isClosed()) return false;
         const sess = sink.getSession(targetSessionId);
-        if (!sess) {
-          throw new Error(`Session not found: ${targetSessionId}`);
-        }
-        if (sess.status === 'closed') {
-          throw new Error(`Session "${targetSessionId}" is closed`);
-        }
+        if (!sess) throw noSuchChat();
+        if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
         await assertSessionTurnDriverAllowed(sess, message);
         assertNotStopped();
         const steerOpts = { explicitOwnerTurn: true };

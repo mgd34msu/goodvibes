@@ -161,7 +161,7 @@ async function readFilterDefinitions(
   { cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>,
   scope: readonly string[],
 ): Promise<FilterDefinition[]> {
-  const { exitCode, fields, why } = await questionsAbout(cwd, env, signal)('config', ...scope, '--null', '--show-scope', '--get-regexp', '^filter\\.');
+  const { exitCode, fields, why } = await questionsAbout(cwd, env, signal)('config', ...scope, '--includes', '--null', '--show-scope', '--get-regexp', '^filter\\.');
   if (exitCode > 1 && exitCode !== UNKNOWN_TO_GIT) throw new Error(`The filters of this repository could not be found: ${why}`);
   const found = new Map<string, FilterDefinition>();
   for (let i = 0; i + 1 < fields.length; i += 2) {

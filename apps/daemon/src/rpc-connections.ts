@@ -6,7 +6,6 @@ import {
   connectionKeyLine,
   connectionNameOf,
   connectionStateLine,
-  keyLeftLine,
   MAX_CONNECTION_MODELS,
   MAX_CONNECTION_NAME_CHARS,
   type Connection,
@@ -99,7 +98,7 @@ const ChangeSchema = z.object({
   name: NameSchema.optional(),
   address: AddressSchema.optional(),
   format: FormatSchema.optional().describe('Only when it is not found out by itself'),
-  key: KeySchema.nullable().optional().describe('For the server at the address alone: another address needs its own. null removes the key'),
+  key: KeySchema.nullable().optional().describe('Leave out to keep the one it has. null removes it'),
   models: ModelsSchema.optional().describe('Only for an address without a list of models'),
 });
 
@@ -148,7 +147,6 @@ export function connectionTools(connections: Connections): readonly CoreToolDefi
         const said = [
           describe(connection),
           connection.check === 'running' ? 'It is saved. GoodVibes is asking its server for the models; connections_list says what came of it.' : '',
-          (rest.key === undefined && keyLeftLine(before, connection)) || '',
         ];
         return { ok: true, output: said.filter(Boolean).join('\n'), summary: id ? 'Changed' : 'Added' };
       } catch (error) {

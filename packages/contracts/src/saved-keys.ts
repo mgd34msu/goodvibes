@@ -79,14 +79,6 @@ function nameOf(key: string): string {
  */
 export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
 
-/** What a store of keys knows beside them: for each the server it is sent to, or the program it is given to. */
-export interface KeyPlaces {
-  /** Undefined for a key that was saved without it, as GoodVibes up to 4.4 did. */
-  savedFor?(key: string): string | undefined;
-  /** For the start: a key that was saved without it is for the place it has now. */
-  noteFor?(places: Readonly<Record<string, string | undefined>>): void;
-}
-
 export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
 
 /** A name that somebody chose, such as `site.shop.password`, stands there only once. */
@@ -96,6 +88,15 @@ function saidOf(key: string, what: string): string {
 }
 
 export const notEntered = (key: string): string => saidOf(key, 'is not entered yet');
+
+/** `present` without a value: it is kept somewhere it can't be read from now. */
+export type KeyLookUp = (key: string) => Promise<{ readonly present: boolean; readonly value: string | undefined }>;
+
+/** Where the parts of a sign-in are looked for: first where its password is, then at the other place. */
+export async function placesFor(passwordKey: string, saved: KeyLookUp, setAtStart: KeyLookUp): Promise<readonly KeyLookUp[]> {
+  const isSetAtStart = !(await saved(passwordKey)).present && (await setAtStart(passwordKey)).present;
+  return isSetAtStart ? [setAtStart, saved] : [saved, setAtStart];
+}
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => saidOf(key, "can't be read from where it is kept");
 
@@ -122,9 +123,13 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 export const hasToLookLike = (addressKey: string): string =>
   `The ${nameOf(addressKey)} has to look like ${EXAMPLES[addressKey] ?? `https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com`}.`;
 
-/** Nobody has said yet that the saved token is for this address: whatever else runs on the computer could have set it. */
-export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
-  `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
+/** A sign-in with a password as it is saved: what isn't given stays as it was, and a user name nobody ever gave is the address. */
+export function wholeSignIn<T extends { readonly username?: string | undefined; readonly password?: string | undefined }>(
+  given: T, saved: T | null | undefined, address: string,
+): T {
+  const password = given.password?.trim() ? given.password : saved?.password;
+  return { ...given, username: given.username?.trim() || saved?.username || address.trim(), ...(password ? { password } : {}) };
+}
 
 const SIGN_IN_PARTS: Readonly<Record<string, string>> = {
   username: 'user name',
@@ -146,22 +151,11 @@ export function partsNotRead(whose: string, parts: readonly string[], kept: read
 export const partHasLineBreak = (part: string): string => `The ${signInPart(part)} has a line break in it. Enter it again.`;
 
 /** What was entered is `env:…`, `secret://…` and the like. */
-export const onlySaysWhere = (part: string, canBeInOnePassword: boolean): string =>
+export const onlySaysWhere = (part: string, canBeInOnePassword = true): string =>
   `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
 
-/** The address was changed or taken away without entering a token for the server that is asked now. */
-export const givenForOther = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
-  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}: enter the one for ${goesTo}.`;
-
-/** For a key that stays with its own service whatever address was entered, as another server can take the same one. */
-export const canBeForBoth = (tokenKey: string, isFor: string, goesTo: string, isSaved: boolean): string =>
-  `The ${nameOf(tokenKey)} was ${isSaved ? 'saved' : 'set where GoodVibes was started'} for ${isFor} and is not sent to ${goesTo}. If ${goesTo} takes the same one, enter it once more.`;
-
-export const serverNotKnown = (tokenKey: string, goesTo: string): string =>
-  `It is not known which server the ${nameOf(tokenKey)} is for, so it is not sent to ${goesTo}: enter it again.`;
-
 export const notEncrypted = (tokenKey: string, host: string): string =>
-  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
+  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an https:// address.`;
 
 /** `what` is the part of the address that was typed: the workspace, the repository and so on. */
 export const cantBe = (typed: string, what: string, service: string): string =>

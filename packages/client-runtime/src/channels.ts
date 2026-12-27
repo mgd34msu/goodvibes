@@ -118,11 +118,10 @@ export interface ChannelSignIn {
   readonly kind: string;
   readonly name: string;
   readonly fields: readonly AccessField[];
-  /** Each field is stored under its `key`. Without it the channels save them, together with the server they are for. */
+  /** Each field is stored under its `key`. Without it the channels save them. */
   readonly isStoredByKey?: true | undefined;
 }
 
-/** What is saved with a server is only ever sent to that one. */
 export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
   {
     kind: 'slack',
@@ -159,23 +158,20 @@ export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
     kind: 'ntfy',
     name: 'ntfy',
     fields: [
-      { key: 'ntfyServerUrl', label: 'Server', help: 'As https://ntfy.sh, or your own.' },
+      { key: 'ntfyServerUrl', label: 'Server that wants it', help: 'As https://ntfy.sh. Without one, all your topics use the token.' },
       { key: 'ntfyAccessToken', label: 'Access token', isSecret: true },
     ],
   },
   {
     kind: 'matrix',
     name: 'Matrix',
-    fields: [
-      { key: 'matrixHomeserverUrl', label: 'Server', help: 'As https://matrix.example.com.' },
-      { key: 'matrixAccessToken', label: 'Access token', isSecret: true },
-    ],
+    fields: [{ key: 'matrixAccessToken', label: 'Access token', isSecret: true }],
   },
   {
     kind: 'teams',
     name: 'Microsoft Teams',
     fields: [
-      { key: 'teamsServiceUrl', label: 'Server', help: 'As https://smba.trafficmanager.net.' },
+      { key: 'teamsServiceUrl', label: 'Server that wants it', help: "Only for one that isn't Microsoft's." },
       { key: 'teamsBotToken', label: 'Bot token', isSecret: true },
       { key: 'teamsWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Teams sends webhooks to GoodVibes.' },
     ],
@@ -184,7 +180,6 @@ export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
     kind: 'mattermost',
     name: 'Mattermost',
     fields: [
-      { key: 'mattermostServerUrl', label: 'Server', help: 'As https://chat.example.com.' },
       { key: 'mattermostToken', label: 'Access token', isSecret: true },
       { key: 'mattermostWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Mattermost sends webhooks to GoodVibes.' },
     ],
@@ -193,27 +188,20 @@ export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
     kind: 'irc',
     name: 'IRC',
     fields: [
-      { key: 'ircServerUrl', label: 'Server', help: 'As ircs://irc.example.com:6697.' },
+      { key: 'ircServerUrl', label: 'Server that wants it', help: 'As ircs://irc.example.com:6697. Without one, all your IRC channels use the password.' },
       { key: 'ircPassword', label: 'Password', isSecret: true },
     ],
   },
 ];
 
-/**
- * Saves what was typed; a field that is empty stays as it is saved. The answer says what still keeps it from being used,
- * as a saved token that is for another server than the new one.
- */
+/** Saves what was typed; a field that is empty stays as it is saved. */
 export async function saveChannelSignIn(
   call: ProgramRpcCall,
   { isStoredByKey }: Pick<ChannelSignIn, 'isStoredByKey'>,
   typed: Readonly<Record<string, string>>,
-): Promise<readonly string[]> {
-  if (isStoredByKey) {
-    await storeKeys(call, filledIn(typed));
-    return [];
-  }
-  const { problems = [] } = await call('channels.extended.configure', filledIn(typed)) as { readonly problems?: readonly string[] };
-  return problems;
+): Promise<void> {
+  if (isStoredByKey) await storeKeys(call, filledIn(typed));
+  else await call('channels.extended.configure', filledIn(typed));
 }
 
 /** How GoodVibes listens to a channel; missing where the service brings the messages by itself. */

@@ -82,7 +82,7 @@ export function notReadThere(err: unknown): CalendarSyncError {
   if (err instanceof NoAnswerError) return new CalendarSyncError('unreachable', `${who}, and that one can't be read now. ${err.message}`);
   const why = err instanceof RedirectLoopError
     ? 'and from there it never gets to a calendar.'
-    : 'which is not read: feeds are read only from the internet and over an encrypted connection.';
+    : 'which is not read: from the internet a feed can only lead to another address there, over an encrypted connection.';
   return new CalendarSyncError('refused', `${who}, ${why} Look for the new address where you got this one.`);
 }
 

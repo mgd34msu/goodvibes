@@ -7,7 +7,6 @@ import {
   permissionModeToAutonomyLevel,
   type DriverId,
   type GoodVibesModule,
-  type PermissionMode,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible } from '@goodvibes/driver-core';
 import { HOSTED_BASE_URL } from '@goodvibes/judgment';
@@ -18,7 +17,6 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import {
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
-  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   reclampAllSessionCeilingsForLiveGlobal,
   withKeyedLock,
   type DaemonAuthManager,
@@ -696,9 +694,7 @@ export function createDaemonAuthoritySync(deps: {
         if (
           entry.path === 'embeddings.apiKeyOrigin'
           || entry.path === 'embeddings.apiKeyProvider'
-          || entry.path === 'embeddings.allowInsecureHttpApiKey'
           || entry.path === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING
-          || entry.path === LOCAL_EMBEDDINGS_REPLICATED_SETTING
         ) {
           continue;
         }
@@ -773,10 +769,6 @@ export function createDaemonAuthoritySync(deps: {
           }
         }
 
-        if (changed && (entry.path === 'embeddings.provider' || entry.path === 'embeddings.baseUrl')) {
-          sink.setSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING, true);
-        }
-
         const modToggleMatch = modulePerKeyRe.exec(entry.path);
         if (modToggleMatch && modToggleMatch[1]) {
           const modId = modToggleMatch[1];
@@ -843,17 +835,7 @@ export function createDaemonAuthoritySync(deps: {
       for (const [modId, desiredEnabled] of moduleToggleTargets.entries()) {
         void reconcileReplicatedModuleToggle(modId, desiredEnabled).catch(() => {});
       }
-      if (emitSettingsUpdated && !sink.isClosed()) {
-        sink.commit([{
-          event: {
-            type: 'settings.updated',
-            permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-            autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-            defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-            providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-          },
-        }]);
-      }
+      if (emitSettingsUpdated && !sink.isClosed()) engine.tellSettings();
 
       // 3. Apply replicated authority revocations for paired devices and SSO/OIDC users
       const doc = cluster.group.getAuthorityDocument();

@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { AttachmentRecord, EventEnvelope, MessageRecord, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
+import type { AskedAnswer, AskedReply, ReplyWishes } from '@goodvibes/driver-native';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
 
@@ -6,6 +8,8 @@ export interface OwnReplyDeps {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly programActivities: ProgramActivities;
+  /** What programs ask of the replies that are on their way, by the message each one is to. */
+  readonly askedReplies: Map<string, AskedReply>;
 }
 
 export interface OwnReplyListeners {
@@ -54,6 +58,10 @@ export class OwnReply {
   private beforePause = '';
   /** What each turn of the reply said last that it has used, missing as long as it has said nothing. */
   private readonly usedByTurn = new Map<string, TurnUsage | undefined>();
+  /** The answers the agent gave for what the program asked. */
+  private given: readonly AskedAnswer[] | undefined;
+  /** The message the agent finds under what the program asks. */
+  private askedFor: string;
   private readonly unsubscribe: () => void;
 
   private constructor(
@@ -65,7 +73,9 @@ export class OwnReply {
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
     before?: MessageRecord | undefined,
+    private readonly wishes?: ReplyWishes | undefined,
   ) {
+    this.askedFor = messageId;
     if (before) {
       if (before.turnId !== undefined) this.usedByTurn.set(before.turnId, before.usage);
       this.beforePause = before.content && `${before.content}\n\n`;
@@ -93,16 +103,23 @@ export class OwnReply {
     options: OwnReplyListeners & {
       readonly explicitOwnerTurn?: boolean;
       readonly attachments?: readonly AttachmentRecord[] | undefined;
+      readonly wishes?: ReplyWishes | undefined;
     } = {},
   ): OwnReply {
     const earlier: EventEnvelope[] = [];
     const stopCollecting = deps.sink.subscribe((env) => { earlier.push(env); });
+    const messageId = randomUUID();
+    let reply: OwnReply | undefined;
     try {
-      const { explicitOwnerTurn = true, attachments } = options;
-      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments });
-      return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier);
+      const { explicitOwnerTurn = true, attachments, wishes } = options;
+      // The reply may begin at once, so what is asked of it is there before the message.
+      if (wishes) deps.askedReplies.set(messageId, { wishes, onAnswers: (answers) => { if (reply) reply.given = answers; } });
+      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments, messageId });
+      reply = new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier, undefined, wishes);
+      return reply;
     } finally {
       stopCollecting();
+      if (!reply) deps.askedReplies.delete(messageId);
     }
   }
 
@@ -124,6 +141,25 @@ export class OwnReply {
   /** What has been written so far, and at the end the whole reply. */
   get content(): string {
     return this.ending ?? this.written;
+  }
+
+  /** What the program that asked gets of the whole reply: the answer in the chat, and those it wanted beside it. */
+  get answers(): readonly AskedAnswer[] {
+    const given = this.given ?? [{ text: this.content, isCutOff: false }];
+    // One in a form of its own is not all that is in the chat.
+    if (this.wishes?.form) return given;
+    return given.map((answer, i) => ({ ...answer, text: i === 0 ? this.content : this.beforePause + answer.text }));
+  }
+
+  /** The reply goes on in another turn, to this message. What the program allows it is less by what was written already, about 4 characters a token. */
+  private askAgainFor(messageId: string): void {
+    if (!this.wishes) return;
+    const { askedReplies } = this.deps;
+    const { longest } = this.wishes;
+    const wishes = longest === undefined ? this.wishes : { ...this.wishes, longest: Math.max(1, longest - Math.ceil(this.written.length / 4)) };
+    askedReplies.delete(this.askedFor);
+    askedReplies.set(messageId, { wishes, onAnswers: (answers) => { this.given = answers; } });
+    this.askedFor = messageId;
   }
 
   /** The tokens of all of it, or none when a part of it has not said what it used. `input` holds the cached ones. */
@@ -163,13 +199,14 @@ export class OwnReply {
   /** No longer listens; the message and its reply go on. */
   detach(): void {
     this.unsubscribe();
+    this.deps.askedReplies.delete(this.askedFor);
   }
 
   private settle(status: 'completed' | 'failed' | 'canceled', content: string | undefined, error?: string): void {
     this.status = status;
     if (content && content !== this.written) this.ending = content;
     this.error = error;
-    this.unsubscribe();
+    this.detach();
     this.listeners.onChange?.(this);
   }
 
@@ -216,6 +253,7 @@ export class OwnReply {
         if (event.goesOnFrom === undefined || event.goesOnFrom !== this.pausedTurnId) return;
         this.pausedTurnId = undefined;
         this.turnId = event.turnId;
+        this.askAgainFor(event.userMessageId);
         this.usedByTurn.set(event.turnId, undefined);
         this.status = 'running';
         this.listeners.onChange?.(this);
@@ -251,6 +289,7 @@ export class OwnReply {
           return;
         }
         this.messageId = instruction.id;
+        this.askAgainFor(instruction.id);
         this.turnId = undefined;
         this.status = 'queued';
         this.listeners.onChange?.(this);

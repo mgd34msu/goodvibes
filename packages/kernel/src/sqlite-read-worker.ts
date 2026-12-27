@@ -7,6 +7,7 @@ import type {
   MessageRecord,
   PermissionMode,
   ProjectRecord,
+  ReasoningEffort,
   SessionDetailSnapshot,
   SessionRecord,
   AutonomyLevel,
@@ -33,6 +34,7 @@ export interface WorkerShellSnapshotData {
   readonly cursor: number;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
+  readonly reasoningEffort: ReasoningEffort | undefined;
   readonly defaultDriver: DriverId;
   readonly providerDrivers: Record<string, DriverId>;
   readonly projects: ProjectRecord[];

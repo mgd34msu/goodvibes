@@ -52,7 +52,7 @@ import {
   type MessageRecord,
   type ProgramCommands,
   type ProgramRef,
-  type ReasoningEffort,
+  type ReasoningChoice,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
@@ -238,9 +238,9 @@ export function ChatView(props: {
   readonly onLoadAgain?: (() => void) | undefined;
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
-  readonly reasoningEffort: ReasoningEffort;
+  readonly reasoningEffort: ReasoningChoice;
   /** Missing where it can't be changed. */
-  readonly onChangeReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
+  readonly onChangeReasoningEffort?: ((effort: ReasoningChoice) => void) | undefined;
   readonly onSlashCommand: (cmd: string) => Promise<boolean>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;

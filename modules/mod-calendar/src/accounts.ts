@@ -1,11 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, type KeyPlaces, type OutsideKey } from '@goodvibes/contracts';
+import { isIP } from 'node:net';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  assertSafeServiceBaseUrl,
   boundedPieces,
   isRestrictedHost,
+  openlyOnInternet,
   openSafePublic,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
@@ -31,12 +34,12 @@ export const EVENTS_OF_FEED = 'account_id IS NULL AND calendar_id = (SELECT cale
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
-export interface CalendarSecretStorePort extends KeyPlaces {
+export interface CalendarSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
   /** Also of one whose value can't be read from where it is kept. */
   has?(key: string): boolean;
-  set(key: string, value: string, isFor?: string): void;
+  set(key: string, value: string): void;
   delete(key: string): boolean;
 }
 
@@ -180,11 +183,14 @@ function feedAddress(typed: string): string {
   const address = typed.trim().replace(/^webcals?:\/\//i, 'https://');
   if (!URL.canParse(address)) throw new Error('That is no address of a feed. Write it like https://example.com/team.ics.');
   const { protocol, username, password, hostname } = new URL(address);
-  if (protocol !== 'https:') throw new Error('A feed is read only over an encrypted connection. Use an address with https://.');
+  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('The address of a feed has to begin with https:// or, in your own network, with http:// instead.');
   if (username || password) throw new Error("The address of a feed can't have a user name or password in it.");
-  if (isRestrictedHost(hostname)) throw new Error(`Only feeds on the internet can be followed, and ${hostname} is not there.`);
-  return assertSafePublicHttpsUrl(address).toString();
+  if (protocol === 'http:' && isIP(hostname.replace(/^\[|\]$/g, '')) !== 0 && !isRestrictedHost(hostname)) throw new Error(feedNotEncrypted(hostname));
+  return assertSafeServiceBaseUrl(address, 'the address of the feed', AS_ENTERED);
 }
+
+const AS_ENTERED = { allowQuery: true, preserveTrailingSlash: true } as const;
+const feedNotEncrypted = (host: string): string => `The address of the feed has to begin with https:// because ${host} is on the internet.`;
 
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {
@@ -331,14 +337,6 @@ export function assertSafeCalendarPathSegment(raw: string, label: string): strin
   return raw.trim();
 }
 
-/**
- * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
- * service ends between the two, the new password stands there with the former server, and is not sent to that one.
- */
-function destinationOf({ provider, caldavUrl, tokenEndpoint, tenantId }: CalendarAccountRecord): string {
-  return JSON.stringify([provider, normalizeUrlOrigin(caldavUrl), tokenEndpoint, tenantId?.trim()]);
-}
-
 function assertExactPathname(url: string, expectedPathname: string, label: string): string {
   const parsed = new URL(url);
   if (parsed.pathname !== expectedPathname) {
@@ -347,14 +345,11 @@ function assertExactPathname(url: string, expectedPathname: string, label: strin
   return parsed.toString();
 }
 
-function normalizeUrlOrigin(raw?: string | null): string | null {
-  if (!raw) return null;
-  try {
-    return new URL(raw).origin.toLowerCase();
-  } catch {
-    return raw.trim().toLowerCase() || null;
-  }
-}
+type AccountUser = Pick<CalendarAccountRecord, 'provider' | 'emailOrUser'>;
+
+/** The sign-in that is saved with one fits the other too. */
+export const isSameUser = (a: AccountUser, b: AccountUser): boolean =>
+  a.provider === b.provider && a.emailOrUser.trim().toLowerCase() === b.emailOrUser.trim().toLowerCase();
 
 export class CalendarAccountRegistry {
   private readonly inflightRefresh = new Map<string, Promise<string>>();
@@ -398,7 +393,6 @@ export class CalendarAccountRegistry {
         last_synced_at INTEGER
       );
     `);
-    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`calendar.account.${account.id}`, destinationOf(account)])));
   }
 
   registerAccount(given: {
@@ -413,7 +407,7 @@ export class CalendarAccountRegistry {
   }): CalendarAccountRecord {
     const trimmedCaldavUrl = given.caldavUrl?.trim();
     const validatedCaldavUrl = trimmedCaldavUrl
-      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl, { rejectPublicHttpHostname: true })
+      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl)
       : null;
     // Connecting a calendar again, with a new password for instance, makes no second account. What is left out stays.
     const connected = given.id?.trim() ? undefined : this.listAccounts().find((account) => account.provider === given.provider
@@ -437,29 +431,16 @@ export class CalendarAccountRegistry {
     const rawTenantId = input.tenantId?.trim();
     const normalizedTenantId = rawTenantId ? assertSafeCalendarTenantId(rawTenantId) : null;
 
-    if (input.credentials) {
-      CalendarAccountRegistry.assertSafeCredentialsInput(
-        input.provider,
-        input.credentials,
-        validatedTokenEndpoint !== null,
-      );
-    }
+    if (input.credentials) CalendarAccountRegistry.assertSafeCredentialsInput(input.credentials);
 
     const existing = this.getAccount(id);
-    if (existing && input.credentials === undefined) {
-      const changed: string[] = [];
-      if (existing.provider !== input.provider) changed.push('provider');
-      if (normalizeUrlOrigin(existing.caldavUrl) !== normalizeUrlOrigin(validatedCaldavUrl)) changed.push('caldavUrl');
-      if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
-      if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
-      if (changed.length > 0) {
-        throw new Error(`To change ${changed.join(', ')} of "${existing.label}", enter its sign-in again.`);
-      }
+    // Each kind of calendar signs in with something else.
+    if (existing && existing.provider !== input.provider && input.credentials === undefined) {
+      throw new Error(`To change the kind of "${existing.label}", enter how it signs in there.`);
     }
 
     const now = Date.now();
     const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
-    const formerPlace = this.secretStore?.savedFor?.(`calendar.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -488,7 +469,9 @@ export class CalendarAccountRegistry {
         now,
       );
       if (input.credentials) {
-        this.storeCredentials(id, input.credentials);
+        this.storeCredentials(id, input.provider === 'caldav'
+          ? wholeSignIn(input.credentials, existing && isSameUser(existing, input) ? this.readRawCredentials(id) : undefined, input.emailOrUser)
+          : input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -498,8 +481,8 @@ export class CalendarAccountRegistry {
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } catch { /* ignore rollback cleanup error */ }
       try {
-        // The calendar keeps its former server, so the new password must not be sent there.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys, formerPlace);
+        // The calendar keeps its former server, and with it the password of that one.
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys);
         else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
@@ -563,11 +546,7 @@ export class CalendarAccountRegistry {
   private static readonly ALLOWED_OP_REF_RE = /^op:\/\//i;
   private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
 
-  private static assertSafeCredentialsInput(
-    provider: CalendarAccountProvider,
-    credentials: CalendarAccountCredentials,
-    hasCustomTokenEndpoint: boolean,
-  ): void {
+  private static assertSafeCredentialsInput(credentials: CalendarAccountCredentials): void {
     const fields: ReadonlyArray<readonly [string, string | undefined]> = [
       ['username', credentials.username],
       ['password', credentials.password],
@@ -583,11 +562,9 @@ export class CalendarAccountRegistry {
       }
       const trimmed = raw.trim();
       if (!trimmed || !CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) continue;
-      // Only 1Password is asked, and only for a sign-in at Google or Microsoft: any other server gets what is typed.
-      const canBeInOnePassword = provider !== 'caldav' && !hasCustomTokenEndpoint;
       const isInOnePassword = !CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)
         && (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed) || CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed));
-      if (!canBeInOnePassword || !isInOnePassword) throw new Error(onlySaysWhere(name, canBeInOnePassword));
+      if (!isInOnePassword) throw new Error(onlySaysWhere(name));
     }
   }
 
@@ -601,19 +578,12 @@ export class CalendarAccountRegistry {
   }
 
   private storeCredentials(id: string, credentials: CalendarAccountCredentials): void {
-    const account = this.getAccount(id);
-    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
-  }
-
-  private isForAccount(id: string): boolean {
-    const savedFor = this.secretStore?.savedFor?.(`calendar.account.${id}`);
-    const account = savedFor === undefined ? undefined : this.getAccount(id);
-    return !account || savedFor === destinationOf(account);
+    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials));
   }
 
   private readRawCredentials(id: string): CalendarAccountCredentials | null {
     const raw = this.secretStore?.get(`calendar.account.${id}`);
-    if (!raw || !this.isForAccount(id)) return null;
+    if (!raw) return null;
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -624,9 +594,7 @@ export class CalendarAccountRegistry {
   /** What is known of the parts of a sign-in that another password manager keeps, without waiting for that one. */
   keysOutside(id: string): readonly OutsideKey[] {
     const { outsideKey } = this;
-    const account = this.getAccount(id);
-    // As when they are read: for any other server nothing is asked.
-    if (!outsideKey || !account || account.provider === 'caldav' || account.tokenEndpoint) return [];
+    if (!outsideKey) return [];
     return Object.values(this.readRawCredentials(id) ?? {}).flatMap((part: unknown) => {
       const kept = typeof part === 'string' ? part.trim() : '';
       const ref = CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(kept) ? kept : CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(kept)?.[2];
@@ -640,9 +608,6 @@ export class CalendarAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
-    if (!this.isForAccount(id)) {
-      throw new CalendarSyncError('refused', 'The sign-in of this calendar was saved for another server. Connect the calendar again to enter it.');
-    }
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -650,11 +615,7 @@ export class CalendarAccountRegistry {
     }
   }
 
-  private async resolveCredentialFieldAsync(
-    val: string | undefined,
-    allowHttpUrl = false,
-    allowExternalRefs = true,
-  ): Promise<string | undefined> {
+  private async resolveCredentialFieldAsync(val: string | undefined, allowHttpUrl = false): Promise<string | undefined> {
     if (typeof val !== 'string') return undefined;
     const trimmed = val.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
@@ -663,7 +624,7 @@ export class CalendarAccountRegistry {
       return undefined;
     }
     if (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
-      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
+      if (!this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(trimmed))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
         return undefined;
@@ -672,7 +633,7 @@ export class CalendarAccountRegistry {
     }
     const authPrefixed = CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
+      if (!this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
         return undefined;
@@ -715,15 +676,13 @@ export class CalendarAccountRegistry {
   }> {
     const parsed = await this.readRawCredentialsAsync(id);
     if (!parsed) return { credentials: null, unresolvedFields: [] };
-    const acc = this.getAccount(id);
-    const allowExternalRefs = acc !== null && acc.provider !== 'caldav' && !acc.tokenEndpoint;
     const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
-      this.resolveCredentialFieldAsync(parsed.username, false, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.password, false, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.accessToken, false, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.refreshToken, false, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.clientId, false, allowExternalRefs),
-      this.resolveCredentialFieldAsync(parsed.clientSecret, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.username),
+      this.resolveCredentialFieldAsync(parsed.password),
+      this.resolveCredentialFieldAsync(parsed.accessToken),
+      this.resolveCredentialFieldAsync(parsed.refreshToken),
+      this.resolveCredentialFieldAsync(parsed.clientId),
+      this.resolveCredentialFieldAsync(parsed.clientSecret),
     ]);
     const unresolvedFields: string[] = [];
     const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {
@@ -751,6 +710,11 @@ export class CalendarAccountRegistry {
       },
       unresolvedFields,
     };
+  }
+
+  /** Without waiting for the password, which another password manager can keep. */
+  async userNameOf(id: string): Promise<string | undefined> {
+    return this.resolveCredentialFieldAsync((await this.readRawCredentialsAsync(id))?.username);
   }
 
   async readCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
@@ -1370,6 +1334,12 @@ export class CalendarAccountRegistry {
     return { deleted: !alreadyGone };
   }
 
+  /** Says before a feed is saved that its address leads to the internet without encryption, when its name can be looked up now. */
+  async checkFeedAddress(typed: string): Promise<void> {
+    const host = await openlyOnInternet(feedAddress(typed), 'the address of the feed', this.dnsLookupFn);
+    if (host !== undefined) throw new Error(feedNotEncrypted(host));
+  }
+
   /**
    * Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL persisted in SQLite).
    */
@@ -1487,7 +1457,7 @@ export class CalendarAccountRegistry {
       return this.secretStore?.get(k);
     };
     const rawCandidate = (await readSubRaw(primaryKey)) ?? (await readSubRaw(legacyKey));
-    const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true, false);
+    const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true);
     if (!rawUrl) throw new Error(`The address of "${sub.label}" can't be read any more. Follow this calendar again with its address.`);
     this.assertNotDisposed();
     let resp: Response;
@@ -1530,6 +1500,7 @@ export class CalendarAccountRegistry {
         fetchImpl: this.fetchImpl,
         dnsLookupFn: this.dnsLookupFn,
         requireHttps: true,
+        mayBeAtHome: true,
         isPacked: true,
         onAnswer: () => { isSentOn = true; },
       });

@@ -2,6 +2,7 @@
 import { memo } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import type { SavedTemplate } from '@goodvibes/client-runtime';
+import { textBlocks } from './TextInBlocks.tsx';
 
 /** What is typed for a saved template, which is kept as it was when that began. */
 export interface TemplateEdit {
@@ -41,12 +42,15 @@ interface RowProps {
   readonly onCancel: (id: string) => void;
 }
 
-/** Drawn again only when something about it changes: there can be many of them, and each letter that is typed on the page asks for it. */
+/**
+ * Drawn again only when something about it changes: there can be many of them, and each letter that is typed on the page asks for it.
+ * Only those in view are laid out, and of a long text only what is in view.
+ */
 export const TemplateRow = memo(function TemplateRow(props: RowProps) {
   const { template, projectName, edit, isDeleted } = props;
   const { id, name, body, variables } = template;
   return (
-    <div className="gv-card" data-row={id}>
+    <div className="gv-card" data-row={id} style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }}>
       {isDeleted ? (
         <span>{`"${name}" was deleted while you were changing it. If you save your changes, it is in the list again.`}</span>
       ) : (
@@ -64,7 +68,7 @@ export const TemplateRow = memo(function TemplateRow(props: RowProps) {
           </div>
         </div>
       )}
-      {edit ? <TemplateForm {...props} edit={edit} /> : <pre className="gv-code">{body}</pre>}
+      {edit ? <TemplateForm {...props} edit={edit} /> : <pre className="gv-code gv-text-blocks">{textBlocks(body)}</pre>}
     </div>
   );
 });

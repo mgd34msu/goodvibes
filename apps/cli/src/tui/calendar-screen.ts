@@ -29,6 +29,7 @@ import {
   notInFileText,
   notReadText,
   oneCalendarText,
+  passwordHelp,
   REMOVING_CALENDAR,
   repeatProblem,
   syncCalendar,
@@ -66,7 +67,7 @@ type Page =
   /** Without an event a new one. */
   | { readonly at: 'form'; readonly event?: CalendarEvent | undefined }
   | { readonly at: 'account' | 'remove'; readonly account: CalendarAccount }
-  /** With an account it is signed in to again. */
+  /** With an account it is changed, or signed in to again. */
   | { readonly at: 'account-form'; readonly again?: CalendarAccount | undefined }
   | { readonly at: 'settings'; readonly calendar: CalendarWithoutAccount }
   | { readonly at: 'feed' | 'unfollow'; readonly feed: CalendarFeed };
@@ -571,7 +572,7 @@ class CalendarScreen extends PagesScreen<Page> {
         { id: 'sync', label: 'Sync now', run: () => this.sync(account) },
         {
           id: 'again',
-          label: 'Sign in again',
+          label: account.provider === 'caldav' ? 'Change its server or password' : 'Sign in again',
           run: () => {
             this.account = calendarAccountAgain(account);
             this.open({ at: 'account-form', again: account });
@@ -669,7 +670,7 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private connect(again: CalendarAccount | undefined): void {
     const { account } = this;
-    const problem = calendarAccountProblem(account);
+    const problem = calendarAccountProblem(account, this.calendars?.accounts ?? []);
     if (problem !== undefined) {
       this.say(failedNotice(problem));
       return;
@@ -678,7 +679,7 @@ class CalendarScreen extends PagesScreen<Page> {
       await connectCalendar(this.client, account);
       if (this.page.at === 'account-form') this.back(again ? 2 : 1);
       this.account = EMPTY_CALENDAR_ACCOUNT;
-      return `${again ? 'Signed in again to' : 'Connected'} ${account.label}. Its events are being fetched.`;
+      return `${account.id ? 'Saved' : again ? 'Signed in again to' : 'Connected'} ${account.label}. Its events are being fetched.`;
     });
   }
 
@@ -686,7 +687,7 @@ class CalendarScreen extends PagesScreen<Page> {
     const { account } = this;
     const isCalDav = account.provider === 'caldav';
     return {
-      title: again ? `Sign in again to ${again.label}` : 'Connect a calendar',
+      title: account.id ? `Change ${account.label}` : again ? `Sign in again to ${again.label}` : 'Connect a calendar',
       lines: again ? [{ text: `${CALENDAR_PROVIDERS[account.provider]}, ${account.user}` }] : [],
       rows: [
         ...(again
@@ -695,14 +696,23 @@ class CalendarScreen extends PagesScreen<Page> {
               { id: 'kind', label: 'Kind', detail: CALENDAR_PROVIDERS[account.provider], run: () => this.open({ at: 'kind' }, PROVIDERS.indexOf(account.provider)) },
               this.field({ id: 'label', label: 'Name', value: account.label, help: 'Such as Work.' }, (label) => this.fillAccount({ label })),
               this.field({ id: 'user', label: 'Email address or user name there', value: account.user }, (user) => this.fillAccount({ user })),
-              ...(isCalDav
-                ? [this.field({ id: 'url', label: 'Address of the CalDAV server', value: account.url, help: 'It begins with https://.' }, (url) => this.fillAccount({ url }))]
-                : []),
             ]),
         ...(isCalDav
-          ? [this.field({ id: 'password', label: 'Password', value: account.password, isSecret: true }, (password) => this.fillAccount({ password }))]
+          ? [
+              this.field(
+                { id: 'url', label: 'Address of the CalDAV server', value: account.url, help: 'It begins with https://, in your own network also with http://.' },
+                (url) => this.fillAccount({ url }),
+              ),
+              this.field(
+                {
+                  id: 'password', label: 'Password', value: account.password, help: passwordHelp(account.id !== undefined), isSecret: true,
+                  ...(account.id ? { whenEmpty: 'stays' } : {}),
+                },
+                (password) => this.fillAccount({ password }),
+              ),
+            ]
           : tokenRows(this, account.provider, account.tokens, (tokens) => this.fillAccount({ tokens }))),
-        { id: 'connect', label: again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
+        { id: 'connect', label: account.id ? 'Save' : again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
       ],
     };
   }
@@ -731,7 +741,7 @@ class CalendarScreen extends PagesScreen<Page> {
       rows: [
         this.field({ id: 'label', label: 'Name', value: feed.label, help: 'Such as Team Holidays.' }, (label) => { this.feed = { ...feed, label }; }),
         this.field(
-          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// or webcal:// and is stored encrypted.' },
+          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// or webcal://, in your own network also with http://, and is stored encrypted.' },
           (url) => { this.feed = { ...feed, url }; },
         ),
         {

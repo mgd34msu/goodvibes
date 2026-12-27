@@ -1,5 +1,6 @@
 import { diffOutput, diffText, firstChars, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
 import { displayPath, type DriverCallOutcome } from '@goodvibes/driver-core';
+import { extractCommandCandidatesFromRawInput } from '@goodvibes/policy';
 import { linesOfEdits, type Edit } from './edit-lines.ts';
 import { asRecord, extractAcpPlainText } from './protocol.ts';
 import { joinWriteTargets, writeTargets, type WriteTargets } from './write-targets.ts';
@@ -73,6 +74,19 @@ export function antigravityInput(rawInput: unknown): {
 export function commandInTitle(title: string, kind: string | undefined): string | undefined {
   const command = kind === 'execute' ? /`([^`]+)`/.exec(title)?.[1] : undefined;
   return command?.trim() ? command : undefined;
+}
+
+/** The command of a call, as far as the agent says it: in its input, as one text or word by word, or in the title. */
+export function commandOf({ rawInput, title, kind }: AcpToolCallState): string | undefined {
+  const { command, cmd, argv, args } = asRecord(rawInput) ?? {};
+  // The second one is for a line that has more arguments beside it.
+  const [asWords, asLine] = extractCommandCandidatesFromRawInput({ command: command ?? cmd ?? argv, args });
+  return asLine ?? asWords ?? antigravityInput(rawInput).command ?? commandInTitle(title ?? '', kind);
+}
+
+/** All that a call has given back as text. What is shown of it can be cut. */
+export function writtenBy({ content, rawOutput }: AcpToolCallState): string {
+  return extractAcpPlainText(content, Number.POSITIVE_INFINITY) || extractAcpPlainText(rawOutput, Number.POSITIVE_INFINITY);
 }
 
 /** How a finished step went; `undefined` while it is still running. */

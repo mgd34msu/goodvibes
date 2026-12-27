@@ -4,8 +4,10 @@ import { cantBeRead, chatsOf, defineModule, firstChars, foldedSearchTerms, foldS
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
+  isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
+  openlyOnInternet,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readFittingText,
@@ -47,8 +49,6 @@ export interface HomeAssistantClientOptions {
   readonly exposure?: HomeAssistantExposurePort | undefined;
   readonly taintLedger?: HomeAssistantTaintLedgerPort | undefined;
   readonly secretStore?: HomeAssistantSecretStorePort | undefined;
-  /** The server that a saved token was saved for. */
-  readonly serverOfToken?: ((key: string) => Promise<string | undefined> | string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   /** What is known of a key that another password manager keeps, without waiting for that one. */
@@ -63,7 +63,7 @@ export interface HomeAssistantClientOptions {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const httpsNeeded = (host: string): string => `${host} is on the internet, so the address of Home Assistant has to begin with https://.`;
+const httpsNeeded = (host: string): string => `The address of Home Assistant has to begin with https:// because ${host} is on the internet.`;
 
 const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
@@ -314,7 +314,7 @@ const RESERVED_HA_CORE_EVENTS = new Set([
   'auth_token_revoked',
 ]);
 
-function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHostname?: boolean | undefined }): string {
+function validateHaBaseUrl(raw: string): string {
   const typed = URL.canParse(raw.trim()) ? new URL(raw.trim()) : undefined;
   if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
     throw new Error('That is no address of Home Assistant. Write it like http://homeassistant.local:8123.');
@@ -326,11 +326,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
-    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
-      throw new Error(
-        httpsNeeded(host),
-      );
-    }
+    if (isIpLiteral && isPublicHost) throw new Error(httpsNeeded(host));
   }
   return safe;
 }
@@ -586,30 +582,42 @@ export class HomeAssistantClient {
     }
   }
 
-  configure(baseUrl: string, token: string): void {
+  /** Says before an address is saved that it leads to the internet without encryption, when its name can be looked up now. */
+  async checkAddress(baseUrl: string): Promise<void> {
+    const host = await openlyOnInternet(validateHaBaseUrl(baseUrl), 'the address of Home Assistant', this.dnsLookupFn);
+    if (host !== undefined) throw new Error(httpsNeeded(host));
+  }
+
+  /** What is not given stays as it is. */
+  configure(baseUrl: string | undefined, token?: string): void {
     this.assertNotDisposed();
-    const validUrl = validateHaBaseUrl(baseUrl, { rejectPublicHttpHostname: true });
-    const validToken = validateHaToken(token);
+    const validUrl = baseUrl === undefined ? undefined : validateHaBaseUrl(baseUrl);
+    const validToken = token === undefined ? undefined : validateHaToken(token);
     // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
-    // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
-    if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
+    // in ha.configure, which takes the token itself.
+    if (validToken !== undefined && UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
       throw new Error('Enter the token itself, not where it is kept.');
     }
     const secrets = this.options?.secretStore;
     const db = this.ensureConfigTable();
     const at = Date.now();
     const save = (): void => {
-      db?.query(
-        `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
-         VALUES (1, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
-      ).run(validUrl, at);
-      secrets?.setAll({ HOME_ASSISTANT_TOKEN: validToken, [SAVED_ADDRESS]: addressToSave(validUrl, at) });
+      if (validUrl !== undefined) {
+        db?.query(
+          `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
+        ).run(validUrl, at);
+      }
+      secrets?.setAll({
+        ...(validToken === undefined ? {} : { HOME_ASSISTANT_TOKEN: validToken }),
+        ...(validUrl === undefined ? {} : { [SAVED_ADDRESS]: addressToSave(validUrl, at) }),
+      });
     };
     if (db) db.transaction(save)();
     else save();
-    this.baseUrl = secrets ? undefined : validUrl;
-    this.token = secrets ? undefined : validToken;
+    this.baseUrl = secrets ? undefined : validUrl ?? this.baseUrl;
+    this.token = secrets ? undefined : validToken ?? this.token;
   }
 
   /** `raw`: what stands under the name `key`. */
@@ -662,8 +670,6 @@ export class HomeAssistantClient {
         ? undefined
         : async (name) => this.resolveExternalRefAsync(await secretResolverAsync(name), name),
       readEnv: (name) => this.lookupEnvAsync(name),
-      env: this.env,
-      savedFor: this.options?.serverOfToken,
     });
     if (!address || !token) throw new NotConfiguredError();
     return {
@@ -711,16 +717,7 @@ export class HomeAssistantClient {
     this.assertRequestActive(signal, gen);
     const dest = await this.resolveDestination(baseUrl, signal);
     this.assertRequestActive(signal, gen);
-    if (dest.url.protocol === 'http:') {
-      const isPrivateTarget = dest.addresses.length > 0
-        ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-        : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-      if (!isPrivateTarget) {
-        throw new Error(
-          httpsNeeded(dest.url.hostname),
-        );
-      }
-    }
+    if (dest.url.protocol === 'http:' && !isAtHome(dest)) throw new Error(httpsNeeded(dest.url.hostname));
     const safeBaseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
     const targetUrl = new URL(`${safeBaseUrl}${path}`);
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
@@ -1069,14 +1066,15 @@ export function createHomeAssistantModule(
       ctx.registerRpc({
         method: 'ha.configure',
         riskClass: 'admin',
-        description: 'Configure Home Assistant base URL and long-lived access token',
+        description: 'Configure Home Assistant base URL and long-lived access token. The one that is left out stays as it is saved',
         inputSchema: z.object({
-          baseUrl: z.string().url().max(2048),
-          token: z.string().trim().min(1).max(4096),
+          baseUrl: z.string().url().max(2048).optional(),
+          token: z.string().trim().min(1).max(4096).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           chats.ofCall(p.sessionId);
+          if (p.baseUrl !== undefined) await activeClient().checkAddress(p.baseUrl);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },

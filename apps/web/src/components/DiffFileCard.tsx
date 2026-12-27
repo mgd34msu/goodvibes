@@ -1,17 +1,10 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
-import { firstChars } from '@goodvibes/contracts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
-
-const LARGE_DIFF_THRESHOLD = 300;
-const DIFF_WINDOW_SIZE = 160;
-const DIFF_WINDOW_OVERSCAN = 40;
-const DIFF_LINE_HEIGHT_PX = 18;
-/** Of a longer line, as in a minified file, only the beginning is drawn: with millions of characters the page stands still. */
-const MAX_LINE_CHARS = 10_000;
+import { DiffLine, DiffRows } from './DiffRows.tsx';
 
 interface FlatDiffRow {
   readonly key: string;
@@ -75,8 +68,6 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
   const isOnThisComputer = useIsOnThisComputer();
   const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
   const [hunkCommentText, setHunkCommentText] = useState('');
-  const [scrollTop, setScrollTop] = useState(0);
-  const [expandedAll, setExpandedAll] = useState(false);
   const isCommenting = commentingHunkId !== null;
   useEffect(() => {
     if (!isCommenting || !onCommenting) return undefined;
@@ -97,17 +88,6 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     }
     return file.lines.map((line, i) => ({ key: `f:${i}`, kind: 'line', line }));
   }, [file]);
-
-  const shouldVirtualize = !expandedAll && flatRows.length > LARGE_DIFF_THRESHOLD;
-  const visibleStart = shouldVirtualize
-    ? Math.max(0, Math.floor(scrollTop / DIFF_LINE_HEIGHT_PX) - DIFF_WINDOW_OVERSCAN)
-    : 0;
-  const visibleEnd = shouldVirtualize
-    ? Math.min(flatRows.length, visibleStart + DIFF_WINDOW_SIZE)
-    : flatRows.length;
-  const topSpacerPx = shouldVirtualize ? visibleStart * DIFF_LINE_HEIGHT_PX : 0;
-  const bottomSpacerPx = shouldVirtualize ? Math.max(0, (flatRows.length - visibleEnd) * DIFF_LINE_HEIGHT_PX) : 0;
-  const renderedRows = shouldVirtualize ? flatRows.slice(visibleStart, visibleEnd) : flatRows;
 
   const submitComment = (hunk: ParsedDiffHunk): void => {
     const trimmed = hunkCommentText.trim();
@@ -197,25 +177,10 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
         </div>
       </div>
       {!collapsed && (
-        <div
-          className="gv-diff-body"
-          onScroll={shouldVirtualize ? (e) => setScrollTop(e.currentTarget.scrollTop) : undefined}
-        >
-          {shouldVirtualize && (
-            <div className="gv-row-between gv-muted" style={{ padding: '4px 8px', fontSize: 11, borderBottom: '1px solid var(--line)' }}>
-              <span>{flatRows.length.toLocaleString()} lines, drawn as you scroll</span>
-              <button
-                type="button"
-                className="gv-btn"
-                style={{ fontSize: 10, padding: '1px 6px' }}
-                onClick={() => setExpandedAll(true)}
-              >
-                Show all
-              </button>
-            </div>
-          )}
-          {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} aria-hidden="true" />}
-          {renderedRows.map((row) => {
+        <DiffRows
+          count={flatRows.length}
+          row={(at) => {
+            const row = flatRows[at]!;
             if (row.kind === 'hunk-header' && row.hunk) {
               const hunk = row.hunk;
               return (
@@ -301,17 +266,9 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                 </div>
               );
             }
-            const line = row.line;
-            if (!line) return null;
-            return (
-              <div key={row.key} className={`gv-diff-line ${line.kind}`}>
-                {line.text.length > MAX_LINE_CHARS
-                  ? `${firstChars(line.text, MAX_LINE_CHARS)}… ${(line.text.length - MAX_LINE_CHARS).toLocaleString('en-US')} more characters`
-                  : line.text || ' '}
-              </div>
-            );
-          })}
-          {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+            return row.line && <DiffLine key={row.key} kind={row.line.kind} text={row.line.text} />;
+          }}
+        >
           {file.missingLines !== undefined && (
             <div className="gv-diff-line meta">
               {`… ${file.missingLines.toLocaleString('en-US')} more changed line${file.missingLines === 1 ? '' : 's'}: too long to show all of it`}
@@ -325,7 +282,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
               </button>
             </div>
           )}
-        </div>
+        </DiffRows>
       )}
     </div>
   );

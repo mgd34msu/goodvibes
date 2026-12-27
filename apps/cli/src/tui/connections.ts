@@ -10,7 +10,6 @@ import {
   connectionNameOf,
   connectionNameProblem,
   connectionStateLine,
-  keyLeftLine,
   typedModels,
   type Connection,
   type ConnectionInput,
@@ -127,7 +126,6 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
       return;
     }
     screen.isSaving = true;
-    const before = screen.connection;
     this.attempt(async () => {
       try {
         const connection = await saveConnection(this.call, input);
@@ -138,8 +136,7 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
           screen.path.splice(0, screen.path.length, { page: { at: 'connection' }, selectedIndex: 0 });
           screen.selectedIndex = 0;
         }
-        const left = input.key === undefined ? keyLeftLine(before, connection) : undefined;
-        this.say(left ? failedNotice(`Saved. ${left}`) : doneNotice('Saved.'));
+        this.say(doneNotice('Saved.'));
       } finally {
         screen.isSaving = false;
       }

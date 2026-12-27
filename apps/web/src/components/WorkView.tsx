@@ -449,8 +449,16 @@ export function WorkView(props: {
     }
   };
 
+  const onPicked = useRef(async (): Promise<void> => {});
+  onPicked.current = async () => {
+    if (selectedContractId) await loadContractDetail(selectedContractId);
+    await loadContracts();
+  };
+  /** Always the same function, so that the attempts aren't drawn again with everything else on the page. */
+  const loadPicked = useCallback(() => onPicked.current(), []);
+
   const selectedContract = contracts.find((c) => c.id === selectedContractId);
-  const isSelectedOver = selectedContract !== undefined && isContractOver(selectedContract);
+  const isSelectedOver =selectedContract !== undefined && isContractOver(selectedContract);
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
@@ -776,10 +784,7 @@ export function WorkView(props: {
                     attempts={attempts}
                     chats={state.sessions}
                     onOpenChat={selectChat}
-                    onWinnerPicked={async () => {
-                      await loadContractDetail(selectedContractId);
-                      await loadContracts();
-                    }}
+                    onWinnerPicked={loadPicked}
                     onNotify={onNotify}
                   />
                 </>

@@ -16,6 +16,7 @@ import {
   ProgramServerSchema,
   ProjectRecordSchema,
   QueuedMessageRecordSchema,
+  ReasoningEffortSchema,
   SessionRecordSchema,
   ToolActivitySummarySchema,
   TurnUsageSchema,
@@ -73,6 +74,7 @@ export * from './usage.ts';
 export * from './workflow-deleting.ts';
 export * from './worktrees.ts';
 export * from './core-records.ts';
+export { compareLines } from './compare-lines.ts';
 export * from './tool-output.ts';
 export * from './typed-answers.ts';
 export * from './paged-list.ts';
@@ -106,22 +108,12 @@ export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
   assertAddresses,
-  isKeyFor,
-  keysForServers,
-  noteAfter,
-  noteOf,
-  placesOfOlderKeys,
   readEntered,
   savedServerAddress,
-  serverIn,
-  serversIn,
   signInFor,
   usableKey,
-  whyNotSent,
-  type Destination,
   type EnteredKey,
   type EnteredKeys,
-  type KeyDestinations,
 } from './key-servers.ts';
 export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
@@ -453,6 +445,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.updated'),
     permissionMode: PermissionModeSchema,
     autonomyLevel: AutonomyLevelSchema.optional(),
+    /** How much models that can think do so. Missing while no level was chosen. */
+    reasoningEffort: ReasoningEffortSchema.optional(),
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
@@ -517,6 +511,8 @@ export const ShellSnapshotSchema = z.object({
   rights: LimitedRightsSchema.optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
+  /** As in `settings.updated`. */
+  reasoningEffort: ReasoningEffortSchema.optional(),
   defaultDriver: DriverIdSchema,
   providerDrivers: z.record(z.string(), DriverIdSchema),
   drivers: z.array(DriverStatusRecordSchema),

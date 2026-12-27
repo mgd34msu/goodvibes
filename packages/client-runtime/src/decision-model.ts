@@ -20,6 +20,8 @@ export interface DecisionDraft extends DecisionTarget {
   /** Typed and not saved yet. */
   readonly key: string;
   readonly isKeyRemoved: boolean;
+  /** Where it was before another address was typed: its key goes along. */
+  readonly keyFrom?: string | undefined;
 }
 
 export type DecisionChange = Partial<DecisionDraft>;
@@ -39,14 +41,15 @@ export const decisionDraft = (target: DecisionTarget, change?: DecisionChange): 
 export const decisionFallbacks = (settings: DecisionModelSettings, typed: TypedDecisionModel): readonly DecisionDraft[] =>
   typed.fallbacks ?? settings.fallbacks.map((fallback) => decisionDraft(fallback));
 
-/** With another address, what was said about the key of the one before no longer counts. */
-export const anotherAddress = (address: string): DecisionChange => ({ address, isKeyRemoved: false, keyName: undefined });
+/** `usual` is where it is without an address, if there is such a place. */
+export const anotherAddress = (before: Pick<DecisionDraft, 'address' | 'keyFrom'>, address: string, usual = ''): DecisionChange =>
+  ({ address, keyFrom: before.keyFrom ?? (before.address.trim() || usual) });
 
-export const decisionTargetInput = ({ address, model, format, key, isKeyRemoved }: DecisionDraft): DecisionTargetInput => ({
+export const decisionTargetInput = ({ address, model, format, key, isKeyRemoved, keyFrom }: DecisionDraft): DecisionTargetInput => ({
   address: address.trim(),
   model: model.trim(),
   format,
-  ...(isKeyRemoved ? { key: null } : key.trim() ? { key: key.trim() } : {}),
+  ...(isKeyRemoved ? { key: null } : key.trim() ? { key: key.trim() } : keyFrom ? { keyFrom } : {}),
 });
 
 /** Saves what was typed. A fallback nothing was typed for is left out. */

@@ -592,7 +592,10 @@ export function createContractsModule(
             ? `\nAcceptance criteria:\n${contract.criteria.map((c) => `- ${c}`).join('\n')}`
             : '';
           const tasksBlock = detail.tasks.length > 0
-            ? `\nTasks:\n${detail.tasks.map((t) => `- [${t.status}] ${t.title}`).join('\n')}`
+            ? `\nTasks:\n${detail.tasks.map(({ status, title, dependsOn }) => {
+              const before = detail.tasks.filter(({ id }) => dependsOn.includes(id));
+              return `- [${status}] ${title}${before.length > 0 ? ` (after ${before.map((one) => one.title).join(', ')})` : ''}`;
+            }).join('\n')}`
             : '';
           const failures = earlierFailures(detail.attempts);
           const prompt = `Work Contract: ${contract.title}\nGoal: ${contract.goal}${criteriaBlock}${tasksBlock}${failures.prompt}\n\nExecute this contract thoroughly and summarize verifiable results.`;

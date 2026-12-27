@@ -1,24 +1,21 @@
 /**
  * Connections: the proxies and model servers a person added. The entries are those of `providers.json`,
- * their keys are in the encrypted store, each for the server it was given for.
+ * their keys are in the encrypted store.
  */
 import {
   connectionCheckLine,
   connectionNameProblem,
-  isAtServerOf,
   type Connection,
   type ConnectionCheck,
   type ConnectionInput,
   type ConnectionKey,
   type ConnectionList,
   type ConnectionTest,
-  type SecretChanges,
 } from '@goodvibes/contracts';
 import {
   askConnection,
   checkConnection,
   connectionKeyName,
-  connectionKeyPart,
   connectionsAsNow,
   keyProblem,
   nameStoredKey,
@@ -52,8 +49,6 @@ export interface ConnectionsOptions {
 const GONE = 'This connection is no longer there.';
 
 export class Connections {
-  /** Where the server of a connection sent on to when it was last asked: its key goes there too. */
-  private readonly movedTo = new Map<string, string>();
   /** The connections whose servers are being asked since they were saved. */
   private readonly running = new Map<string, AbortController>();
   /** Why the list of a connection could not be read then. */
@@ -71,7 +66,7 @@ export class Connections {
     return { connections: await Promise.all(entries.map((entry) => this.shown(entry))), problem };
   }
 
-  /** Reads the list of models of an address. Without a key it takes the one the connection has for it. */
+  /** Reads the list of models of an address. Without a key it takes the one the connection has. */
   async check(question: ConnectionQuestion, signal?: AbortSignal): Promise<ConnectionCheck> {
     return namesOnly(await this.read(question, signal));
   }
@@ -127,7 +122,7 @@ export class Connections {
     const { path, native, secrets, onChanged } = this.options;
     const { spec } = this.entry(id);
     // While the store is locked nothing goes, so that no key stays behind.
-    if (spec) secrets.setAll(this.withoutKeys(id));
+    if (spec) secrets.setAll({ [connectionKeyName(id)]: null });
     if (!removeConnection(path, id)) throw new Error(GONE);
     this.forget(id);
     if (spec) native.connectionChanged(id);
@@ -156,7 +151,6 @@ export class Connections {
     this.running.get(id)?.abort();
     this.running.delete(id);
     this.problems.delete(id);
-    this.movedTo.delete(id);
   }
 
   /** Asks the server of an entry that was saved for its models, and how its address has to be written. */
@@ -191,7 +185,6 @@ export class Connections {
     const isSame = address === now.address && format === now.format;
     const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
     this.write(now, { id, name: now.name, address, format });
-    this.movedTo.delete(id);
     native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))]);
     if (problem !== undefined) this.problems.set(id, { problem, needsKey, foundAt: Date.now() });
   }
@@ -199,25 +192,16 @@ export class Connections {
   /** Puts a connection into the file and its key into the store, and returns its id. */
   private write(before: ConnectionEntry | undefined, change: ConnectionChange, typedKey?: string | null): string {
     const { path, secrets, isTaken } = this.options;
-    const { address } = change;
     const key = typedKey?.trim();
-    const isElsewhere = before?.spec !== undefined && !this.isAtItsServer(before, address);
     const putFileBack = connectionsAsNow(path);
-    let putKeysBack: (() => void) | undefined;
-    // A key that the file names belongs to the address too.
-    const id = writeConnection(path, { ...change, withoutKey: typedKey === null || isElsewhere }, isTaken);
+    let putKeyBack: (() => void) | undefined;
+    const id = writeConnection(path, { ...change, withoutKey: typedKey === null }, isTaken);
     try {
-      const stays = typedKey !== null && !key && before?.spec && !isElsewhere && !secrets.has(connectionKeyName(id, address))
-        ? secrets.get(connectionKeyName(id, before.address))
-        : undefined;
-      putKeysBack = secrets.setAll({
-        // What is left of a connection that was taken out of the file by hand goes when its id is given again.
-        ...(typedKey === null || !before ? this.withoutKeys(id) : {}),
-        [`provider.connection.${connectionKeyPart(id, address)}`]: key || stays || (typedKey === null || !before ? null : undefined),
-      });
+      // What is left of a connection that was taken out of the file by hand goes when its id is given again.
+      putKeyBack = secrets.setAll({ [connectionKeyName(id)]: key || (typedKey === null || !before ? null : undefined) });
       nameStoredKey(path, id, (keyName) => secrets.has(keyName));
     } catch (error) {
-      for (const putBack of [putKeysBack, putFileBack]) {
+      for (const putBack of [putKeyBack, putFileBack]) {
         try {
           putBack?.();
         } catch {
@@ -231,38 +215,12 @@ export class Connections {
 
   private async read({ id, address, format, key }: ConnectionQuestion, signal?: AbortSignal): Promise<CheckedConnection> {
     const { native } = this.options;
-    const typed = key?.trim() ? await native.typedKey(key.trim()) : undefined;
-    const own = key === undefined && id !== undefined ? this.entry(id) : undefined;
-    let asked: string | undefined;
-    const checked = await checkConnection({
-      address,
-      format,
-      key: own ? (at) => {
-        asked = at;
-        return this.keyFor(own, at);
-      } : typed,
-    }, { ...native.connectionNet(), signal });
+    const usable = key?.trim()
+      ? await native.typedKey(key.trim())
+      : key === undefined && id !== undefined ? await native.connectionKey(this.entry(id).id) : undefined;
+    const checked = await checkConnection({ address, format, key: usable }, { ...native.connectionNet(), signal });
     signal?.throwIfAborted();
-    if (own && asked !== undefined && this.isAtItsServer(own, asked) && !isAtServerOf(checked.address, asked)) this.movedTo.set(own.id, checked.address);
     return checked;
-  }
-
-  /** The key that was given for an address: the one that is used now, or one from when the connection had that address. */
-  private async keyFor(entry: ConnectionEntry, address: string): Promise<string | undefined> {
-    const { secrets, native } = this.options;
-    if (this.isAtItsServer(entry, address)) return native.connectionKey(entry.id);
-    const stored = entry.spec && secrets.get(connectionKeyName(entry.id, address));
-    return stored ? native.typedKey(stored) : undefined;
-  }
-
-  private isAtItsServer({ id, address: own }: ConnectionEntry, address: string): boolean {
-    return isAtServerOf(address, own) || isAtServerOf(address, this.movedTo.get(id));
-  }
-
-  /** What takes the keys of a connection out of the store. */
-  private withoutKeys(id: string): SecretChanges {
-    const names = connectionKeyName(id);
-    return Object.fromEntries(this.options.secrets.list().flatMap(({ key }) => (key.startsWith(names) ? [[key, null]] : [])));
   }
 
   private entry(id: string): ConnectionEntry {
@@ -295,8 +253,8 @@ export class Connections {
     };
   }
 
-  private keyOf({ id, address, keyName, spec }: ConnectionEntry, isThere: boolean): ConnectionKey {
-    if (spec && this.options.secrets.has(connectionKeyName(id, address))) return 'stored';
+  private keyOf({ id, keyName, spec }: ConnectionEntry, isThere: boolean): ConnectionKey {
+    if (spec && this.options.secrets.has(connectionKeyName(id))) return 'stored';
     if (keyName === undefined) return 'none';
     return !spec || isThere ? 'variable' : 'missing';
   }

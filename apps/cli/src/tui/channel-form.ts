@@ -30,8 +30,6 @@ class ChannelForm extends PagesScreen<Page> {
   readonly name = 'Channels';
   private draft = EMPTY;
   private typed: Readonly<Record<string, string>> = {};
-  /** Why what is saved is still not used, as it was said at the last saving. */
-  private problems: readonly string[] = [];
 
   constructor(
     tui: TuiSessionState,
@@ -137,7 +135,6 @@ class ChannelForm extends PagesScreen<Page> {
     return {
       title: `Sign-in for ${name}`,
       lines: [
-        ...this.problems.map((text) => ({ text, isWarning: true })),
         { text: `All your channels at ${name} use it. What is left empty stays as it is stored.` },
       ],
       rows: [
@@ -157,12 +154,11 @@ class ChannelForm extends PagesScreen<Page> {
       return;
     }
     this.work('Saving', async () => {
-      const problems = await withModule(this.tui, 'mod-channels', () => saveChannelSignIn(this.call, signIn, typed));
+      await withModule(this.tui, 'mod-channels', () => saveChannelSignIn(this.call, signIn, typed));
       if (this.typed === typed) this.typed = {};
-      this.keepingRows(() => { this.problems = problems; });
       const said = `Saved the sign-in for ${signIn.name}`;
-      // With something left to do the page stays open and says what.
-      if (problems.length === 0 && Object.keys(this.typed).length === 0 && !this.screen.editor) this.leave(doneNotice(said));
+      // With something left to do the page stays open.
+      if (Object.keys(this.typed).length === 0 && !this.screen.editor) this.leave(doneNotice(said));
       return said;
     });
   }

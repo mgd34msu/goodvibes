@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import {
-  connectHome, HOME_ACTION_HELP, HOME_TOKEN_HELP, homeAccessProblem, homeActionProblem, homeDevices, homeHeading, loadHomeRooms, loadHomeStates,
+  connectHome, HOME_ACTION_HELP, HOME_STAYS_HELP, HOME_TOKEN_HELP, homeAccessProblem, homeActionProblem, homeDevices, homeHeading, loadHomeRooms, loadHomeStates,
   nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, whyNotDone, withNewStates,
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
@@ -143,7 +143,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
     onNotify(`Done: ${action.action.trim()}`, 'success');
   }));
 
-  const accessProblem = homeAccessProblem(access);
+  const accessProblem = homeAccessProblem(access, isConfigured);
   const actionProblem = homeActionProblem(action);
   const isAccessShown = !isConfigured || isChangingAccess;
   const roomsProblem = readings['rooms']?.problem;
@@ -211,7 +211,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
               className="gv-input" autoComplete="off" placeholder="Access token" aria-label="Access token of Home Assistant"
               value={access.token} onText={(token) => setAccess({ ...access, token })}
             />
-            <div className="gv-muted" style={SMALL}>{HOME_TOKEN_HELP}</div>
+            <div className="gv-muted" style={SMALL}>{isConfigured ? `${HOME_STAYS_HELP} ` : ''}{HOME_TOKEN_HELP}</div>
             <Problem text={access.address.trim() ? accessProblem : undefined} />
             <button type="button" className="gv-btn gv-btn-accent" disabled={isWorking || accessProblem !== undefined} onClick={() => void connect()}>Connect</button>
           </>

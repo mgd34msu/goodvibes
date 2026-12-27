@@ -112,7 +112,6 @@ export interface JiraTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -148,7 +147,6 @@ export class JiraTrackerService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
     };
     const { token, isSaved, address } = signInFor('JIRA_API_TOKEN', entered);
     // The one in the environment belongs to the token there.

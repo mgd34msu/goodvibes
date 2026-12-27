@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './added-messages.ts';
@@ -1061,26 +1061,42 @@ export class NdjsonLineBuffer {
 export const tooLargeText = (program: string, { chars }: TooLargeMessage): string =>
   `${program} sent something that is too large for the free memory of this computer (${fileSizeText(chars)}), so it was skipped.`;
 
-/** The last `maxBytes` a program wrote to stderr, for saying why it failed. */
+/** The last `maxChars` a program wrote to stderr, for saying why it failed. */
 export interface StderrRingBuffer {
   append(text: string): void;
-  tail(): string;
+  /** Its whole lines, or the last of them that have room in `most` characters, without the codes for colors. */
+  tail(most?: number): string;
 }
 
-export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
+/** What has room in a text that `sanitizeDriverErrorText` cuts at its end. */
+export const SHORT_TAIL_CHARS = 400;
+
+export function createStderrRingBuffer(maxChars = 2048): StderrRingBuffer {
   let buf = '';
+  let isCut = false;
   return {
     append(text: string): void {
       if (!text) return;
       buf += text;
-      if (buf.length > maxBytes) {
-        buf = buf.slice(buf.length - maxBytes);
+      if (buf.length > maxChars) {
+        buf = lastChars(buf, maxChars);
+        isCut = true;
       }
     },
-    tail(): string {
-      return buf.trim();
+    tail(most = maxChars): string {
+      const kept = lastChars(buf, most);
+      const lines = isCut || kept.length < buf.length ? kept.slice(kept.indexOf('\n') + 1).trim() : '';
+      return Bun.stripANSI(lines || kept).trim();
     },
   };
+}
+
+/** How long to wait at most for the last words of a program: what it started can keep its output open. */
+const LAST_WORDS_MS = 1_000;
+
+/** Waits until `reading` has read all that a program wrote before it ended, which can arrive after its end. */
+export function lastWordsRead(reading: Promise<unknown>): Promise<void> {
+  return doneOrAborted(reading, AbortSignal.timeout(LAST_WORDS_MS));
 }
 
 /**

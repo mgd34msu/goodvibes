@@ -4295,7 +4295,7 @@ exec tail -f /dev/null
   });
 
   test('descendant/label click activation blocking, browser.list omission & session tainting, and keyCanSubmit press variants', async () => {
-    // 1. Direct keyCanSubmit unit assertions (parity with main@0793f5bee)
+    // 1. Direct keyCanSubmit unit assertions
     for (const k of ['Enter', 'enter', 'NumpadEnter', 'numpadenter', 'Return', 'Control+Enter', 'Shift+NumpadEnter', 'Meta+Return']) {
       expect(keyCanSubmit(k, false)).toBe(true);
       expect(keyCanSubmit(k, true)).toBe(true);

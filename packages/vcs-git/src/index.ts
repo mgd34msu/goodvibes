@@ -504,9 +504,11 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly submodules?: readonly string[] | undefined;
   /** Where other repositories store their commits and files, when Git is to find those as well. */
   readonly objects?: readonly string[] | undefined;
-  /** Git can reach other computers by HTTPS. Otherwise it can reach none. */
+  /** Git can reach other computers by HTTPS. */
   readonly allowHttps?: boolean | undefined;
-  /** With `allowHttps`, the addresses that Git goes to. It may sign in there as the person, in a folder that they trust. */
+  /** It can reach those over SSH that `signInTo` names. Without either of the two it can reach none. */
+  readonly allowSsh?: boolean | undefined;
+  /** The addresses that Git goes to. It may sign in there as the person, in a folder that they trust. */
   readonly signInTo?: readonly string[] | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;

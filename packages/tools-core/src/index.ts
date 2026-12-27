@@ -63,6 +63,7 @@ import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
 import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
+import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
@@ -607,6 +608,8 @@ export function createBuiltinCoreTools(options?: {
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
   readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
+  /** All the tools that the agent of a session has. */
+  readonly toolsOf?: ((sessionId: string) => readonly CoreToolDefinition[]) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -1089,6 +1092,9 @@ export function createBuiltinCoreTools(options?: {
         || (!isSandboxed && containment.useSandbox
           ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); command ran unconfined on the host with a sanitized environment.'
           : undefined);
+      const aboutGh = isSandboxed ? aboutGhSignIn(`${res.stdout}\n${res.stderr}`, options?.toolsOf?.(ctx.sessionId)) : undefined;
+      const notes = [...(res.newFileNotes ?? []), ...(aboutGh === undefined ? [] : [aboutGh])];
+      const warnings = [...(containmentWarning ? [containmentWarning] : []), ...notes];
       const formatted = formatExecResult(
         {
           cmd: input.command,
@@ -1102,7 +1108,8 @@ export function createBuiltinCoreTools(options?: {
           cwd,
           sandboxed: isSandboxed,
           sandbox_boundary: sandboxBoundary,
-          ...(containmentWarning ? { sandbox_note: containmentWarning, warnings: [containmentWarning] } : {}),
+          ...(containmentWarning ? { sandbox_note: containmentWarning } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
           ...(res.timedOut ? { timed_out: true } : {}),
           ...(res.aborted ? { cancelled: true } : {}),
         },
@@ -1116,7 +1123,7 @@ export function createBuiltinCoreTools(options?: {
               warningBanner,
               formatted.stdout ?? '',
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
-              ...(res.newFileNotes ?? []),
+              ...notes,
             ].filter(Boolean).join('\n');
       if (res.aborted) {
         return {
@@ -1550,7 +1557,8 @@ export function createBuiltinCoreTools(options?: {
           clearTimeout(drainGraceTimer);
         }
         const said = output.text();
-        notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []));
+        const aboutGh = wrapped.containmentStatus === 'active' ? aboutGhSignIn(said, options?.toolsOf?.(rec.sessionId)) : undefined;
+        notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []), ...(aboutGh === undefined ? [] : [aboutGh]));
         if (notes.length > 0) {
           void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
         }

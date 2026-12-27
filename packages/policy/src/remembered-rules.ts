@@ -21,6 +21,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
+import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { realPathOf } from './shell-ast/walk-paths.ts';
 import type { PolicyRequest } from './policy-types.ts';
@@ -502,6 +503,16 @@ export function matchRulesFromList<
     readonly astUnread: string | undefined;
   } | undefined;
 
+  const pathsOfRule = ({ action, pathPrefix, workspaceRoot }: T): readonly string[] => {
+    if (action === 'allow' || !pathPrefix) return [];
+    const path = normalizeCandidatePath(pathPrefix, workspaceRoot ?? req.workspaceRoot, homeDir) ?? pathPrefix;
+    try {
+      return [path, realPathOf(path)];
+    } catch {
+      return [path];
+    }
+  };
+
   const getDenyTargetPaths = (): readonly string[] => {
     if (denyTargetPaths === undefined) {
       const direct = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
@@ -512,7 +523,7 @@ export function matchRulesFromList<
         .map((c) => c.trim())
         .filter(Boolean);
       const cmdPaths = rawCmds.length > 0
-        ? expandCommandPathsForSensitiveCheck(rawCmds, req.workspaceRoot, req.rawInput)
+        ? expandCommandPathsForSensitiveCheck(rawCmds, req.workspaceRoot, req.rawInput, undefined, rules.flatMap(pathsOfRule))
         : [];
       denyTargetPaths = [...new Set([...direct, ...cmdPaths])];
     }
@@ -528,6 +539,7 @@ export function matchRulesFromList<
         .map((c) => c.trim())
         .filter(Boolean);
       const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
+      const prefixes = rules.flatMap(({ action, commandPrefix }) => (action !== 'allow' && commandPrefix ? [commandPrefix] : []));
       const candidatesSet = new Set<string>(precomputed?.cmdCandidates ?? []);
       const programs: WalkedProgram[] = [];
       const codeSnippets: string[] = [];
@@ -543,7 +555,7 @@ export function matchRulesFromList<
         for (const cwd of cwds) {
           const walked = walkShellCommand(
             rawCmd,
-            { cwd, readScripts: true },
+            { cwd, readScripts: true, ...namesFor(rawCmd, prefixes) },
             {
               onCode: (info) => {
                 if (info.code.trim()) codeSnippets.push(info.code);

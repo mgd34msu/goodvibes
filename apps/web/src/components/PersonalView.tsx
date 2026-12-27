@@ -383,7 +383,7 @@ export function PersonalView(props: {
         </div>
       </div>
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -394,10 +394,10 @@ export function PersonalView(props: {
         >
           {PARTS[tab].whenOff}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {!isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
-          {tab === 'payments' && (
+          {shown && !isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
+          <Tab id="payments" shown={shown}>{shown === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add a Card</strong>
@@ -815,9 +815,9 @@ export function PersonalView(props: {
                 ))}
               </div>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'profile' && (
+          <Tab id="profile" shown={shown}>{shown === 'profile' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>You</strong>
@@ -934,9 +934,8 @@ export function PersonalView(props: {
                 )}
               </div>
             </div>
-          )}
+          )}</Tab>
         </>
-      )}
       <Tab id="calendar" shown={shown}>
         <div className="gv-dest-grid">
           <div className="gv-card">

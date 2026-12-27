@@ -9,6 +9,7 @@ import {
   type JoinedUsage, type UsageMachine, type UsageMachineState, type UsageMeasure, type UsageView,
 } from '@goodvibes/client-runtime/usage-history';
 import { usagePeriod, USAGE_PERIODS, USAGE_PERIOD_NAMES, type UsageFigures, type UsagePeriod } from '@goodvibes/contracts/usage';
+import { usePlaceState } from '../lib/page-place.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { Fold } from './Fold.tsx';
 import { programColour, ProgramSwatch, UsageChart } from './UsageChart.tsx';
@@ -62,9 +63,9 @@ export default function UsagePage(props: {
   const { onOpenConversation, onNotify } = props;
   const [choice, setChoice] = useState(storedChoice);
   const [openedAt, setOpenedAt] = useState(() => Date.now());
-  const [areFiltersOpen, setAreFiltersOpen] = useState(false);
+  const [areFiltersOpen, setAreFiltersOpen] = usePlaceState('usage.filters', false);
   const [emphasis, setEmphasis] = useState<string>();
-  const [openModel, setOpenModel] = useState<string>();
+  const [openModel, setOpenModel] = usePlaceState<string | undefined>('usage.model', undefined);
   /** The model whose price is being given; empty when it is still to be chosen. */
   const [pricedModel, setPricedModel] = useState<string>();
 

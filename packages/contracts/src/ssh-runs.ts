@@ -1,4 +1,5 @@
 /** The registered SSH hosts and the commands on them. Without zod, so the web app's first load stays small. */
+import { sshAddressProblem, sshUserProblem } from './ssh-names.ts';
 
 export interface SshHost {
   readonly id: string;
@@ -30,6 +31,8 @@ export const sshHostDraftOf = ({ label, host, port, username, identityFile = '' 
 export function sshHostOf(draft: SshHostDraft): { readonly problem: string; readonly input?: undefined } | { readonly input: Omit<SshHost, 'id'>; readonly problem?: undefined } {
   const [label, host, port, username, identityFile] = [draft.label, draft.host, draft.port, draft.username, draft.identityFile].map((text) => text.trim());
   if (!label || !host || !username) return { problem: `It still needs ${!label ? 'a name' : !host ? 'an address' : 'a user'}.` };
+  const wrongName = sshAddressProblem(host) ?? sshUserProblem(username);
+  if (wrongName !== undefined) return { problem: wrongName };
   const portNumber = port ? Number(port) : 22;
   if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65_535) return { problem: 'The port is a number from 1 to 65535.' };
   return { input: { label, host, port: portNumber, username, ...(identityFile ? { identityFile } : {}) } };

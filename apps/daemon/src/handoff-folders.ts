@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { assertWithinWorkspace, removeTreeSync } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, removeTree } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
@@ -514,7 +514,7 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
     await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
       await removeWorktree(repoRoot, worktree, true, { ...c, evenLocked: true }).catch(() => {});
-      removeTreeSync(worktree);
+      await removeTree(worktree);
     });
   }
   // Git that is stopped while it makes the folder takes the folder away again, but not the branch.

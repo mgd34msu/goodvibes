@@ -52,7 +52,7 @@ export const PERL_LANDLOCK = String.raw`# ${HELPER}
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $cover, %covered, $start, $for_bun) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $memory, $names, $names_read, $names_number, $taken, $tmux, $in_use, $cover, %covered, $start, $for_bun) = ('', (1 << 13) - 1);
 my $of_process = qr{${SAID_OF_PROCESS}};
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = read_line($_);
@@ -67,6 +67,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'covered') { $covered{$value} = 1 }
   elsif ($kind eq 'cwd') { $start = $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
+  elsif ($kind eq 'in-use') { $in_use = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') {
     $rights |= 1 << 13 if $value >= 2;
@@ -98,7 +99,7 @@ for (@held) {
 }
 fill($_) for @pools;
 if (defined $names) { shorten_names(); read_names() }
-if (defined $tmux && mkdir $tmux, 0700) { claim($shared, substr($tmux, 1 + length $shared->{path}), id_of($tmux)) }
+my $tmux_lock = defined $tmux ? begin_tmux() : undef;
 # HUP, INT, QUIT, USR1, USR2, TERM, CHLD.
 my ($signals, $before) = (pack('Q', 0x14a07), "\0" x 8);
 syscall($n{rt_sigprocmask}, 0, $signals, $before, 8);
@@ -199,6 +200,7 @@ while (1) {
     rmdir $_ or unlink $_ for keys %{$_->{aside} || {}};
     if ($_->{brief} && defined $_->{disk}) { empty($_->{path}); rmdir $_->{brief} }
   }
+  end_tmux() if $tmux_lock;
   syscall($n{exit_group}, 0);
 }
 
@@ -504,6 +506,31 @@ sub claim {
   $list && syswrite $list, "$id $text\n" or return 0;
   $f->{own}{$name} = $id;
   return 1;
+}
+# The folder for the sockets of tmux is there as long as a command of the session runs, or something that it has started. Each
+# one keeps the same file locked until then, and the last one takes the folder away.
+sub begin_tmux {
+  open my $lock, '>>', $in_use or return;
+  flock $lock, 1 or return;
+  mkdir $tmux, 0700;
+  my @s = lstat $tmux;
+  # Anybody can make one in /tmp.
+  $shared->{own}{substr $tmux, 1 + length $shared->{path}} = id_of($tmux) if @s && -d _ && $s[4] == $>;
+  return $lock;
+}
+sub end_tmux {
+  return if !flock($tmux_lock, 6) || rmdir $tmux;
+  # A server of tmux goes on when all of GoodVibes was ended by force.
+  open my $sockets, '<', '/proc/net/unix' or return;
+  return if grep { index($_, " $tmux/") >= 0 } <$sockets>;
+  # It leaves its socket behind, and nothing else is deleted before the session is.
+  opendir my $all, $tmux or return;
+  for my $folder (map { "$tmux/$_" } grep { !/\A\.\.?\z/ } readdir $all) {
+    opendir my $names, $folder or next;
+    for (readdir $names) { unlink "$folder/$_" if -S "$folder/$_" }
+    rmdir $folder;
+  }
+  rmdir $tmux;
 }
 
 sub look_after {
@@ -1430,12 +1457,13 @@ sub same_open {
  * name of the command's own, or nothing. `asks`: the Git folder that is `held` has submodules, and this is where to ask about
  * them (see `helper-questions.ts`). `set`: a variable for the command. `preload`: a library that is loaded into it, after the
  * person's. `for-bun`: a folder that comes first on `PATH` if there is a Bun. `tmpdir`: where the command's temporary files
- * go. `tmux`: a folder in `/tmp` to be made, for the sockets of tmux. `covered`: a closed file with the person's settings for
+ * go. `tmux`: a folder in `/tmp` for the sockets of tmux, there as long as commands of the session run. `in-use`: the file that
+ * each of them keeps locked for that. `covered`: a closed file with the person's settings for
  * Git. A program that reads it gets `cover` instead. `shared`: `/tmp`, where a command has only what its session made.
  * `memory`: the same for the folder of shared memory.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'preload' | 'for-bun' | 'tmpdir' | 'tmux' | 'git' | 'memory',
+  kind: 'abi' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'pipes' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'preload' | 'for-bun' | 'tmpdir' | 'tmux' | 'in-use' | 'git' | 'memory',
   value: string,
 ];
 

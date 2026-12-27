@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
@@ -36,7 +36,7 @@ import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import type { FoldersNotToChange } from './refused-changes.ts';
 import { toolPlaces } from './run-later.ts';
 import { rulesInFile } from './seatbelt-start.ts';
-import { showWay, type SharedTmp } from './session-folder.ts';
+import { openSockets, showWay, type SharedTmp } from './session-folder.ts';
 import { closedIn, closedNamesIn, type GitFolder, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
@@ -884,7 +884,7 @@ export function buildLandlockWrappedCommand(
             ['names', options.shared.names] as const,
             ['taken', options.shared.taken] as const,
             ...(options.shared.memory ? [['list', options.shared.memory] as const, ['memory', options.shared.memory] as const] : []),
-            ...placeForTmux(tmpTarget, join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)),
+            ...placeForTmux(tmpTarget, options.shared),
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]
@@ -914,16 +914,11 @@ export function buildLandlockWrappedCommand(
  * Where a command finds the sockets of tmux: the person's own one if that is running, unless the session has started one. A
  * command can't make a new one in `/tmp` by the usual name. No path to a socket is longer than 107 bytes.
  */
-function placeForTmux(tmp: string, inTmp: string): readonly LandlockEntry[] {
+function placeForTmux(tmp: string, shared: SharedTmp): readonly LandlockEntry[] {
   const socketIn = (folder: string): string => join(folder, `tmux-${process.getuid?.() ?? 0}`, 'default');
-  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : inTmp;
-  let running = '';
-  try {
-    running = readFileSync('/proc/net/unix', 'utf8');
-  } catch {
-    // Then nothing says so.
-  }
+  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : shared.tmux;
+  const running = openSockets() ?? '';
   const runs = (folder: string): boolean => running.includes(` ${socketIn(folder)}\n`);
   if (!runs(place) && runs(process.env['TMUX_TMPDIR'] || '/tmp')) return [];
-  return [place === tmp ? ['set', `TMUX_TMPDIR=${tmp}`] : ['tmux', inTmp]];
+  return place === tmp ? [['set', `TMUX_TMPDIR=${tmp}`]] : [['tmux', shared.tmux], ['in-use', shared.tmuxInUse]];
 }

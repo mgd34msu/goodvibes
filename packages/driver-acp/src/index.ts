@@ -111,8 +111,10 @@ import {
   acpToolResultChanged,
   antigravityInput,
   commandInTitle,
+  commandOf,
   filesToEdit,
   mergeAcpToolCall,
+  writtenBy,
   type AcpToolCallState,
 } from './tool-display.ts';
 import { joinWriteTargets, writesOnlyInside, writeTargets } from './write-targets.ts';
@@ -1252,11 +1254,11 @@ export class AcpAgentDriver implements AgentDriver {
     };
 
     const noteCommand = (callId: string, call: AcpToolCallState, startedAt = call.startedAt): void => {
-      if (call.kind !== 'execute') return;
-      const { command, folder } = antigravityInput(call.rawInput);
-      shell.note(callId, { text: command ?? commandInTitle(call.title ?? '', call.kind), folder }, startedAt);
       const status = acpFinalStatus(call.status);
-      if (status) shell.end(callId, status === 'done');
+      // An agent may leave out what kind of call it is, and may still say it until the call has ended.
+      if (call.kind !== 'execute' && (call.kind !== undefined || !status)) return;
+      shell.note(callId, { text: commandOf(call), folder: antigravityInput(call.rawInput).folder }, startedAt);
+      if (status) shell.end(callId, status === 'done', () => writtenBy(call));
     };
 
     const filesBefore = new FilesBeforeEdits(sessionOpts.cwd);
@@ -1313,7 +1315,7 @@ export class AcpAgentDriver implements AgentDriver {
       const label = call?.label ?? firstChars(title, 200);
       // What a helper runs isn't reported by itself.
       if (isWorking) shell.note(callId, {}, call?.startedAt);
-      else shell.end(callId, true);
+      else shell.end(callId, true, () => report);
       if (isWorking) {
         openRows.add(callId);
         activeCallbacks.onToolCall({ callId, toolName: call?.kind ?? 'tool', label, status: 'running', startedAt: call?.startedAt ?? Date.now() });

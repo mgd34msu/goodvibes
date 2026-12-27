@@ -17,9 +17,13 @@ export interface DetectedCiPush {
   readonly dir?: string | undefined;
 }
 
-export interface ResolvedGitPushTarget {
+/** At GitHub. */
+export interface PushedRepository {
   readonly owner: string;
   readonly repo: string;
+}
+
+export interface ResolvedGitPushTarget extends PushedRepository {
   readonly ref: string;
   readonly kind: 'push' | 'pr';
   readonly repoDir: string;
@@ -273,7 +277,18 @@ export async function resolveGitPushTarget(
   } catch {
     return null;
   }
-  const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(repoDir, ['remote', 'get-url', '--push', '--', remote], c);
+  const at = await findPushedRepository(repoDir, { remote, remoteUrl }, c, setUp);
+  return at ? { ...at, ref: branch, kind, repoDir } : null;
+}
+
+/** The repository at GitHub that a remote of this folder or an address leads to. */
+export async function findPushedRepository(
+  folder: string,
+  { remote, remoteUrl }: Pick<DetectedCiPush, 'remote' | 'remoteUrl'>,
+  c?: VcsContainmentOptions,
+  setUp: ForgeAddresses = {},
+): Promise<PushedRepository | undefined> {
+  const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(folder, ['remote', 'get-url', '--push', '--', remote], c);
   const at = address === undefined ? undefined : atGitHub(await findRemoteRepository(address, setUp, c));
-  return at ? { owner: at.owner, repo: at.repo, ref: branch, kind, repoDir } : null;
+  return at && { owner: at.owner, repo: at.repo };
 }

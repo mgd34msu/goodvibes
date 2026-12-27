@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { lastChars, shortTitle, type AttachmentRecord } from '@goodvibes/contracts';
+import { answerFormOf, type ReplyWishes } from '@goodvibes/driver-native';
 import { fetchPublicFile } from '@goodvibes/sandbox';
 import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
 import { heldFilePath, keepWholeFile } from './seen-files.ts';
@@ -128,6 +129,24 @@ export function refuseForcedTool(choice: unknown): void {
   if (isForced) {
     throw new NotTakenError('GoodVibes can\'t be made to call a tool of the program that asks: it works with its own tools. Leave out "tool_choice", or set it to "auto".');
   }
+}
+
+/** So many answers at once OpenAI's format allows. */
+const MOST_ANSWERS = 128;
+
+/** What a request to `/v1/chat/completions` asks of the reply. A value that asks for nothing, such as 0 tokens, counts as left out. */
+export function openAiWishes(body: Fields): ReplyWishes {
+  const { stop, temperature } = body;
+  const count = (...names: readonly string[]): number | undefined =>
+    names.map((name) => body[name]).find((value): value is number => typeof value === 'number' && value >= 1 && value < Infinity);
+  const longest = count('max_completion_tokens', 'max_tokens');
+  return {
+    stop: (Array.isArray(stop) ? stop : [stop]).filter((text): text is string => typeof text === 'string' && text !== ''),
+    longest: longest && Math.floor(longest),
+    temperature: typeof temperature === 'number' && temperature >= 0 && temperature < Infinity ? temperature : undefined,
+    form: answerFormOf(body['response_format']),
+    answers: Math.min(MOST_ANSWERS, Math.floor(count('n') ?? 1)),
+  };
 }
 
 function a2aPart(value: unknown): string | SentFile {

@@ -1,10 +1,5 @@
 export { sanitizeTerminalOutput, stripDangerousTerminalEscapesStreaming } from './sanitizer.ts';
 export {
-  selectBsdSessionOrphansFromRows,
-  type PosixPsRow,
-  type TrackedProcess,
-} from './posix-orphans.ts';
-export {
   PtyManager,
   type PtyAccessContext,
   type PtyManagerOptions,

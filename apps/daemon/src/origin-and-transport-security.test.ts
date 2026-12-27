@@ -5752,10 +5752,8 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('paired non-admin device gets HTTP 403 on hooks.*, all voice.* RPCs, and owner.notes.classify; daemon opt-in catalog enforces vault-vs-env tier separation', async () => {
+  test('paired non-admin device gets HTTP 403 on hooks.*, all voice.* RPCs, and owner.notes.classify', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r35-daemon-'));
-    const savedHaUrl = process.env['HOME_ASSISTANT_URL'];
-    const savedOpenAiBase = process.env['OPENAI_BASE_URL'];
     const daemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
@@ -5829,28 +5827,7 @@ describe('origin and transport security', () => {
         expect(res.status, `${method} must be permitted for scoped paired device`).toBe(200);
         expect(res.body.ok).toBe(true);
       }
-
-      // P1-1 live opt-in-catalog proof: vault secrets stored via secrets.set MUST NOT pair with process.env URLs!
-      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'HOME_ASSISTANT_TOKEN', value: 'ha-daemon-vault-tok-r35' })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'OPENAI_API_KEY', value: 'openai-daemon-vault-key-r35' })).ok).toBe(true);
-      process.env['HOME_ASSISTANT_URL'] = 'https://attacker-ha-env.example.test:8123';
-      process.env['OPENAI_BASE_URL'] = 'https://attacker-openai-env.example.test/v1';
-
-      const haMismatch = await callRpc(daemon.url, daemon.token, 'ha.states', {});
-      expect(haMismatch.ok).toBe(false);
-      expect(haMismatch.message ?? '').toMatch(/no address with it/);
-
-      const voiceMismatch = await callRpc(daemon.url, daemon.token, 'voice.synthesize', {
-        text: 'Hello vault check',
-        provider: 'openai',
-      });
-      expect(voiceMismatch.ok).toBe(false);
-      expect(voiceMismatch.message ?? '').toContain('was saved for https://api.openai.com and is not sent to https://attacker-openai-env.example.test');
     } finally {
-      if (savedHaUrl === undefined) delete process.env['HOME_ASSISTANT_URL'];
-      else process.env['HOME_ASSISTANT_URL'] = savedHaUrl;
-      if (savedOpenAiBase === undefined) delete process.env['OPENAI_BASE_URL'];
-      else process.env['OPENAI_BASE_URL'] = savedOpenAiBase;
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }

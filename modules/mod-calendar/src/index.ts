@@ -21,6 +21,7 @@ import {
   assertSafeCalendarPathSegment,
   CalendarAccountRegistry,
   isSafeCalendarPathSegment,
+  isSameUser,
   CONNECT_WITH_TOKENS,
   EVENTS_OF_FEED,
   NEEDS_CALENDAR_RIGHT,
@@ -1082,19 +1083,23 @@ export class CalendarStore {
   async connectAccount(input: Parameters<CalendarAccountRegistry['registerAccount']>[0]): Promise<CalendarAccountRecord> {
     this.assertNotDisposed();
     const { provider, caldavUrl, credentials } = input;
-    if (provider === 'caldav' && caldavUrl?.trim()) {
-      const openHost = await openlyOnInternet(assertSafeCaldavBaseUrl(caldavUrl), 'the address of the CalDAV server', this.options?.dnsLookupFn);
-      if (openHost !== undefined) throw new Error(notEncrypted('CALDAV_PASSWORD', openHost));
-    }
-    if (provider === 'caldav' && caldavUrl?.trim() && credentials?.password) {
-      const { username = '', password } = credentials;
-      await this.discoverCalDav({ url: assertSafeCaldavBaseUrl(caldavUrl), username, password }).catch((err: unknown) => {
-        if (asSyncError(err).kind === 'refused') throw err;
-      });
-      this.assertNotDisposed();
-    }
     const id = input.id?.trim();
     const before = id ? this.accounts.getAccount(id) : null;
+    if (provider === 'caldav' && caldavUrl?.trim()) {
+      const url = assertSafeCaldavBaseUrl(caldavUrl);
+      const openHost = await openlyOnInternet(url, 'the address of the CalDAV server', this.options?.dnsLookupFn);
+      if (openHost !== undefined) throw new Error(notEncrypted('CALDAV_PASSWORD', openHost));
+      const saved = before && isSameUser(before, input) ? before : undefined;
+      // At a new address the saved sign-in is tried as well. One that can't be read now is told about later, beside the calendar.
+      const password = credentials?.password || (saved && saved.caldavUrl !== url ? (await this.accounts.readCredentialsAsync(saved.id))?.password : undefined);
+      if (password) {
+        const username = credentials?.username || (saved && await this.accounts.userNameOf(saved.id)) || input.emailOrUser.trim();
+        await this.discoverCalDav({ url, username, password }).catch((err: unknown) => {
+          if (asSyncError(err).kind === 'refused') throw err;
+        });
+      }
+      this.assertNotDisposed();
+    }
     if (id && before && before.provider !== provider && credentials) {
       // It becomes another kind of calendar, which does not have the events of the former one.
       this.marks.forgetAllOf(id);

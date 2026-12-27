@@ -5,6 +5,8 @@ import { walkShellCommand } from '@goodvibes/policy';
 export interface DriverShellCommand {
   /** As the shell got it, when the program says so. */
   readonly text?: string | undefined;
+  /** What it has written, when the program doesn't say what ran. */
+  readonly output?: string | undefined;
   /** Where it was started, when the program says so. */
   readonly folder?: string | undefined;
   readonly startedAt: number;
@@ -13,7 +15,7 @@ export interface DriverShellCommand {
   readonly isBackground?: boolean | undefined;
 }
 
-type RunningCommand = Omit<DriverShellCommand, 'isDone'>;
+type RunningCommand = Omit<DriverShellCommand, 'isDone' | 'output'>;
 
 const words = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
 
@@ -53,13 +55,16 @@ export class ShellCommands {
     return this.running.get(id)?.isBackground === true;
   }
 
-  /** Does nothing for a call that is no command, otherwise gives what is known of it. */
-  end(id: string, isDone: boolean): RunningCommand | undefined {
+  /**
+   * Does nothing for a call that is no command, otherwise gives what is known of it. `readOutput` is for a program that
+   * can leave out what ran.
+   */
+  end(id: string, isDone: boolean, readOutput?: () => string | undefined): RunningCommand | undefined {
     const command = this.running.get(id);
     if (!command) return undefined;
     this.running.delete(id);
     try {
-      this.tell?.({ ...command, isDone });
+      this.tell?.({ ...command, isDone, ...(command.text === undefined && readOutput ? { output: readOutput() } : {}) });
     } catch {
       // Its own affair.
     }

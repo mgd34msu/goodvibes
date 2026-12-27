@@ -1,6 +1,6 @@
 /** The decision model in the settings. */
 import { z } from 'zod';
-import { DECISION_FORMATS, type DriverId, type ModuleContext, type PermissionMode } from '@goodvibes/contracts';
+import { DECISION_FORMATS, type ModuleContext } from '@goodvibes/contracts';
 import type { DaemonContext } from './daemon-context.ts';
 import { checkDecisionModel } from './decision-model-check.ts';
 import { DecisionModel } from './decision-model.ts';
@@ -16,9 +16,9 @@ const TargetSchema = z.object({
 
 export function registerDecisionModelRpcs(
   ctx: ModuleContext,
-  daemon: Pick<DaemonContext, 'sink' | 'secrets' | 'policy' | 'notifySettingChanged' | 'syncClusterSetting' | 'refreshJudgmentAndCalibration'>,
+  daemon: Pick<DaemonContext, 'sink' | 'engine' | 'secrets' | 'notifySettingChanged' | 'syncClusterSetting' | 'refreshJudgmentAndCalibration'>,
 ): void {
-  const { sink, policy, secrets } = daemon;
+  const { sink, engine, secrets } = daemon;
   const decisionModel = new DecisionModel(sink, secrets);
   const storedKey = async (address: string): Promise<string | undefined> => {
     const named = decisionModel.settings().fallbacks.find((fallback) => fallback.keyName !== undefined && fallback.address === address)?.keyName;
@@ -51,15 +51,7 @@ export function registerDecisionModelRpcs(
         daemon.notifySettingChanged(setting, value);
         daemon.syncClusterSetting(setting, value);
       }
-      sink.commit([{
-        event: {
-          type: 'settings.updated',
-          permissionMode: policy.clampPermissionMode(sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides')),
-          autonomyLevel: policy.clampAutonomyLevel(sink.getAutonomyLevel()),
-          defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
-          providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-        },
-      }]);
+      engine.tellSettings();
       return decisionModel.settings();
     },
   });

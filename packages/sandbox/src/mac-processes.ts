@@ -4,7 +4,7 @@ import { dlopen, FFIType } from 'bun:ffi';
 
 /** `PROC_PIDPATHINFO_MAXSIZE`; it takes no larger one. */
 const MAX_PATH_BYTES = 4096;
-const [PROC_UID_ONLY, PROC_PPID_ONLY] = [4, 6];
+const [PROC_ALL_PIDS, PROC_UID_ONLY, PROC_PPID_ONLY] = [1, 4, 6];
 /** `RUSAGE_INFO_V2` and what its struct holds: the time in programs and in the system, and the bytes written to the disk. */
 const RUSAGE = { version: 2, bytes: 160, userTime: 16, systemTime: 24, written: 152 };
 /** Apple's own processors count 24 million ticks a second, those of Intel more. */
@@ -48,6 +48,9 @@ export const childrenOnMac = (parent: number): readonly number[] => listOnMac(PR
 
 /** All of this user. */
 export const ownOnMac = (): readonly number[] => listOnMac(PROC_UID_ONLY, process.getuid?.() ?? 0);
+
+/** All in the session that this process began, also when it has ended itself. */
+export const inSessionOnMac = (first: number): readonly number[] => listOnMac(PROC_ALL_PIDS, 0).filter((pid) => sessionOnMac(pid) === first);
 
 /** `struct sockaddr_un`: its length, `AF_UNIX`, and the path, which ends with a zero. */
 const ADDRESS = { bytes: 106, path: 2 };

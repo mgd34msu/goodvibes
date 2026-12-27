@@ -21,10 +21,10 @@ import {
   mayCall,
   PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
-  REASONING_EFFORTS,
+  REASONING_CHOICES,
   type DriverId,
   type PermissionMode,
-  type ReasoningEffort,
+  type ReasoningChoice,
 } from '@goodvibes/contracts';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
@@ -125,12 +125,12 @@ export function SettingsModal(props: {
   readonly theme: UiTheme;
   readonly density: UiDensity;
   readonly reducedMotion: boolean;
-  readonly reasoningEffort: ReasoningEffort;
+  readonly reasoningEffort: ReasoningChoice;
   readonly onChangeTheme: (t: UiTheme) => void;
   readonly onToggleNeonTheme: () => void;
   readonly onChangeDensity: (d: UiDensity) => void;
   readonly onChangeReducedMotion: (v: boolean) => void;
-  readonly onChangeReasoningEffort: (e: ReasoningEffort) => void;
+  readonly onChangeReasoningEffort: (e: ReasoningChoice) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSignOut?: (() => void) | undefined;
   readonly onOpenPhoneNode?: (() => void) | undefined;
@@ -848,8 +848,8 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
-                    <select className="gv-select" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningEffort)}>
-                      {REASONING_EFFORTS.map((e) => <option key={e} value={e}>{e}</option>)}
+                    <select className="gv-select" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
+                      {REASONING_CHOICES.map((e) => <option key={e} value={e}>{e === 'auto' ? 'auto (up to the model)' : e}</option>)}
                     </select>
                   </div>
                 </div>

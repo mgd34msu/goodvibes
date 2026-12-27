@@ -172,11 +172,11 @@ function ConnectionForm(props: {
     <SignInDialogFrame title={props.connection ? `Edit ${props.connection.name}` : 'Add a connection'} onClose={leave}>
       <form style={{ display: 'flex', flexDirection: 'column', gap: 10 }} onSubmit={(event) => void save(event)}>
         <Field label="Address" help="Where the proxy or model server is. On this computer, in your network or on the internet.">
-          <span className="gv-row">
+          <span className="gv-row-wrap">
             <input
               {...AS_TYPED}
               className="gv-input gv-mono"
-              style={{ flex: 1, minWidth: 0 }}
+              style={{ flex: '1 1 180px', minWidth: 0 }}
               autoComplete="off"
               inputMode="url"
               placeholder="http://localhost:4000"

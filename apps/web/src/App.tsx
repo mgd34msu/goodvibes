@@ -242,6 +242,7 @@ const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) =>
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
+const SharePasscode = lazy(() => import('./components/SharePasscode.tsx').then((m) => ({ default: m.SharePasscode })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
@@ -339,7 +340,6 @@ export function App() {
     readonly token: string;
     readonly message: string;
   } | null>(null);
-  const [sharePasscodeInput, setSharePasscodeInput] = useState('');
   const [shareRedeemBusy, setShareRedeemBusy] = useState(false);
   const [shareRedeemError, setShareRedeemError] = useState<string | null>(null);
   const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
@@ -818,7 +818,6 @@ export function App() {
       const outcome = await redeemShareToken(token, { passcode });
       if (outcome.ok) {
         setSharePasscodePrompt(null);
-        setSharePasscodeInput('');
         setGuestShareBanner(outcome);
         pendingGuestSessionIdRef.current = outcome.sessionId;
         if (outcome.expiresAt !== undefined) keepShareSignIn(outcome.expiresAt);
@@ -1484,42 +1483,14 @@ export function App() {
       )}
 
       {sharePasscodePrompt && (
-        <div className="gv-banner" role="dialog" aria-label="Passcode of the shared chat" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 12 }}>{sharePasscodePrompt.message}</span>
-          <input
-            type="password"
-            className="gv-input"
-            aria-label="Share link passcode"
-            placeholder="Enter passcode"
-            value={sharePasscodeInput}
-            disabled={shareRedeemBusy}
-            onChange={(e) => setSharePasscodeInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && sharePasscodeInput.trim()) {
-                void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput);
-              }
-            }}
+        <Suspense fallback={null}>
+          <SharePasscode
+            message={sharePasscodePrompt.message}
+            isOpening={shareRedeemBusy}
+            onOpen={(passcode) => void submitShareRedeem(sharePasscodePrompt.token, passcode)}
+            onCancel={leaveShareLink}
           />
-          <button
-            type="button"
-            className="gv-btn gv-btn-accent"
-            disabled={shareRedeemBusy || !sharePasscodeInput.trim()}
-            onClick={() => void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput)}
-          >
-            {shareRedeemBusy ? 'Opening…' : 'Open Chat'}
-          </button>
-          <button
-            type="button"
-            className="gv-btn"
-            disabled={shareRedeemBusy}
-            onClick={() => {
-              leaveShareLink();
-              setSharePasscodeInput('');
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        </Suspense>
       )}
     </>
   );

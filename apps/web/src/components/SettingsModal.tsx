@@ -862,11 +862,11 @@ export function SettingsModal(props: {
                         </div>
                       </div>
                       {p.apiKeyEnv && editingKeyEnv === p.apiKeyEnv && (
-                        <div className="gv-row">
+                        <div className="gv-row-wrap">
                           <SecretInput
                             {...AS_TYPED}
                             className="gv-input"
-                            style={{ flex: 1, minWidth: 0 }}
+                            style={{ flex: '1 1 160px', minWidth: 0 }}
                             autoComplete="new-password"
                             aria-label={`Key for ${resolveProviderDisplayName(p)}`}
                             placeholder="Stored encrypted"

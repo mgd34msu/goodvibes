@@ -28,7 +28,7 @@ import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
-import { FIRST_FREE_NUMBER, quote } from './git-relay.ts';
+import { quote } from './git-relay.ts';
 import type { GitPush } from './git-reports.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
@@ -44,7 +44,7 @@ import { wrapContainedCommand } from './wrap.ts';
 // so direct `Bun.spawn` / `Bun.spawnSync` calls in `@goodvibes/sandbox` remain confined to `spawn.ts`.
 setBackendSyncProbeRunner((cmd, options) => {
   const res = Bun.spawnSync([...cmd], {
-    stdio: ['ignore', options.stdout, options.stderr, ...(options.open ? [...UP_TO_FIRST_FREE, ...options.open] : [])],
+    stdio: ['ignore', options.stdout, options.stderr],
   });
   return {
     exitCode: res.exitCode,
@@ -182,8 +182,6 @@ export interface ContainedRunOptions {
   readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
-  /** What the command finds open, from `FIRST_FREE_NUMBER` on. */
-  readonly open?: readonly number[] | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
@@ -288,8 +286,6 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-const UP_TO_FIRST_FREE = Array.from({ length: FIRST_FREE_NUMBER - 3 }, () => 'ignore' as const);
-
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -378,7 +374,7 @@ export async function runContained(
     const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
       env: { ...env, ...mark },
-      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...(options.open ? [...UP_TO_FIRST_FREE, ...options.open] : []), ...descriptors],
+      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
     }));
     const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));

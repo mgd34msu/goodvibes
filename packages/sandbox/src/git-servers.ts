@@ -196,7 +196,7 @@ const PROXIES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_
  * Only the command can read what is in `folder`, which it finds at `at`. The word is in no other place: every program of the person
  * can see the arguments of a process, and on macOS its environment too.
  */
-function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
+function tellGit(env: Record<string, string>, { known, submodules, names, hasOwnSsh }: CommandRepositories, { token }: CommandAccess, port: number, folder: string, at: string, { namesGit, aliases = [] }: GitServersFor): void {
   const settings: (readonly [name: string, value: string])[] = aliases.map(([name, value]) => [`alias.${name}`, value]);
   // It would count more than what is said about one server.
   const { GIT_SSL_CAINFO: authority } = env;
@@ -210,6 +210,10 @@ function tellGit(env: Record<string, string>, { known, names, hasOwnSsh }: Comma
       [`http.${server}/.sslCAInfo`, join(at, 'servers.pem')],
       [`http.${server}/.sslVerify`, 'true'],
     );
+  }
+  // Once a server has wanted a sign-in, as in a terminal, Git LFS notes that in the repository, and from then on it doesn't ask without one.
+  for (const { protocol, host, path, isForFiles } of [...known, ...submodules()]) {
+    if (protocol !== 'ssh') settings.push([`lfs.${protocol}://${host}${isForFiles ? path : `${path.replace(/\.git$/, '')}.git/info/lfs`}.access`, 'none']);
   }
   // Git would have the programs that keep passwords keep the word of this command too.
   settings.push([`credential.http://127.0.0.1:${port}.helper`, '']);

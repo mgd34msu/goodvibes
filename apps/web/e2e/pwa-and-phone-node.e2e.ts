@@ -102,7 +102,7 @@ test.describe('PWA manifest, Service Worker lifecycle, offline status, and Phone
       // 5. Places says on its Phone page that the web app is installed on this device
       const sidebar = page.locator('aside.gv-sidebar');
       if (!(await sidebar.isVisible())) {
-        await page.locator('button[title="Toggle sidebar (Ctrl+B)"]').click();
+        await page.locator('button[title^="Toggle sidebar"]').click();
         await expect(sidebar).toBeVisible();
       }
       await page.locator('aside.gv-sidebar nav.gv-dest-nav').getByRole('button', { name: 'Places', exact: false }).click();

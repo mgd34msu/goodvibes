@@ -61,6 +61,7 @@ import {
 } from '../session-folder.ts';
 import { TakenBackMessages } from '../taken-back.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
+import { forgetServiceHere } from '../tui/kept-chats.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -790,5 +791,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     if (sshClient) {
       try { await sshClient.close(); } catch { /* ignore */ }
     }
+    // Its chats end with it, and nobody could ask for what was not sent in them.
+    const passing = lifecycle.ephemeralStandaloneDir ? embeddedDaemon?.sink.serviceId : undefined;
+    if (passing !== undefined) await forgetServiceHere(dataDir, passing);
   }
 }

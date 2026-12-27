@@ -23,3 +23,12 @@ tauri = { version = "2", features = ["tray-icon"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# For what Tauri does not give here: the size of a window without its frame, and notifications that can be pressed.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+# Notifications that can be pressed.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"

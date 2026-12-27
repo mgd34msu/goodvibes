@@ -39,6 +39,7 @@ function openStandIn(answers: {
     choices: new OpenCodeChoices({}, { models: async () => [], agents: async () => [] }),
     commands: () => [],
     loadCommands: async () => [],
+    hasServerExited: () => exited.signal.aborted,
     serverExited: exited.signal,
     assertServerAlive: () => {},
     stopServer: async (isForced) => {

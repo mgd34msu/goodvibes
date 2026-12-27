@@ -121,6 +121,7 @@ class SdkProcess extends EventEmitter implements SpawnedProcess {
 export interface ClaudeQuery {
   readonly child: ClaudeSubprocessLike;
   readonly query: Query;
+  readonly hasExited: () => boolean;
   /** Give Claude a message. The SDK writes it once it has introduced itself. */
   send(message: SDKUserMessage): void;
   /** No more messages; whatever still waits for an answer of this program is refused. */
@@ -189,6 +190,7 @@ export function openClaudeQuery(loaded: ClaudeSdk, input: {
 }): ClaudeQuery {
   const prompts = new Prompts();
   let child: ClaudeSubprocessLike | undefined;
+  let hasExited = false;
   const options: Options = {
     ...input.options,
     cwd: input.cwd,
@@ -202,7 +204,7 @@ export function openClaudeQuery(loaded: ClaudeSdk, input: {
       // For a script the SDK names a JavaScript runtime first; `claude` starts the way it does in a terminal.
       const own = command === input.bin ? args : args.slice(args.indexOf(input.bin) + 1);
       child = input.spawn([input.bin, ...own], { cwd: input.cwd, env: childEnv });
-      return new SdkProcess(child);
+      return new SdkProcess(child).once('exit', () => { hasExited = true; });
     },
   };
   const showWarningAgain = hideWarning(FULL_ACCESS_WARNING);
@@ -216,6 +218,7 @@ export function openClaudeQuery(loaded: ClaudeSdk, input: {
   return {
     child,
     query,
+    hasExited: () => hasExited,
     send: (message) => prompts.push(message),
     close: () => {
       prompts.close();

@@ -202,6 +202,7 @@ import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { PreviewGates } from './preview-gates.ts';
 import { overTailscale } from './preview-over-tailscale.ts';
+import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
@@ -1505,7 +1506,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       publish: overTailscale((method, params) => registry.invoke(method, params), getBoundPort),
       cloudflare: () => live.cloudflareService?.manager,
     });
+    const previewPipes = new PreviewPipes(auth, previewGates);
     cleanupRefs.previewGates = previewGates;
+    cleanupRefs.previewPipes = previewPipes;
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); }, { isOwnPort: (port) => previewGates.isOwn(port) });
     if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
@@ -1684,6 +1687,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       fleet,
       pluginHost,
       pty,
+      previewPipes,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),

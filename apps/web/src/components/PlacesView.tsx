@@ -61,6 +61,10 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   useEffect(() => {
     if (wanted) setTab(wanted);
   }, [wanted, seq]);
+  // They may have been switched on elsewhere, and their page finds out by itself.
+  useEffect(() => {
+    if (state.connection === 'connected') setSchedulesOff(false);
+  }, [tab, state.connection]);
 
   const part = { client, call: callWithStepUp, isConnected: state.connection === 'connected', onNotify };
   const { projects } = state;

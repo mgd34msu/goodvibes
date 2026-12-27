@@ -116,6 +116,23 @@ export function receiverOf(frame: FrameOnPage, shopDomain: string): CardReceiver
   return service ? { to: service.site, isShop } : receiverAtShop(host, shopDomain);
 }
 
+/** A site as a person knows it: a payment service by its name, any other by its host. */
+export function siteOf(url: string): string {
+  const { hostname } = new URL(url);
+  return paymentServiceAt(hostname)?.site ?? hostname;
+}
+
+/**
+ * Whether a frame and all around it belong to the shop or to payment services. One service can hold the button of another,
+ * and no card goes into such a frame.
+ */
+export function isAmongPayees({ url, around }: FrameOnPage, shopDomain: string): boolean {
+  return around !== undefined && around.length > 0 && [url, ...around].every((each) => {
+    const host = secureHost(each);
+    return host !== undefined && (sameRegistrableDomain(host, shopDomain) || paymentServiceAt(host) !== undefined);
+  });
+}
+
 /**
  * Who gets what is typed into a page itself: the shop, or a payment service when the shop led to its page. `sites` are
  * those that led there, the nearest first. Only payment services may lie between it and the shop.

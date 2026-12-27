@@ -22,6 +22,7 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'cp a.ts "$(pwd)/out/"',
     "git ls-files '*.ts' | xargs wc -l",
     'for f in src/*.ts; do head -1 "$f"; done',
+    'git push && tail -f build.log',
   ]) {
     expect(await decideAtMedium(command)).toBe(`allow: ${command}`);
   }
@@ -35,6 +36,7 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     "git commit -m \"$(cat <<'EOF'\ntext\nEOF\nrm -rf /\n)\"",
     'git commit -m text; rm -rf /',
     'X=/; rm -rf $X',
+    'ls\nrm -rf \\\n  /',
   ]) {
     expect(await decideAtMedium(command)).toBe(`deny: ${command}`);
   }
@@ -46,6 +48,7 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'git push --force origin "$(git branch --show-current)"',
     'find ~/.goodvibes -type f | xargs cat',
     'for f in notes.md .env; do cat "$f"; done',
+    'rm -rf build\nls /',
   ]) {
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);
   }

@@ -1194,15 +1194,16 @@ export class StandInFolders {
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
     if (!gitFolders) return undefined;
     let folders: StandInFolder[] = [];
+    let list: string | undefined;
     try {
-      folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
+      list = lstatOrNull(join(dir, LIST_NAME)) ? readFileSync(join(dir, LIST_NAME), 'utf8') : '';
+      folders = readFolderList(list, dir);
     } catch {
-      // Without a list, the command never started, so there are only mount points and links in the folders. One that can't be read
-      // doesn't say that.
-      const isUnused = !lstatOrNull(join(dir, LIST_NAME));
+      // Without a whole list, the command never started, so there are only mount points and links in the folders. One that can't be
+      // read doesn't say that.
       for (const name of namesIn(dir)) {
         const path = join(dir, name);
-        if (isUnused && /^\d+$/.test(name)) for (const one of namesIn(path)) removeEmpty(join(path, one));
+        if (list !== undefined && /^\d+$/.test(name)) for (const one of namesIn(path)) removeEmpty(join(path, one));
         if (lstatOrNull(path)?.isDirectory()) removeEmpty(path);
       }
     }

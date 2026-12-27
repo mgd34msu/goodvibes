@@ -865,6 +865,10 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       let pendingGatePromise: Promise<{ readonly allowed: boolean; readonly reason: string }> | undefined;
       let releaseTurnReady!: () => void;
       const turnReady = new Promise<void>((resolve) => { releaseTurnReady = resolve; });
+      const cardShown = Promise.withResolvers<void>();
+      const unsubCard = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested' && env.sessionId === sessInFlight.id) cardShown.resolve();
+      });
 
       engine.setTurnExecutor(async (ctx) => {
         engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'aurora_inflight_prefix ');
@@ -880,9 +884,9 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
           command: 'echo hi',
           signal: ctx.signal,
         });
-        // Yield until approval.requested is committed, then suspend the turn cleanly (NO raw SQL)
-        await Promise.resolve();
-        await Promise.resolve();
+        // Suspend the turn cleanly while the card is open (NO raw SQL)
+        await Promise.race([cardShown.promise, pendingGatePromise]);
+        unsubCard();
         sink.suspendTurn({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,

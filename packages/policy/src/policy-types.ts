@@ -152,6 +152,8 @@ export interface RememberedRule {
   /** Stands for exactly one command, site, file or target; `covers` says which. */
   readonly matchKey?: string | undefined;
   readonly covers?: string | undefined;
+  /** The answer was there before the card, so the user hasn't looked at what this allows. */
+  readonly inAdvance?: boolean | undefined;
   readonly action: 'allow' | 'deny';
   readonly createdAt?: number | undefined;
 }

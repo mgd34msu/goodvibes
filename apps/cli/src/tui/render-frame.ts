@@ -430,6 +430,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       lists: wm.lists,
       isLimited: s.client.getState().rights !== undefined,
+      canPin: wm.places !== undefined,
       isLight,
       tokens,
     });

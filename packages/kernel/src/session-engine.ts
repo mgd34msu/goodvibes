@@ -2365,6 +2365,7 @@ export class SessionEngine {
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
         toolName: pending.toolName,
+        ...(options?.inAdvance ? { inAdvance: true } : {}),
         action: effectiveApproved ? 'allow' : 'deny',
       });
     }

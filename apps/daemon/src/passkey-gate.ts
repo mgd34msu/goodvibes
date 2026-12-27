@@ -22,6 +22,8 @@ export function passkeyHolder(principal: AuthPrincipal | undefined): string {
 
 /** What is only a part of something that asks itself. */
 const PARTS: ReadonlySet<string> = new Set([
+  // Which models stand first in the list. The choice of one asks.
+  'models.pin',
   // How far a sign-in is that was begun with a passkey
   'drivers.auth.flow',
   // What became of a draft that was sent or deleted with a passkey

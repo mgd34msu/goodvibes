@@ -376,6 +376,7 @@ interface RawPermissionRuleRow {
   readonly path_prefix: unknown;
   readonly match_key: unknown;
   readonly covers: unknown;
+  readonly in_advance: unknown;
   readonly action: unknown;
   readonly created_at: unknown;
 }
@@ -472,6 +473,7 @@ function parsePersistedPermissionRuleRow(
     ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
     ...(r.match_key !== null ? { matchKey: r.match_key } : {}),
     ...(typeof r.covers === 'string' ? { covers: r.covers } : {}),
+    ...(r.in_advance ? { inAdvance: true } : {}),
     action: r.action,
     createdAt: r.created_at,
   };
@@ -483,7 +485,7 @@ function readPermissionRules(db: Database): ReturnType<EventSink['listPermission
     db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
   );
   if (columns.size === 0) return [];
-  const added = ['command_prefix', 'path_prefix', 'match_key', 'covers']
+  const added = ['command_prefix', 'path_prefix', 'match_key', 'covers', 'in_advance']
     .map((name) => (columns.has(name) ? name : `NULL AS ${name}`))
     .join(', ');
   return db.query<RawPermissionRuleRow, []>(

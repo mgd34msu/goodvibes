@@ -112,13 +112,19 @@ const MIN_NODES = 16_384;
 /** As long as a script can be. Of a longer value is kept what matters in it. */
 const MAX_VALUE_CHARS = 4 * 1024 * 1024;
 /**
- * A text that is put together from others and gets longer than this, and than the command and any script that is read, counts for this
- * many times the work it takes to go through it, and before it is there: a short command can make one that is larger than the memory. So
- * does a list, with so many characters for each of its entries. The longest that comes about in the scripts of a whole system has half of it.
+ * So many characters can come about in texts and lists that are put together from others, and so many for each one that is written in the
+ * command or in a script. Behind that only what matters is kept of such a text: a short command can make one that is larger than the
+ * memory. What isn't longer than SHORT_TEXT isn't counted. The scripts of a whole system don't come to a tenth of it.
  */
-const LONG_TEXT = 1_000_000;
-const LONG_COUNTS = 10;
+const MOST_PUT_TOGETHER = 1_000_000;
+const PUT_TOGETHER_A_CHAR = 4;
+const SHORT_TEXT = 1_000;
+/** An entry of a list takes as much beside its text. */
 const CHARS_AN_ITEM = 20;
+/** From so many characters at once it is told what matters in them. */
+const CHARS_AT_A_TIME = 1_000_000;
+/** So many texts of which only that was kept can stand in another one. */
+const MOST_GISTS = 4;
 /** How often a loop goes round whose end can't be told. */
 const MAX_ROUNDS = 4;
 /** How often a command is gone through as a whole while something new comes of it, and with how much work. */
@@ -333,6 +339,11 @@ class Words {
     this.open = undefined;
   }
 
+  /** What there is by now of the present word becomes another text. */
+  change(open: (text: string) => string): void {
+    if (this.open !== undefined) this.open = open(this.open);
+  }
+
   /** Whole words, as `joined` writes them. */
   addWords(text: string): void {
     this.chars += text.length;
@@ -399,7 +410,7 @@ const CONVERSION_RE = /%(?:%|[-+ #0]*\d*(?:\.(\d+))?([A-Za-z])|\([^)]*\)T)/g;
 /** With such a format a value goes in as it is. */
 const PUTS_IN_RE = /^[^%\\]*(?:(?:%%|%s|\\[^xuU0-7c])[^%\\]*)*$/;
 
-/** What `printf` makes of it. It ends early when that has come to more than so many characters. */
+/** What `printf` makes of it. It ends early where that comes to more than so many characters. */
 function withFormat(format: string, args: readonly string[], most: number): string {
   let out = '';
   let at = 0;
@@ -456,6 +467,43 @@ function shellPattern(pattern: string): ShellPattern | undefined {
   return new ShellPattern(pieces);
 }
 
+/**
+ * A long text with every four of its lines that follow each other once, or of its words when it hardly has lines. One that is put
+ * together mostly has the same ones again and again. What was left out between two others isn't known any more.
+ */
+function eachOnce(text: string): string {
+  const separator = ['\n', BREAK, ' '].find((char) => text.split(char).length > text.length / SHORT_TEXT);
+  if (separator === undefined) return text;
+  const pieces = text.split(separator);
+  const numbers = new Map<string | number, number>();
+  const numberOf = (it: string | number): number => {
+    const known = numbers.get(it) ?? numbers.size + 1;
+    if (known > numbers.size) numbers.set(it, known);
+    return known;
+  };
+  const together = (one: number, other: number): number => one * 2 ** 26 + other;
+  const seen = new Set<number>();
+  const out: string[] = [];
+  let done = 0;
+  const upTo = (i: number): void => {
+    const from = Math.max(done, i - 3);
+    if (from > done) out.push(separator === BREAK ? UNKNOWN_WORDS : UNKNOWN);
+    for (done = from; done <= i; done += 1) out.push(pieces[done]!);
+  };
+  // The last piece, and the last two pairs of them.
+  let [last, pair, before] = [0, 0, 0];
+  for (const [i, piece] of pieces.entries()) {
+    const number = numberOf(piece);
+    const next = numberOf(together(last, number));
+    const four = together(before, next);
+    if (!seen.has(four)) upTo(i);
+    seen.add(four);
+    [last, before, pair] = [number, pair, next];
+  }
+  if (done < pieces.length) upTo(pieces.length - 1);
+  return out.join(separator);
+}
+
 /** The texts that were read as commands: they are the same however they are gone through. */
 type Parsed = Map<string, ReturnType<typeof parseCommandASTBounded>>;
 
@@ -492,8 +540,11 @@ class Reader {
   private limit: number;
   /** How much more it gets for the scripts that are carried out, or how much less. */
   private forScripts = 0;
-  /** From how many characters on a text counts for more. */
-  private longText: number;
+  /** How many characters were put together so far, and how many can be. */
+  protected putTogetherSoFar = 0;
+  private mostPutTogether: number;
+  /** What is kept of a text there was no room for. */
+  private readonly gists = new Map<string, string>();
   /** What is being carried out, and how often within itself. */
   private readonly open = new Map<string | ShellNode, number>();
   /** What was broken off once. It is gone through only once from then on. */
@@ -537,7 +588,7 @@ class Reader {
 
   constructor(protected readonly around: Surroundings, private readonly parsed: Parsed, length: number, mostSteps = MAX_STEPS) {
     this.limit = mostSteps + length / CHARS_A_COMMAND;
-    this.longText = Math.max(LONG_TEXT, length);
+    this.mostPutTogether = MOST_PUT_TOGETHER + length * PUT_TOGETHER_A_CHAR;
     this.bigFolders = bigFoldersFor(around.variable('HOME') ?? '');
   }
 
@@ -644,46 +695,72 @@ class Reader {
     return this.steps > this.limit + this.forScripts;
   }
 
-  /**
-   * Whether there is room for so many characters more in a text, which has `whole` with them. Without it nothing that comes later is gone
-   * through, so it makes no difference what is put there instead.
-   */
-  protected hasRoomFor(more: number, whole = more): boolean {
-    if (whole <= this.longText) return true;
-    this.spend(0, more * LONG_COUNTS);
-    return !this.isSpent;
+  /** Whether there is room for so many characters more in a text, which has `whole` with them. */
+  private hasRoomFor(more: number, whole = more): boolean {
+    if (whole <= SHORT_TEXT) return true;
+    if (this.putTogetherSoFar + more > this.mostPutTogether) return false;
+    this.putTogetherSoFar += more;
+    return true;
   }
 
-  /** For no more characters than that there is room. */
-  private get room(): number {
-    return Math.max(this.longText, (this.limit + this.forScripts - this.steps) * CHARS_A_STEP / LONG_COUNTS);
-  }
-
-  protected putTogether(parts: readonly string[], between = ''): string {
+  /** `more` of them are new: all but those of the longest one, when nothing else is said. */
+  protected putTogether(parts: readonly string[], between = '', more?: number): string {
     let chars = 0;
     let longest = 0;
     for (const { length } of parts) {
       chars += length + between.length;
       longest = Math.max(longest, length);
     }
-    return this.hasRoomFor(chars - longest, chars) ? parts.join(between) : UNKNOWN;
+    return this.hasRoomFor(more ?? chars - longest, chars) ? this.withFewGists(parts.join(between)) : this.gistOf(parts, between);
+  }
+
+  /** What matters in the text that these come to. Where in it that stands isn't known any more. */
+  private gistOf(parts: readonly string[], between = ''): string {
+    let text = '';
+    for (const [i, part] of parts.entries()) {
+      text += `${i > 0 ? this.gist(between) : ''}${this.gist(part)}`;
+      if (text.length > CHARS_AT_A_TIME) text = this.gist(text);
+    }
+    return this.gist(text);
+  }
+
+  private gist(text: string): string {
+    if (text.length <= SHORT_TEXT && this.gistsIn(text) <= MOST_GISTS) return text;
+    const known = this.gists.get(text);
+    if (known !== undefined) return known;
+    this.spend(0, text.length);
+    const isOfWords = isList(text) || text.includes(BREAK);
+    const gist = this.texts.wide([isOfWords ? UNKNOWN_WORDS : UNKNOWN, eachOnce(text)], isOfWords, 'worst');
+    for (const [place] of gist.matchAll(PLACES_RE)) this.texts.gists.add(place);
+    this.gists.set(text, gist);
+    return gist;
+  }
+
+  private gistsIn(text: string): number {
+    const { gists } = this.texts;
+    return gists.size > 0 && hasPlaces(text) ? (text.match(PLACES_RE) ?? []).filter((place) => gists.has(place)).length : 0;
+  }
+
+  /** With each of them there are more ways to read it. */
+  private withFewGists(text: string): string {
+    return this.gistsIn(text) > MOST_GISTS ? this.gist(text) : text;
+  }
+
+  /** The same for a list of these words. */
+  private gistOfWords(words: readonly string[]): string {
+    return this.gistOf(words.map(asItem), BREAK);
   }
 
   /** What an array has in it when it is made from these. */
   private itemsOf(values: readonly string[]): Map<string, string> {
-    return this.hasRoomFor(values.length * CHARS_AN_ITEM) ? new Map(values.map((value, i) => [String(i), value])) : new Map([['0', UNKNOWN_WORDS]]);
+    return this.hasRoomFor(values.length * CHARS_AN_ITEM) ? new Map(values.map((value, i) => [String(i), value])) : new Map([['0', this.gistOfWords(values)]]);
   }
 
   /** What was printed by now, with what is printed behind it. */
   withMore(printed: string, more: string): string {
-    if (printed === '' || this.hasRoomFor(more.length, printed.length + more.length)) return printed + more;
-    return printed.endsWith(UNKNOWN) ? printed : printed + UNKNOWN;
-  }
-
-  private withReplaced(text: string, given: string, other: string): string {
-    let chars = text.length;
-    if (text.length * other.length > this.longText) for (let at = text.indexOf(given); at >= 0; at = text.indexOf(given, at + given.length)) chars += other.length;
-    return this.hasRoomFor(chars) ? text.replaceAll(given, () => other) : UNKNOWN;
+    if (printed === '') return more;
+    if (!this.hasRoomFor(more.length, printed.length + more.length)) return this.gistOf([printed, more]);
+    return this.gistsIn(more) > 0 ? this.withFewGists(printed + more) : printed + more;
   }
 
   /** What takes more than half of the work that is left is broken off there, so that what stands behind it is still read. */
@@ -1510,8 +1587,8 @@ class Reader {
   private command({ words, assignments, redirects }: CommandNode, world: World): World {
     const [first, ...others] = words;
     if (first && assignments.length === 0 && DECLARES.has(first.value)) return this.declare(first.value, others, world);
-    const all = words.flatMap(({ raw }) => this.words(raw, world));
-    if (!this.hasRoomFor(all.reduce((chars, word) => chars + word.length + CHARS_AN_ITEM, 0))) return world;
+    let all = words.flatMap(({ raw }) => this.words(raw, world));
+    if (all.length > words.length && !this.hasRoomFor(all.reduce((chars, word) => chars + word.length + CHARS_AN_ITEM, 0))) all = [all[0]!, this.gistOfWords(all.slice(1))];
     const isAlone = words.length === 0;
     const before = new Map<string, Variable | undefined>();
     for (const { raw } of assignments) {
@@ -1737,10 +1814,18 @@ class Reader {
   }
 
   private formatted(format: string, args: readonly string[], world: World): string {
-    const formatted = (own: string, values: readonly string[]): string => {
-      const text = withFormat(own, values, this.room);
-      return this.hasRoomFor(text.length) ? text : UNKNOWN;
-    };
+    let isTooLong = false;
+    const text = this.filledIn(format, args, world, (own, values) => {
+      const filled = withFormat(own, values, Math.max(SHORT_TEXT, this.mostPutTogether - this.putTogetherSoFar));
+      isTooLong ||= !this.hasRoomFor(filled.length);
+      return isTooLong ? '' : filled;
+    });
+    if (!isTooLong) return text;
+    const few = args.length > MOST_TRIED ? [this.gistOfWords(args)] : args.map((arg) => this.gist(arg));
+    return this.gist(this.filledIn(this.gist(format), few, world, (own, values) => withFormat(own, values, CHARS_AT_A_TIME)));
+  }
+
+  private filledIn(format: string, args: readonly string[], world: World, formatted: (format: string, args: readonly string[]) => string): string {
     if (!hasPlaces(format)) {
       if (!args.some(hasPlaces) || (PUTS_IN_RE.test(format) && !args.some(isList))) return formatted(format, args);
       // With one value at a time each of them makes its own text.
@@ -1894,7 +1979,7 @@ class Reader {
       this.scriptTexts.set(whole, text === undefined ? undefined : withoutPacked(withoutMarks(text), (own) => this.parse(own)));
       if (text !== undefined) {
         this.forScripts = this.isAsAWhole ? this.forScripts + text.length / CHARS_A_COMMAND : text.length > LONGEST_IN_STEPS ? -Infinity : Math.min(this.forScripts, STEPS_FOR_A_SCRIPT - MAX_STEPS);
-        this.longText = Math.max(this.longText, text.length);
+        this.mostPutTogether += text.length * PUT_TOGETHER_A_CHAR;
       }
     }
     const text = this.scriptTexts.get(whole);
@@ -2023,7 +2108,7 @@ class Reader {
         return this.isSpent ? inside : this.run(words, inside.copy(), false);
       };
       if (replaced === undefined && !isSingle) return run([...command, ...pieces], start);
-      const runWith = (piece: string, inside: World): World => run(replaced === undefined ? [...command, piece] : command.map((word) => this.withReplaced(word, replaced, piece)), inside);
+      const runWith = (piece: string, inside: World): World => run(replaced === undefined ? [...command, piece] : command.map((word) => this.putTogether(replaced === '' ? [word] : word.split(replaced), piece)), inside);
       // Without anything to put in it runs all the same, once.
       const isEmpty = pieces.every((piece) => isList(piece) && this.texts.canBeEmpty(piece));
       if (isEmpty && replaced === undefined) start = pieces.length === 0 ? run(command, start) : this.branches(start, [(inside) => run(command, inside), (inside) => inside]);
@@ -2276,10 +2361,7 @@ class Reader {
     const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
     let text = isAdded ? this.putTogether([this.known(this.get(world, name, key) ?? UNKNOWN), value]) : value;
     if (old?.letters) text = this.texts.over(text, `letters${old.letters}`, old.letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
-    if (text.length > MAX_VALUE_CHARS) {
-      this.spend(0, text.length);
-      text = this.texts.wide([text], isList(text), 'worst');
-    }
+    text = text.length > MAX_VALUE_CHARS ? this.gist(text) : this.withFewGists(text);
     if (!isWhole) this.spendOnItems(old?.items.size);
     this.put(world, name, {
       items: isWhole ? new Map([['0', text]]) : new Map(old?.items ?? []).set(key, text),
@@ -2419,8 +2501,13 @@ class Reader {
         return;
       }
       this.puts += 1;
-      this.spend(0, value.length);
-      const known = this.hasRoomFor(value.length, words.chars + value.length) ? this.known(value, instead) : instead;
+      // By itself it is only named once more. When it is split, each word is a text.
+      const more = isQuoted || mode !== 'word' ? Math.min(words.chars, value.length) : 2 * value.length;
+      const hasRoom = this.hasRoomFor(more, words.chars + value.length);
+      if (!hasRoom) words.change((text) => this.gist(text));
+      const own = hasRoom ? value : this.gist(value);
+      this.spend(0, own.length);
+      const known = this.known(own, instead);
       if (isQuoted) words.add(known);
       else words.addValue(known);
     };
@@ -2539,7 +2626,7 @@ class Reader {
   /** What `$(…)` comes to. */
   private printedBy(source: string, world: World): string | undefined {
     const inside = Object.assign(world.copy(), { printed: '', isHeard: true, atEnd: [] });
-    const text = this.trimmed(this.withoutRepeats(this.withEnd(this.text(source, inside, false)).printed));
+    const text = this.withFewGists(this.trimmed(this.withoutRepeats(this.withEnd(this.text(source, inside, false)).printed)));
     this.spend(0, text.length);
     return isUnknown(text) && text.replaceAll(UNKNOWN, '').trim() === '' ? undefined : text;
   }
@@ -2595,9 +2682,8 @@ class Reader {
         this.puts += 1;
         const chars = values.reduce((sum, value) => sum + value.length + 1, 0);
         this.spend(0, chars);
-        const more = chars + values.length * CHARS_AN_ITEM;
-        if (this.hasRoomFor(more, words.chars + more)) words.addList(values, isQuoted);
-        else put(undefined);
+        const more = (isQuoted ? 0 : chars) + values.length * CHARS_AN_ITEM;
+        words.addList(this.hasRoomFor(more, words.chars + chars) ? values : [this.gistOfWords(values)], isQuoted);
       }
       return;
     }
@@ -2615,7 +2701,7 @@ class Reader {
       });
     }
     if (prefix === '#') {
-      put(value === undefined || this.texts.isMany(value) ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
+      put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
       return;
     }
     const result = rest ? this.changed(value === UNSET ? undefined : value, rest, world, isQuoted) : value;
@@ -2643,8 +2729,8 @@ class Reader {
     if (value === undefined) return undefined;
     const anyPartOf = (...texts: readonly string[]): string => this.texts.wide([UNKNOWN, ...texts], false, 'worst');
     const kept = (texts: readonly string[], change: (texts: readonly string[]) => string | undefined): string | undefined => {
-      // When both can be very many.
-      if (this.isAsAWhole && texts.length > 1 && this.texts.isMany(texts.join(BETWEEN))) return anyPartOf(...texts.filter((_, i) => i !== 1));
+      // When both can be very many, or it isn't known any more what stands where in it.
+      if (texts.length > 1 && (this.gistsIn(texts[0]!) > 0 || (this.isAsAWhole && this.texts.isMany(texts.join(BETWEEN))))) return anyPartOf(...texts.filter((_, i) => i !== 1));
       const text = this.texts.together(texts, world.ways, (each) => (each[0] === UNSET ? UNSET : change(each) ?? UNSET));
       return text === UNSET ? undefined : text;
     };
@@ -2674,7 +2760,7 @@ class Reader {
           this.spend(0, text.length + given.length);
           if (kind === '/#') return text.startsWith(given) ? other + text.slice(given.length) : text;
           if (kind === '/%') return text.endsWith(given) ? text.slice(0, text.length - given.length) + other : text;
-          return kind === '//' ? this.withReplaced(text, given, other) : text.replace(given, () => other);
+          return kind === '//' ? this.putTogether(text.split(given), other) : text.replace(given, () => other);
         }
         this.spend(0, text.length + given.length);
         const pattern = shellPattern(given);
@@ -2686,8 +2772,7 @@ class Reader {
         } else if (kind === '/%') {
           const start = pattern.startOfEnd(text, true);
           changed = start === undefined ? text : text.slice(0, start) + other;
-        } else changed = pattern.replaced(text, other, kind === '//', this.room);
-        if (!this.hasRoomFor(changed.length)) return undefined;
+        } else changed = this.putTogether(pattern.around(text, kind === '//'), other);
         return pattern.isTooMuch ? anyPartOf(text, other) : changed;
       });
     }
@@ -2797,6 +2882,7 @@ class AllAtOnce extends Reader {
     this.own.clear();
     for (this.round = 1; ; this.round += 1) {
       this.isNew = false;
+      this.putTogetherSoFar = 0;
       this.calls.clear();
       this.texts.keepsFew = this.isEarly;
       this.withEnd(this.text(command, new World(this.done.asked), all));
@@ -2882,7 +2968,7 @@ class AllAtOnce extends Reader {
       if (piece.text === was) continue;
       const all = [...pieces.values()];
       const first = this.oneOfThem(all.flatMap(({ isAdded, text }) => (isAdded || text === undefined ? [] : [text])));
-      this.everywhere.files = this.everywhere.files.with(own, this.putTogether([first, ...all.map(({ isAdded, text }) => (isAdded ? text ?? '' : ''))]));
+      this.everywhere.files = this.everywhere.files.with(own, this.putTogether([first, ...all.map(({ isAdded, text }) => (isAdded ? text ?? '' : ''))], '', piece.text.length));
       this.changes += 1;
     }
     world.files = this.everywhere.files;

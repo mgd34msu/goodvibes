@@ -331,6 +331,8 @@ export class PossibleTexts {
   keepsFew = true;
   /** Whether of more than a few the words in them are kept, which can then stand together in any way. Otherwise nothing is known of them. */
   keepsWords = true;
+  /** The places in what is kept of a text there was no room for, also where they were made anew. */
+  readonly gists = new Set<string>();
   private readonly places: Place[] = [];
   private readonly literals: string[] = [];
   private readonly known = new Map<string, string>();
@@ -875,6 +877,7 @@ export class PossibleTexts {
       const isOfWords = asWholeWords ?? place.isList;
       const isSame = options.every((option, way) => option === place.options[way]) && place.isList === (isOfWords && options.some(varies));
       const after = isSame ? mark : this.either(place.meeting, options, isOfWords);
+      if (this.gists.has(mark)) this.gists.add(after);
       place.changed.set(key, after);
       return after;
     });
@@ -1711,6 +1714,7 @@ export class PossibleTexts {
           // What was found out about it holds for this one as well.
           const { answers, leadsTo, few, parts, shape } = place;
           Object.assign(this.placeOf(after), { answers, leadsTo, few, parts, shape });
+          if (this.gists.has(mark)) this.gists.add(after);
         }
       }
       done.set(mark, after);

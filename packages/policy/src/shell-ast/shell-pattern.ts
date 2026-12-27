@@ -72,19 +72,19 @@ export class ShellPattern {
     return start;
   }
 
-  /** With the first, or each, that it stands for replaced. It ends early when that has come to more than so many characters. */
-  replaced(text: string, other: string, isEach: boolean, most: number): string {
-    let out = '';
+  /** What stands around the first, or around each, that it stands for. */
+  around(text: string, isEach: boolean): readonly string[] {
+    const parts: string[] = [];
     let at = 0;
     do {
       const start = this.first(this.pieces[0]!, text, at, text.length)?.start;
       // When the rest isn't behind the first place, it isn't behind a later one.
       const end = start === undefined ? undefined : this.endOfStart(text, true, start);
       if (start === undefined || end === undefined) break;
-      out += text.slice(at, start) + other;
+      parts.push(text.slice(at, start));
       at = end;
-    } while (isEach && at < text.length && out.length <= most);
-    return out + text.slice(at);
+    } while (isEach && at < text.length);
+    return [...parts, text.slice(at)];
   }
 
   private endAt({ places, text: wanted }: Piece, text: string, from: number): number | undefined {

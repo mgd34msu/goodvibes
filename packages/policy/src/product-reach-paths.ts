@@ -1474,6 +1474,10 @@ export function expandShellAssignedVars(
                   pushCand(rawSub);
                   return cands;
                 }
+                if ((rawSub.split('&').length - 1) * matched.length > MAX_ASSIGNED_VAR_CHARS) {
+                  hasUnsupportedExpansion = true;
+                  return cands;
+                }
                 // Bash 5.2+ `patsub_replacement` expands unescaped `&` to the matched text and `\&` to `&`.
                 let expandedAmp = '';
                 let literalUnesc = '';
@@ -1512,8 +1516,10 @@ export function expandShellAssignedVars(
                 }
               } else if (effPat) {
                 if (subMode === 'all') {
+                  const around = baseVal.split(effPat);
                   for (const repStr of buildReplacementCandidates(effPat)) {
-                    pushRep(baseVal.split(effPat).join(repStr));
+                    if (baseVal.length + (around.length - 1) * repStr.length > MAX_ASSIGNED_VAR_CHARS) hasUnsupportedExpansion = true;
+                    else pushRep(around.join(repStr));
                   }
                 } else if (baseVal.includes(effPat)) {
                   for (const repStr of buildReplacementCandidates(effPat)) {

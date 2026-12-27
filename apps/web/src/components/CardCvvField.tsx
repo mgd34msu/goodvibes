@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { SecretInput } from './SecretInput.tsx';
 
 /** Whether the CVV of a stored card is stored too, and the field to enter it. */
 export function CardCvvField(props: {
@@ -22,9 +23,8 @@ export function CardCvvField(props: {
       }}
     >
       <span className={stored ? 'gv-pill gv-pill-ok' : 'gv-pill gv-pill-warn'}>{stored ? 'CVV stored' : 'CVV missing'}</span>
-      <input
+      <SecretInput
         className="gv-input"
-        type="password"
         inputMode="numeric"
         autoComplete="off"
         style={{ width: 80 }}
@@ -32,7 +32,7 @@ export function CardCvvField(props: {
         aria-label={`CVV of ${cardName}`}
         maxLength={4}
         value={cvv}
-        onChange={(e) => setCvv(e.target.value.replace(/\D/g, '').slice(0, 4))}
+        onText={(text) => setCvv(text.replace(/\D/g, '').slice(0, 4))}
       />
       <button type="submit" className="gv-btn" disabled={cvv.length < 3}>{stored ? 'Replace CVV' : 'Store CVV'}</button>
     </form>

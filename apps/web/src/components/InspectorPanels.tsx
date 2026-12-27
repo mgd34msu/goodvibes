@@ -1285,10 +1285,10 @@ export function InspectorPanels(props: {
                 </div>
               ))}
               {isEverythingHere && (
-                <div className="gv-row">
+                <div className="gv-row-wrap">
                   <input
                     className="gv-input"
-                    style={{ flex: 1 }}
+                    style={{ flex: '1 1 220px', minWidth: 0 }}
                     aria-label="Name of the new branch"
                     placeholder="New branch, such as fix/login"
                     value={newBranch}

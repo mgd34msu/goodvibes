@@ -170,10 +170,10 @@ function PasteField(props: {
     if (text.trim() && await props.onSend(text.trim())) setText(emptied(text));
   };
   return (
-    <form className="gv-row" onSubmit={(event) => void send(event)}>
+    <form className="gv-row-wrap" onSubmit={(event) => void send(event)}>
       <input
         className="gv-input gv-mono"
-        style={{ flex: 1, minWidth: 0 }}
+        style={{ flex: '1 1 220px', minWidth: 0 }}
         type={props.isHidden ? 'password' : 'text'}
         aria-label={props.label}
         placeholder={props.label}

@@ -111,8 +111,8 @@ export function ProgramAccountModels(props: {
       {found.length > MOST_SHOWN && <span className="gv-muted" style={{ fontSize: 12 }}>{found.length - MOST_SHOWN} more. Search to see them.</span>}
       <form className="gv-row-wrap" onSubmit={(event) => void add(event)}>
         <input className="gv-input gv-mono" style={{ flex: '2 1 160px', minWidth: 0 }} aria-label="Model the program does not list" placeholder="Model not in the list" autoCapitalize="off" spellCheck={false} value={typed.id} onChange={(event) => setTyped({ ...typed, id: event.target.value })} />
-        <input className="gv-input" style={{ flex: '1 1 110px', minWidth: 0 }} aria-label="Name to show for the model" placeholder="Name (optional)" value={typed.name} onChange={(event) => setTyped({ ...typed, name: event.target.value })} />
-        <input className="gv-input gv-mono" style={{ flex: '1 1 130px', minWidth: 0 }} aria-label="Thinking levels of the model" placeholder="low, medium, high" autoCapitalize="off" spellCheck={false} value={typed.levels} onChange={(event) => setTyped({ ...typed, levels: event.target.value })} />
+        <input className="gv-input" style={{ flex: '1 1 125px', minWidth: 0 }} aria-label="Name to show for the model" placeholder="Name (optional)" value={typed.name} onChange={(event) => setTyped({ ...typed, name: event.target.value })} />
+        <input className="gv-input gv-mono" style={{ flex: '1 1 135px', minWidth: 0 }} aria-label="Thinking levels of the model" placeholder="low, medium, high" autoCapitalize="off" spellCheck={false} value={typed.levels} onChange={(event) => setTyped({ ...typed, levels: event.target.value })} />
         <button type="submit" className="gv-btn" disabled={isSaving || !typed.id.trim()}>Add</button>
       </form>
     </>

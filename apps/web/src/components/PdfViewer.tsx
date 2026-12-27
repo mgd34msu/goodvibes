@@ -10,6 +10,7 @@ import {
   selectFromEmptyPlaces,
   wantsFor,
   WORDS_WIDTH,
+  zoomsFor,
   type PagePicture,
   type PageWant,
   type Part,
@@ -19,8 +20,6 @@ import {
 import type { ShownPdf } from '../lib/shown-pdf.ts';
 import { useIsConnected } from './AttachedPicture.tsx';
 import '../styles/pdf.css';
-
-const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
 
 /** What was read of a file stays while its message or its mail is on the page. */
 const read = new WeakMap<object, ReadPdf>();
@@ -116,6 +115,7 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
 
   const { sizes } = pdf.read;
   const layout = useMemo(() => (sizes && room > 0 ? layoutOf(sizes, room, zoom) : undefined), [sizes, room, zoom]);
+  const zooms = useMemo(() => zoomsFor(sizes ?? [], room), [sizes, room]);
 
   const look = useCallback((): void => {
     const shown = box.current;
@@ -206,7 +206,7 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
   const goTo = (page: number): void => {
     if (box.current && layout) box.current.scrollTop = page === 1 ? 0 : layout.tops[page - 1]!;
   };
-  const zoomAt = ZOOMS.indexOf(zoom);
+  const [smaller, larger] = [zooms.findLast((one) => one < zoom), zooms.find((one) => one > zoom)];
   return (
     <div className="gv-dest-stack" style={{ gap: 8 }}>
       {pdf.waits && count === undefined && (
@@ -226,11 +226,11 @@ export function PdfViewer({ id, name, file, ask }: ShownPdf) {
           </button>
         </div>
         <div className="gv-row" style={{ gap: 6 }}>
-          <button type="button" className="gv-btn" aria-label="Zoom out PDF" disabled={zoomAt <= 0} onClick={() => setZoom(ZOOMS[zoomAt - 1] ?? zoom)}>
+          <button type="button" className="gv-btn" aria-label="Zoom out PDF" disabled={smaller === undefined} onClick={() => setZoom(smaller ?? zoom)}>
             <ZoomOut size={12} />
           </button>
           <span className="gv-pill gv-mono">{Math.round(zoom * 100)}%</span>
-          <button type="button" className="gv-btn" aria-label="Zoom in PDF" disabled={zoomAt >= ZOOMS.length - 1} onClick={() => setZoom(ZOOMS[zoomAt + 1] ?? zoom)}>
+          <button type="button" className="gv-btn" aria-label="Zoom in PDF" disabled={larger === undefined} onClick={() => setZoom(larger ?? zoom)}>
             <ZoomIn size={12} />
           </button>
         </div>

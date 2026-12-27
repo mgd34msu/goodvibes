@@ -269,6 +269,17 @@ export interface PageLayout {
 export const PAGE_GAP = 10;
 const PIXELS_PER_POINT = 96 / 72;
 
+const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+
+/** The steps in which the pages become larger, until the widest is four times as large as on paper: a large plan is small at 100 %. */
+export function zoomsFor(sizes: ReadonlyArray<readonly [number, number]>, room: number): readonly number[] {
+  const widest = sizes.reduce((most, [width]) => Math.max(most, width * PIXELS_PER_POINT), 0);
+  const largest = Math.max(4, 4 * widest / Math.max(1, room - 2 * PAGE_GAP));
+  const zooms = [...ZOOMS];
+  for (let from = 4; from < largest; from *= 2) zooms.push(from * 1.25, from * 1.5, from * 2);
+  return zooms.filter((zoom) => zoom <= largest);
+}
+
 /** At 100 % a page is as large as on paper, or as wide as there is room for it. */
 export function layoutOf(sizes: ReadonlyArray<readonly [number, number]>, room: number, zoom: number): PageLayout {
   const widths: number[] = [];

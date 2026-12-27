@@ -510,6 +510,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  /** Why the decision model that is set gives no answer, one of `JUDGMENT_FAILURE_REASONS`. Undefined while it answers, and when none is set. */
+  readonly whyModelFails?: (() => string | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly secretPort?: (KeyPlaces & {
@@ -2020,10 +2022,10 @@ export function createDefaultOptInCatalog(deps: {
         allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())),
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
+        whyModelFails: deps.whyModelFails,
         hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
-        screenUntrustedContent: deps.screenUntrustedContent,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,

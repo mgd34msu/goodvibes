@@ -31,6 +31,8 @@ export interface ChatScroll {
   readonly onClick: () => void;
   /** Goes to a message, and in it to the place where `text` stands. With `top` it stands that far below the upper edge. */
   readonly goTo: (id: string, text: string, top?: number) => void;
+  /** Goes to the end, and stays there. */
+  readonly toEnd: () => void;
   /** The topmost message in sight, for `goTo`. None at the end of the chat. */
   readonly place: () => { readonly id: string; readonly top: number } | undefined;
 }
@@ -85,9 +87,13 @@ function useMessageWindow(messages: readonly MessageRecord[], isAtEnd: boolean):
   const start = isWhole ? 0 : Math.max(0, isAtEnd ? lastStart : Math.min(kept.start + moved, lastStart));
   const end = isWhole || isAtEnd ? messages.length : Math.min(messages.length, Math.max(kept.end + moved, start + DRAWN_ROWS));
   const drawn = useMemo(() => ({ start, end }), [start, end]);
+  /** What the page shows. At the end of the chat these are not the kept places, and going to those is a change too. */
+  const shownRef = useRef(drawn);
+  useLayoutEffect(() => { shownRef.current = drawn; }, [drawn]);
   const draw = useCallback((next: MessageWindow): void => {
     const firstId = firstIdRef.current;
-    setKept((now) => (now.start === next.start && now.end === next.end && now.firstId === firstId ? now : { ...next, firstId }));
+    const isShown = shownRef.current.start === next.start && shownRef.current.end === next.end;
+    setKept((now) => (isShown && now.start === next.start && now.end === next.end && now.firstId === firstId ? now : { ...next, firstId }));
   }, []);
   return [drawn, draw];
 }
@@ -185,7 +191,8 @@ export function useChatScroll(params: {
       const above = wanted.top ?? (wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0);
       box.scrollTop += place.top - view.top - above;
     }
-    if (standsRef.current === 'away' && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
+    // On the way to a row that is not drawn yet the box still stands where it was.
+    if (standsRef.current === 'away' && !wantedRef.current && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
     leaveToBrowser(box, standsRef.current !== 'end');
     seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
   }, [look, rowsRef]);
@@ -243,7 +250,8 @@ export function useChatScroll(params: {
     const box = boxRef.current;
     // Messages may have come in since the person scrolled.
     const { messages } = shownRef.current;
-    if (!box || messages.length <= DRAW_ALL_UP_TO || standsRef.current === 'end') return;
+    // The rows of a message it was told to go to are about to be drawn. A person who scrolls ends that.
+    if (!box || messages.length <= DRAW_ALL_UP_TO || standsRef.current === 'end' || wantedRef.current) return;
     measure();
     const heightAt = (at: number): number => heightsRef.current.get(messages[at]!.id) ?? GUESSED_ROW_PX;
     const inSight = firstInSight(messages, box, rowsRef.current);
@@ -290,6 +298,15 @@ export function useChatScroll(params: {
       draw(at >= drawn.start && at < drawn.end ? drawn : { start, end: Math.min(messages.length, start + DRAWN_ROWS) });
       standsRef.current = 'away';
       wantedRef.current = { id, text, top };
+      settle();
+    },
+    toEnd: () => {
+      if (standsRef.current === 'end') return;
+      const { messages } = shownRef.current;
+      draw({ start: Math.max(0, messages.length - DRAWN_ROWS), end: messages.length });
+      standsRef.current = 'end';
+      wantedRef.current = null;
+      clickedRef.current = null;
       settle();
     },
   };

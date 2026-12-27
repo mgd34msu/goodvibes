@@ -103,7 +103,7 @@ import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
-import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
+import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
   builtinSlashSuggestions,
@@ -678,14 +678,9 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!searchOpen || !q) return [];
-    return messages
-      .filter((m) => typeof m.content === 'string' && shownText(m).toLowerCase().includes(q))
-      .map((m) => m.id);
-  }, [messages, searchOpen, searchQuery]);
-
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
+  const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
@@ -984,6 +979,9 @@ export function ChatView(props: {
 
   const handleSend = async (steer = false): Promise<void> => {
     if (!client) return;
+    // What is sent shows at the end of the chat. A command only opens something.
+    const isCommand = !steer && composer.trimStart().startsWith('/');
+    if (!isCommand && (composer.trim() !== '' || attachments.length > 0)) scroll.toEnd();
     // Taken before the session is made, so that a second Enter makes no second one.
     let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
     /** Where it goes, and all that is sent off meanwhile. */
@@ -1041,6 +1039,7 @@ export function ChatView(props: {
           failure = `There is no command "${raw.split(/\s+/)[0]}". ${isTouch ? 'Search' : 'Ctrl+K'} finds every action.`;
           return sid;
         }
+        if (isHere()) scroll.toEnd();
       }
       if (latestRef.current.connection !== 'connected' && isHere()) onNotify('No connection. Your message goes out once it is back.', 'info');
       if (!sid) {

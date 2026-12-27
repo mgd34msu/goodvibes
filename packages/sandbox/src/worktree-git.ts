@@ -1,7 +1,7 @@
 import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
-import { isGitDir } from './git-dir.ts';
+import { isGitDir, WITHOUT_LINKS } from './git-dir.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
 import { changeIn } from './worktree-check.ts';
@@ -51,8 +51,9 @@ export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config
 /**
  * What a command sees of a writable Git folder. Each folder with something fixed in it is read-only as a whole, and only
  * the folders in it are writable: the protection of a single file would be gone as soon as another program puts a new
- * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes. And
- * what a command does with the other worktrees of the repository goes through the helper as well (see `tree-answers.ts`).
+ * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes, and
+ * it makes no links: so the folders where Git would write through one stay read-only too. And what a command does with the
+ * other worktrees of the repository goes through the helper as well (see `tree-answers.ts`).
  */
 export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
   const never = new Map<string, Set<string>>([[git.path, new Set(['worktrees', ...(git.rebase ? [basename(git.rebase)] : [])])]]);
@@ -64,7 +65,11 @@ export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount
   for (const [folder, names] of never) {
     mounts.push({ kind: 'ro-bind', source: folder, path: folder, folder: true });
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
-      if (entry.isDirectory() && !names.has(entry.name)) mounts.push(bind(join(folder, entry.name)));
+      if (entry.isDirectory() && !names.has(entry.name) && !WITHOUT_LINKS.includes(entry.name)) mounts.push(bind(join(folder, entry.name)));
+    }
+    const info = join(folder, 'objects/info');
+    if (lstatSync(dirname(info), { throwIfNoEntry: false })?.isDirectory() && lstatSync(info, { throwIfNoEntry: false })?.isDirectory()) {
+      mounts.push({ kind: 'ro-bind', source: info, path: info, folder: true });
     }
   }
   return {

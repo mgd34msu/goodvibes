@@ -1,3 +1,4 @@
+import { IS_WITHOUT_LINKS } from './git-dir.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
 /** Stands at the beginning of the programs that run beside a command and do things for it. */
@@ -441,6 +442,7 @@ sub answered {
 export const PERL_WATCHER = String.raw`
 my ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, %closed, @asked);
 my (@later, $found, $found_in, @shown_roots);
+my $without_links = qr{${IS_WITHOUT_LINKS}};
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
 
@@ -660,8 +662,10 @@ sub place_of {
   if (!$found && @with_trees && @s) {
     my $seen = (ord $path == 47 ? '' : readlink($start) // '') . $above;
     # Everything in the modules is read-only (30) until it is first used.
-    $found = place_in_modules($seen, @s) if @with_modules && syscall($n{faccessat}, -100, $dir, 2) != 0 && $! == 30;
+    my $is_closed = syscall($n{faccessat}, -100, $dir, 2) != 0 && $! == 30;
+    $found = place_in_modules($seen, @s) if @with_modules && $is_closed;
     $found = place_in_trees($seen, @s) if !$found && $seen =~ m{/worktrees(?:/|\z)};
+    $found = place_without_links($seen, @s) if !$found && $is_closed;
   }
   # One that the command has closed to itself: the kernel says so.
   return if $found && !$found->{git} && ($s[2] & 0300) != 0300;
@@ -741,8 +745,33 @@ sub show_folders {
   my ($f, $is_closed) = @_;
   my $path = $f->{real};
   opendir my $all, $path or return 0;
-  for (readdir $all) { show("$path/$_", "$f->{seen}/$_") if $_ ne '.' && $_ ne '..' && !-l "$path/$_" && -d _ && !$is_closed->($_) }
+  for (readdir $all) { show("$path/$_", "$f->{seen}/$_") if $_ ne '.' && $_ ne '..' && !-l "$path/$_" && -d _ && !$is_closed->($_) && "/$_" !~ /$without_links/ }
+  my $info = open_exactly_in($path, 'objects/info');
+  if ($info >= 0) { show($info, "$f->{seen}/objects/info", 1); syscall($n{close}, $info) }
   return 1;
+}
+
+# The folders of a Git folder in which no link can be made are read-only like that one, with all that is in them. What the
+# command makes or changes there otherwise comes here.
+sub place_without_links {
+  my ($path, @s) = @_;
+  my $open = open_in($view, $path) // return;
+  my $seen = readlink "/proc/self/fd/$open";
+  for my $g (grep { $_->{git} && index($seen, "$_->{seen}/") == 0 } values %known) {
+    my $rest = substr $seen, length $g->{seen};
+    next unless $rest =~ /$without_links/;
+    my $found = { git => 1, inside => $g, never => {}, seen => $seen };
+    hold_in($found, $g, substr $rest, 1) or return;
+    push @opened, $found->{open};
+    return $found->{number} eq "$s[0] $s[1]" ? $found : undef;
+  }
+  return;
+}
+sub is_without_links { my ($f, $name) = @_; my $in = $f->{inside} ? substr $f->{seen}, length $f->{inside}{seen} : ''; return "$in/$name" =~ /$without_links/ ? 1 : 0 }
+# Whether something can't be renamed: a link, or a folder that would bring one along or be left read-only.
+sub stays {
+  my ($f, $from, $g, $to) = @_;
+  return -l "$f->{real}/$from" || -d _ && is_without_links($f, $from) != is_without_links($g, $to);
 }
 
 # The worktrees of a repository: which of its folders this is, if it is one of those. Looked for each time, because
@@ -910,7 +939,7 @@ sub move {
   return between(0, $f, $from, $folder, $at, $g, $to, $to_folder, $to_at, $flags) unless $is_same;
   if ($f->{in_trees}) { my $error = move_in_tree($f, $from, $to, $flags); return $error if defined $error }
   elsif ($is_closed || $is_closed_to) { return }
-  return rename_with("$f->{real}/$from", "$g->{real}/$to", $flags) if $f->{git};
+  return stays($f, $from, $g, $to) || $flags & 2 && stays($g, $to, $f, $from) ? undef : rename_with("$f->{real}/$from", "$g->{real}/$to", $flags) if $f->{git};
   my ($real, $real_to, $here, $here_to) = map { ("$_/$from", "$_/$to") } @$f{'real', 'at'};
   return if $flags & ~3;
   my ($is_real, $is_real_to) = (shown($f, $from), shown($f, $to));
@@ -1131,8 +1160,8 @@ sub make_folder {
   umask $was;
   return $error unless $made;
   if ($f->{project}) { renew($f, $name); return 0 }
-  # Without the folder for the worktrees, and nothing twice.
-  show("$f->{real}/$name", "$f->{seen}/$name") unless $is_closed || defined $f->{inside};
+  # Without the folder for the worktrees and those for no links, and nothing twice.
+  show("$f->{real}/$name", "$f->{seen}/$name") unless $is_closed || defined $f->{inside} || is_without_links($f, $name);
   return 0;
 }
 
@@ -1761,6 +1790,7 @@ const closed = new Set();
 let [hasOwn, asked] = [false, []];
 const [later, shownRoots] = [[], []];
 let [found, foundIn] = [];
+const WITHOUT_LINKS = /${IS_WITHOUT_LINKS}/;
 // Told when somebody opens a file whose writers are just being looked for: SIGIO.
 call("rt_sigaction", 29, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
 
@@ -1962,8 +1992,10 @@ const placeOf = (given, at, isTarget = false) => {
   if (!f && s && withTrees.length) {
     const seen = (isWhole ? "" : readlink(start) ?? "") + above;
     // Everything in the modules is read-only (30) until it is first used.
-    if (withModules.length && !does("faccessat", -100, dir, 2) && error === 30) f = placeInModules(seen, s);
+    const isClosed = !does("faccessat", -100, dir, 2) && error === 30;
+    if (withModules.length && isClosed) f = placeInModules(seen, s);
     if (!f && /\/worktrees(?:\/|$)/.test(seen)) f = placeInTrees(seen, s);
+    if (!f && isClosed) f = placeWithoutLinks(seen, s);
   }
   // One that the command has closed to itself: the kernel says so.
   if (f && !f.isGit && (s.permissions & 0o300) !== 0o300) return null;
@@ -2033,7 +2065,29 @@ const beginModule = (g, seen) => {
 };
 // Shows the folders in a folder that is read-only as a whole, except for the closed ones.
 const showFolders = (f, isClosed) => {
-  for (const name of namesIn(f.real)) if (lstat(f.real + "/" + name)?.isFolder && !isClosed(name)) show(f.real + "/" + name, f.seen + "/" + name);
+  for (const name of namesIn(f.real)) if (lstat(f.real + "/" + name)?.isFolder && !isClosed(name) && !WITHOUT_LINKS.test("/" + name)) show(f.real + "/" + name, f.seen + "/" + name);
+  const info = openExactlyIn(f.real, "objects/info");
+  if (info >= 0) { show(info, f.seen + "/objects/info", true); call("close", info); }
+};
+
+// The folders of a Git folder in which no link can be made are read-only like that one, with all that is in them. What the
+// command makes or changes there otherwise comes here.
+const placeWithoutLinks = (path, s) => {
+  const open = openIn(view, path);
+  const seen = open < 0 ? "" : readlink("/proc/self/fd/" + open) ?? "";
+  for (const g of known.values()) {
+    if (!g.isGit || !seen.startsWith(g.seen + "/") || !WITHOUT_LINKS.test(seen.slice(g.seen.length))) continue;
+    const f = { isGit: true, inside: g, never: new Map(), seen };
+    if (!holdIn(f, g, seen.slice(g.seen.length + 1))) return;
+    opened.push(f.open);
+    return f.key === folderKey(s) ? f : undefined;
+  }
+};
+const isWithoutLinks = (f, name) => WITHOUT_LINKS.test((f.inside ? f.seen.slice(f.inside.seen.length) : "") + "/" + name);
+// Whether something can't be renamed: a link, or a folder that would bring one along or be left read-only.
+const stays = (f, from, g, to) => {
+  const s = lstat(f.real + "/" + from);
+  return Boolean(s?.isLink || (s?.isFolder && isWithoutLinks(f, from) !== isWithoutLinks(g, to)));
 };
 
 // The worktrees of a repository: which of its folders this is, if it is one of those. Looked for each time, because
@@ -2201,7 +2255,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   const [g, to] = foundTo;
   if (f.inTrees) { const answer = moveInTree(f, from, to, flags); if (answer !== undefined) return answer; }
   else if (found[2] || foundTo[2]) return;
-  if (f.isGit) return renameWith(f.real + "/" + from, g.real + "/" + to, flags);
+  if (f.isGit) return stays(f, from, g, to) || (flags & 2 && stays(g, to, f, from)) ? undefined : renameWith(f.real + "/" + from, g.real + "/" + to, flags);
   const [real, realTo, here, hereTo] = [f.real, f.at].flatMap((path) => [path + "/" + from, path + "/" + to]);
   if (flags & ~3) return;
   const [isReal, isRealTo] = [shown(f, from), shown(f, to)];
@@ -2403,8 +2457,8 @@ const makeFolder = (folder, at, mode) => {
   const result = does("mkdir", f.real + "/" + name, mode & 0o7777) ? 0 : error;
   call("umask", was);
   if (result === 0 && f.isProject) renew(f, name);
-  // Without the folder for the worktrees, and nothing twice.
-  else if (result === 0 && !isClosed && !f.inside) show(f.real + "/" + name, f.seen + "/" + name);
+  // Without the folder for the worktrees and those for no links, and nothing twice.
+  else if (result === 0 && !isClosed && !f.inside && !isWithoutLinks(f, name)) show(f.real + "/" + name, f.seen + "/" + name);
   return result;
 };
 

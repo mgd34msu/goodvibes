@@ -2,6 +2,24 @@
 import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+/**
+ * The folders in a Git folder, and in the one of a worktree, where Git writes to a file through a link, also what somebody
+ * else has put into a commit or the name of a branch. A link that a command puts there would have the person's own Git write
+ * to a file that is closed to commands, so none can be made in them.
+ */
+export const WITHOUT_LINKS: readonly string[] = ['logs', 'info', 'refs', 'rebase-merge', 'rebase-apply', 'sequencer'];
+const oneOf = (names: readonly string[]): string => String.raw`^\/(?:${names.join('|').replaceAll('/', String.raw`\/`)})(?:\/|$)`;
+/**
+ * One of them or what is in one, by its path from the Git folder with a `/` before it. For JavaScript and Perl alike. Where
+ * the folders are read-only and a helper makes what comes there, `objects` is left out but for its `info`: it would take
+ * Git longer to save anything.
+ */
+export const IS_WITHOUT_LINKS = oneOf([...WITHOUT_LINKS, 'objects/info']);
+/** The same where the kernel itself refuses links and nothing else. */
+export const HAS_NO_RIGHT_TO_LINKS = oneOf([...WITHOUT_LINKS, 'objects']);
+/** And where there is no helper either: then the folder of a worktree can only be open as a whole. */
+export const foldersWithoutLinks = (gitFolder: string): readonly string[] => [...WITHOUT_LINKS, 'objects', 'worktrees'].map((name) => join(gitFolder, name));
+
 /** More than any name of a branch, so that nothing large is read by mistake. */
 const LONGEST_HEAD = 8 * 1024;
 

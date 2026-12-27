@@ -2,23 +2,18 @@ use crate::discovery::parse_authority;
 use crate::hosts::is_valid_safe_host_id;
 use crate::preview_window::PREVIEW_WINDOW_LABEL;
 
-/// Strict allowlist validator for opening external URLs from the desktop shell.
-/// Permits standard query strings (`&`, `%`, `=`, `?`, `#`) while rejecting non-HTTP(S) schemes,
-/// embedded userinfo (`@`), invalid authorities/ports, control characters, whitespace, and shell metacharacters.
+/// A web address that may go to the browser. No shell reads it, so whatever a page can have in its address may stand in it,
+/// but nobody's name or password.
 pub fn validate_external_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| "Only http:// and https:// URLs may be opened externally".to_string())?;
+        .ok_or("Only addresses that begin with http:// or https:// can be opened in the browser")?;
     let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
     let _ = parse_authority(host_part)?;
-    if trimmed.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '`' | '$' | ';' | '|' | '<' | '>' | '^' | '\\')
-    }) {
-        return Err("URL contains unsafe characters".to_string());
+    if host_part.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("This is no web address".to_string());
     }
     Ok(trimmed.to_string())
 }

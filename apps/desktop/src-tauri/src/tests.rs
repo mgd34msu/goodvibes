@@ -39,9 +39,9 @@ fn validates_external_urls_strictly() {
     assert!(validate_external_url("https://example.com:0/path").is_err());
     assert!(validate_external_url("https://example.com:notaport/path").is_err());
     assert!(validate_external_url("https://example.com/\nfoo").is_err());
-    assert!(validate_external_url("https://example.com/$(whoami)").is_err());
-    assert!(validate_external_url("https://example.com/;rm").is_err());
-    assert!(validate_external_url("https://example.com/`id`").is_err());
+    assert!(validate_external_url("https://example.com\\.evil.com/path").is_err());
+    let with_signs = "https://en.wikipedia.org/wiki/O'Neill_(x);a|b^c$d?q='1'&t=$x;y";
+    assert_eq!(validate_external_url(with_signs).as_deref(), Ok(with_signs));
 }
 
 #[test]

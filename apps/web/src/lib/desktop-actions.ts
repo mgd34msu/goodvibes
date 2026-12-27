@@ -5,6 +5,7 @@ import {
   isLoopbackHostName,
   isTauriDesktop,
   parseSafeDaemonUrl,
+  tellDesktopProblem,
 } from './desktop-bridge.ts';
 import { blobAsBase64 } from './safe-browser.ts';
 
@@ -49,19 +50,21 @@ export interface LocalDaemonResult extends DaemonBootDiagnostics {
   readonly wsUrl: string | null;
 }
 
+/** Opens a web address in the browser. The desktop app says so when nothing opened it. */
 export async function openExternalUrl(url: string): Promise<boolean> {
-  const trimmed = url.trim();
-  const parsed = parseSafeDaemonUrl(trimmed);
+  const parsed = parseSafeDaemonUrl(url);
   if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
+  const address = parsed.toString();
   if (isTauriDesktop()) {
     try {
-      await invokeTauri<void>('open_external_url', { url: parsed.toString() });
+      await invokeTauri<void>('open_external_url', { url: address });
       return true;
-    } catch {
+    } catch (err) {
+      tellDesktopProblem(`${String(err)}. You can copy the address into your browser: ${address}`);
       return false;
     }
   }
-  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+  window.open(address, '_blank', 'noopener,noreferrer');
   return true;
 }
 

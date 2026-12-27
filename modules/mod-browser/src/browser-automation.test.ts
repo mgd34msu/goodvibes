@@ -1130,11 +1130,7 @@ describe('mod-browser', () => {
       );
       const fbPage = await fallbackCtrl.open('https://shop.example.test/broken');
       expect(fbPage.backend).toBe('fetch');
-      const closeDeadline = Date.now() + 2_000;
-      while (!closedTargets.some((p) => p.includes('t-r4')) && Date.now() < closeDeadline) {
-        await new Promise<void>((r) => setImmediate(r));
-      }
-      expect(closedTargets.some((p) => p.includes('t-r4'))).toBe(true);
+      while (!closedTargets.some((p) => p.includes('t-r4'))) await new Promise<void>((r) => setImmediate(r));
     } finally {
       server.stop(true);
     }

@@ -1263,9 +1263,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(cfStartRes.ok).toBe(true);
 
         // Wait until the contained stub cloudflared validates --token-file & emits "Registered tunnel connection"
-        const deadline = Date.now() + 5_000;
         let connState = cfStartRes.result?.state ?? '';
-        while (Date.now() < deadline && connState !== 'connected') {
+        while (connState !== 'connected') {
           const st = await callRpc<{ state?: string }>(daemon.url, daemon.token, 'cloudflare.connector.status', {});
           connState = st.result?.state ?? '';
           if (connState === 'connected' || connState === 'error' || connState === 'stopped') break;

@@ -121,6 +121,8 @@ pub(crate) static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 static SETUP_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 const HOST_MENU_ITEM_PREFIX: &str = "host-switch:";
+/// In the menu of the tray and of the windows.
+const QUIT_MENU_ITEM: &str = "quit";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -673,20 +675,35 @@ fn build_app_menu(
     store: &DesktopHostsStore,
     marked: Option<&str>,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let app_menu = SubmenuBuilder::new(app, "GoodVibes")
+    let is_mac = cfg!(target_os = "macos");
+    let mut app_menu = SubmenuBuilder::new(app, "GoodVibes")
         .item(
             &MenuItemBuilder::with_id("new-window", "New Window")
                 .accelerator("CmdOrCtrl+Shift+N")
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("open-settings", "Settings...")
+            &MenuItemBuilder::with_id("open-settings", "Settings…")
                 .accelerator("CmdOrCtrl+,")
                 .build(app)?,
         )
-        .separator()
-        .item(&PredefinedMenuItem::quit(app, None)?)
-        .build()?;
+        .separator();
+    if is_mac {
+        app_menu = app_menu
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, None)?);
+    } else {
+        // GTK has none of its own
+        app_menu = app_menu.item(
+            &MenuItemBuilder::with_id(QUIT_MENU_ITEM, "Quit")
+                .accelerator("Ctrl+Q")
+                .build(app)?,
+        );
+    }
+    let app_menu = app_menu.build()?;
     let edit_menu = SubmenuBuilder::new(app, "Edit")
         .item(&PredefinedMenuItem::undo(app, None)?)
         .item(&PredefinedMenuItem::redo(app, None)?)
@@ -704,7 +721,7 @@ fn build_app_menu(
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("toggle-inspector", "Toggle Inspector")
+            &MenuItemBuilder::with_id("toggle-inspector", "Show or Hide the Side Panel")
                 .accelerator("CmdOrCtrl+J")
                 .build(app)?,
         )
@@ -725,9 +742,16 @@ fn build_app_menu(
                 .build(app)?,
         )
         .build()?;
-    MenuBuilder::new(app)
-        .items(&[&app_menu, &edit_menu, &hosts_menu, &view_menu])
-        .build()
+    let menu = MenuBuilder::new(app).items(&[&app_menu, &edit_menu, &hosts_menu, &view_menu]);
+    if !is_mac {
+        return menu.build();
+    }
+    // macOS has these keys only for what stands in a menu
+    let window_menu = SubmenuBuilder::new(app, "Window")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::close_window(app, None)?)
+        .build()?;
+    menu.item(&window_menu).build()
 }
 
 fn build_tray_menu(
@@ -742,7 +766,7 @@ fn build_tray_menu(
         .separator()
         .item(&hosts_menu)
         .separator()
-        .item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?)
+        .item(&MenuItemBuilder::with_id(QUIT_MENU_ITEM, "Quit").build(app)?)
         .build()
 }
 
@@ -1005,7 +1029,7 @@ pub fn run() {
                     "tray-show" => {
                         show_or_open_window(app_handle);
                     }
-                    "tray-quit" => {
+                    QUIT_MENU_ITEM => {
                         if let Some(win) = find_primary_window(app_handle) {
                             persist_window_state_now(&win);
                         }

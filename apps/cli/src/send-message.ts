@@ -43,6 +43,8 @@ export interface MessageHooks {
   /** It goes out once this has ended. What is noted here is there also when the app ends before the answer. */
   readonly onBegun?: ((message: UnansweredMessage) => Promise<void>) | undefined;
   readonly onSent?: ((messageId: string) => void) | undefined;
+  /** It is there and waits until the chat is resumed. */
+  readonly onPaused?: (() => void) | undefined;
   /** The message waits for a connection. What is entered after it does not. */
   readonly onWaiting?: (() => void) | undefined;
   /** How far the files are that are too large for the message and go before it. Undefined once they are there. */
@@ -155,7 +157,10 @@ async function sendFiles(
   onFiles: MessageHooks['onFiles'],
 ): Promise<readonly AttachmentRecord[]> {
   const inMessage: FileToSend[] = [];
-  for (const file of attachments) if (!file.read && standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  for (const file of attachments) {
+    // One of a message that is sent again can be with the service already.
+    if (file.storedAs !== undefined || (!file.read && standsInMessage(file.sizeBytes, inMessage))) inMessage.push(file);
+  }
   const large = attachments.filter((file) => !inMessage.includes(file));
   if (large.length === 0) return attachments;
   const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
@@ -187,7 +192,7 @@ async function send(
   withFiles: OutgoingMessage,
   outbox: Outbox,
   { onFiles, onBegun }: Partial<MessageHooks> = {},
-): Promise<string> {
+): Promise<{ readonly messageId: string; readonly paused?: boolean | undefined }> {
   const { sessionId } = withFiles;
   const { attachments, inPlaceOf, ...withoutFiles } = withFiles;
   const message = attachments?.length ? { ...withoutFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withoutFiles;
@@ -208,21 +213,21 @@ async function send(
     const [call, params] = inPlaceOf
       ? ['turn.resend', { ...message, messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
       : [method, message] as const;
-    const { messageId, restored } = await client.call<{ readonly messageId: string; readonly restored?: RestoreAnswer }>(call, params, {
+    const answer = await client.call<{ readonly messageId: string; readonly paused?: boolean; readonly restored?: RestoreAnswer }>(call, params, {
       idempotencyKey: sent.key,
       signal: outboxesOf(client).giveUp.signal,
     });
-    if (restored) inPlaceOf?.onRestored(restored);
-    outbox.notShown = [...outbox.notShown, messageId];
-    outbox.sentIds.add(messageId);
-    return messageId;
+    if (answer.restored) inPlaceOf?.onRestored(answer.restored);
+    outbox.notShown = [...outbox.notShown, answer.messageId];
+    outbox.sentIds.add(answer.messageId);
+    return answer;
   } catch (err) {
     // An error of the service itself always has a code
     if (!(err instanceof GoodVibesRpcError) || err.code === undefined) {
       const arrived = arrivedAs(client, sessionId, sent);
       if (arrived !== undefined) {
         outbox.sentIds.add(arrived);
-        return arrived;
+        return { messageId: arrived };
       }
       outbox.unanswered = [...outbox.unanswered, sent];
     }
@@ -252,8 +257,9 @@ export async function sendMessage(
   hooks?.onQueued?.();
   const sending = outbox.last.then(async () => {
     if (hooks?.isTakenBack?.()) return false;
-    const messageId = await send(client, method, message, outbox, hooks);
+    const { messageId, paused } = await send(client, method, message, outbox, hooks);
     hooks?.onSent?.(messageId);
+    if (paused) hooks?.onPaused?.();
     return true;
   });
   const ended = hooks ? sending.catch((err: unknown) => {

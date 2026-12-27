@@ -24,7 +24,7 @@ import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './composi
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
-import { insertMention, moveInFiles, pickFile } from './file-search.ts';
+import { insertFile, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -759,7 +759,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            insertMention(tui, sel.command.slice(1));
+            insertFile(tui, idx);
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);

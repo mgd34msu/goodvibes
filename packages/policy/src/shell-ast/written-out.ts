@@ -54,6 +54,7 @@ import {
 } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktickClose, unescapeBacktickBody } from './quoting.ts';
 import { upToItsEnd, withoutPacked } from './script-end.ts';
+import { ShellPattern, type PatternPlace } from './shell-pattern.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
 import { tokenizeShell, type ShellWord } from './word-parser.ts';
 import { NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
@@ -110,8 +111,6 @@ const MAX_DEPTH = 1_000;
 const MIN_NODES = 16_384;
 /** As long as a script can be. Of a longer value is kept what matters in it. */
 const MAX_VALUE_CHARS = 4 * 1024 * 1024;
-/** Enough for one `*` in the longest script. */
-const MAX_PATTERN_WORK = 20_000_000;
 /** How often a loop goes round whose end can't be told. */
 const MAX_ROUNDS = 4;
 /** How often a command is gone through as a whole while something new comes of it, and with how much work. */
@@ -140,7 +139,6 @@ const MARKS_RE = /[\uE000-\uE01F]/g;
 /** Without one, a pattern stands for nothing but itself, and is looked for as it is, however long it is. */
 const HAS_MARKS_RE = /[\uE000-\uE01F]/;
 const live = (char: string): string => String.fromCharCode(LIVE_FROM + LIVE.indexOf(char));
-const ENDS_IN_ANYTHING_RE = new RegExp(`${live('*')}+$`);
 const UNKNOWN_RE = /[\uE000\uE001]/g;
 const isUnknown = (text: string): boolean => text.includes(UNKNOWN) || text.includes(UNKNOWN_WORDS);
 
@@ -419,22 +417,30 @@ function formatted(format: string, args: readonly string[]): string {
   return out;
 }
 
-/** A pattern of the shell as a regular expression. Nothing when it can't be told. */
-function patternSource(pattern: string, isLongest: boolean): string | undefined {
-  let out = '';
+/** A pattern of the shell, read. Nothing when it can't be told. */
+function shellPattern(pattern: string): ShellPattern | undefined {
+  if (isUnknown(pattern)) return undefined;
+  let places: PatternPlace[] = [];
+  const pieces = [places];
   for (let i = 0; i < pattern.length; i += 1) {
     const char = pattern[i]!;
-    if (char === live('*')) out += isLongest ? '[^]*' : '[^]*?';
-    else if (char === live('?')) out += '[^]';
+    if (char === live('*')) pieces.push((places = []));
+    else if (char === live('?')) places.push('any');
     else if (char === live('[')) {
       const close = pattern.indexOf(live(']'), i + 2);
       const inside = close < 0 ? '' : plain(pattern.slice(i + 1, close));
       if (close < 0 || inside.includes('[:')) return undefined;
-      out += `[${/^[!^]/.test(inside) ? '^' : ''}${inside.replace(/^[!^]/, '').replace(/[\\\]^[]/g, '\\$&')}]`;
+      const isNot = /^[!^]/.test(inside);
+      const ranges = [...inside.slice(isNot ? 1 : 0).matchAll(/([^])(?:-([^]))?/gu)].flatMap(([, from = '', to = from]) => [from.codePointAt(0)!, to.codePointAt(0)!]);
+      places.push({ isNot, ranges });
       i = close;
-    } else out += plain(char).replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
+    } else {
+      const code = pattern.codePointAt(i)!;
+      places.push(plain(char) === char ? code : plain(char).charCodeAt(0));
+      if (code > 0xffff) i += 1;
+    }
   }
-  return out;
+  return new ShellPattern(pieces);
 }
 
 /** The texts that were read as commands: they are the same however they are gone through. */
@@ -2563,11 +2569,12 @@ class Reader {
           if (isFront) return text.startsWith(given) ? text.slice(given.length) : text;
           return text.endsWith(given) ? text.slice(0, text.length - given.length) : text;
         }
-        const pattern = this.pattern(given, cut.length === 2, text.length, isFront ? 0 : 1);
-        if (pattern === null) return anyPartOf(text);
-        if (pattern === undefined) return undefined;
-        if (isFront) return new RegExp(`^(?:${pattern})([^]*)$`).exec(text)?.[1] ?? text;
-        return new RegExp(`^([^]*${cut.length === 2 ? '?' : ''})(?:${pattern})$`).exec(text)?.[1] ?? text;
+        this.spend(0, text.length + given.length);
+        const pattern = shellPattern(given);
+        if (!pattern) return undefined;
+        const isLongest = cut.length === 2;
+        const left = isFront ? text.slice(pattern.endOfStart(text, isLongest) ?? 0) : text.slice(0, pattern.startOfEnd(text, isLongest) ?? text.length);
+        return pattern.isTooMuch ? anyPartOf(text) : left;
       });
     }
     if (rest.startsWith('/')) {
@@ -2581,10 +2588,18 @@ class Reader {
           if (kind === '/%') return text.endsWith(given) ? text.slice(0, text.length - given.length) + other : text;
           return kind === '//' ? text.replaceAll(given, () => other) : text.replace(given, () => other);
         }
-        const pattern = this.pattern(given, true, text.length, kind === '/#' ? 0 : 1);
-        if (pattern === null) return anyPartOf(text, other);
-        if (pattern === undefined) return undefined;
-        return text.replace(new RegExp(`${kind === '/#' ? '^' : ''}(?:${pattern})${kind === '/%' ? '$' : ''}`, kind === '//' ? 'g' : ''), () => other);
+        this.spend(0, text.length + given.length);
+        const pattern = shellPattern(given);
+        if (!pattern) return undefined;
+        let changed: string;
+        if (kind === '/#') {
+          const end = pattern.endOfStart(text, true);
+          changed = end === undefined ? text : other + text.slice(end);
+        } else if (kind === '/%') {
+          const start = pattern.startOfEnd(text, true);
+          changed = start === undefined ? text : text.slice(0, start) + other;
+        } else changed = pattern.replaced(text, other, kind === '//');
+        return pattern.isTooMuch ? anyPartOf(text, other) : changed;
       });
     }
     const letters = /^(\^\^?|,,?|@[ULu])/.exec(rest)?.[0];
@@ -2605,17 +2620,6 @@ class Reader {
       const tail = text.slice(start);
       return length === undefined ? tail : tail.slice(0, length);
     });
-  }
-
-  /** The pattern as a regular expression for a text of so many characters. Undefined when it can't be told, null when that would take long. */
-  private pattern(pattern: string, isLongest: boolean, chars: number, openEnds: number): string | undefined | null {
-    if (isUnknown(pattern)) return undefined;
-    // One at the end takes all that is left, and that is done at once.
-    const places = pattern.replace(ENDS_IN_ANYTHING_RE, '').split(live('*')).length - 1 + openEnds;
-    const work = Math.max(1, chars) ** places * Math.max(1, pattern.length);
-    if (work > MAX_PATTERN_WORK) return null;
-    this.spend(0, work / 10);
-    return patternSource(pattern, isLongest);
   }
 }
 

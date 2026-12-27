@@ -24,6 +24,8 @@ export const ACCESS_KEY_WORDS = {
   onlyThere: 'You make and see them on the computer GoodVibes runs on.',
   shownOnce: 'Copy it now. It is not shown again.',
   isFor: 'What it is for',
+  ended: 'This key no longer works.',
+  shownEnded: 'The key that was shown here no longer works.',
 } as const;
 
 export const sinceDay = (at: number): string => `since ${new Date(at).toLocaleDateString([], { dateStyle: 'medium' })}`;
@@ -47,18 +49,35 @@ export async function readAccessKeys(call: ProgramRpcCall): Promise<readonly Acc
   return tokens;
 }
 
-/** The key itself is there only now. */
-export async function makeAccessKey(call: ProgramRpcCall, isFor: string): Promise<{ readonly key: string; readonly said: string }> {
-  const { token } = await call('pairing.companion.mint', { surface: isFor.trim() }) as { readonly token: string };
-  return { key: token, said: `The key for ${isFor.trim()} is made.` };
+/** One that was just made: as it stands in the list, and its text, which is there only now. */
+export interface MadeAccessKey {
+  readonly key: AccessKey;
+  readonly text: string;
 }
 
-export async function replaceAccessKey(call: ProgramRpcCall, { id, surface }: AccessKey): Promise<{ readonly key: string; readonly said: string }> {
-  const { token } = await call('pairing.companion.rotate', { id }) as { readonly token: string };
-  return { key: token, said: `${surface} has a new key. The old one no longer works.` };
+interface MadeAnswer {
+  readonly record: AccessKey;
+  readonly token: string;
 }
 
-export async function endAccessKey(call: ProgramRpcCall, { id, surface }: AccessKey): Promise<string> {
-  await call('pairing.companion.revoke', { id });
-  return `The key for ${surface} no longer works.`;
+export async function makeAccessKey(call: ProgramRpcCall, isFor: string): Promise<{ readonly made: MadeAccessKey; readonly said: string }> {
+  const { record, token } = await call('pairing.companion.mint', { surface: isFor.trim() }) as MadeAnswer;
+  return { made: { key: record, text: token }, said: `The key for ${record.surface} is made.` };
 }
+
+export async function replaceAccessKey(call: ProgramRpcCall, { id, surface }: AccessKey): Promise<{ readonly made: MadeAccessKey; readonly said: string }> {
+  const { record, token } = await call('pairing.companion.rotate', { id }) as MadeAnswer;
+  return { made: { key: record, text: token }, said: `${surface} has a new key. The old one no longer works.` };
+}
+
+/** `wasThere` is false when it was ended already, in another window. */
+export async function endAccessKey(call: ProgramRpcCall, { id, surface }: AccessKey): Promise<{ readonly said: string; readonly wasThere: boolean }> {
+  const { revoked } = await call('pairing.companion.revoke', { id }) as { readonly revoked: boolean };
+  return { said: `The key for ${surface} no longer works.`, wasThere: revoked };
+}
+
+export const withoutAccessKey = (keys: readonly AccessKey[], { id }: AccessKey): readonly AccessKey[] => keys.filter((key) => key.id !== id);
+
+/** The list after a key was made, the newest first, without the one it takes the place of. */
+export const withAccessKey = (keys: readonly AccessKey[], made: AccessKey, replaced = made): readonly AccessKey[] =>
+  [made, ...withoutAccessKey(withoutAccessKey(keys, made), replaced)];

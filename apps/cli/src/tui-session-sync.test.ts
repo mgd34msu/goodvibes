@@ -328,7 +328,7 @@ describe('tui session sync', () => {
     expect(afterSwitchOut).not.toContain('high');
   });
 
-  test('Inline & accessible `@file` tab completer rejects/sanitizes OSC 52, CSI, C0/C1, and BiDi escape-bearing filenames', async () => {
+  test('Inline & accessible `@file` tab completer writes no OSC 52, CSI, C0/C1, or BiDi escapes of a filename to the terminal', async () => {
     const cmds = createBuiltinSlashCommands();
     const completer = createInlineLineCompleter({
       findFiles: async () => ({
@@ -341,7 +341,10 @@ describe('tui session sync', () => {
 
     const [matches, typed] = await new Promise<[string[], string]>((resolve) => completer('inspect @s', (_, completed) => resolve(completed)));
     expect(typed).toBe('s');
-    expect(matches).toEqual(['safe.ts ', '"first steps.md" ', 'The first 2 of 1,205 files. Type more of the name.']);
+    expect(matches).toEqual([
+      'safe.ts ', '"evil\\u001b]52;c;cHduZWQ=\\u0007.ts" ', '"x\\u001b[2J.ts" ', '"bidi\\u202espoof.ts" ', '"first steps.md" ',
+      'The first 5 of 1,205 files. Type more of the name.',
+    ]);
   });
 
   test('Stateless `sweepPaletteReplies` & hardened `OscPaletteFilter` handle late OSC replies, truncated OSC + typing/Esc, and rapid Alt+]+1+a without wedging', async () => {

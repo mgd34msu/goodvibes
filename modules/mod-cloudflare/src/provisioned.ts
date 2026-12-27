@@ -311,7 +311,9 @@ export function describeDeployedResources(
     }
   }
   for (const entry of record.dns ?? []) {
-    out.push({ kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${entry.name}, which leads to ${entry.target}` });
+    out.push(entry.preview
+      ? { kind: 'preview-name', id: entry.id ?? entry.name, message: `The name ${entry.name}, for the preview of a dev server` }
+      : { kind: 'dns-record', id: entry.id ?? entry.name, message: `The DNS record ${entry.name}, which leads to ${entry.target}` });
   }
   if (record.kv?.namespaceId) {
     out.push({ kind: 'kv-namespace', id: record.kv.namespaceId, message: `The KV namespace ${record.kv.title}` });

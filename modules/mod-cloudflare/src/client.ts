@@ -797,8 +797,10 @@ export class CloudflareApiClient {
 
   async getZone(zoneId: string): Promise<CloudflareZoneRecord> {
     const id = assertCloudflareSlug(zoneId, 'zoneId');
-    const z = await this.request<{ id?: string; name?: string; status?: string; account?: { id?: string } }>(`/zones/${id}`);
+    const z = await this.request<{ id?: string; name?: string; status?: string; account?: { id?: string }; name_servers?: unknown }>(`/zones/${id}`);
+    const nameServers = Array.isArray(z.name_servers) ? z.name_servers.filter((one): one is string => typeof one === 'string') : [];
     return {
+      ...(nameServers.length > 0 ? { nameServers } : {}),
       id: String(z.id ?? id),
       name: String(z.name ?? ''),
       ...(typeof z.status === 'string' ? { status: z.status } : {}),
@@ -1200,6 +1202,40 @@ export class CloudflareApiClient {
       ...(name !== undefined ? { name } : {}),
       ...(domain !== undefined ? { domain } : {}),
     });
+  }
+
+  /**
+   * Has the sign-in of an app stand in front of one more name, or no longer. Says whether that changed anything.
+   *
+   * What the browser gets for the sign-in counts at all of these names, so no page may read it. And Cloudflare would lead
+   * every sign-in through all of them at once, where a single one that is gone would keep the person out of the others.
+   */
+  async setAccessForName(accountId: string, appId: string, hostname: string, isAsked: boolean): Promise<boolean> {
+    const accId = assertCloudflareSlug(accountId, 'accountId');
+    const aId = assertCloudflareSlug(appId, 'appId');
+    const name = assertValidHostname(hostname);
+    const app = await this.readRawAccessApplication(accId, aId);
+    const { self_hosted_domains: older, ...settings } = writableAppFields(app);
+    const isName = (entry: unknown): boolean =>
+      normalizeHostname(String((entry as { uri?: unknown } | null)?.uri ?? '')) === name;
+    const places: readonly unknown[] = Array.isArray(app.destinations) && app.destinations.length > 0
+      ? app.destinations
+      : (Array.isArray(older) && older.length > 0 ? older : [app.domain]).map((uri: unknown) => ({ type: 'public', uri }));
+    const wasAsked = places.some(isName);
+    const safe = { http_only_cookie_attribute: true, eager_redirect_cookie_setting: false };
+    if (wasAsked === isAsked && (!isAsked || Object.entries(safe).every(([key, value]) => settings[key] === value))) return false;
+    const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
+      method: 'PUT',
+      body: {
+        ...settings,
+        ...(isAsked ? safe : {}),
+        destinations: wasAsked === isAsked ? places : isAsked ? [...places, { type: 'public', uri: name }] : places.filter((entry) => !isName(entry)),
+      },
+    });
+    if (isAsked && !(Array.isArray(updated.destinations) && updated.destinations.some(isName))) {
+      throw new CloudflareControlPlaneError(`Cloudflare did not take ${name} into its sign-in`, 'CLOUDFLARE_MALFORMED_RESPONSE', 502);
+    }
+    return wasAsked !== isAsked;
   }
 
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {

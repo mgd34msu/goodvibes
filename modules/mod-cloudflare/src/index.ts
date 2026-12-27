@@ -150,6 +150,8 @@ export class CloudflareService {
   }
 
   async deleteDnsRecord(zoneId: string, recordId: string): Promise<void> {
+    // A name for previews is more than its record.
+    if (await this.manager.removePreviewName(recordId)) return;
     const client = await this.getApiClient();
     await client.deleteDnsRecord(zoneId, recordId);
   }

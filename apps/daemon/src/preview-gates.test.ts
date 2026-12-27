@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { OpenedPreview } from '@goodvibes/preview';
+import { keepUsedPreviewNames } from './preview-addresses.ts';
 import { startDaemon, type DaemonHandle } from './server.ts';
 
 const TOKEN = 'preview-gates-token-1234567890';
@@ -60,7 +61,9 @@ test('a dev server neither gets nor ends the sign-in of GoodVibes, whose cookies
 
 test('the page of a dev server never speaks for GoodVibes, not even where every address of that name may', async () => {
   const { port } = await open();
-  await rpc('settings.set', { key: 'remote.allowedOrigins', value: ['https://*.example.com'] });
+  keepUsedPreviewNames(daemon.sink, { names: new Map([['app-preview-1.example.com', { server: 'http://localhost:5173', usedAt: 0 }]]) });
+  await rpc('settings.set', { key: 'remote.allowedOrigins', value: ['https://*.example.com', 'https://app-preview-1.example.com'] });
   expect((await rpc('shell.snapshot', {}, { origin: 'https://app.example.com' })).status).toBe(200);
   expect((await rpc('shell.snapshot', {}, { origin: `https://app.example.com:${port}` })).status).toBe(403);
+  expect((await rpc('shell.snapshot', {}, { origin: 'https://app-preview-1.example.com' })).status).toBe(403);
 });

@@ -5,6 +5,7 @@ import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/clien
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
+import type { WayIn } from '../lib/work-deeplink.ts';
 import { BrowserPages } from './BrowserPages.tsx';
 import { ConnectedHosts } from './ConnectedHosts.tsx';
 import { LinkedComputers } from './LinkedComputers.tsx';
@@ -39,16 +40,16 @@ export interface AppConnections {
   readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
 }
 
-export function InfraView({ state, connections, tailscaleAsked, ...part }: ScreenPart & {
+export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   readonly state: ClientRuntimeState;
   readonly connections: AppConnections;
-  /** Another number each time somebody was led to the page of Tailscale. */
-  readonly tailscaleAsked?: number | undefined;
+  /** Where somebody was led to, with another number each time. */
+  readonly asked?: { readonly page: WayIn; readonly seq?: number | undefined } | undefined;
 }) {
   const [page, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
   useEffect(() => {
-    if (tailscaleAsked !== undefined) setPage('tailscale');
-  }, [tailscaleAsked]);
+    if (asked) setPage(asked.page);
+  }, [asked?.seq]);
   const { poolEnvironments, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
   return (
     <div className="gv-dest-stack">

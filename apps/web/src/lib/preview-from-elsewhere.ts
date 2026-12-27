@@ -2,63 +2,136 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 
 /** What `preview.open` answers. */
-interface OpenedPreview {
+export interface OpenedPreview {
   /** The origin of its page. */
   readonly address: string;
   /** With a key in it that works once. Without the key it says whether this browser is still in. */
   readonly openPath: string;
   readonly port: number;
   readonly computer: string;
+  /** The address is a name at Cloudflare, which asks for its sign-in there first. `new` was added for this preview. */
+  readonly atCloudflare?: 'new' | 'known' | undefined;
 }
 
 /** Without a firewall in between an answer comes at once. One that drops the question never says so. */
 const ANSWER_WITHIN_MS = 8_000;
+/** The page that reports back does so before it is loaded. Another one in its place is loaded too, and reports nothing. */
+const REPORT_WITHIN_MS = 1_500;
+/** The page there that only comes once Cloudflare lets this browser through. */
+const HERE_PATH = '/.goodvibes/here';
+
+export const nameOf = ({ address }: Pick<OpenedPreview, 'address'>): string => new URL(address).hostname;
 
 export class PreviewNotReachedError extends Error {
-  constructor(readonly opened: OpenedPreview) {
-    super(`Port ${opened.port} of ${opened.computer} can't be reached from here.`);
+  constructor(readonly opened: OpenedPreview, message = opened.atCloudflare
+    ? `Nothing answers at ${nameOf(opened)}.`
+    : `Port ${opened.port} of ${opened.computer} can't be reached from here.`) {
+    super(message);
+  }
+}
+
+/** The page where Cloudflare asks who somebody is can't be shown inside another one. */
+export class CloudflareAsksError extends PreviewNotReachedError {
+  readonly signInAt: string;
+
+  constructor(opened: OpenedPreview) {
+    super(opened, `Cloudflare wants you to sign in at ${nameOf(opened)} too.`);
+    this.signInAt = opened.address + HERE_PATH;
   }
 }
 
 /** Where this page was let in, by the connection. A preview that is shown again needs no new key, and no passkey for it. */
 const known = new WeakMap<GoodVibesClient, Map<string, OpenedPreview>>();
 
-/** Afterwards the browser has the cookie with which the page can be shown. False when the key is no longer good. */
-async function isLetIn(opened: OpenedPreview, signal: AbortSignal): Promise<boolean> {
+/** A browser that is signed in at Cloudflare gets through at another name by itself, but only with a page, not with a request. */
+async function getsThrough(address: string, signal: AbortSignal): Promise<boolean> {
+  const frame = document.createElement('iframe');
+  const done = new AbortController();
+  const end = AbortSignal.any([signal, done.signal, AbortSignal.timeout(ANSWER_WITHIN_MS)]);
+  frame.hidden = true;
+  frame.src = address + HERE_PATH;
   try {
-    const { ok } = await fetch(opened.address + opened.openPath, {
-      method: 'POST',
-      credentials: 'include',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(ANSWER_WITHIN_MS)]),
+    return await new Promise<boolean>((resolve) => {
+      end.addEventListener('abort', () => resolve(false), { once: true });
+      addEventListener('message', ({ source, data }: MessageEvent<{ readonly goodvibesPreview?: unknown } | null>) => {
+        if (source === frame.contentWindow && data?.goodvibesPreview === 'here') resolve(true);
+      }, { signal: end });
+      frame.addEventListener('load', () => { setTimeout(resolve, REPORT_WITHIN_MS, false); });
+      document.body.append(frame);
     });
-    return ok;
-  } catch {
-    signal.throwIfAborted();
-    throw new PreviewNotReachedError(opened);
+  } finally {
+    done.abort();
+    frame.remove();
   }
+}
+
+/** Whether there is anything at the address, even if it is only Cloudflare that asks who comes. */
+const isAnswered = (address: string, signal: AbortSignal): Promise<boolean> =>
+  fetch(address + HERE_PATH, { mode: 'no-cors', credentials: 'include', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(ANSWER_WITHIN_MS)]) })
+    .then(() => true, () => false);
+
+/**
+ * Afterwards the browser has the cookie with which the page can be shown. False when the key is no longer good. `isAsking`
+ * when Cloudflare has asked for the sign-in before: that is then up to the person, and a request tells when it is done.
+ */
+async function isLetIn(opened: OpenedPreview, isAsking: boolean, signal: AbortSignal): Promise<boolean> {
+  const ask = async (): Promise<boolean | undefined> => {
+    try {
+      const { ok } = await fetch(opened.address + opened.openPath, {
+        method: 'POST',
+        credentials: 'include',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(ANSWER_WITHIN_MS)]),
+      });
+      return ok;
+    } catch {
+      signal.throwIfAborted();
+      return undefined;
+    }
+  };
+  const isIn = await ask() ?? (opened.atCloudflare && !isAsking && await getsThrough(opened.address, signal) ? await ask() : undefined);
+  signal.throwIfAborted();
+  if (isIn !== undefined) return isIn;
+  const isAsked = isAsking || (opened.atCloudflare !== undefined && await isAnswered(opened.address, signal));
+  signal.throwIfAborted();
+  throw isAsked ? new CloudflareAsksError(opened) : new PreviewNotReachedError(opened);
 }
 
 /**
  * The address the page of `server` has here. `from` is asked for a new key, which can need the passkey, and `failed` is the
- * last attempt: its key is still good, or tells at least whether the port can be reached now.
+ * last attempt: its key is still good, or tells at least whether the address can be reached now. When the person has pressed
+ * for another attempt and still nothing answers at a name, GoodVibes looks what became of it.
  */
 export async function letIn(
-  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, at: string, failed: PreviewNotReachedError | undefined, signal: AbortSignal,
-): Promise<string> {
+  client: GoodVibesClient, from: Pick<GoodVibesClient, 'call'>, server: string, at: string,
+  failed: PreviewNotReachedError | undefined, isPressed: boolean, signal: AbortSignal,
+): Promise<OpenedPreview> {
   const all = known.get(client) ?? new Map<string, OpenedPreview>();
   known.set(client, all);
   const name = `${at} ${server}`;
   const before = all.get(name);
+  let isAsking = failed instanceof CloudflareAsksError && !isPressed;
   // After GoodVibes was started again nothing listens there before it is asked.
-  if (before && await isLetIn(before, signal).catch(() => signal.throwIfAborted())) return before.address;
-  const isIn = (opened: OpenedPreview): string => {
-    all.set(name, { ...opened, openPath: opened.openPath.split('?')[0]! });
-    return opened.address;
+  const isStillIn = before && await isLetIn(before, isAsking, signal).catch((err: unknown) => {
+    signal.throwIfAborted();
+    isAsking = err instanceof CloudflareAsksError;
+  });
+  if (before && isStillIn) return before;
+  const isIn = (opened: OpenedPreview): OpenedPreview => {
+    all.set(name, { ...opened, openPath: opened.openPath.split('?')[0]!, ...(opened.atCloudflare ? { atCloudflare: 'known' } : {}) });
+    return opened;
   };
-  if (failed && await isLetIn(failed.opened, signal)) return isIn(failed.opened);
-  const opened = await from.call<OpenedPreview>('preview.open', { server, at });
+  let isLost = false;
+  if (failed) {
+    try {
+      if (await isLetIn(failed.opened, isAsking, signal)) return isIn(failed.opened);
+    } catch (err) {
+      isLost = isPressed && failed.opened.atCloudflare !== undefined && !(err instanceof CloudflareAsksError);
+      if (!isLost || signal.aborted) throw err;
+    }
+  }
+  const opened = await from.call<OpenedPreview>('preview.open', { server, at, ...(isLost ? { isLost } : {}) });
   signal.throwIfAborted();
-  if (!await isLetIn(opened, signal)) throw new PreviewNotReachedError(opened);
+  if (!await isLetIn(opened, isAsking, signal)) throw new PreviewNotReachedError(opened);
   return isIn(opened);
 }
 

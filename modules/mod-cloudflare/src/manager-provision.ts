@@ -22,6 +22,7 @@ import {
   createClientWithSecrets,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { keptPreviewNames, removePreviewNames } from './preview-names.ts';
 import {
   configureTunnelIngress,
   createRollbackTracker,
@@ -1370,6 +1371,17 @@ export async function provisionOperation(
       }
     }
 
+    // The names for previews stand beside the name of GoodVibes, in its tunnel and behind its sign-in. When one of these is
+    // another one now they go too, and are made anew when a preview needs one.
+    const isElsewhereNow = hostnameChanged
+      || Boolean(prevTunnelId && effectiveTunnelToPersist && effectiveTunnelToPersist.id !== prevTunnelId)
+      || Boolean(prevAccessAppId && effectiveAccessAppId && effectiveAccessAppId !== prevAccessAppId);
+    const outdatedPreviewNames = persist && !hostnamePublicationBlocked && isElsewhereNow ? keptPreviewNames(ctx) : [];
+    const stayingPreviewNames = outdatedPreviewNames.length > 0
+      ? await removePreviewNames(ctx, client, { accountId, tunnelId: prevTunnelId, appId: prevAccessAppId }, outdatedPreviewNames)
+      : [];
+    for (const message of stayingPreviewNames) steps.push({ name: 'preview-names-retired', status: 'warning', message });
+
     const prevHostnameHasLiveDns = prevHostnameDnsRecords.some(
       (r) => !r.id || !retiredDnsIds.has(r.id),
     );
@@ -1424,6 +1436,13 @@ export async function provisionOperation(
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
           message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it is not sure that the name was taken out of the tunnel.`,
+          resourceId: prevAccessAppId,
+        });
+      } else if (stayingPreviewNames.length > 0) {
+        steps.push({
+          name: 'zero-trust-access-previous-app-retired',
+          status: 'warning',
+          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it also stands in front of names for previews that could not be taken away.`,
           resourceId: prevAccessAppId,
         });
       } else {

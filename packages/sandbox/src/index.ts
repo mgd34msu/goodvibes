@@ -52,7 +52,7 @@ export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, re
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile, piecesOfBody } from './public-file.ts';
-export { lookUpName } from './name-lookup.ts';
+export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';

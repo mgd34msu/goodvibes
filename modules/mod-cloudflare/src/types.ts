@@ -100,6 +100,8 @@ export interface CloudflareZoneRecord {
   readonly name: string;
   readonly status?: string | undefined;
   readonly accountId?: string | undefined;
+  /** Where the names of the domain are kept. Only there when one domain is asked for. */
+  readonly nameServers?: readonly string[] | undefined;
 }
 
 export interface CloudflareTunnelIngressRule {
@@ -396,6 +398,8 @@ export interface CloudflareProvisionedResources {
     readonly name: string;
     readonly target: string;
     readonly adopted?: boolean | undefined;
+    /** A name for the previews of dev servers, and the port here that the tunnel leads it to. */
+    readonly preview?: { readonly port: number } | undefined;
   }[] | undefined;
   readonly kv?: {
     readonly namespaceId: string;

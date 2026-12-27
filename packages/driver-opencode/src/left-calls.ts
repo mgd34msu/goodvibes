@@ -48,6 +48,37 @@ const isHelper = (nativeId: string): boolean => nativeId.startsWith('ses');
 
 const asOutput = (text: string | undefined): { readonly output?: ToolOutput } => (text ? { output: { kind: 'text', text } } : {});
 
+const STOPPED = { status: 'cancelled', detail: 'Stopped' } as const;
+
+/** What an ended command says of itself: its exit code, or what ended it. */
+function outcomeOfShell({ status, exit, signal }: Fields, text: string | undefined): DriverCallOutcome {
+  const output = asOutput(text);
+  if (typeof exit === 'number') return { ...finishedCall({ exit }, text === undefined ? 'exit 0' : text || '(no output)'), ...output };
+  if (status === 'timeout') return { status: 'error', detail: 'Ended at its time limit', ...output };
+  if (status === 'killed') return { ...STOPPED, ...output };
+  return { status: 'error', detail: typeof signal === 'string' ? `Ended by ${signal}` : 'Ended. OpenCode did not say how.', ...output };
+}
+
+const outcomeOfReport = (isDone: boolean, said: string): DriverCallOutcome =>
+  (isDone ? { ...finishedCall(undefined, said), ...asOutput(said) } : { status: 'error', detail: firstChars(said, 200), ...asOutput(said) });
+
+/** How a command or helper ended by the message, or the part of one, in which OpenCode tells its model of that. */
+export function reportedEnd(said: Fields): { readonly nativeId: string; readonly outcome: DriverCallOutcome } | undefined {
+  const first = reportIn(said);
+  if (first) return { nativeId: first.nativeId, outcome: outcomeOfReport(first.told['outcome'] === 'completed', String(first.told['said'])) };
+  const { source, shellID, childID, state, exit, signal, timeout } = record(said['metadata']);
+  const nativeId = source === 'shell' ? shellID : source === 'subagent' ? childID : undefined;
+  if (typeof nativeId !== 'string') return undefined;
+  const text = /^<(?:shell|subagent) [\s\S]*?">\n([\s\S]*)\n<\/(?:shell|subagent)>\s*$/u.exec(String(said['text']))?.[1] ?? '';
+  if (state === 'cancelled') return { nativeId, outcome: STOPPED };
+  if (source === 'subagent') return { nativeId, outcome: outcomeOfReport(state === 'completed', text) };
+  // OpenCode has no more of a command that was removed.
+  if (state !== 'completed') return { nativeId, outcome: STOPPED };
+  // Notes of OpenCode to its model stand behind the output.
+  const written = text.replace(/\n\n(?:Command timed out after [^\n]*\n)?(?:Exit code: [^\n]*)?$/u, '').trimEnd();
+  return { nativeId, outcome: outcomeOfShell({ status: timeout === true ? 'timeout' : 'exited', exit, signal }, written) };
+}
+
 interface LeftPlace {
   readonly server: OpenCodeServer;
   readonly generation: OpenCodeGeneration;
@@ -67,15 +98,12 @@ async function outcomeOf(place: LeftPlace, nativeId: string, told: Fields = {}):
   if (isHelper(nativeId)) return outcomeOfHelper(await readNewestMessages(server, nativeId, LAST_MESSAGES, signal), told['outcome']);
   // The event does not name the signal that ended a command.
   const isSaid = typeof told['exit'] === 'number' || (told['status'] !== undefined && told['status'] !== 'exited');
-  const { status, exit, signal: endedBy } = isSaid ? told : await readShell(server, cwd, nativeId, signal);
+  const how = isSaid ? told : await readShell(server, cwd, nativeId, signal);
+  const { status } = how;
   if (status === undefined || status === 'running') return status;
   const text = await wholeOutput((from, bytes) => readShellOutput(server, cwd, nativeId, { from, bytes }, signal)).catch(() => undefined)
     ?? await keptOutput(place, nativeId);
-  const output = asOutput(text);
-  if (typeof exit === 'number') return { ...finishedCall({ exit }, text === undefined ? 'exit 0' : text || '(no output)'), ...output };
-  if (status === 'timeout') return { status: 'error', detail: 'Ended at its time limit', ...output };
-  if (status === 'killed') return { status: 'cancelled', detail: 'Stopped', ...output };
-  return { status: 'error', detail: typeof endedBy === 'string' ? `Ended by ${endedBy}` : 'Ended. OpenCode did not say how.', ...output };
+  return outcomeOfShell(how, text);
 }
 
 function outcomeOfHelper(newestFirst: readonly Fields[], told: unknown): DriverCallOutcome | undefined {
@@ -87,24 +115,20 @@ function outcomeOfHelper(newestFirst: readonly Fields[], told: unknown): DriverC
   const text = (Array.isArray(parts) ? parts.map(record) : []).flatMap((part) => (part['type'] === 'text' ? [String(part['text'] ?? '')] : [])).join('\n\n');
   const output = asOutput(text);
   if (outcome === 'succeeded') return { ...finishedCall(undefined, text), ...output };
-  if (outcome === 'interrupted') return { status: 'cancelled', detail: 'Stopped', ...output };
+  if (outcome === 'interrupted') return { ...STOPPED, ...output };
   return { status: 'error', detail: reasonOf(end?.['error']), ...output };
 }
 
 /** The same in OpenCode 1, whose report of a helper has all of it. */
 async function outcomeOfFirstHelper({ server, cwd, signal }: LeftPlace, nativeId: string, { outcome, said }: Fields): Promise<DriverCallOutcome | undefined> {
-  if (typeof said === 'string') {
-    return outcome === 'completed'
-      ? { ...finishedCall(undefined, said), ...asOutput(said) }
-      : { status: 'error', detail: firstChars(said, 200), ...asOutput(said) };
-  }
+  if (typeof said === 'string') return outcomeOfReport(outcome === 'completed', said);
   const newest = await readNewestMessageV1({ server, conversationId: nativeId, cwd, signal });
   const text = (newest?.parts ?? []).flatMap((part) => (part['type'] === 'text' ? [String(part['text'] ?? '')] : [])).join('\n\n');
   const { name, data } = record(newest?.info['error']);
-  if (outcome === 'interrupted' || name === 'MessageAbortedError') return { status: 'cancelled', detail: 'Stopped', ...asOutput(text) };
+  if (outcome === 'interrupted' || name === 'MessageAbortedError') return { ...STOPPED, ...asOutput(text) };
   if (!newest || isCutShort([newest])) return undefined;
   if (name !== undefined) return { status: 'error', detail: firstChars(String(record(data)['message'] ?? name), 200), ...asOutput(text) };
-  return { ...finishedCall(undefined, text), ...asOutput(text) };
+  return outcomeOfReport(true, text);
 }
 
 /** The OpenCode that ran it has ended, and it with that. */

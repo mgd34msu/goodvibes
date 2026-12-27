@@ -15,9 +15,9 @@ import { Pace } from '@goodvibes/sandbox';
 import { resultsOfLeft } from './left-calls.ts';
 import { createdAt, getFromOpenCode, messagePages, openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort } from './missed.ts';
-import { isMarked, isOfCompaction, typedIn, typedMessage, writtenInV2 } from './own-messages.ts';
+import { isHelperReport, isMarked, isOfCompaction, typedIn, typedMessage, writtenInV2 } from './own-messages.ts';
 import { encodeSafePathSegment, LONGEST_TEXT, withAnswerLimit, type OpenCodeServer } from './session-controls.ts';
-import { isStoppedV2, putMessage, putSecondMessage, type RunningOpenCode } from './stored-conversations.ts';
+import { isStoppedV2, putMessage, putSecondMessage, type LeftInStore, type RunningOpenCode } from './stored-conversations.ts';
 import { readNewestMessage, readV2Message, readV2MessagesAfter } from './v2-missed.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -206,10 +206,12 @@ export function readAddedV1(asked: AddedQuestion): Promise<AddedMessages> {
       } else if (last) {
         // What OpenCode wrote itself, as the report of a helper, belongs to the reply before.
         byMessage.set(id, last);
+        if (parts.some(isHelperReport)) last.replies.push(message);
       }
     }
     return { written, hasRest };
   };
+  const left: LeftInStore = new Map();
   return readAdded<OpenCodeMessage>({
     after: async (place) => newMessagesV1(asked, place),
     one: async (id) => {
@@ -220,7 +222,7 @@ export function readAddedV1(asked: AddedQuestion): Promise<AddedMessages> {
     about: ({ info }) => info,
     sort,
     isAtWork: ({ replies }) => isCutShort(replies),
-    put: (said, { info, parts }, planId) => putMessage(said, info, parts, cwd, planId),
+    put: (said, { info, parts }, planId) => putMessage(said, info, parts, cwd, planId, left),
   }, known);
 }
 
@@ -274,6 +276,8 @@ export function readAddedV2({
         if (!isThere && typedMessage(id, writtenInV2(message))) written.push({ question: message, replies: [], last: message });
       } else if (message['type'] !== 'assistant') {
         if (last && !isBehindOurs) last.last = message;
+        // It can tell how a command ended that a reply before went on with.
+        last?.replies.push(message);
       } else if (!isUnsure && !isKnown(id)) {
         // The other program can answer a message of GoodVibes as well, when that comes while it is at work.
         if (last) last.last = message;
@@ -283,6 +287,7 @@ export function readAddedV2({
     }
     return { written, hasRest };
   };
+  const left: LeftInStore = new Map();
   return readAdded<Fields>({
     after: async (place) => {
       const isEnd = (message: Fields): boolean => isBefore(place, message['id'], createdAt(message));
@@ -294,7 +299,7 @@ export function readAddedV2({
     sort,
     isAtWork: ({ last }) => isAtWorkV2(last),
     isStopped: ({ last }) => isStoppedV2(last),
-    put: (said, message, planId) => putSecondMessage(said, message, cwd, planId),
+    put: (said, message, planId) => putSecondMessage(said, message, cwd, planId, left),
   }, known);
 }
 

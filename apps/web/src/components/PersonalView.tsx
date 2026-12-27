@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
   loadCalendars,
@@ -145,6 +145,7 @@ export function PersonalView(props: {
   const [ownerName, setOwnerName] = useTyped('ownerName', '');
   const [ownerEmail, setOwnerEmail] = useTyped('ownerEmail', '');
   const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
+  const zonesId = useId();
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const storedOwnerRef = useRef(storedOwner);
@@ -834,7 +835,8 @@ export function PersonalView(props: {
                 </div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
-                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" list={zonesId} value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
+                <datalist id={zonesId}>{Intl.supportedValuesOf('timeZone').map((zone) => <option key={zone} value={zone} />)}</datalist>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
-import { chatsOf, defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
@@ -515,6 +515,9 @@ export class OwnerProfileStore {
     const email = field(input.email, stored?.email);
     const phone = field(input.phone, stored?.phone);
     const timezone = field(input.timezone, stored?.timezone);
+    if (input.timezone !== undefined && timezone !== undefined && !isTimeZone(timezone)) {
+      throw new Error('There is no such time zone. Write the time zone like Europe/Berlin.');
+    }
     const aliases = input.aliases === undefined
       ? [...(stored?.aliases ?? [])]
       : [...new Set(input.aliases.map((a) => a.trim()).filter(Boolean))];

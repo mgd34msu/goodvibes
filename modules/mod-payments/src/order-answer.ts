@@ -37,6 +37,12 @@ export interface OrderReading {
 export const PAID_RE =
   /\bpayment\s+(?:(?:was|is|has\s+been)\s+)?(?:successful|successfully|complete|completed|received|approved|accepted)\b|\b(?:successfully|you(?:['’]ve|\s+have)?)\s+paid\b|\bzahlung\s+(?:war\s+|ist\s+)?erfolgreich\b|\bpaiement\s+(?:a\s+été\s+)?(?:réussi|accepté|effectué)|\bpago\s+(?:realizado|completado|aceptado)\b|\bpagamento\s+(?:completato|riuscito|effettuato)\b|\bbetaling\s+(?:is\s+)?(?:gelukt|geslaagd)\b/i;
 
+/** A shop also writes what happens "once your payment is received", so there a sentence has to say just that and nothing else. */
+const PAID_AT_SHOP_RE = new RegExp(
+  `^[^\\p{L}?]*(?:(?:thank\\s+you|thanks|success|merci|danke|vielen\\s+dank|gracias|grazie|bedankt)[^\\p{L}?]+)?(?:(?:your|the|ihre|die|votre|le|su|el|il|uw|je|de)\\s+)?(?:${PAID_RE.source})(?:[^\\p{L}?]*$|[^\\p{L}?]+(?:and|thank|thanks|we|und|et|y|e|en)\\b)`,
+  'iu',
+);
+
 /**
  * Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome.
  * `isService` is for what a payment service shows in the shop's place.
@@ -74,7 +80,8 @@ export function readOrderAnswer(title: string, text: string, isService = false):
   if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed' };
   if (hasActiveVerificationChallenge) return { status: 'verification_required' };
   if (hasActivePaymentFailure) return { status: 'failed' };
-  if (isService && !hasNegatedConfirmation && !hasFailureOrVerifyTitle && PAID_RE.test(combined)) return { status: 'confirmed' };
+  const isPaid = isService ? PAID_RE.test(combined) : combined.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
+  if (isPaid && !hasNegatedConfirmation && !hasFailureOrVerifyTitle) return { status: 'confirmed' };
   const hasOrderRefConfirmation =
     !hasNegatedConfirmation
     && !hasFailureOrVerifyTitle

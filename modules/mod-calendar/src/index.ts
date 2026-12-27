@@ -2254,9 +2254,12 @@ export class CalendarStore {
     this.assertNotDisposed();
     const res = await this.accounts.fetchSubscriptionIcs(subscriptionId, { deferCommit: true });
     this.assertNotDisposed();
-    if (res.notModified || !res.icsPieces?.length) return { notModified: true, imported: 0 };
-    const pieces = res.icsPieces;
+    if (res.notModified) return { notModified: true, imported: 0 };
+    const pieces = res.icsPieces ?? [];
     const survey = await surveyIcs(pieces);
+    if (!survey.isCalendar) {
+      throw new CalendarSyncError('refused', 'What the server of this feed gives is not a calendar. Open the address in a browser to see what it is, or follow the feed again with its new address.');
+    }
     if (survey.events > MAX_CALENDAR_EVENTS) throw tooManyEventsError(`"${res.label}"`, survey.events);
     return this.notice.after(async () => {
       const { imported, storedIds } = await this.storeIcs(pieces, survey, {
@@ -2270,7 +2273,7 @@ export class CalendarStore {
         if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
       }
       // Without its etag, a feed that broke off is read again at the next sync.
-      slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined));
+      slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined, res.movedTo));
       return { notModified: false, imported };
     });
   }

@@ -97,7 +97,7 @@ export const QUESTION_HINT = 'Type a number or an answer, or n to decline.';
 /** The same for a secret, where the terminal shows what is typed into the line. */
 export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the answer, hidden, or n to decline.';
 
-/** The answers given so far to a card's questions, which are asked one after the other. */
+/** The answers given so far to a card's questions, which are asked one after the other. They stay until all of them have arrived. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
 
 /** A text with the lines it was written in. Of several empty ones, one is left, and none at the beginning. */
@@ -174,23 +174,14 @@ export function takeQuestionLine(
   const questions = card.questions ?? [];
   const given = progress.get(card.id) ?? [];
   const question = questions[given.length];
-  if (!question) {
-    progress.delete(card.id);
-    return { kind: 'send', approved: false };
-  }
+  if (!question) return { kind: 'send', approved: false };
   const parsed = isExact && rawLine ? { answer: { options: [], text: rawLine } } : parseQuestionAnswer(question, rawLine);
   if ('invalidReason' in parsed) return { kind: 'invalid', reason: parsed.invalidReason };
-  if ('declined' in parsed) {
-    progress.delete(card.id);
-    return { kind: 'send', approved: false };
-  }
+  if ('declined' in parsed) return { kind: 'send', approved: false };
   const answers = [...given, parsed.answer];
-  if (answers.length < questions.length) {
-    progress.set(card.id, answers);
-    return { kind: 'next' };
-  }
-  progress.delete(card.id);
-  return { kind: 'send', approved: true, answers };
+  if (answers.length === questions.length) return { kind: 'send', approved: true, answers };
+  progress.set(card.id, answers);
+  return { kind: 'next' };
 }
 
 /** Shared slash-command handler for `/panels` (opens TUI Panels modal when argumentless). */

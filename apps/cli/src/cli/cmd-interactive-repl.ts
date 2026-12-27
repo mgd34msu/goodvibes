@@ -2210,9 +2210,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               ...(step.answers ? { answers: step.answers } : {}),
             });
             approvalShownAtById.delete(card.id);
+            questionProgress.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
             writeInlineErr(failedLine("Your answer didn't arrive", err));
+            // The question is still there, and so is what was typed.
+            if (openQuestionCard()?.id === card.id) {
+              correctLine(line);
+              return;
+            }
           }
         }
         safePrompt();

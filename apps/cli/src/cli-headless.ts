@@ -693,8 +693,16 @@ export async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
-    /** What the reply said before the user paused it elsewhere. */
-    let beforePause = '';
+    /** What the reply said each time before the user paused it elsewhere. */
+    const beforePause: string[] = [];
+    /** The turn that a pause cut off, until another one goes on with it. */
+    let pausedTurnId: string | undefined;
+    /** What has come of the turn that runs. */
+    let written = '';
+    /** The next text goes on after one that was cut off, so it does not follow it on the same line. */
+    let isAfterCut = false;
+    /** The whole reply, with this as its last part. */
+    const wholeReply = (last: string): string => [...beforePause, last].filter(Boolean).join('\n\n');
     let modelTurnsObserved = 0;
     const activeToolWave = new Set<string>();
     const settledToolCalls = new Set<string>();
@@ -769,6 +777,7 @@ export async function executeHeadlessRun(
     const bufferedChildEnvelopes: EventEnvelope[] = [];
     const childFailures: string[] = [];
     let pendingParentCompletion: { readonly finalContent: string } | null = null;
+    const replySoFar = (): string => pendingParentCompletion?.finalContent ?? wholeReply(written);
     const isTargetTurnActive = (): boolean =>
       sendResolved && (!queuedMessageId || targetTurnId !== undefined);
 
@@ -1089,12 +1098,14 @@ export async function executeHeadlessRun(
       }
     };
 
-    const emitCancelled = (content = ''): void => {
-      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content });
-      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}Stopped before the end.\n`);
+    const emitCancelled = (content: string, why = 'Stopped before the end.'): void => {
+      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content, error: why });
+      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}${stripAllAnsi(why)}\n`);
     };
+    const endCancelled = (content: string, why?: string): void =>
+      finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(content, why));
 
-    const onSignal = (): void => cancelAndFinish('cancelled', emitCancelled, true);
+    const onSignal = (): void => cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 
@@ -1145,12 +1156,20 @@ export async function executeHeadlessRun(
         return;
       }
 
+      // After a pause, or for a message sent from elsewhere, the reply goes on in another turn.
+      if (env.event.type === 'turn.started' && !targetTurnId) {
+        targetTurnId = env.event.turnId;
+        pausedTurnId = undefined;
+      }
       const evTurnId = extractEventTurnId(env.event);
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
+      if (env.event.type === 'turn.delta') written += env.event.delta;
       if (parsed.output === 'stream-json') {
         out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
+        if (isAfterCut && emittedTextDelta) out('\n\n');
+        isAfterCut = false;
         emittedTextDelta = true;
         out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
       }
@@ -1248,7 +1267,7 @@ export async function executeHeadlessRun(
         }
         answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
-        const finalContent = beforePause + (env.event.content ?? '');
+        const finalContent = wholeReply(env.event.content ?? '');
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
           finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1322,14 +1341,16 @@ export async function executeHeadlessRun(
         settleParentCompletion(finalContent);
       } else if (env.event.type === 'turn.cancelled' && (env.event.isSteered || env.event.isPaused)) {
         // Stopped for an instruction sent from elsewhere, or paused there, it goes on in the next turn.
-        if (env.event.isPaused && env.event.partialContent) {
-          beforePause += `${env.event.partialContent}\n\n`;
-          if (parsed.output === 'text' && emittedTextDelta) out('\n\n');
+        if (env.event.isPaused) {
+          beforePause.push(env.event.partialContent);
+          pausedTurnId = env.event.turnId;
         }
+        written = '';
+        isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
-        const partialContent = env.event.partialContent;
-        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(partialContent));
+        // One that is stopped while it is paused has been written down already.
+        endCancelled(wholeReply(env.event.turnId === pausedTurnId ? '' : env.event.partialContent));
       } else if (env.event.type === 'turn.failed') {
         const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);

@@ -45,7 +45,7 @@ export const OPENCODE_LAST_STOP_MS = 2_000;
 /** How often a server that is ending a reply is asked whether it has. */
 export const OPENCODE_STOP_CHECK_MS = 200;
 /** JavaScript has no longer texts. */
-export const LONGEST_TEXT = 2 ** 29 - 24;
+const LONGEST_TEXT = 2 ** 29 - 24;
 const MAX_MODELS_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_SMALL_JSON_BYTES = 64 * 1024;
 const MAX_REASON_CHARS = 300;

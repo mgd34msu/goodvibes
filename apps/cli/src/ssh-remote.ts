@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
-import { NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
+import { NdjsonLineBuffer, tooLargeText } from '@goodvibes/driver-core';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
+  readJsonLine,
   SILENCE_MS,
   spawnContainedProcess,
   stripDynamicLinkerEnv,

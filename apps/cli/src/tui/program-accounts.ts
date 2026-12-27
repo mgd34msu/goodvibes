@@ -10,6 +10,7 @@ import {
   beginProgramSetup,
   changeProgramAccount,
   followProgramSetup,
+  followProgramSignIn,
   lastProgramModels,
   loadProgramAccount,
   loadProgramAccounts,
@@ -20,10 +21,11 @@ import {
   signOutOfProgram,
 } from '@goodvibes/client-runtime';
 import {
-  ACCOUNT_STATE_LABELS,
   accountNameProblem,
+  accountStateLabel,
   fieldProblem,
   isAccountOn,
+  isSigningIn,
   movedOrder,
   programAccountLine,
   programKey,
@@ -44,6 +46,7 @@ import {
   type ProgramRef,
   type ProgramSetup,
   type ProgramSetupJob,
+  type ProgramSignIn,
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
@@ -62,6 +65,7 @@ import {
   type Row as PagesRow,
   type View as PagesView,
 } from './pages.ts';
+import { cancelledSignIn } from './program-sign-in.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 type AccountPage =
@@ -96,6 +100,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
   readonly installs: Map<string, ProgramSetupJob>;
+  /** The ids of those whose end is waited for. */
+  readonly signIns: Set<string>;
   agents?: readonly PublicAgent[] | undefined;
   /** The program that is selected as soon as the list is there. */
   wanted?: string | undefined;
@@ -141,10 +147,28 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
   async readStatus(account: ProgramRef): Promise<void> {
     this.screen.asked.add(keyOf(account));
-    await loadProgramAccount(this.call, account, (status) => {
-      this.screen.statuses.set(keyOf(account), status);
+    const status = await loadProgramAccount(this.call, account, (read) => {
+      this.screen.statuses.set(keyOf(account), read);
       this.actions.renderNow();
     }, () => this.isOver());
+    if (status?.signIn && isSigningIn(status)) void this.followSignIn(account, status.signIn).catch(() => {});
+  }
+
+  /** The account is asked again once its sign-in is over, wherever that runs. */
+  private async followSignIn(account: ProgramRef, signIn: ProgramSignIn): Promise<void> {
+    const { signIns } = this.screen;
+    if (signIns.has(signIn.id)) return;
+    signIns.add(signIn.id);
+    await followProgramSignIn(this.call, signIn, () => {}, this.isOver);
+    if (!this.isOver()) await this.readStatus(account);
+  }
+
+  cancelSignIn(account: ProgramRef, id: string): void {
+    this.attempt(async () => {
+      const said = await cancelledSignIn(this.call, id);
+      await this.readStatus(account);
+      this.say(said);
+    });
   }
 
   /** A program that does not answer is no reason to leave the others out. */
@@ -325,7 +349,7 @@ function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccou
           id: keyOf(account),
           label: account.name,
           ...(account.isOn && status?.version ? { detail: status.version } : {}),
-          right: !account.isOn ? 'off' : account.problem ? 'cannot be used' : status ? ACCOUNT_STATE_LABELS[status.state] : '',
+          right: !account.isOn ? 'off' : account.problem ? 'cannot be used' : status ? accountStateLabel(status) : '',
           isMuted: !account.isOn || status?.state === 'not-installed',
           run: (visit) => visit.open({ at: 'account', account }),
         };
@@ -385,7 +409,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
   const project = tui.client.getState().projects.find(({ id }) => id === projectId);
   const lines: PageLine[] = account.isOn
     ? [
-        ...(status ? [{ text: [programAccountLine(status), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
+        ...(status ? [{ text: [programAccountLine(status).replace(/\.$/, ''), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
         ...(limits.length > 0
           ? [{ text: `Limits: ${limits.map(({ label, usedPct }) => `${label} ${usedPct === undefined ? 'ok' : `${Math.round(usedPct)}% used`}`).join(', ')}` }]
           : []),
@@ -393,6 +417,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
       ]
     : [{ text: 'This program is off. No conversation can use it.' }];
   const install = account.isOn ? screen.installs.get(key) : undefined;
+  const signIn = status && isSigningIn(status) ? status.signIn : undefined;
   const canInstall = account.isOn && !install && status?.state === 'not-installed' && !account.fields['path'] && canBeInstalled(account);
   return {
     title: account.name,
@@ -402,8 +427,13 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
       ...(install?.canCancel
         ? [{ id: 'stop-install', label: `Stop the ${install.kind === 'install' ? 'installation' : 'update'}`, decides: true, run: (visit: AccountsVisit) => visit.stopInstall(account) }]
         : []),
+      ...(account.isOn && signIn
+        ? [signIn.isElsewhere
+            ? { id: 'cancel-sign-in', label: 'Cancel the sign-in', decides: true, run: (visit: AccountsVisit) => visit.cancelSignIn(account, signIn.id) }
+            : { id: 'sign-in', label: 'Go on with the sign-in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
+        : []),
       ...(account.isOn && status && status.methods.length > 0
-        ? [{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
+        ?[{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
         : []),
       ...(account.isOn && status?.canSignOut
         ? [{ id: 'sign-out', label: 'Sign out…', run: (visit: AccountsVisit) => visit.open({ at: 'sign-out', account }) }]
@@ -835,6 +865,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     asked: new Set(),
     limits: new Map(),
     installs: new Map(),
+    signIns: new Set(),
     models: new Map(),
     search: '',
     wanted,

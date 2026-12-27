@@ -1,5 +1,5 @@
 /** The messages of a program or a server, put together from the pieces they come in. */
-import { hasRoomForText, roomForGrowing } from './free-memory.ts';
+import { hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 import { sizeText } from './free-space.ts';
 import { boundedPieces, jsonOfAnswer, TooLargeError } from './ssrf.ts';
 
@@ -21,6 +21,11 @@ const ALWAYS_KEPT = 16 * 1024 * 1024;
 
 /** Whether a text of this length can be kept and read. */
 export const hasRoom: RoomFor = (chars) => chars <= ALWAYS_KEPT || hasRoomForText(chars);
+
+/** For who made a call that there was no room for, or for a program that did. */
+export const noRoomText = (chars: number): string => `This has ${sizeText(chars)} or more, ${
+  chars < LONGEST_TEXT ? 'too much for the free memory of the computer GoodVibes runs on' : `and GoodVibes can take in ${sizeText(LONGEST_TEXT)} at once`
+}.`;
 
 /** Counts what is kept of something that goes on and on, and fails when the free memory has no room for more. */
 export class KeptInMemory {

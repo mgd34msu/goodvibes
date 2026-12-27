@@ -1,7 +1,7 @@
 /** Reads what OpenCode has stored. The messages of a long conversation come to hundreds of megabytes, so they are read in pages. */
-import { isLongJson, parseLongJson, type KnownPosition } from '@goodvibes/driver-core';
-import { readBoundedTextStrict, TooLargeError } from '@goodvibes/sandbox';
-import { discardBody, LONGEST_TEXT, refusalOf, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
+import type { KnownPosition } from '@goodvibes/driver-core';
+import { isLongJson, parseLongJson, readBoundedTextStrict, readFittingText, TooLargeError } from '@goodvibes/sandbox';
+import { discardBody, refusalOf, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -36,7 +36,8 @@ export interface OpenCodeAnswer {
 
 export interface GetOptions {
   readonly query: Readonly<Record<string, string | number | undefined>>;
-  readonly maxBytes: number;
+  /** Without it, an answer can be of any size that there is memory for. */
+  readonly maxBytes?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -50,7 +51,8 @@ export async function getFromOpenCode(server: OpenCodeServer, path: string, { qu
     return undefined;
   }
   if (!response.ok) throw new Error(await refusalOf(response));
-  const text = await readBoundedTextStrict(response, maxBytes, 'The answer of OpenCode');
+  const what = 'The answer of OpenCode';
+  const text = maxBytes === undefined ? await readFittingText(response, what) : await readBoundedTextStrict(response, maxBytes, what);
   return { body: isLongJson(text) ? await parseLongJson(text) : JSON.parse(text), headers: response.headers, bytes: text.length };
 }
 
@@ -85,7 +87,7 @@ export class PagedMessages {
     while (true) {
       const limit = this.atOnce;
       try {
-        const answer = await this.get({ ...query, limit }, limit === 1 ? LONGEST_TEXT : PAGE_BYTES);
+        const answer = await this.get({ ...query, limit }, limit === 1 ? undefined : PAGE_BYTES);
         this.atOnce = Math.min(limit * 2, this.mostAtOnce);
         return { answer, limit };
       } catch (err) {
@@ -96,10 +98,10 @@ export class PagedMessages {
   }
 
   whole(query: GetOptions['query']): Promise<OpenCodeAnswer | undefined> {
-    return this.get(query, LONGEST_TEXT);
+    return this.get(query);
   }
 
-  private get(query: GetOptions['query'], maxBytes: number): Promise<OpenCodeAnswer | undefined> {
+  private get(query: GetOptions['query'], maxBytes?: number): Promise<OpenCodeAnswer | undefined> {
     return getFromOpenCode(this.server, this.path, { query, maxBytes, signal: this.signalOf?.() });
   }
 }

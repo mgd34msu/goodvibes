@@ -919,22 +919,21 @@ function canonicalizeTunnelPath(rawPath: string): {
   }
 }
 
-function isStepUpChallengeMintRequest(req: {
-  readonly method: string;
-  readonly pathname: string;
-  readonly body?: Uint8Array | undefined;
-}): boolean {
-  const method = req.method.trim().toUpperCase();
-  if (req.pathname === STEP_UP_CHALLENGE_MINT_PATH) return method === 'POST';
-  if (req.pathname === '/api/rpc' && method === 'POST' && req.body && req.body.byteLength > 0) {
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as { method?: unknown };
-      return parsed?.method === 'stepup.challenge.mint';
-    } catch {
-      return false;
-    }
+interface SentCall {
+  readonly method?: unknown;
+  readonly params?: unknown;
+  readonly stepUpAssertion?: unknown;
+}
+
+/** The call that a request to `/api/rpc` makes. Undefined for one that can't be read, which is refused where it would be done. */
+function sentCall({ call, body }: { readonly call?: unknown; readonly body?: Uint8Array | undefined }): SentCall | null | undefined {
+  if (call !== undefined) return call as SentCall | null;
+  if (!body || body.byteLength === 0) return undefined;
+  try {
+    return JSON.parse(new TextDecoder().decode(body)) as SentCall | null;
+  } catch {
+    return undefined;
   }
-  return false;
 }
 
 /**
@@ -949,6 +948,7 @@ export function wrapDispatchWithStepUp(
     readonly canonicalHeaders?: Headers | undefined;
     readonly requestContext?: Map<string, unknown> | undefined;
     readonly body?: Uint8Array | undefined;
+    readonly call?: unknown;
     readonly signal: AbortSignal;
   }) => Promise<DaemonLocalResponse>,
   gate: StepUpDispatchGate,
@@ -959,6 +959,8 @@ export function wrapDispatchWithStepUp(
   readonly path: string;
   readonly headers: Record<string, string>;
   readonly body?: Uint8Array | undefined;
+  /** The call to `/api/rpc`, when it was read already. It stands in the place of the body then. */
+  readonly call?: unknown;
   readonly signal: AbortSignal;
 }) => Promise<DaemonLocalResponse> {
   return async (req) => {
@@ -1086,28 +1088,18 @@ export function wrapDispatchWithStepUp(
     let bindingPath = pathname;
     let rpcSessionId: string | undefined;
     let rpcBodyStepUpAssertion: string | undefined;
-    if (pathname === '/api/rpc' && normalizedMethod === 'POST' && req.body && req.body.byteLength > 0) {
-      try {
-        const parsedBody = JSON.parse(new TextDecoder().decode(req.body)) as {
-          method?: unknown;
-          params?: unknown;
-          stepUpAssertion?: unknown;
-        };
-        if (typeof parsedBody?.method === 'string' && parsedBody.method.trim().length > 0) {
-          bindingPath = `/api/rpc/${parsedBody.method.trim()}`;
-        }
-        if (parsedBody?.params && typeof parsedBody.params === 'object' && !Array.isArray(parsedBody.params)) {
-          const sid = (parsedBody.params as Record<string, unknown>)['sessionId'];
-          if (typeof sid === 'string' && sid.trim().length > 0) {
-            rpcSessionId = sid.trim();
-          }
-        }
-        if (typeof parsedBody?.stepUpAssertion === 'string') {
-          rpcBodyStepUpAssertion = parsedBody.stepUpAssertion;
-        }
-      } catch {
-        // Leave bindingPath as canonical pathname; invalid JSON is rejected downstream
+    const call = pathname === '/api/rpc' && normalizedMethod === 'POST' ? sentCall(req) : undefined;
+    if (typeof call?.method === 'string' && call.method.trim().length > 0) {
+      bindingPath = `/api/rpc/${call.method.trim()}`;
+    }
+    if (call?.params && typeof call.params === 'object' && !Array.isArray(call.params)) {
+      const sid = (call.params as Record<string, unknown>)['sessionId'];
+      if (typeof sid === 'string' && sid.trim().length > 0) {
+        rpcSessionId = sid.trim();
       }
+    }
+    if (typeof call?.stepUpAssertion === 'string') {
+      rpcBodyStepUpAssertion = call.stepUpAssertion;
     }
 
     const denyMessage = facts?.authorize
@@ -1131,7 +1123,7 @@ export function wrapDispatchWithStepUp(
 
     // Bootstrap step-up exemption (after authorization):
     // Allow authorized relayed clients to mint a step-up challenge without step-up deadlock
-    if (isStepUpChallengeMintRequest({ method: normalizedMethod, pathname, body: req.body })) {
+    if ((pathname === STEP_UP_CHALLENGE_MINT_PATH && normalizedMethod === 'POST') || call?.method === 'stepup.challenge.mint') {
       return dispatchWithContext();
     }
 

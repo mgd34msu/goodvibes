@@ -1246,6 +1246,7 @@ export function createDefaultOptInCatalog(deps: {
           taintLedger: deps.taintLedger,
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
+          outsideKey,
           secretStore: resolvedSecretPort,
           serverOfToken: deps.serverOfTokenAsync,
           db: deps.db,

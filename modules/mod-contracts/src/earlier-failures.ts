@@ -45,7 +45,8 @@ export function earlierFailures(attempts: readonly ContractAttemptRecord[]): { r
 
 /** A part of what an attempt left, for an agent that reads the rest of a long one. */
 export function readAttempt(attempt: ContractAttemptRecord, from = 0): string {
-  const whole = attemptText(attempt);
+  const isAtWork = attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined;
+  const whole = `${attemptText(attempt)}${isAtWork ? `\nIts session: ${attempt.sessionId}` : ''}`;
   const part = whole.slice(from, from + PER_CALL_CHARS);
   const next = from + part.length;
   return next < whole.length ? `${part}\n[${whole.length - next} characters follow. Read on with from=${next}.]` : part;

@@ -1,8 +1,8 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { failureInWords, firstChars, saysKeyIsForOther, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysKeyIsForOther, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysProviderSetting, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
 import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
-import { endedForSignIn, endedProgram } from '@goodvibes/contracts/programs';
+import { endedForSignIn, endedProgram, saysNoAgent } from '@goodvibes/contracts/programs';
 
 export type TurnFailureCategory =
   | 'auth'
@@ -21,8 +21,8 @@ export interface ClassifiedTurnFailure {
   readonly canRetry: boolean;
   readonly canSwitchModel: boolean;
   readonly canSignIn: boolean;
-  /** The settings that have to do with it: where the model is reached, or what is allowed. */
-  readonly settings?: 'connection' | 'permissions' | undefined;
+  /** The settings that have to do with it: where the model is reached, the agents there are, or what is allowed. */
+  readonly settings?: 'connection' | 'agents' | 'permissions' | undefined;
 }
 
 /** The reply a chat ends with, when it failed. Messages that were sent into it while it was written can stand behind it. */
@@ -99,6 +99,20 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
+  if (saysNoAgent(text)) {
+    return {
+      category: 'model',
+      title: 'This agent is not set up here',
+      guidance: text,
+      rawDetail: text,
+      canRetry: true,
+      // Its other models would be those of the same agent.
+      canSwitchModel: false,
+      canSignIn: false,
+      settings: 'agents',
+    };
+  }
+
   // Before the words below: what a program said last can hold any of them.
   const program = endedProgram(beginning);
   if (program !== undefined) {
@@ -142,10 +156,11 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  if (saysNoProvider(text)) {
+  const isInSettings = saysProviderSetting(reason);
+  if (isInSettings || saysNoProvider(text)) {
     return {
       category: 'model',
-      title: 'No provider for this model',
+      title: isInSettings ? 'Check the settings of the provider' : 'No provider for this model',
       guidance: text,
       rawDetail: text,
       canRetry: true,

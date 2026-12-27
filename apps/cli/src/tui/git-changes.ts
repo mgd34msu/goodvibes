@@ -233,7 +233,7 @@ function describeNoLines(file: FileChanges, isKnownToDiff: boolean, scope: Chang
   return 'No lines changed.';
 }
 
-/** A longer patch is sent without its end: written as JSON, a call has room for 32 MB. */
+/** A longer patch is sent without its end, which would only take time. */
 const MAX_PATCH_CHARS = 8 * 1024 * 1024;
 
 /** What the service is told to undo the first part. When it ends early, the service takes the other lines from Git. */

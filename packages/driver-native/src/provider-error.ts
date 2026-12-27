@@ -1,5 +1,5 @@
 /** What a person reads when a provider refuses a request, or sends something that is no answer. */
-import { answeredWithError, endedTooSoon, leadsElsewhere, providerRefusal, readableErrorBody, refusal, signInRefusal } from '@goodvibes/contracts';
+import { answeredWithError, endedTooSoon, leadsElsewhere, projectRefused, providerRefusal, readableErrorBody, refusal, signInRefusal } from '@goodvibes/contracts';
 import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { readBoundedTextStream } from '@goodvibes/sandbox';
@@ -31,6 +31,12 @@ export async function refusedRequest(who: string, resp: Response, secrets: reado
     retryAfterMs: parseRetryAfterMs(resp.headers.get('retry-after')),
     errorCode: extractErrorCodeFromBody(body),
   });
+}
+
+/** Google Vertex refuses a wrong token with 401. With 403 the project is another one, or lacks something. */
+export function refusedInProject(who: string, project: string, refused: ProviderHttpError): ProviderHttpError {
+  refused.message = projectRefused(who, project, refused.statusCode, readableErrorBody(refused.body));
+  return refused;
 }
 
 /** It says in what it sent, and not by the status of its answer, that it failed. The status is the one its words stand for. */

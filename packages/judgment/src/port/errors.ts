@@ -48,6 +48,7 @@ export const JUDGMENT_FAILURE_REASONS = {
   'input-too-long': 'This is longer than the decision model reads at once. Choose one that reads more.',
   'target-capability': 'This is more than the decision model takes at once. Choose one that takes more.',
   'target-configuration': "The decision model can't be asked with its settings. Check its address, model and format under Settings → Permissions → Decision model.",
+  'cloud-address': 'GoodVibes never connects to the address of the decision model, because clouds keep passwords and keys for their computers at addresses like this one. Set another one under Settings → Permissions → Decision model.',
   'no-credential': "There is no key for the decision model's server. Add one under Settings → Permissions → Decision model.",
   'key-refused': "The decision model's server refused its key. Set another one under Settings → Permissions → Decision model.",
   'truncated-evidence': 'The decision model read only a part, so its answer was not used. Choose one that reads more at once.',

@@ -30,7 +30,6 @@ import { createPreviewRouteHandlers } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
-  MAX_RPC_BODY_BYTES,
   type HttpRouterState,
 } from './http/shared.ts';
 import { heldForSlowClient, keptWhileRead } from './http/unsent.ts';
@@ -44,7 +43,6 @@ const IDLE_SECONDS = 10;
 export {
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
-  MAX_RPC_BODY_BYTES,
   type HttpRequestContext,
 };
 

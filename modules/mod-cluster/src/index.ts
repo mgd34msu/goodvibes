@@ -89,7 +89,7 @@ export interface ClusterNodeRecord {
 }
 
 function validateNodeEndpoint(raw: string): string {
-  return assertSafeServiceBaseUrl(raw, 'cluster node endpoint');
+  return assertSafeServiceBaseUrl(raw, 'the address of the machine');
 }
 
 function parseCapabilitiesJson(raw: string): string[] {
@@ -304,7 +304,7 @@ export class ClusterCoordinator {
     try {
       const resolved = await resolveSafeServiceDestination(
         node.endpoint,
-        `cluster node "${node.label}" endpoint`,
+        `the address of "${node.label}"`,
         { ...(dnsLookupFn ? { dnsLookupFn } : {}), signal: input.signal },
       );
       if (resolved.url.protocol === 'http:') {

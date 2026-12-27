@@ -937,7 +937,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         endpoint: { ...cfg.endpoint, baseURL: 'http://169.254.169.254/latest/meta-data' },
       });
       expect(probeMetadata.ok).toBe(false);
-      expect(probeMetadata.reason).toContain('metadata');
+      expect(probeMetadata.reason).toContain('never connects');
 
       // Single-letter choice keys `['b', 'a']` do not collide with assigned option letters A/B
       const letterBat = defineBattery({

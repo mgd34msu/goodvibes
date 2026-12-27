@@ -21,6 +21,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODE_MEANINGS,
   mayCall,
+  modelFromNowhere,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -1896,6 +1897,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (named) reconcileProviderSelection(nextProvModal, named.id);
       if (opts?.opensConnection && named?.connection) {
         openConnection(tui, actions, nextProvModal, named.connection);
+        return;
+      }
+      if (opts?.opensConnection && named && openProviderForm(tui, actions, nextProvModal, named)) return;
+      const adding = providers.find(({ connection }) => connection === 'new');
+      if (opts?.opensConnection && initialQuery && !named && adding) {
+        nextProvModal.query = '';
+        nextProvModal.statusNotice = modelFromNowhere(initialQuery);
+        reconcileProviderSelection(nextProvModal, adding.id);
+        renderNow();
         return;
       }
       if (opts?.autoConfigure && initialQuery) {

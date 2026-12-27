@@ -4,7 +4,7 @@
  */
 
 import { homedir } from 'node:os';
-import type { ApprovalScope, AutonomyLevel, PermissionMode } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, CallHost, PermissionMode } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
   applyCalibratedRecordsToStakesPorts,
@@ -65,6 +65,7 @@ export class PolicyGate {
   private readonly dataDir?: string | undefined;
   private managedPolicy?: ManagedPolicy | undefined;
   private readonly ruleStore?: PolicyRuleStore | undefined;
+  private readonly findHost: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
   readonly exposure: ExposureTracker;
   readonly taintLedger: UntrustedContentLedger;
@@ -81,8 +82,11 @@ export class PolicyGate {
     readonly calibrationRecords?: readonly GateCalibrationRecord[] | undefined;
     readonly dataDir?: string | undefined;
     readonly calibrationEndpoint?: string | undefined;
+    /** Which SSH host a call goes to, when it is one of a tool for them. */
+    readonly hostOf?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   }) {
     this.jev = options?.jev;
+    this.findHost = options?.hostOf;
     this.dataDir = options?.dataDir;
     this.calibrationEndpoint = options?.calibrationEndpoint;
     if (options?.calibrationRecords !== undefined) {
@@ -563,6 +567,7 @@ export class PolicyGate {
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     readonly covers?: string | undefined;
+    readonly host?: string | undefined;
     readonly inAdvance?: boolean | undefined;
     readonly action: 'allow' | 'deny';
   }): boolean {
@@ -599,7 +604,19 @@ export class PolicyGate {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ): RememberedRule | undefined {
-    return matchRulesFromList(this.remembered, req, filterAction, precomputed);
+    return matchRulesFromList(this.rulesWhereItRuns(req), req, filterAction, precomputed);
+  }
+
+  /** The SSH host this call goes to. */
+  hostOf({ toolName, rawInput }: PolicyRequest): CallHost | undefined {
+    return rawInput && this.findHost?.(toolName, rawInput);
+  }
+
+  /** The rules without those that are for another SSH host than the one this call goes to. */
+  private rulesWhereItRuns(req: PolicyRequest): readonly RememberedRule[] {
+    if (this.remembered.every(({ host }) => host === undefined)) return this.remembered;
+    const address = this.hostOf(req)?.address;
+    return this.remembered.filter(({ host }) => host === undefined || host === address);
   }
 
   /**
@@ -637,8 +654,9 @@ export class PolicyGate {
   ): RememberedRule | undefined {
     const tool = req.toolName.trim().toLowerCase();
     let same: KeptAnswer | undefined;
-    for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
-      const rule = this.remembered[i]!;
+    const rules = this.rulesWhereItRuns(req);
+    for (let i = rules.length - 1; i >= 0; i -= 1) {
+      const rule = rules[i]!;
       if (!rule.matchKey || rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
       if (isFromCard && rule.inAdvance) continue;
       if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;

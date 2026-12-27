@@ -665,12 +665,10 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 }
 
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
-/** What a client may send in one message. */
-export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
-/** What the service sends in one message at most. A browser holds little more than this in one text. */
-export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
+/** What goes in one message at most, either way. A browser holds little more than this in one text. */
+export const WEBSOCKET_MAX_MESSAGE_CHARS = 500 * 1024 * 1024;
 
-export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 export const WsChunkFrameSchema = z.object({
   type: z.literal('chunk'),
@@ -823,6 +821,14 @@ export interface OpenedFile extends FoundFile {
   readonly close: () => void;
 }
 
+/** The SSH host a call of a tool goes to. */
+export interface CallHost {
+  /** Who signs in where. What the user allows or refuses there for longer than once counts for this. */
+  readonly address: string;
+  /** What the user calls it. */
+  readonly name: string;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -842,6 +848,8 @@ export interface ModuleToolRegistration {
    * is turned away before the user would be asked about it.
    */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
+  /** For a tool with commands that run on SSH hosts: on which one this call does. */
+  readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

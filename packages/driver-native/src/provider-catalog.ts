@@ -1,4 +1,4 @@
-import type { KeyHold, KeyPlace, ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
+import { firstChars, type KeyHold, type KeyPlace, type ProviderAccess, type ProviderSetting, type ReasoningEffort } from '@goodvibes/contracts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -8,6 +8,8 @@ interface NeededToo extends Pick<ProviderSetting, 'key' | 'label' | 'help'> {
   readonly variables: readonly string[];
   /** What is used when nothing names one. */
   readonly usual?: string | undefined;
+  /** Why this can't be one, in a sentence. */
+  readonly problemOf: (value: string) => string | undefined;
 }
 
 export interface BuiltinProviderSpec {
@@ -74,12 +76,24 @@ export const VERTEX_PROJECT = 'GOOGLE_VERTEX_PROJECT_ID';
 export const VERTEX_REGION = 'GOOGLE_VERTEX_REGION';
 export const BEDROCK_REGION = 'BEDROCK_REGION';
 
+export const problemOfRegion = (region: string): string | undefined =>
+  (/^[a-z0-9-]+$/i.test(region)
+    ? undefined
+    : `"${firstChars(region, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5.`);
+
+/** Finds the name of a project where its ID belongs. */
+export const problemOfProject = (id: string): string | undefined =>
+  (/^[a-z0-9][a-z0-9.:-]*$/i.test(id)
+    ? undefined
+    : `"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456.`);
+
 const AT_BEDROCK: readonly NeededToo[] = [{
   key: BEDROCK_REGION,
   label: 'Region',
   help: 'As Amazon writes it, such as eu-central-1.',
   variables: ['AWS_REGION', 'AWS_DEFAULT_REGION'],
   usual: 'us-east-1',
+  problemOf: problemOfRegion,
 }];
 
 const AT_VERTEX: readonly NeededToo[] = [
@@ -88,6 +102,7 @@ const AT_VERTEX: readonly NeededToo[] = [
     label: 'Project ID',
     help: 'The ID of your Google Cloud project, not its name.',
     variables: ['ANTHROPIC_VERTEX_PROJECT_ID', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_PROJECT_ID'],
+    problemOf: problemOfProject,
   },
   {
     key: VERTEX_REGION,
@@ -95,6 +110,7 @@ const AT_VERTEX: readonly NeededToo[] = [
     help: 'As Google writes it, such as us-east5 or global.',
     variables: ['GOOGLE_CLOUD_LOCATION', 'CLOUD_ML_REGION'],
     usual: 'global',
+    problemOf: problemOfRegion,
   },
 ];
 

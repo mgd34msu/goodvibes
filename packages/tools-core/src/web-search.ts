@@ -202,7 +202,7 @@ function searxng(address: string, query: string, limit: number): SearchService {
     ask: async ({ signal, fetchImpl, dnsLookupFn }) => {
       if (!isUrl) throw new Error('The address of SearXNG has to look like https://searx.example.com (SEARXNG_URL)');
       const isReal = fetchImpl === fetch;
-      const { url, addresses } = await resolveSafeServiceDestination(address, 'SEARXNG_URL', {
+      const { url, addresses } = await resolveSafeServiceDestination(address, 'the address of SearXNG (SEARXNG_URL)', {
         allowQuery: true,
         preserveTrailingSlash: true,
         ...(dnsLookupFn ? { dnsLookupFn } : isReal ? {} : { dnsLookupFn: async () => [], allowUnresolvedDns: true }),

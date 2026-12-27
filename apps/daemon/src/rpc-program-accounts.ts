@@ -44,7 +44,7 @@ export function registerProgramAccountRpcs(
       readAgain: z.boolean().optional(),
     }).optional(),
     handler: async (p): Promise<ProgramAccountList> => {
-      await programAccounts.readReferences(p?.readAgain === true);
+      programAccounts.lookAtReferences(p?.readAgain);
       return { accounts: programAccounts.list(), machine: sink.computerName() ?? hostname(), shortening: programAccounts.shortening() };
     },
   });

@@ -1,9 +1,9 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import { browserHome } from './browser-home.ts';
+import { browserHome, WITHOUT_NAMESPACES } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
@@ -36,7 +36,7 @@ import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import type { FoldersNotToChange } from './refused-changes.ts';
 import { toolPlaces } from './run-later.ts';
 import { rulesInFile } from './seatbelt-start.ts';
-import { showWay, type SharedTmp } from './session-folder.ts';
+import { openSockets, showWay, type SharedTmp } from './session-folder.ts';
 import { closedIn, closedNamesIn, type GitFolder, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
@@ -777,7 +777,10 @@ export function buildLandlockWrappedCommand(
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
-  const ownBrowserHome = options.ownHome ? {} : browserHome(tmpTarget);
+  /** Only a helper that is asked can write down for the command who it is in a user namespace. */
+  const forBrowsers = (): Readonly<Record<string, string>> => (options.ownHome
+    ? {}
+    : { ...browserHome(tmpTarget), ...(options.helper && (held.size > 0 || options.shared) ? {} : WITHOUT_NAMESPACES) });
   const later = options.gitCommand?.later;
   // What can be written to as a whole has nothing in it that is closed for another reason.
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));
@@ -794,7 +797,7 @@ export function buildLandlockWrappedCommand(
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
     tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...ownBrowserHome, ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
     ...(!bun ? {} : takesLibrary ? { preload: bun.library } : { beforeBun: join(bun.place, BUN_SCRIPTS) }),
   });
@@ -859,7 +862,7 @@ export function buildLandlockWrappedCommand(
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
-      ...Object.entries(ownBrowserHome).map(([name, value]) => ['set', `${name}=${value}`] as const),
+      ...Object.entries(forBrowsers()).map(([name, value]) => ['set', `${name}=${value}`] as const),
       ...(options.settingsCover
         ? [['cover', options.settingsCover.file] as const, ...[...options.settingsCover.places].filter((path) => existsSync(path)).map((path) => ['covered', path] as const)]
         : []),
@@ -884,7 +887,7 @@ export function buildLandlockWrappedCommand(
             ['names', options.shared.names] as const,
             ['taken', options.shared.taken] as const,
             ...(options.shared.memory ? [['list', options.shared.memory] as const, ['memory', options.shared.memory] as const] : []),
-            ...placeForTmux(tmpTarget, join(options.shared.path, `goodvibes-tmux-${Bun.hash(options.shared.names).toString(36)}`)),
+            ...placeForTmux(tmpTarget, options.shared),
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]
@@ -914,16 +917,11 @@ export function buildLandlockWrappedCommand(
  * Where a command finds the sockets of tmux: the person's own one if that is running, unless the session has started one. A
  * command can't make a new one in `/tmp` by the usual name. No path to a socket is longer than 107 bytes.
  */
-function placeForTmux(tmp: string, inTmp: string): readonly LandlockEntry[] {
+function placeForTmux(tmp: string, shared: SharedTmp): readonly LandlockEntry[] {
   const socketIn = (folder: string): string => join(folder, `tmux-${process.getuid?.() ?? 0}`, 'default');
-  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : inTmp;
-  let running = '';
-  try {
-    running = readFileSync('/proc/net/unix', 'utf8');
-  } catch {
-    // Then nothing says so.
-  }
+  const place = Buffer.byteLength(socketIn(tmp)) < 108 ? tmp : shared.tmux;
+  const running = openSockets() ?? '';
   const runs = (folder: string): boolean => running.includes(` ${socketIn(folder)}\n`);
   if (!runs(place) && runs(process.env['TMUX_TMPDIR'] || '/tmp')) return [];
-  return [place === tmp ? ['set', `TMUX_TMPDIR=${tmp}`] : ['tmux', inTmp]];
+  return place === tmp ? [['set', `TMUX_TMPDIR=${tmp}`]] : [['tmux', shared.tmux], ['in-use', shared.tmuxInUse]];
 }

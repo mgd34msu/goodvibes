@@ -7,7 +7,7 @@ import {
   isForbiddenMcpEnvName,
   type DriverMcpServerSpec,
 } from '@goodvibes/driver-core';
-import { isCloudMetadataHost } from '@goodvibes/sandbox';
+import { CloudAddressError, isCloudMetadataHost, JsonInOrder } from '@goodvibes/sandbox';
 import {
   ACP_PROTOCOL_VERSION,
   asRecord,
@@ -205,11 +205,8 @@ function parseSessionMcpServers(
           message: `HTTP MCP url for server "${name}" must not contain embedded credentials`,
         };
       }
-      if (!parsedUrl.hostname || isCloudMetadataHost(parsedUrl.hostname)) {
-        return {
-          ok: false,
-          message: `HTTP MCP url host "${parsedUrl.hostname}" for server "${name}" is blocked (cloud metadata endpoint)`,
-        };
+      if (isCloudMetadataHost(parsedUrl.hostname)) {
+        return { ok: false, message: new CloudAddressError(parsedUrl.hostname, undefined, `the address of the MCP server "${name}"`).message };
       }
       const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
       const HEADER_BAD_VALUE_RE = /[\x00-\x08\x0a-\x1f\x7f\r\n]/;
@@ -319,6 +316,7 @@ export function createAcpStdioHost(
 
   let nextServerReqId = 1;
   let disposed = false;
+  const messages = new JsonInOrder();
   const pendingClientResponses = new Map<string, PendingClientResponse>();
   const activePrompts = new Map<string, ActivePromptState>();
   const knownSessions = new Set<string>();
@@ -431,10 +429,12 @@ export function createAcpStdioHost(
       if (!trimmed) return;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(trimmed);
+        const read = messages.read(trimmed);
+        parsed = read instanceof Promise ? await read : read;
       } catch {
         return;
       }
+      if (disposed) return;
       const msg = asRecord(parsed);
       if (!msg) return;
       const id = msg['id'];

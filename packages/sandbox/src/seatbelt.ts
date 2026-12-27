@@ -2,9 +2,11 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
+import { HEADLESS_PROFILES } from './browser-home.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
+import { ofGoodVibes } from './mac-tmp.ts';
 import {
   assertNotForbiddenSystemCwd,
   CLOSED_HOME_SUBPATHS,
@@ -147,11 +149,11 @@ export PATH
 exec "$@"`;
 
 /**
- * What stands before a command in its sandbox: the folder it has to be in, if that was checked, the variables for its Git, the
+ * What stands before a command in its sandbox: the folder it has to be in, if that was checked, variables it gets, the
  * folder of its `git`, and the programs that are shown without the folder they lie in.
  */
-export const seatbeltStart = (cwd: string | undefined, gitVars: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
-  const vars = Object.entries(gitVars).map(([name, value]) => `${name}=${value}`);
+export const seatbeltStart = (cwd: string | undefined, variables: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
+  const vars = Object.entries(variables).map(([name, value]) => `${name}=${value}`);
   return ['/bin/sh', '-c', SEATBELT_START, 'sh', cwd ?? '', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
 };
 
@@ -184,8 +186,17 @@ function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
 const NAMES_IN_PATTERN = 100;
 
 /** A pattern for each part of these names, that each of them fits, with a slash after it. */
-const anyOf = (names: readonly string[]): readonly string[] =>
-  Array.from({ length: Math.ceil(names.length / NAMES_IN_PATTERN) }, (_, i) => `(${names.slice(i * NAMES_IN_PATTERN, (i + 1) * NAMES_IN_PATTERN).map(inPattern).join('|')})/`);
+const anyOf = (names: readonly string[], end = '/'): readonly string[] =>
+  Array.from({ length: Math.ceil(names.length / NAMES_IN_PATTERN) }, (_, i) => `(${names.slice(i * NAMES_IN_PATTERN, (i + 1) * NAMES_IN_PATTERN).map(inPattern).join('|')})${end}`);
+
+/**
+ * Opens the `/tmp` of the computer, except for these names and what is GoodVibes' own. They can still be seen, and connected to:
+ * programs look at a socket before that.
+ */
+const tmpRules = (closed: ReadonlySet<string>): readonly string[] => [
+  '(allow file-read* file-write* (subpath "/private/tmp"))',
+  ...[`${ofGoodVibes()}(/|$)`, ...anyOf([...closed], '(/|$)')].map((names) => `(deny file-read-data file-read-xattr file-write* (regex #"^/private/tmp/${names}"))`),
+];
 
 /**
  * Opens what is in the Git folders of submodules, except for what is closed there. The folders themselves stay as they are. There
@@ -235,7 +246,8 @@ function submoduleRules(submodules: readonly Submodule[], known: Map<string, str
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
  * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
  * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated
- *   private per-UID temp dir (`privateTmpDir` or auto-provisioned private subdir — never shared host `/tmp`), and `/dev/null`
+ *   private per-UID temp dir (`privateTmpDir` or auto-provisioned private subdir), and `/dev/null`; in the shared host `/tmp`
+ *   only to what is not in `closedInTmp`, and nowhere without that
  * - explicitly denies reading or writing sensitive credential/keychain/browser/GoodVibes paths
  * - optionally denies all network access.
  */
@@ -285,6 +297,8 @@ export function buildSeatbeltRules(
     readonly ownProfile?: OwnProfile | undefined;
     /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly isSessionTmp?: boolean | undefined;
+    /** The names in `/tmp` that belong to others (see "mac-tmp.ts"). Without this, all of it is closed. */
+    readonly closedInTmp?: ReadonlySet<string> | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
     /** What the command is known by (see "mac-families.ts"). */
@@ -596,6 +610,7 @@ export function buildSeatbeltRules(
   const profileVariants = (paths: readonly string[] = []): readonly string[] => variantsOf(paths.flatMap((path) => pathsOfProfile(path, realHome)));
   const profileWritable = profileVariants(extra?.ownProfile?.writes);
   const profileReadable = [...profileWritable, ...profileVariants(extra?.ownProfile?.reads)];
+  const headlessProfiles = extra?.ownHome ? [] : variantsOf(homeRoots.flatMap((h) => HEADLESS_PROFILES.map((path) => join(h, path))));
   // They come while the command runs. It can't make one itself, or put another one in its place.
   const secondFolders = macPathVariants(extra?.gitCommand?.later?.dir ?? '').filter(Boolean).map((dir) => `^${inPattern(dir)}/git-[0-9]+`);
 
@@ -628,8 +643,9 @@ export function buildSeatbeltRules(
       ...ownFolderVariants,
     ]),
   ];
+  const writableRoots = extra?.closedInTmp ? [...writableAllowRoots, ...macPathVariants('/tmp')] : writableAllowRoots;
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
-    writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
+    writableRoots.some((root) => isPathStrictlyInside(candidate, root, true));
   const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot), 'file-write*', knownOnDisk);
   productHomeDenyWriteRules.push(...inAnySpellingToo(emittedProductTargets));
   otherDenyWriteRules.push(...inAnySpellingToo(emittedOtherTargets));
@@ -723,6 +739,10 @@ export function buildSeatbeltRules(
     '(allow process-info* (target same-sandbox))',
     '(allow sysctl-read)',
     `(allow mach-lookup ${machLookupExpr})`,
+    // The names under which the processes of a browser find each other. One made from Chromium ends at once when it can't have its own,
+    // and answers nobody there but the processes that it started.
+    ...[String.raw`[.]MachPortRendezvousServer[.][0-9]+$`, String.raw`^org[.]mozilla[.]machname[.]-?[0-9]+$`]
+      .map((name) => `(allow mach-lookup mach-register (global-name-regex #"${name}"))`),
     '(allow ipc-posix-shm*)',
     '(allow ipc-posix-sem*)',
     '(allow pseudo-tty)',
@@ -732,6 +752,8 @@ export function buildSeatbeltRules(
     '(allow file-ioctl)',
     '(allow file-map-executable)',
     '(allow user-preference-read)',
+    // The project can lie in there, or something that is closed. All rules about those come later.
+    ...(extra?.closedInTmp ? tmpRules(extra.closedInTmp) : []),
     ...homeMaskReadDenyRules,
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
@@ -768,6 +790,7 @@ export function buildSeatbeltRules(
     ]),
     ...otherDenyWriteRules,
     ...profileWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...headlessProfiles.flatMap((p) => [wayTo(p), `(allow file-read* file-write* (subpath "${p}"))`]),
     ...ancestorUnlinkDenyRules,
     '(allow system-socket (socket-domain AF_UNIX))',
     ...(isolateNetwork

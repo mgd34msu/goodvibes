@@ -14,10 +14,12 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
+  isSigningIn,
   isSignInLink,
   isSignInOver,
   programAccountLine,
   programKey,
+  SIGN_IN_ELSEWHERE,
   type ProgramAccountStatus,
   type ProgramRef,
   type ProgramSignIn,
@@ -253,7 +255,17 @@ export function SignInSteps(props: {
   const [isAnswering, setAnswering] = useState(false);
   const problem = flow.problem ? <span role="alert" style={{ color: 'var(--warn)', fontSize: 12 }}>{flow.problem}</span> : null;
   if (!signIn || isSignInOver(signIn)) return problem;
-  if (signIn.isElsewhere) return <span className="gv-muted" role="status" style={{ fontSize: 12 }}>A sign-in is running on another device.</span>;
+  if (signIn.isElsewhere) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+        <div className="gv-row-wrap">
+          <span className="gv-muted" role="status">{SIGN_IN_ELSEWHERE}</span>
+          <button type="button" className="gv-btn" onClick={flow.cancel}>Cancel the sign-in</button>
+        </div>
+        {problem}
+      </div>
+    );
+  }
 
   const answer = async (given: SignInAnswer): Promise<boolean> => {
     setAnswering(true);
@@ -418,7 +430,8 @@ export function ProgramAccountCard(props: {
   const line = programAccountLine(status);
   const isSignedIn = status.state === 'signed-in';
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
-  const saysMore = !isRunning && line.toLowerCase() !== ACCOUNT_STATE_LABELS[status.state];
+  // One that has just ended is still running in the status, until that is read again.
+  const saysMore = !isRunning && !isSigningIn(status) && line.toLowerCase() !== ACCOUNT_STATE_LABELS[status.state];
   const ended = flow.signIn ?? status.signIn;
   const failure = !isRunning && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {

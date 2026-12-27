@@ -29,9 +29,9 @@ describe('calls that go in parts', () => {
         restarted = true;
         rpcParts.forget((JSON.parse(new TextDecoder().decode(sent)) as { parts: { id: string } }).parts.id);
       }
-      const call = rpcParts.read(sent);
-      if (!call.ok) return call.refusal;
-      arrived.push(JSON.parse(new TextDecoder().decode(call.body)));
+      const read = await rpcParts.read([sent]);
+      if (!read.ok) return read.refusal;
+      arrived.push(read.call);
       const partBytes = Number(new Headers(init.headers).get(RPC_ANSWER_PART_HEADER));
       return Response.json({ parts: rpcParts.hold(new TextEncoder().encode(JSON.stringify({ ok: true, result: params })), partBytes) });
     };

@@ -283,7 +283,10 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
-  /** The provider that is looked for is opened when it is a connection of one's own; the others are only shown. */
+  /**
+   * The provider that is looked for is the one of a chat's model. It is opened when it is a connection of one's own or
+   * needs more than a key; the others are only shown, and one that is gone can be added again.
+   */
   readonly opensConnection?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
   readonly signInTo?: ProgramRef | undefined;
@@ -1391,10 +1394,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
-        const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string }> }>('permissions.rules.list', {});
+        const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string; host?: string }> }>('permissions.rules.list', {});
         if (res.rules.length === 0) { ctx.write('There are no rules yet.\n'); return; }
         for (const r of res.rules) {
-          const about = r.commandPrefix ?? r.pathPrefix ?? r.covers;
+          const about = r.host === undefined ? r.commandPrefix ?? r.pathPrefix ?? r.covers : r.covers;
           ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)} (${sanitizeDisplayText(r.scope)})${about ? ` ${sanitizeDisplayText(about)}` : ''}\n`);
         }
       },

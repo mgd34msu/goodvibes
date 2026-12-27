@@ -103,18 +103,6 @@ export function stepReadTexts(daemon: ClusterBridgeDaemonPort, context: Workflow
   return { sources: [...sources.values()], incomplete: ids.some((id) => taintLedger.isIncomplete(id)) };
 }
 
-/** The newest of them that fit into so many bytes of a request. */
-export function textsWithin({ sources, incomplete }: ReadTexts, bytes: number): NonNullable<StartedFrom['texts']> {
-  const kept: { surface: string; origin: string; text: string }[] = [];
-  let left = bytes;
-  for (const { surface, origin, text } of sources.toReversed()) {
-    left -= Buffer.byteLength(JSON.stringify({ surface, origin, text }), 'utf8') + 1;
-    if (left < 0) break;
-    kept.unshift({ surface, origin, text });
-  }
-  return { sources: kept, incomplete: incomplete || kept.length < sources.length };
-}
-
 /** Holds the session on this machine to it, before the work begins. */
 export function holdToStartedFrom(
   daemon: Pick<ClusterBridgeDaemonPort, 'exposure' | 'policy' | 'markTriggerOrigin' | 'markAnsweredByUser' | 'narrowSessionCeiling'>,

@@ -110,8 +110,7 @@ export function comingOccasions(occasions: readonly Occasion[], today: Date): re
   return [...occasions].sort((a, b) => place(a) - place(b));
 }
 
-export const giftText = ({ item, priceUsd, notes }: Pick<OccasionGift, 'item' | 'priceUsd' | 'notes'>): string =>
-  [item, priceUsd === undefined ? '' : `$${priceUsd.toFixed(2)}`, notes].filter(Boolean).join(', ');
+export const giftPrice = ({ priceUsd }: Pick<OccasionGift, 'priceUsd'>): string | undefined => (priceUsd === undefined ? undefined : `$${priceUsd.toFixed(2)}`);
 
 export async function loadOccasions(client: Caller): Promise<Occasions> {
   const [{ occasions = [] }, { plans = [] }] = await Promise.all([
@@ -170,12 +169,16 @@ export interface GiftDraft {
 
 export const newGift = (): GiftDraft => ({ year: String(new Date().getFullYear()), item: '', price: '', notes: '' });
 
+export const giftDraft = ({ year, item, priceUsd, notes = '' }: OccasionGift): GiftDraft =>
+  ({ year: String(year), item, price: priceUsd === undefined ? '' : String(priceUsd), notes });
+
 export function giftProblem({ year, item, price }: GiftDraft): string | undefined {
   if (!item.trim()) return 'Enter what the gift is';
-  if (!/^2[01]\d\d$/.test(year.trim())) return 'Enter the year with four digits';
-  return price.trim() === '' || Number(price) >= 0 ? undefined : 'The price is a number';
+  if (!/^[1-9]\d{3}$/.test(year.trim())) return 'Enter the year with four digits';
+  return Number.isFinite(Number(price)) && Number(price) >= 0 ? undefined : 'The price is a number';
 }
 
+/** Notes a new gift for this date. */
 export async function addGift(client: Caller, occasionId: string, { year, item, price, notes }: GiftDraft): Promise<void> {
   await client.call('occasions.gifts.add', {
     occasionId,
@@ -185,6 +188,16 @@ export async function addGift(client: Caller, occasionId: string, { year, item, 
     ...(notes.trim() ? { notes: notes.trim() } : {}),
   });
 }
+
+export async function changeGift(client: Caller, { id }: Pick<OccasionGift, 'id'>, { year, item, price, notes }: GiftDraft): Promise<void> {
+  await client.call('occasions.gifts.edit', {
+    id, year: Number(year), item: item.trim(), priceUsd: price.trim() ? Number(price) : null, notes: notes.trim(),
+  });
+}
+
+/** `deleted` is false when it was gone already. */
+export const deleteGift = (client: Caller, { id }: Pick<OccasionGift, 'id'>): Promise<{ readonly deleted: boolean }> =>
+  client.call<{ readonly deleted: boolean }>('occasions.gifts.delete', { id });
 
 export interface PlanDraft {
   readonly title: string;
@@ -196,6 +209,11 @@ export interface PlanDraft {
 }
 
 export const NEW_PLAN: PlanDraft = { title: '', first: '', last: '', destination: '', notes: '' };
+
+const dayOf = (iso: string): string => iso.slice(0, 10);
+
+export const planDraft = ({ title, startIso, endIso, destination = '', notes = '' }: OccasionPlan): PlanDraft =>
+  ({ title, first: dayOf(startIso), last: endIso ? dayOf(endIso) : '', destination, notes });
 
 export function planProblem({ title, first, last }: PlanDraft): string | undefined {
   if (!title.trim()) return 'Enter what it is';
@@ -212,3 +230,21 @@ export async function savePlan(client: Caller, { title, first, last, destination
     ...(notes.trim() ? { notes: notes.trim() } : {}),
   });
 }
+
+/** A plan can have been saved with the time of day, which the apps don't show. It keeps that on another day too. */
+export async function changePlan(client: Caller, { id, startIso, endIso }: OccasionPlan, { title, first, last, destination, notes }: PlanDraft): Promise<void> {
+  const start = `${first}${startIso.slice(10)}`;
+  const end = `${last}${endIso?.slice(10) ?? ''}`;
+  await client.call('occasions.plans.edit', {
+    id,
+    title: title.trim(),
+    startIso: start,
+    endIso: last ? (end < start ? last : end) : null,
+    destination: destination.trim(),
+    notes: notes.trim(),
+  });
+}
+
+/** `deleted` is false when it was gone already. */
+export const deletePlan = (client: Caller, { id }: Pick<OccasionPlan, 'id'>): Promise<{ readonly deleted: boolean }> =>
+  client.call<{ readonly deleted: boolean }>('occasions.plans.delete', { id });

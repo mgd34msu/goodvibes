@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Award, FileDiff, FileText, Scale } from 'lucide-react';
+import { AlertTriangle, Award, FileDiff, FileText, MessageSquare, Scale } from 'lucide-react';
 import {
   comparableText, comparedLine, computeLineDiff, judgedWork, judgeLine, nameOfProgram, takeAttempt, whyNotTaken,
   type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
@@ -77,10 +77,13 @@ export function AttemptComparison(props: {
   readonly status?: string | undefined;
   readonly criteria?: readonly ContractCriterion[] | undefined;
   readonly attempts: readonly ContractAttemptView[];
+  /** All chats there are: that of an attempt can have been deleted. */
+  readonly chats: ReadonlyArray<{ readonly id: string }>;
+  readonly onOpenChat: (sessionId: string) => void;
   readonly onWinnerPicked: () => Promise<void>;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, contractId, status, criteria, attempts, onWinnerPicked, onNotify } = props;
+  const { client, contractId, status, criteria, attempts, chats, onOpenChat, onWinnerPicked, onNotify } = props;
   /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
   const [clickedId, setClickedId] = usePlaceState(`attempts.clicked ${contractId}`, '');
   const [leftId, setLeftId] = usePlaceState(`attempts.left ${contractId}`, '');
@@ -140,6 +143,8 @@ export function AttemptComparison(props: {
     return computeLineDiff(textOf(effectiveLeft), textOf(effectiveRight));
   }, [effectiveLeft, effectiveRight]);
 
+  const chatIds = useMemo(() => new Set(chats.map(({ id }) => id)), [chats]);
+
   const askJudge = async (att: ContractAttemptView): Promise<void> => {
     const reqClient = client;
     const reqContractId = contractId;
@@ -193,6 +198,7 @@ export function AttemptComparison(props: {
           const isFailed = isAttemptFailed(att);
           const isPassed = isAttemptPassed(att);
           const parsedWorktreeDiff = worktreeDiffOf(att);
+          const chatId = att.sessionId !== undefined && chatIds.has(att.sessionId) ? att.sessionId : undefined;
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
               <div className="gv-row-between">
@@ -273,14 +279,21 @@ export function AttemptComparison(props: {
                 </div>
               )}
               <div className="gv-row-between">
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={judgingIds.has(att.id)}
-                  onClick={() => void askJudge(att)}
-                >
-                  <Scale size={12} /> {judgingIds.has(att.id) ? 'Judging…' : 'Ask the Judge'}
-                </button>
+                <div className="gv-row-wrap">
+                  {chatId !== undefined && (
+                    <button type="button" className="gv-btn" aria-label={`Open Chat of ${att.label}`} onClick={() => onOpenChat(chatId)}>
+                      <MessageSquare size={12} /> Open Chat
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={judgingIds.has(att.id)}
+                    onClick={() => void askJudge(att)}
+                  >
+                    <Scale size={12} /> {judgingIds.has(att.id) ? 'Judging…' : 'Ask the Judge'}
+                  </button>
+                </div>
                 {verdict && (
                   <span className={`gv-pill ${verdict.satisfied ? 'gv-pill-ok' : verdict.checkResult === 'fail' ? 'gv-pill-danger' : 'gv-pill-warn'}`}>
                     {verdict.evaluatedBy !== 'system-one' ? 'Not judged'

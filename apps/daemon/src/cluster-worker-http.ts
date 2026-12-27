@@ -1,7 +1,7 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
 import { createHash } from 'node:crypto';
 import { callOtherService, LostAnswerError, RefusedThereError, type NamedCall } from '@goodvibes/client-runtime/other-service';
-import { MAX_RPC_BODY_BYTES, MAX_RPC_CALL_BYTES } from '@goodvibes/contracts';
+import { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
 import type { ClusterNodeRecord, JobLeaseRecord } from '@goodvibes/mod-cluster';
 import {
   isCloudMetadataHost,
@@ -23,14 +23,12 @@ class NotListedError extends Error {}
 /** Whether a request may have got there although it ended with this error. An answer that this machine has no memory for has come all the same. */
 const mayBeThere = (err: unknown): boolean => err instanceof TooLargeError || mayHaveArrived(err);
 
-const megabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
-
 /** The name of the call that gives a step to such a machine. It is the same after a restart, and is asked for with it then. */
 export const callNameOf = ({ jobId, fencingEpoch }: JobLeaseRecord): string =>
   createHash('sha256').update(`${jobId} ${fencingEpoch}`).digest('hex');
 
 async function openLine(node: ClusterNodeRecord, signal: AbortSignal | undefined): Promise<SendRequest> {
-  const { url, addresses } = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`, { signal });
+  const { url, addresses } = await resolveSafeServiceDestination(node.endpoint, `the address of "${node.label}"`, { signal });
   if (addresses.length === 0) throw new Error(`No address is known for "${node.label}"`);
   if (url.protocol === 'http:' && !addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))) {
     throw new Error(`The key of "${node.label}" is not sent to ${url.host} without encryption. Use an address with https://.`);
@@ -77,13 +75,6 @@ export async function postToWorker(request: {
   readonly lost: () => Error;
 }): Promise<unknown> {
   const { find, label, token, method, params, signal, named, silenceMs, onConnection, unreached, lost } = request;
-  const bytes = Buffer.byteLength(JSON.stringify({ method, params }), 'utf8');
-  if (bytes > MAX_RPC_CALL_BYTES) {
-    throw unreached(new Error(
-      `${label} takes at most ${MAX_RPC_CALL_BYTES / (1024 * 1024)} MB at once over its access token, and this has ${megabytes(bytes)} MB. `
-      + 'Link the two machines, which has no such limit.',
-    ));
-  }
   try {
     return await callOtherService(lineTo(find), {
       method,
@@ -105,7 +96,8 @@ export async function postToWorker(request: {
       if (err.code === 'DONE_ALREADY' || err.code === 'CUT_OFF_BY_END') throw lost();
       const why = new Error(err.said ?? `${label} refused this: ${err.message}.`);
       // Of a call that goes in parts nothing runs there before it is whole.
-      throw bytes > MAX_RPC_BODY_BYTES && (err.status ?? 0) < 500 ? unreached(why) : why;
+      const wentInParts = Buffer.byteLength(JSON.stringify({ method, params }), 'utf8') > MAX_RPC_BODY_BYTES;
+      throw wentInParts && (err.status ?? 0) < 500 ? unreached(why) : why;
     }
     // Another machine may only take the work over when this one never got it, or it would be done twice.
     throw err instanceof LostAnswerError || mayBeThere(err) ? lost() : unreached(err);

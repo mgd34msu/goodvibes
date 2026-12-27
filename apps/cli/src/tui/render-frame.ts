@@ -242,7 +242,7 @@ function computeWorkspaceModalCacheKey(
     case 'contract-change':
       return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
-      return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn, wm.signInElsewhere])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
       const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
       return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
@@ -885,7 +885,8 @@ function drawFrame(s: TuiSessionState): void {
     fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,
     troubles: [
-      ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),
+      // In a row of its own: a long reason would push it off the screen.
+      ...(trouble ? [trouble, 'More in the menu under Accounts of Other Programs.'] : []),
       ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
       ...s.dateReminders.lines,
     ],

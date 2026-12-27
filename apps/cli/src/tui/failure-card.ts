@@ -33,6 +33,7 @@ function waysOn({ reason, isOfProgram, canRetry, isLimited }: FailedReply): Read
     ...inTheChat,
     ...(failure.canSignIn ? [['sign-in', isOfProgram ? 'Sign in' : 'Sign in or enter a key'] as const] : []),
     ...(failure.settings === 'connection' ? [['connection', 'Open the connection\'s settings'] as const] : []),
+    ...(failure.settings === 'agents' ? [['connection', 'Open the settings of the agents'] as const] : []),
     ...(failure.settings === 'permissions' ? [['permissions', 'Open the permission settings'] as const] : []),
   ];
 }

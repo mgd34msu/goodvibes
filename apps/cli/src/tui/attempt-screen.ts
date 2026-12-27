@@ -69,6 +69,8 @@ const messageOf = (err: unknown): string => (err instanceof Error ? err.message 
 export interface AttemptSteps {
   /** Shows the contract again. */
   leave(): void;
+  /** Goes to the chat an attempt works in, or has worked in. */
+  openChat(sessionId: string): void;
   /** Reads the contract and its attempts again. */
   reload(): void;
   /** Says how something ended once the page is closed. */
@@ -122,6 +124,8 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     const count = files.length + untracked.length;
     const verdict = this.verdict?.work === this.workOf(attempt) ? this.verdict : undefined;
     const written = textOf(attempt);
+    // It can have been deleted.
+    const isChatThere = sessionId !== this.tui.activeSessionId && this.client.getState().sessions.some(({ id }) => id === sessionId);
     return {
       title: label,
       lines: [
@@ -139,6 +143,7 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
           isMuted: this.isTaking,
           run: () => { if (!this.isTaking) this.open({ at: 'take' }); },
         }]),
+        ...(sessionId !== undefined && isChatThere ? [{ id: 'chat', label: 'Open its chat', run: () => this.steps.openChat(sessionId) }] : []),
       ],
       ...(written.text ? { written } : {}),
     };

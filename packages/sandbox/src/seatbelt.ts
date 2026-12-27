@@ -564,6 +564,7 @@ export function buildSeatbeltRules(
     ...ownWritable,
     ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? []), ...(extra?.forGit?.reads ?? [])]),
   ];
+  const ownPipes = variantsOf(extra?.forGit?.pipes ?? []);
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
@@ -721,6 +722,7 @@ export function buildSeatbeltRules(
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
     ...ownWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...ownPipes.map((p) => `(allow file-write-data (subpath "${p}"))`),
     ...extraRoDenyWriteRules,
     ...worktreeRules(extra?.worktrees ?? []),
     // The project can lie in a Git folder as well.

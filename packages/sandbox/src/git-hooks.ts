@@ -8,7 +8,7 @@ import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
-import { quote, relayedHook, type GitRelay } from './git-relay.ts';
+import { NOT_HANDED_DOWN, quote, relayedHook, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -151,9 +151,6 @@ function commandInSandbox(
   });
   return { text, outside: [...outside] };
 }
-
-/** What the safety flags and the environment of Git runs would otherwise hand down to the Git runs of a hook. */
-const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER GIT_COMMITTER_DATE LANGUAGE';
 
 /** Of a longer output the end is shown, where a program says what went wrong. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -315,7 +312,7 @@ export class CommitHookRun extends HooksUnderWay {
         const steps = hooks.programs.flatMap((program, i) => (program.at === at ? [this.stepFor(program, i, input, isShown, shown)] : []));
         const script = join(this.folder, at);
         // As Git does it, all of them run, also when one has failed.
-        writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\n${ownLanguage}failed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
+        writeFileSync(script, `#!/bin/sh\nunset ${NOT_HANDED_DOWN}\n${ownLanguage}failed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
         writeFileSync(join(asking, at), relayedHook(at), { mode: 0o700, flag: 'wx' });
         // Git leaves out what it can't start, and says nothing.
         accessSync(script, constants.X_OK);

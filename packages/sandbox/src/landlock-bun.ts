@@ -105,7 +105,7 @@ for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
 }
 
 // Run, write, read, and shorten a file, and connect to a socket. Make anything in a folder, and so on. For a folder and for a file.
-const RIGHTS = { ro: [1 << 16 | 0b1101, 1 << 16 | 0b101], rw: [every & ~(1 << 11), 1 << 16 | 1 << 14 | 0b111], read: [0b1100, 0b100], list: [0b1000, 0] };
+const RIGHTS = { ro: [1 << 16 | 0b1101, 1 << 16 | 0b101], rw: [every & ~(1 << 11), 1 << 16 | 1 << 14 | 0b111], pipes: [0b110, 0b110], read: [0b1100, 0b100], list: [0b1000, 0] };
 // In some of Git's folders every right but the one to make links. The others go without the one to make disks, which is of no
 // use to a command: so each kind has a right that the other one lacks, and the kernel lets no folder be moved from one to the
 // other. It could have links in it.

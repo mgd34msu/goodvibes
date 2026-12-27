@@ -485,9 +485,10 @@ async function probeOpenCodeGeneration(server: StartedOpenCode, signal: AbortSig
   return undefined;
 }
 
+/** Not for an empty answer: OpenCode 2 has a page at any address, which can come without its content while it starts. */
 async function isJson(response: Response): Promise<boolean> {
   try {
-    await readBoundedJsonStrict(response, MAX_SMALL_JSON_BYTES, 'OpenCode');
+    JSON.parse(await readBoundedTextStrict(response, MAX_SMALL_JSON_BYTES, 'The answer of OpenCode'));
     return true;
   } catch {
     return false;

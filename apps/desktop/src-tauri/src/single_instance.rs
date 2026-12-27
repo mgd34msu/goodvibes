@@ -162,7 +162,7 @@ pub fn try_acquire_single_instance_in(
     data_dir: &Path,
     message: &SingleInstanceMessage,
 ) -> Result<SingleInstanceAcquire, String> {
-    ensure_safe_state_dir(data_dir, "single-instance state dir")?;
+    ensure_safe_state_dir(data_dir)?;
     let sock_path = data_dir.join("desktop-instance.sock");
 
     if let Ok(meta) = fs::symlink_metadata(&sock_path) {

@@ -52,23 +52,23 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// empty hosts, malformed brackets, or port 0 / non-numeric ports.
 pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), String> {
     if authority.is_empty() || authority.contains('@') {
-        return Err("URL authority is empty or contains disallowed userinfo (@)".to_string());
+        return Err("The address must name a computer, without a user name or a password.".to_string());
     }
     let (raw_host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
         let Some((h, tail)) = after_bracket.split_once(']') else {
-            return Err("Malformed IPv6 bracket in URL authority".to_string());
+            return Err("The bracket in the address isn't closed.".to_string());
         };
         if tail.is_empty() {
             (h, None)
         } else if let Some(p) = tail.strip_prefix(':') {
             (h, Some(p))
         } else {
-            return Err("Unexpected characters after IPv6 bracket in URL authority".to_string());
+            return Err("In the address only a port can follow the bracket.".to_string());
         }
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         // Reject unbracketed IPv6 literals (more than one colon)
         if h.contains(':') {
-            return Err("IPv6 literals must be bracketed".to_string());
+            return Err("An IPv6 address must stand in brackets, such as [::1].".to_string());
         }
         (h, Some(p))
     } else {
@@ -80,19 +80,14 @@ pub(crate) fn parse_authority(authority: &str) -> Result<(String, Option<u16>), 
         || raw_host.ends_with('.')
         || raw_host.contains("..")
     {
-        return Err("URL must include a valid host".to_string());
+        return Err("The name of the computer in the address isn't complete.".to_string());
     }
 
     let port = match port_opt {
-        Some(p_str) => {
-            let parsed = p_str
-                .parse::<u16>()
-                .map_err(|_| "URL contains invalid port".to_string())?;
-            if parsed == 0 {
-                return Err("URL port must be non-zero".to_string());
-            }
-            Some(parsed)
-        }
+        Some(port) => match port.parse::<u16>() {
+            Ok(port) if port > 0 => Some(port),
+            _ => return Err("The port in the address must be a number from 1 to 65535.".to_string()),
+        },
         None => None,
     };
 

@@ -1675,7 +1675,7 @@ fn validates_speech_backend_selection() {
         || None,
     )
     .expect_err("missing model");
-    assert!(no_model_err.contains("GGML Whisper model"));
+    assert!(no_model_err.contains("ggml-base.en.bin"));
 
     // macOS falls back to `hear` when whisper-cli is absent
     assert_eq!(
@@ -1686,7 +1686,7 @@ fn validates_speech_backend_selection() {
     // Neither installed returns helpful unavailable reason
     let unavailable = select_speech_backend("linux", |_| false, || None)
         .expect_err("no backend");
-    assert!(unavailable.contains("No local OS speech-to-text backend"));
+    assert!(unavailable.contains("Install whisper-cli"));
 
     // Model candidates prioritize explicit env override
     let data_dir = Path::new("/home/dev/.goodvibes/v4");

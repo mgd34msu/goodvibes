@@ -7556,7 +7556,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         region: 'us-east5',
         model: 'claude-sonnet-4',
         stream: true,
-      })).toThrow(/Invalid Vertex project ID/i);
+      })).toThrow(/the ID of (?:your|a) Google Cloud project/);
       expect(() => buildVertexAnthropicUrl({
         baseUrl: 'https://us-east5-aiplatform.googleapis.com/v1',
         projectId: 'proj-valid',

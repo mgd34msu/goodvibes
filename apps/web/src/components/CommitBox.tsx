@@ -66,10 +66,10 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
           Commit everything, also what is not staged
         </label>
       </div>
-      <div className="gv-row">
+      <div className="gv-row-wrap">
         <input
           className="gv-input"
-          style={{ flex: 1 }}
+          style={{ flex: '1 1 150px', minWidth: 0 }}
           placeholder="What you changed"
           value={message}
           onChange={(e) => onMessage(e.target.value)}

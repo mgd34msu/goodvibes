@@ -1,6 +1,14 @@
-import type { ReasoningEffort } from '@goodvibes/contracts';
+import type { ProviderAccess, ProviderSetting, ReasoningEffort } from '@goodvibes/contracts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
+
+/** What is entered beside the key of a provider. */
+interface NeededToo extends Pick<ProviderSetting, 'key' | 'label' | 'help'> {
+  /** Variables of other programs that name it too, the first that is set counts. */
+  readonly variables: readonly string[];
+  /** What is used when nothing names one. */
+  readonly usual?: string | undefined;
+}
 
 export interface BuiltinProviderSpec {
   readonly id: string;
@@ -17,11 +25,17 @@ export interface BuiltinProviderSpec {
   readonly isConnection?: boolean | undefined;
   /** The name the key of a connection is stored under. */
   readonly keySecret?: string | undefined;
+  readonly needsToo?: readonly NeededToo[] | undefined;
 }
 
 /** A provider as it stands on this machine: whether it has a key or a sign-in, whose it is, and which models it offers first. */
-export type ProviderWithStatus = BuiltinProviderSpec & {
+export type ProviderWithStatus = Omit<BuiltinProviderSpec, 'needsToo'> & {
+  /** It has all it needs to be used. */
   readonly configured: boolean;
+  /** What it needs beside its key, and what counts of that now. */
+  readonly settings?: readonly ProviderSetting[] | undefined;
+  /** Only with `settings`: what it signs in with. */
+  readonly access?: ProviderAccess | undefined;
   /** Tells keys, sign-ins and addresses apart, so the list of one is never shown for another. */
   readonly account?: string | undefined;
 };
@@ -48,6 +62,34 @@ export const REASONING_BUDGET_TOKENS: Readonly<Record<ReasoningEffort, number>> 
   max: 32_768,
 };
 
+export const VERTEX_PROJECT = 'GOOGLE_VERTEX_PROJECT_ID';
+export const VERTEX_REGION = 'GOOGLE_VERTEX_REGION';
+export const BEDROCK_REGION = 'BEDROCK_REGION';
+
+const AT_BEDROCK: readonly NeededToo[] = [{
+  key: BEDROCK_REGION,
+  label: 'Region',
+  help: 'As Amazon writes it, such as eu-central-1.',
+  variables: ['AWS_REGION', 'AWS_DEFAULT_REGION'],
+  usual: 'us-east-1',
+}];
+
+const AT_VERTEX: readonly NeededToo[] = [
+  {
+    key: VERTEX_PROJECT,
+    label: 'Project ID',
+    help: 'The ID of your Google Cloud project, not its name.',
+    variables: ['ANTHROPIC_VERTEX_PROJECT_ID', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_PROJECT_ID'],
+  },
+  {
+    key: VERTEX_REGION,
+    label: 'Region',
+    help: 'As Google writes it, such as us-east5 or global.',
+    variables: ['GOOGLE_CLOUD_LOCATION', 'CLOUD_ML_REGION'],
+    usual: 'global',
+  },
+];
+
 const PROVIDERS: readonly Omit<BuiltinProviderSpec, 'defaultModels'>[] = [
   { id: 'openai', displayName: 'OpenAI', protocol: 'openai', defaultBaseUrl: 'https://api.openai.com/v1', baseUrlEnv: 'OPENAI_BASE_URL', apiKeyEnv: 'OPENAI_API_KEY' },
   { id: 'openai-codex', displayName: 'OpenAI ChatGPT / Codex Subscription', protocol: 'openai', defaultBaseUrl: 'https://chatgpt.com/backend-api/codex', baseUrlEnv: 'OPENAI_CODEX_BASE_URL', apiKeyEnv: 'OPENAI_CODEX_ACCESS_TOKEN' },
@@ -60,9 +102,9 @@ const PROVIDERS: readonly Omit<BuiltinProviderSpec, 'defaultModels'>[] = [
   { id: 'llama-cpp', displayName: 'llama.cpp Server (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8080/v1', baseUrlEnv: 'LLAMA_CPP_BASE_URL', apiKeyEnv: 'LLAMA_CPP_API_KEY', localOnly: true },
   { id: 'vllm', displayName: 'vLLM (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8000/v1', baseUrlEnv: 'VLLM_BASE_URL', apiKeyEnv: 'VLLM_API_KEY', localOnly: true },
   { id: 'github-copilot', displayName: 'GitHub Copilot', protocol: 'openai', defaultBaseUrl: 'https://api.githubcopilot.com', baseUrlEnv: 'GITHUB_COPILOT_BASE_URL', apiKeyEnv: 'GITHUB_COPILOT_TOKEN', altApiKeyEnv: 'COPILOT_GITHUB_TOKEN' },
-  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK' },
-  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK' },
-  { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://aiplatform.googleapis.com/v1', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN' },
+  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
+  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', needsToo: AT_BEDROCK },
+  { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://aiplatform.googleapis.com/v1', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN', needsToo: AT_VERTEX },
   { id: 'deepseek', displayName: 'DeepSeek', protocol: 'openai', defaultBaseUrl: 'https://api.deepseek.com/v1', baseUrlEnv: 'DEEPSEEK_BASE_URL', apiKeyEnv: 'DEEPSEEK_API_KEY' },
   { id: 'groq', displayName: 'Groq', protocol: 'openai', defaultBaseUrl: 'https://api.groq.com/openai/v1', baseUrlEnv: 'GROQ_BASE_URL', apiKeyEnv: 'GROQ_API_KEY' },
   { id: 'cerebras', displayName: 'Cerebras', protocol: 'openai', defaultBaseUrl: 'https://api.cerebras.ai/v1', baseUrlEnv: 'CEREBRAS_BASE_URL', apiKeyEnv: 'CEREBRAS_API_KEY' },

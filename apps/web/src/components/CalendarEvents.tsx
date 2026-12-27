@@ -15,7 +15,7 @@ import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
-import { WARNING } from './FormField.tsx';
+import { Field, WARNING } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -181,13 +181,14 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
       {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
       {events.some(isInvitation) && (
-        <input
-          className="gv-input"
-          aria-label="Answer invitations as"
-          placeholder={`Answer invitations as ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}
-          value={typedAddress}
-          onChange={(e) => setTypedAddress(e.target.value)}
-        />
+        <Field label="Answer invitations as" help={`Left empty: ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}>
+          <input
+            className="gv-input"
+            aria-label="Answer invitations as"
+            value={typedAddress}
+            onChange={(e) => setTypedAddress(e.target.value)}
+          />
+        </Field>
       )}
       <ReadingLine reading={reading} what="The events" onLoad={() => void load()} />
       {isPartial && isRead(reading) && <ReadingLine reading={restReading} what="More events of this time" onLoad={() => void load()} />}

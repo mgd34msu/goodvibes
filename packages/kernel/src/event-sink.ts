@@ -260,6 +260,9 @@ export interface EventSinkDiagnostics {
 /** Under this key a database says in which run it was closed at the end. The next run then needs no look at the whole file. */
 const CLOSED_IN_RUN = 'closed_in_run';
 
+/** A reply that is over ended when it did, whatever its calls bring after that. */
+const CHANGED_WHILE_RUNNING_SQL = "updated_at = CASE WHEN delivery_state = 'streaming' THEN ? ELSE updated_at END";
+
 /** Whether the last one that wrote to a `goodvibes.db` also closed it. */
 function wasClosedAtTheEnd(db: Database): boolean {
   return db.query(`
@@ -1444,6 +1447,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
   }
 
+  private addFiles(reply: { readonly id: string; readonly attachments_json: string | null }, files: readonly AttachmentRecord[], now: number): void {
+    const earlier = reply.attachments_json ? JSON.parse(reply.attachments_json) as AttachmentRecord[] : undefined;
+    this.db.query(`UPDATE messages SET attachments_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
+      .run(JSON.stringify(withToolAttachments(earlier, files)), now, reply.id);
+  }
+
   private applyProjection(event: SessionEvent, now: number): void {
     switch (event.type) {
       case 'project.upserted': {
@@ -1647,7 +1656,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         if (msgRow?.tools_json) {
           const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
             .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
-          this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
+          this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`).run(JSON.stringify(tools), now, msgRow.id);
         }
         break;
       }
@@ -1656,11 +1665,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
         ).get(event.sessionId, event.turnId);
         if (msgRow) {
-          if (event.attachments) {
-            const earlier = msgRow.attachments_json ? JSON.parse(msgRow.attachments_json) as AttachmentRecord[] : undefined;
-            this.db.query('UPDATE messages SET attachments_json = ? WHERE id = ?')
-              .run(JSON.stringify(withToolAttachments(earlier, event.attachments)), msgRow.id);
-          }
+          if (event.attachments) this.addFiles(msgRow, event.attachments, now);
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
@@ -1672,10 +1677,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               ...(event.error !== undefined ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
             };
-            this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?')
+            this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
               .run(JSON.stringify(tools), now, msgRow.id);
           }
         }
+        break;
+      }
+      case 'turn.files': {
+        const msgRow = this.db.query<{ id: string; attachments_json: string | null }, [string, string]>(
+          'SELECT id, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        ).get(event.sessionId, event.turnId);
+        if (msgRow) this.addFiles(msgRow, event.attachments, now);
         break;
       }
       case 'turn.completed':

@@ -635,11 +635,6 @@ async function askAnthropic(
   );
   let anthropicUrl: string;
   if (isVertexAnthropic) {
-    if (!endpoint.vertexProjectId) {
-      throw new Error(
-        'Google Vertex needs the ID of your Google Cloud project, and the sign-in names none. Run "gcloud auth application-default set-quota-project" with that ID on this computer, or start GoodVibes with the ID in GOOGLE_CLOUD_PROJECT.',
-      );
-    }
     anthropicUrl = buildVertexAnthropicUrl({
       baseUrl: base,
       projectId: endpoint.vertexProjectId,

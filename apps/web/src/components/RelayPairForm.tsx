@@ -195,7 +195,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           />
           <input
             className="gv-input"
-            style={{ width: 120 }}
+            style={{ width: 160 }}
             aria-label="Name of this device"
             placeholder="Name of this device"
             value={props.deviceName}

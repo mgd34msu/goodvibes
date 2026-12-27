@@ -69,7 +69,12 @@
     background: var(--glass-solid);
     border-right: 1px solid var(--line-strong);
     box-shadow: var(--shadow);
+    overflow: hidden auto;
   }
+
+  /* On a low screen the whole menu scrolls, before the chats have no room left in it */
+  .gv-session-list { min-height: 140px; }
+  .gv-account-menu { width: min(268px, 100%); }
 
   @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
     .gv-sidebar {
@@ -243,6 +248,7 @@
   .gv-palette-item,
   .gv-slash-item,
   .gv-mention-item,
+  .gv-toast .gv-btn,
   .gv-toast .gv-icon-btn {
     min-width: 44px;
     min-height: 44px;

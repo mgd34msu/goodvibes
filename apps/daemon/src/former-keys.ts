@@ -80,7 +80,7 @@ export class FormerKeys {
       secretResolver: (key) => secrets.resolveRef(key),
       customProvidersPath: join(dataDir, 'providers.json'),
     });
-    for (const { id, keySecret, apiKeyEnv, altApiKeyEnv, configured } of providers) {
+    for (const { id, keySecret, apiKeyEnv, altApiKeyEnv, access } of providers) {
       const target = keySecret ?? apiKeyEnv;
       const keys = file.slots.filter(({ providerId }) => providerId === id);
       if (!target || keys.length === 0) continue;
@@ -92,7 +92,7 @@ export class FormerKeys {
       const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
         && (stored.has(name) || Boolean(process.env[name]?.trim()) || isUnresolvedSecretRef(name)));
       // Only a sign-in made in GoodVibes can renew itself.
-      const staysSignedIn = SIGN_IN_PROVIDERS.has(id) ? hasOwn : CLOUD_PROVIDERS.has(id) && !hasOwn && configured;
+      const staysSignedIn = SIGN_IN_PROVIDERS.has(id) ? hasOwn : CLOUD_PROVIDERS.has(id) && !hasOwn && access !== undefined;
       const best = staysSignedIn ? undefined : keys
         .filter(({ slotId }) => stored.has(nameOf(id, slotId)))
         .map((key) => ({ ...key, isRefused: wasRefused(key), isWaiting: (key.cooldownUntil ?? 0) > now }))

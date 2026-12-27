@@ -15,6 +15,7 @@ import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
+import { SecretInput } from './SecretInput.tsx';
 import { TokenFields } from './TokenFields.tsx';
 
 const PROVIDERS = Object.entries(CALENDAR_PROVIDERS) as ReadonlyArray<[CalendarAccount['provider'], string]>;
@@ -157,12 +158,11 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
               />
             </Field>
             <Field label="Password">
-              <input
+              <SecretInput
                 className="gv-input"
-                type="password"
                 autoComplete="new-password"
                 value={account.password}
-                onChange={(e) => setAccount({ ...account, password: e.target.value })}
+                onText={(password) => setAccount({ ...account, password })}
               />
             </Field>
           </>

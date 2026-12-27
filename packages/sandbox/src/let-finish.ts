@@ -8,11 +8,14 @@ import { argumentsOf, canReadProcesses, type SeenProcess, type SeenWithHolders }
 import {
   byStart, forgetMark, hasEnded, keepMark, letSandboxWait, lookForThose, nameOf, processesOf, sandboxAbove, signalCommand, signalEach, type StartedProgram,
 } from './started-program.ts';
+import { endsWithTerminal } from './terminal-end.ts';
 import { endToldPrograms, SHELLS, type RunningPrograms, type SayWaiting } from './told-to-end.ts';
 
 export interface FinishingProgram extends StartedProgram {
   /** Of a terminal: the shells in it are told last. */
   readonly isTerminal?: boolean | undefined;
+  /** Of a terminal in which the person works outside of any sandbox: what goes on without a terminal is left alone. */
+  readonly isPlain?: boolean | undefined;
   /** Called when nothing of it is left that could be ended. */
   readonly onEnd?: (() => void) | undefined;
 }
@@ -61,10 +64,17 @@ interface Parts {
   readonly ofSandbox: readonly SeenProcess[];
 }
 
-async function partsOf({ program, known, above }: Finishing, look: SeenWithHolders): Promise<Parts> {
+/** All of a program that is to end with it. */
+function endingWith({ program, known }: Finishing, look: SeenWithHolders): readonly SeenProcess[] {
+  const all = processesOf(program, look, known);
+  return program.isPlain ? endsWithTerminal(all, program.proc.pid) : all;
+}
+
+async function partsOf(finishing: Finishing, look: SeenWithHolders): Promise<Parts> {
+  const { program, known, above } = finishing;
   const { processesAbove, isTerminal } = program;
   if (above.size < processesAbove) for (const one of sandboxAbove(program, look.seen)) above.add(nameOf(one));
-  const all = await Promise.all(processesOf(program, look, known).map(async (one) => ({ one, args: await argumentsOf(one) })));
+  const all = await Promise.all(endingWith(finishing, look).map(async (one) => ({ one, args: await argumentsOf(one) })));
   for (const { one } of all) known.add(nameOf(one));
   const ofSandbox = all.filter(({ one }) => above.has(nameOf(one)));
   const others = all.filter((each) => !ofSandbox.includes(each)).sort((a, b) => byStart(a.one, b.one));
@@ -165,7 +175,7 @@ export async function finishingProcesses(): Promise<ReadonlySet<number>> {
   if (finishing.size === 0) return new Set();
   await Promise.all([...finishing].map(({ told }) => told));
   const look = await lookForThose([...finishing].map(({ program }) => program));
-  return new Set([...finishing].flatMap(({ program, known }) => processesOf(program, look, known)).map(({ pid }) => pid));
+  return new Set([...finishing].flatMap((one) => endingWith(one, look)).map(({ pid }) => pid));
 }
 
 /** How long the system may take to clear away what was killed. */

@@ -54,6 +54,7 @@ export * from './key-hold.ts';
 export * from './lent-devices.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
+export * from './provider-settings.ts';
 export * from './schedules.ts';
 export * from './server-address.ts';
 export * from './triggers.ts';
@@ -356,6 +357,13 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     /** Pictures and files that came with it, added to those of the reply. */
     attachments: z.array(AttachmentRecordSchema).optional(),
   }),
+  /** Pictures and files a call brought that came apart from its result, added to those of the reply. */
+  z.object({
+    type: z.literal('turn.files'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    attachments: z.array(AttachmentRecordSchema),
+  }),
   /** A workflow the session started moved on. */
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),
   /** A work contract, or one of its tasks or attempts, changed. A screen that shows it loads it again. Not stored. */
@@ -584,6 +592,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'turn.tool_call':
     case 'turn.tool_progress':
     case 'turn.tool_result':
+    case 'turn.files':
     case 'workflow.updated':
       return 'tools';
     case 'turn.started':

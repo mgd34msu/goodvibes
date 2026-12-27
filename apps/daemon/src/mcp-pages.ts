@@ -65,7 +65,8 @@ function namesOf(info: McpToolInfo): ReadonlySet<string> {
   return names;
 }
 
-function toolNamed(servers: Servers, name: string): McpToolInfo | undefined {
+/** The tool a program shows under this name. */
+export function toolNamed(servers: Servers, name: string): McpToolInfo | undefined {
   for (const tool of toolsOf(servers)) if (namesOf(tool).has(name)) return tool;
   return undefined;
 }

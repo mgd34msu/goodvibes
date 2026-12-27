@@ -343,9 +343,13 @@ function fixedParts(project: string, own: string): readonly string[] | null {
   }
 }
 
+/** Whether the Git folder lies among the files at `top`, or says itself that it belongs to them. Else only the `.git` there says so. */
+export const isGitFolderOf = (top: string, commonDir: string): boolean =>
+  isPathAtOrInside(commonDir, top) || repositoryAt(top, () => false)?.project === commonDir;
+
 /**
  * For a Git run of GoodVibes itself in the sandbox of the commands: what has to be shown for the worktree at `top` besides
- * what each command there gets. That is something only where nothing but the `.git` file says that the Git folder belongs
+ * what each command there gets. That is something only where nothing but the `.git` says that the Git folder belongs
  * there, or where the sandbox isn't told of `top` itself (`isTold`). `fixed` stays closed.
  */
 export function gitFoldersToShow(
@@ -354,7 +358,7 @@ export function gitFoldersToShow(
   commonDir = gitDir,
   isTold = true,
 ): { readonly folders: readonly string[]; readonly fixed: readonly string[] } {
-  if (isTold && (isPathAtOrInside(commonDir, top) || repositoryAt(top, () => false)?.project === commonDir)) return { folders: [], fixed: [] };
+  if (isTold && isGitFolderOf(top, commonDir)) return { folders: [], fixed: [] };
   return { folders: [...new Set([commonDir, gitDir])], fixed: fixedParts(commonDir, gitDir) ?? [] };
 }
 

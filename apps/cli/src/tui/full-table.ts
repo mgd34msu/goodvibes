@@ -22,7 +22,7 @@ export function writeFullTable(table: FullTable): string {
 }
 
 /** Whether a file opened here appears in front of the person: not over SSH, and not without a desktop. */
-function hasDesktop(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+export function hasDesktop(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
   if (env['SSH_CONNECTION'] || env['SSH_TTY'] || env['GOODVIBES_TEST_ISOLATED'] === '1') return false;
   return process.platform === 'darwin' || Boolean(env['WAYLAND_DISPLAY'] || env['DISPLAY']);
 }

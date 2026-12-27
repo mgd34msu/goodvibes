@@ -102,6 +102,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
+import { openReplyFile, saveReplyFile } from './reply-files.ts';
 import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
@@ -240,6 +241,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
       if (!res.bookmarked) return;
       withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', key); }));
     });
+  } else if (action.saveBlock?.file) {
+    saveReplyFile(tui, actions, action.saveBlock.file);
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
     withBlockText(tui, blk, (text) => onDisk('It', () => {
@@ -263,6 +266,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
     openProgramServer(tui, actions, action.openServer);
+  } else if (action.openFile) {
+    openReplyFile(tui, actions, action.openFile);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;

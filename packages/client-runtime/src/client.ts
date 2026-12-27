@@ -938,7 +938,7 @@ export class GoodVibesClient {
         );
         const nextState = ev.type === 'message.upserted'
           ? this.withFiles(eventState, ev.message.sessionId)
-          : ev.type === 'turn.tool_result' ? this.withFiles(eventState, ev.sessionId) : eventState;
+          : ev.type === 'turn.tool_result' || ev.type === 'turn.files' ? this.withFiles(eventState, ev.sessionId) : eventState;
         if (nextState !== t.state) {
           this.setState(nextState);
         }

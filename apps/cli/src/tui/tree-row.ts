@@ -24,6 +24,8 @@ export interface TreeRowText {
   readonly time?: TextPart | undefined;
   /** What Enter does on this row, when it is the selected one. */
   readonly enter?: string | undefined;
+  /** It stands for a file, which is more often saved than copied. */
+  readonly isFile?: boolean | undefined;
 }
 
 /**
@@ -209,7 +211,7 @@ export function drawRowText(row: TreeRowText, from: number, width: number, colum
   let shown: readonly Fact[] = facts;
   let caps: Fact | undefined;
   if (selected) {
-    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), ['y', 'copy']], tokens);
+    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), row.isFile ? ['s', 'save'] : ['y', 'copy']], tokens);
     const nameEnd = from + row.left.reduce((n, p) => n + getDisplayWidth(sanitizeDisplayText(p.text)) + 1, 0);
     const beside = start() - 2 - keys.length;
     // Between the name and the columns when they fit there, else over the last columns.

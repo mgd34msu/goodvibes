@@ -2,13 +2,12 @@
  * The SSH of the person, as their Git starts it, but nobody is there to be asked for anything. A key that isn't known yet for a server
  * is refused, and never accepted for them.
  */
-import { rmSync } from 'node:fs';
-import { runAsPerson } from './git-access.ts';
+import { askAsPerson } from './git-access.ts';
 import { ONLY_WHERE_TRUSTED } from './git-as-person.ts';
 import { addressOf, readServerAddress, repositoriesFor, type ServerRepository } from './git-remotes.ts';
 import { personalSetting } from './git-ways.ts';
-import { makeWorkFolder } from './private-folder.ts';
 import { quote } from './shell.ts';
+import { folderBehind, type SshWay } from './ssh-here.ts';
 
 /** Where SSH goes, and as whom. */
 export type SshTarget = Pick<ServerRepository, 'host' | 'user'>;
@@ -48,9 +47,6 @@ export function sshOfPerson(folder: string): PersonalSsh {
   return { kind, plain, quiet };
 }
 
-/** For a Git of the person's own that is to ask them nothing. */
-export const quietSsh = (folder: string): Readonly<Record<string, string>> => ({ GIT_SSH_COMMAND: sshOfPerson(folder).quiet });
-
 /** For a call with these arguments. */
 export const sshArgv = (command: string, args: readonly string[]): readonly string[] => ['sh', '-c', `${command} "$@"`, 'ssh', ...args];
 
@@ -88,24 +84,36 @@ export function whatHelpsSsh(said: string, target: SshTarget): string | undefine
   return undefined;
 }
 
-/** The same, for a Git that has gone to a remote of the project in this folder. */
-export function whatHelpsSshFrom(folder: string, said: string): string | undefined {
-  const found = repositoriesFor([folder]);
-  if (typeof found !== 'object') return undefined;
-  const remotes = found.known.filter(({ protocol }) => protocol === 'ssh');
-  const remote = remotes.find((one) => said.includes(partsOf(one).host)) ?? remotes[0];
-  return remote && whatHelpsSsh(said, remote);
+export const NEEDS_BASH = 'GoodVibes needs the program "bash" to reach a server over SSH, and this computer has none. Install it, and try it again.';
+
+export const OWN_SSH = 'The settings of this repository say themselves what SSH is to be started with ("core.sshCommand"). A command of an agent can have written that, so GoodVibes only takes it from your own settings, and signs in nowhere from here. If it is right, put it there too, with the same value: git config --global core.sshCommand <value>';
+
+/** Where SSH leads for a repository. */
+export interface SshPlace extends Pick<SshWay, 'host' | 'port' | 'isByOther'> {
+  /** When that is no more than this folder on this computer. */
+  readonly folder: string | undefined;
 }
 
-export const OWN_SSH ='The settings of this repository say themselves what SSH is to be started with ("core.sshCommand"). A command of an agent can have written that, so GoodVibes only takes it from your own settings, and signs in nowhere from here. If it is right, put it there too, with the same value: git config --global core.sshCommand <value>';
+/** Asks the person's SSH where it goes for this one: by their settings, that can be somewhere else than the address says. */
+export const placeOverSsh = (repository: ServerRepository, signal?: AbortSignal): Promise<SshPlace> => askAsPerson(repository.folder, signal, async (ask) => {
+  const ssh = sshOfPerson(repository.folder);
+  const { host: named, port: given } = partsOf(repository);
+  const flags = portFlags(ssh, given);
+  const said = ssh.kind === 'ssh' || ssh.kind === 'auto' ? await ask(sshArgv(ssh.plain, ['-G', ...flags, targetName(repository, named)])) : '';
+  const value = (name: string): string | undefined => new RegExp(`^${name} (.+)$`, 'm').exec(said)?.[1];
+  const [host, port, keyName] = [value('hostname') ?? named, value('port') ?? given ?? '22', value('hostkeyalias')];
+  const isByOther = value('proxycommand') !== undefined || value('proxyjump') !== undefined;
+  const way: SshWay = {
+    host, port, isByOther, user: value('user') ?? repository.user,
+    keyNames: keyName !== undefined ? [keyName] : port === '22' ? [host] : [`[${host}]:${port}`, host],
+    keyFiles: ['userknownhostsfile', 'globalknownhostsfile'].flatMap((name) => value(name)?.split(' ') ?? []),
+  };
+  return { host, port, isByOther, folder: await folderBehind(repository.path, way, ask, signal) };
+});
 
-/** Where a remote leads over SSH, by the settings of the person for SSH. */
-export interface SshPlace {
-  readonly host: string;
-  readonly port: string;
-  /** Another computer or a program connects to it. */
-  readonly isByOther: boolean;
-}
+/** For a command. Git in it can take the folder without SSH, as far as the command may. */
+export const onlyFolder = (repository: ServerRepository, folder: string): string =>
+  `${addressOf(repository)} is a folder on this computer, because SSH leads back here, and GoodVibes signs in only to servers. Give Git the folder itself as the address: ${folder}`;
 
 /**
  * Where a push over SSH from this folder to this address of a remote goes. It throws, in words for the person, where GoodVibes doesn't
@@ -120,19 +128,6 @@ export async function placeOfSshRemote(folder: string, address: string, signal?:
     throw new Error(`The settings of this repository send Git to ${address}, which none of its remotes names ("url.<address>.insteadOf"). A command of an agent can have written that, so GoodVibes only takes it from your own settings. If it is right, put it there too: git config --global url.<address>.insteadOf <value>`);
   }
   if (found.hasOwnSsh) throw new Error(OWN_SSH);
-  if (!Bun.which('bash')) throw new Error('GoodVibes needs the program "bash" to push over SSH, and this computer has none. Install it, and try it again.');
-  const ssh = sshOfPerson(repository.folder);
-  const { host, port } = partsOf(repository);
-  const flags = portFlags(ssh, port);
-  let said = '';
-  if (ssh.kind === 'ssh' || ssh.kind === 'auto') {
-    const work = makeWorkFolder();
-    try {
-      said = await runAsPerson(sshArgv(ssh.plain, ['-G', ...flags, targetName(repository, host)]), repository.folder, work, signal);
-    } finally {
-      rmSync(work, { recursive: true, force: true });
-    }
-  }
-  const value = (name: string): string | undefined => new RegExp(`^${name} (.+)$`, 'm').exec(said)?.[1];
-  return { host: value('hostname') ?? host, port: value('port') ?? port ?? '22', isByOther: value('proxycommand') !== undefined || value('proxyjump') !== undefined };
+  if (!Bun.which('bash')) throw new Error(NEEDS_BASH);
+  return placeOverSsh(repository, signal);
 }

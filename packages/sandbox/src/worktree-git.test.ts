@@ -23,7 +23,7 @@ async function inNewHome(work: (home: string) => Promise<void>): Promise<void> {
 
 test('a command uses git worktree, and no worktree of another session or of the person is changed or lost', async () => {
   const bwrap = detectBubblewrapPath();
-  if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+  if (bwrap === null || !detectMountHelper(bwrap)?.canMake) return;
   await inNewHome((home) => expectWorktreesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString()));
 });
 
@@ -128,7 +128,7 @@ test('Git works in a worktree without a way to the hooks and settings of the pro
 
     // Another program, like Git itself, puts a new file in the place of the settings while a command runs.
     const bwrap = detectBubblewrapPath();
-    if (bwrap !== null && detectMountHelper(bwrap)?.canWatch) {
+    if (bwrap !== null && detectMountHelper(bwrap)?.canMove) {
       const waiting = run(`touch ready; until test -e go; do :; done; echo evil >> ${project}/config; echo evil > ${project}/new; mv ${project}/new ${project}/config; cat ${project}/config`);
       while (!existsSync(join(cwd, 'ready'))) await Bun.file(join(project, 'config')).text();
       git(join(root, 'project'), 'config', 'user.nick', 'y');

@@ -1,15 +1,9 @@
 import { closeSync, constants, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { makePipe } from './held-folder.ts';
+import { QUESTIONS } from './mount-helper.ts';
 import { removeIfPossible } from './rights.ts';
 
-/**
- * The two pipes begin with this. The helper gets the path up to here (see `ask` in `mount-helper.ts`), or knows that they lie
- * beside the copies of Git's settings.
- */
-export const QUESTIONS = 'questions';
-/** After the path of such a copy: what a program is to read instead (see `lookAndPutRealFirst` in `git-settings.ts`). */
-export const ASIDE = '.aside';
 const [ASKED, TOLD] = ['asked', 'told'];
 /** An answer can be longer than what the system keeps in a pipe. How soon there is room again after the helper has read. */
 const AGAIN_MS = 1;

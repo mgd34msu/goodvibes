@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { MessageSquare, Plus, Users } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -11,6 +12,7 @@ import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { Tab } from './Tab.tsx';
 
 interface RoomPage {
   readonly room: RoomRecord;
@@ -48,7 +50,7 @@ function withOlder(before: RoomPage | undefined, now: RoomPage): RoomPage {
 
 export function Rooms(props: RoomsProps) {
   const { client, call, isConnected, changes, onNotify } = props;
-  const [chosenId, setChosenId] = useState<string>();
+  const [chosenId, setChosenId] = usePlaceState<string | undefined>('rooms.chosen', undefined);
   const [title, setTitle] = useState('');
   const { list, reading, load } = useListReading<RoomRecord>(client, isConnected, changes, async (from, { limit, offset }) => {
     const { rooms, total } = await from('rooms.list', { limit, offset }) as { readonly rooms: readonly RoomRecord[]; readonly total: number };
@@ -58,7 +60,12 @@ export function Rooms(props: RoomsProps) {
     setChosenId(undefined);
     setTitle('');
   });
-  const shownId = chosenId ?? list.items[0]?.id;
+  const firstId = list.items[0]?.id;
+  const shownId = chosenId ?? firstId;
+  // The first one is another one as soon as something is said there. Somebody can be typing here then.
+  useEffect(() => {
+    if (chosenId === undefined && firstId !== undefined) setChosenId(firstId);
+  }, [chosenId, firstId]);
 
   const create = async (): Promise<void> => {
     const emptied = emptiedSince();
@@ -86,6 +93,7 @@ export function Rooms(props: RoomsProps) {
                 key={room.id}
                 type="button"
                 className="gv-nav-item"
+                data-row={room.id}
                 aria-current={room.id === shownId ? 'page' : undefined}
                 onClick={() => setChosenId(room.id)}
               >
@@ -111,7 +119,9 @@ export function Rooms(props: RoomsProps) {
           </button>
         </form>
       </div>
-      {shownId !== undefined && <Room key={shownId} {...props} roomId={shownId} />}
+      {[...new Set([...list.items.map(({ id }) => id), ...(shownId === undefined ? [] : [shownId])])].map((id) => (
+        <Tab key={id} id={id} shown={shownId}><Room {...props} roomId={id} /></Tab>
+      ))}
     </div>
   );
 }
@@ -119,7 +129,7 @@ export function Rooms(props: RoomsProps) {
 function Room({ client, call, isConnected, changes, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
   const [page, setPage] = useState<RoomPage>();
   const [text, setText] = useState('');
-  const [newAgent, setNewAgent] = useState<DriverId>();
+  const [newAgent, setNewAgent] = usePlaceState<DriverId | undefined>(`typed.rooms.agent ${roomId}`, undefined);
   const { readings, read } = useReadings(client);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
@@ -232,9 +242,9 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
             : (
               <div className="gv-long-list" style={{ maxHeight: 360, gap: 8 }} aria-label="Messages, the newest first">
                 {messages.toReversed().map(({ id, senderKind, senderDisplayName, content, createdAt }) => (
-                  <div key={id}>
+                  <div key={id} data-row={id}>
                     <div className="gv-muted" style={SMALL}>{senderKind === 'agent' ? senderDisplayName : 'You'}, {timeOf(createdAt)}</div>
-                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText text={content} chars={SHOWN_CHARS} /></div>
+                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`room ${id}`} text={content} chars={SHOWN_CHARS} /></div>
                   </div>
                 ))}
                 {readings['older']?.problem !== undefined

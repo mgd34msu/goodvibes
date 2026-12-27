@@ -1450,7 +1450,7 @@ export function PluginPromptModal(props: {
         </div>
         <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12, minHeight: 0, overflow: 'auto' }}>
           <p className="gv-muted" style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-            <LongText key={active.promptId} text={active.prompt} chars={20_000} />
+            <LongText key={active.promptId} id={`prompt ${active.promptId}`} text={active.prompt} chars={20_000} />
           </p>
           {active.kind === 'select' && (active.choices ?? []).map((choice) => (
             <button

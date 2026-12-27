@@ -4,6 +4,7 @@ import { whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/clien
 import type { PageOfServer } from '@goodvibes/contracts';
 import { MCP_LOOK_EVERY_MS } from '@goodvibes/contracts/programs';
 import { lazy } from '../lib/lazy-part.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
 
 const McpAppFrame = lazy(() => import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })));
@@ -25,7 +26,8 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
   const [pages, setPages] = useState<readonly NamedPage[]>();
   const [problem, setProblem] = useState<string>();
   /** It stays open when its server is away for a moment. */
-  const [open, setOpen] = useState<PlaceOfPage>();
+  const [open, setOpen] = usePlaceState<PlaceOfPage | undefined>('mcp.page', undefined);
+  const [isBack, setIsBack] = useState(open !== undefined);
   const [shownClient, setShownClient] = useState(client);
   if (shownClient !== client) {
     setShownClient(client);
@@ -64,18 +66,22 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
           : (
             <select
               className="gv-select"
+              data-opens-panel
               aria-label="Page to open"
               value={open ? keyOf(open) : ''}
-              onChange={(event) => setOpen(pages.find((page) => keyOf(page) === event.target.value))}
+              onChange={(event) => {
+                setIsBack(false);
+                setOpen(pages.find((page) => keyOf(page) === event.target.value));
+              }}
             >
               <option value="">Choose a page…</option>
-              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.uri} ({open.server}, not connected)</option>}
+              {open && !pages.some((page) => keyOf(page) === keyOf(open)) && <option value={keyOf(open)}>{open.title ?? open.uri} ({open.server}, not connected)</option>}
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}
       {open && (
         <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Loading the page…</div>}>
-          <McpAppFrame client={client} page={open} sessionId={sessionId} httpBaseUrl={httpBaseUrl} />
+          <McpAppFrame key={String(isBack)} client={client} page={open} sessionId={sessionId} httpBaseUrl={httpBaseUrl} isBack={isBack} />
         </Suspense>
       )}
     </div>

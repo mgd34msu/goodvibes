@@ -1,5 +1,5 @@
 /** The page an MCP server has for one of its tools, in a frame kept apart from the web app. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useInsertionEffect, useRef, useState, type RefObject } from 'react';
 import { AppWindow, Code, RefreshCw } from 'lucide-react';
 import { isRefused, whyNotDone, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { CallOfPage, McpCallResult, ToolActivitySummary } from '@goodvibes/contracts';
@@ -23,6 +23,8 @@ type Call = ReturnType<typeof useStepUpRpc>['callWithStepUp'];
 export interface PlaceOfPage {
   readonly server: string;
   readonly uri: string;
+  /** What it is called where it is chosen. */
+  readonly title?: string | undefined;
 }
 
 export interface McpAppFrameProps {
@@ -40,6 +42,8 @@ export interface McpAppFrameProps {
   /** Set when the page is to go: it is told first, so that it can keep what it holds, and `onClosed` follows. */
   readonly isClosing?: boolean | undefined;
   readonly onClosed?: (() => void) | undefined;
+  /** Nobody opens it now: it was open when the app was loaded again. */
+  readonly isBack?: boolean | undefined;
 }
 
 const LOWEST_PAGE = 60;
@@ -285,8 +289,9 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const now = useRef({ request, notice });
   now.current = { request, notice };
 
-  // Before the page can say its first word.
-  useLayoutEffect(() => {
+  // Before the page can say its first word. The page hands over its port only once and stays while another tab is shown, so
+  // this goes on meanwhile, unlike the other effects.
+  useInsertionEffect(() => {
     const made = new PageBridge(() => frame.current?.contentWindow, token, {
       request: (method, params) => now.current.request(method, params),
       notice: (method, params) => now.current.notice(method, params),
@@ -371,7 +376,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   };
 
   const [asked] = hasLeft ? [] : wishes;
-  const title = told?.tool?.title ?? told?.tool?.name ?? uri;
+  const title = told?.tool?.title ?? told?.tool?.name ?? place.title ?? uri;
   const style = { width: '100%', height: Math.min(height, highestPage()), border: 0, display: 'block' } as const;
 
   return (
@@ -443,7 +448,10 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
             <>
               {!isThere && <div className="gv-muted" style={{ fontSize: 12, padding: 8 }}>Loading the page…</div>}
               <iframe
-                ref={frame}
+                ref={(element) => {
+                  // There is none while another tab is shown, but the page is still there
+                  if (element) frame.current = element;
+                }}
                 title={title}
                 sandbox="allow-scripts"
                 src={address}
@@ -483,21 +491,25 @@ const roomOf = (place: HTMLElement | null): Fields => ({
 function useSurroundings(place: RefObject<HTMLElement | null>, changed: (change: Fields) => void): void {
   const tell = useRef(changed);
   tell.current = changed;
+  /** What the page knows. */
+  const known = useRef<{ looks: string; room: string }>(undefined);
   useEffect(() => {
-    let looks = JSON.stringify(pageLooks());
-    let room = JSON.stringify(roomOf(place.current));
+    const now = known.current ??= { looks: JSON.stringify(pageLooks()), room: JSON.stringify(roomOf(place.current)) };
     const onLooks = (): void => {
       const next = pageLooks();
-      if (JSON.stringify(next) === looks) return;
-      looks = JSON.stringify(next);
+      if (JSON.stringify(next) === now.looks) return;
+      now.looks = JSON.stringify(next);
       tell.current(next);
     };
     const onRoom = (): void => {
       const next = roomOf(place.current);
-      if (JSON.stringify(next) === room) return;
-      room = JSON.stringify(next);
+      if (JSON.stringify(next) === now.room) return;
+      now.room = JSON.stringify(next);
       tell.current({ containerDimensions: next });
     };
+    // Its tab is opened again
+    onLooks();
+    onRoom();
     const attributes = typeof MutationObserver === 'function' ? new MutationObserver(onLooks) : undefined;
     attributes?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     window.addEventListener('resize', onRoom);
@@ -511,14 +523,14 @@ function useSurroundings(place: RefObject<HTMLElement | null>, changed: (change:
   }, [place]);
 }
 
-export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClosing = false, onClosed }: McpAppFrameProps) {
+export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClosing = false, onClosed, isBack = false }: McpAppFrameProps) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [told, setTold] = useState<CallOfPage | null>();
   const [problem, setProblem] = useState<string>();
   /** Counts up when the page is to begin anew. */
   const [opened, setOpened] = useState(0);
   /** A page of another computer is another page, and nobody opened that one until it is opened again. */
-  const host = useRef({ client, count: 0, openedBefore: -1 });
+  const host = useRef({ client, count: 0, openedBefore: isBack ? 0 : -1 });
   if (host.current.client !== client) host.current = { client, count: host.current.count + 1, openedBefore: opened };
   const { turnId, callId, status } = call ?? {};
 
@@ -560,7 +572,7 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
           <Page
             key={`${opened} ${host.current.count} ${server} ${uri} ${sessionId ?? ''} ${callId ?? ''}`}
             client={client}
-            place={{ server, uri }}
+            place={{ server, uri, title: page?.title }}
             sessionId={sessionId}
             httpBaseUrl={httpBaseUrl}
             told={told}

@@ -1,13 +1,15 @@
 /** Tailscale on the computer GoodVibes runs on: how it stands, opening a port to the person's own devices, and which devices there are. */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  aboutClosing, closeToTailscale, openToTailscale, portIn, portOfService, tailscaleDeviceName, tailscaleText, TAILSCALE_MODULE, TAILSCALE_WORDS as WORDS,
-  type TailscaleNetwork, type TailscaleOpening,
+  aboutClosing, closeToTailscale, OPENINGS_READ_EVERY_MS, openToTailscale, portIn, portOfService, readOpenings, standsAs, tailscaleDeviceName, tailscaleText,
+  TAILSCALE_MODULE, TAILSCALE_WORDS as WORDS,
+  type TailscaleNetwork, type TailscaleOpening, type TailscaleOpenings,
 } from '@goodvibes/client-runtime/tailscale';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -21,7 +23,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
   const [typedPort, setTypedPort] = useState<string>();
   const [open, setOpen] = useState<readonly TailscaleOpening[]>([]);
   const [asked, setAsked] = useState<'open' | TailscaleOpening>();
-  const { readings, read } = useReadings(client);
+  const { readings, read, load: loadPart } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setStatus(undefined);
@@ -31,25 +33,63 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
   });
   const reading = readings['status'];
   const isOff = isBusy || !isConnected;
-  const loadOpen = (why: WhyRead): void => void read<{ readonly open: readonly TailscaleOpening[] }>('open', 'tailscale.serveList', {}, (r) => setOpen(r.open), why);
+  const shown = useRef({ status, reading });
+  shown.current = { status, reading };
+  const loadStatus = (why: WhyRead): void => void read<TailscaleNetwork>('status', 'tailscale.status', {}, setStatus, why);
+  /** Reads how Tailscale stands again when `now` says something else, or when Tailscale gave no answer. */
+  const checkStatus = (now?: TailscaleOpenings): void => {
+    const { status: before, reading: last } = shown.current;
+    if (last && !(now && before && isRead(last) && standsAs(before, now))) loadStatus({});
+  };
+  const loadOpen = (why: WhyRead): Promise<void> => loadPart('open', async (from, isNewest) => {
+    try {
+      const now = await readOpenings((method, params) => from.call(method, params));
+      if (!isNewest()) return false;
+      setOpen(now.open);
+      checkStatus(now);
+      return true;
+    } catch (err) {
+      checkStatus();
+      throw err;
+    }
+  }, why);
   const load = (why: WhyRead): void => {
-    void read<TailscaleNetwork>('status', 'tailscale.status', {}, setStatus, why);
-    loadOpen(why);
+    loadStatus(why);
+    void loadOpen(why);
   };
   useReadingByItself(client, isConnected, undefined, load);
+  useEffect(() => {
+    if (!isConnected || reading?.isOff) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let isOver = false;
+    const lookLater = (): void => { timer = setTimeout(() => void look(), OPENINGS_READ_EVERY_MS); };
+    const look = async (): Promise<void> => {
+      if (!document.hidden) await loadOpen({});
+      if (!isOver) lookLater();
+    };
+    lookLater();
+    return () => {
+      isOver = true;
+      clearTimeout(timer);
+    };
+  }, [client, isConnected, reading?.isOff]);
+  // It can have been closed elsewhere while it is asked about here
+  useOnChange([open], () => setAsked((before) => (
+    before === 'open' || open.some(({ address, leadsTo }) => address === before?.address && leadsTo === before.leadsTo) ? before : undefined
+  )));
 
   const portText = typedPort ?? String(portOfService(client?.getActiveRoute()?.httpBaseUrl));
   const port = portIn(portText);
   const openPort = (): Promise<boolean> => act(async () => {
     if (port === undefined) throw new Error('Enter a port first.');
     const said = await openToTailscale(call, port);
-    loadOpen({ isChanged: true });
+    void loadOpen({ isChanged: true });
     return said;
   });
   const close = (opening: TailscaleOpening): Promise<boolean> => act(async () => {
     const said = await closeToTailscale(call, opening);
     setOpen((all) => all.filter((one) => one.address !== opening.address));
-    loadOpen({ isChanged: true });
+    void loadOpen({ isChanged: true });
     return said;
   });
   const copy = (address: string): void => void safeCopyText(address).then((isCopied) => {
@@ -71,7 +111,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
       >
         <strong>Open GoodVibes on Your Tailscale Devices</strong>
         <ReadingLine reading={reading} what="Your Tailscale devices" onLoad={() => load({ isByPerson: true })} />
-        {status && <div style={SMALL}>{tailscaleText(status)}</div>}
+        {status && isRead(reading) && <div style={SMALL}>{tailscaleText(status)}</div>}
         <Field label={WORDS.port} help={WORDS.aboutPort}>
           <input className="gv-input" style={{ width: 100 }} inputMode="numeric" value={portText} onChange={(event) => setTypedPort(event.target.value)} />
         </Field>
@@ -81,7 +121,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         {isRead(reading) && <ReadingLine reading={readings['open']} what="The addresses that are open" onLoad={() => loadOpen({ isByPerson: true })} />}
         {open.length > 0 && <strong style={SMALL}>Open to Them Now</strong>}
         {open.map((opening) => (
-          <div key={opening.address} className="gv-row-between" style={SMALL}>
+          <div key={opening.address} className="gv-row-between" data-row={opening.address} style={SMALL}>
             <div style={ANYWHERE}>
               {/^https?:/.test(opening.address) ? <a href={opening.address} target="_blank" rel="noreferrer">{opening.address}</a> : opening.address}
               {opening.leadsTo && <div className="gv-muted">Leads to {opening.leadsTo}</div>}
@@ -98,7 +138,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         <strong>Your Tailscale Devices{countOf(peers.length)}</strong>
         {isRead(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
         {peers.map((device) => (
-          <div key={device.id} className="gv-row-between" style={SMALL}>
+          <div key={device.id} className="gv-row-between" data-row={device.id} style={SMALL}>
             <span style={ANYWHERE}>{tailscaleDeviceName(device)}</span>
             <span className="gv-pill">{device.online ? 'online' : 'offline'}</span>
           </div>

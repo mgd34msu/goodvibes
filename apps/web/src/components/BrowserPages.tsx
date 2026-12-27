@@ -77,7 +77,7 @@ export function BrowserPages({ client, call, isConnected, onNotify }: ScreenPart
         <ReadingLine reading={reading} what="The open pages" onLoad={() => load({ isByPerson: true })} />
         {isRead(reading) && pages.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No page is open.</div>}
         {pages.map((page) => (
-          <div key={page.pageId} className="gv-card">
+          <div key={page.pageId} className="gv-card" data-row={page.pageId}>
             <div className="gv-row-between">
               <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{page.title || page.url}</strong>
               <button type="button" className="gv-icon-btn" aria-label={`Close ${page.title || page.url}`} disabled={isOff} onClick={() => setClosing(page)}>

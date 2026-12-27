@@ -5,9 +5,8 @@ import { PERL_ACCESS_WHEN_NEEDED } from './access-answers.ts';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
-import { ASIDE, QUESTIONS } from './helper-questions.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
-import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
+import { ASIDE, BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN, QUESTIONS } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import { PERL_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
@@ -388,7 +387,7 @@ sub in_git {
 }
 sub allow {
   my ($set, $path, $which) = @_;
-  my $open = open_in_place($path);
+  my $open = open_exactly($path);
   return 0 if $open < 0;
   my $is_given = give($set, $open, $which);
   syscall($n{close}, $open);

@@ -22,6 +22,8 @@ export interface ProgramFolders {
   readonly program: RecordingProgram;
   readonly folders: ReadonlyArray<{
     readonly path: string;
+    /** A folder of GoodVibes around it, in which the program can put links from a sandbox. */
+    readonly within?: string | undefined;
     /** Whether a subscription pays for what is in there; missing while that is not known. */
     readonly isSubscription?: boolean | undefined;
   }>;
@@ -97,7 +99,7 @@ export class RecordReading {
     const found = new Map<string, Work>();
     try {
       for (const folder of folders) {
-        const real = await sourceFolder(program, folder.path);
+        const real = await sourceFolder(program, folder.path, folder.within);
         if (!real) continue;
         const { source } = real;
         const owner = { program, source, isSubscription: this.store.subscriptionOf(program, source, folder.isSubscription) };

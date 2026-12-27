@@ -64,10 +64,21 @@ export function portOfService(httpBaseUrl: string | undefined): number {
   return protocol === 'http:' && port ? Number(port) : USUAL_PORT;
 }
 
-export async function readOpenings(call: ProgramRpcCall): Promise<readonly TailscaleOpening[]> {
-  const { open } = await call('tailscale.serveList', {}) as { readonly open: readonly TailscaleOpening[] };
-  return open;
+/** Everything that is open to them, and how Tailscale stood when it was read. */
+export interface TailscaleOpenings {
+  readonly open: readonly TailscaleOpening[];
+  readonly backendState: string;
+  readonly dnsName: string;
 }
+
+export const readOpenings = async (call: ProgramRpcCall): Promise<TailscaleOpenings> => await call('tailscale.serveList', {}) as TailscaleOpenings;
+
+/** Whether `network` is right by what was read after it. */
+export const standsAs = ({ backendState, self }: TailscaleState, now: TailscaleOpenings): boolean =>
+  backendState === now.backendState && (self?.dnsName ?? '') === now.dnsName;
+
+/** How often an open page reads that again. Tailscale tells nobody when a command in a terminal opens or closes an address. */
+export const OPENINGS_READ_EVERY_MS = 2_000;
 
 export async function openToTailscale(call: ProgramRpcCall, port: number): Promise<string> {
   const { address } = await call('tailscale.serveEnable', { port }) as { readonly address?: string | undefined };

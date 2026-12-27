@@ -15,8 +15,9 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
-import { emptiedSince } from '../lib/typed-text.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -60,6 +61,9 @@ export function McpKeyFields(props: {
     </>
   );
 }
+
+/** Without the values typed here, which can be secrets, also those that are not marked so yet. */
+export const variablesToKeep = (drafts: readonly McpVariableDraft[]): readonly McpVariableDraft[] => drafts.map((one) => ({ ...one, value: (one.saved ?? one.was)?.value ?? '' }));
 
 export function McpVariableFields(props: {
   readonly drafts: readonly McpVariableDraft[];
@@ -184,11 +188,15 @@ export function McpServerForm(props: {
   const [target, isTargetTyped, setTarget] = useTypedOver(hidden ? '' : saved);
   const [value, setValue] = useState('');
   const [header, isHeaderTyped, setHeader] = useTypedOver(server.key?.header ?? '');
-  const [drafts, setDrafts] = useState<readonly McpVariableDraft[]>(() => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])]);
+  const withSaved = (now: readonly McpVariableDraft[]): readonly McpVariableDraft[] => (isRemoved ? variableDraftsAnew(now) : variableDraftsAfter(now, server.variables));
+  const [drafts, setDrafts] = useTypedPlace<readonly McpVariableDraft[]>(
+    `typed.mcp.variables ${server.id}`,
+    () => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])],
+    variablesToKeep,
+    withSaved,
+  );
   const [isSaving, setSaving] = useState(false);
-  useOnChange([isRemoved, JSON.stringify(server.variables)], () => {
-    setDrafts((now) => (isRemoved ? variableDraftsAnew(now) : variableDraftsAfter(now, server.variables)));
-  });
+  useOnChange([isRemoved, JSON.stringify(server.variables)], () => setDrafts(withSaved));
   const isTyped = isTargetTyped || isHeaderTyped || value !== '' || drafts.some(isVariableTouched);
   useEffect(() => {
     // The form of one that is gone stays until it is closed

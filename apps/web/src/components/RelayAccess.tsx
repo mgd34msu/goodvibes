@@ -5,6 +5,7 @@ import {
   aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, saveRelayAddress, turnRelay,
   type GoodVibesClient, type MadeRelayCode, type ProgramRpcCall, type RelayCode, type RelayStatus,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -29,7 +30,7 @@ export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
   const [codes, setCodes] = useState<readonly RelayCode[]>([]);
   /** Only what is being typed; the field shows what is saved otherwise. */
   const [typed, setTyped] = useState<string>();
-  const [deviceId, setDeviceId] = useState('');
+  const [deviceId, setDeviceId] = usePlaceState('typed.relay.device', '');
   const [made, setMade] = useState<MadeRelayCode>();
   const [ending, setEnding] = useState<RelayCode>();
   const { readings, load } = useReadings(client);
@@ -135,7 +136,7 @@ export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
         <>
           <div className="gv-section-label">Devices that have a code</div>
           {codes.map((code) => (
-            <div key={code.id} className="gv-row-between" style={SMALL}>
+            <div key={code.id} className="gv-row-between" data-row={code.id} style={SMALL}>
               <span>{devices.find(({ id }) => id === code.deviceId)?.name ?? code.name}</span>
               <button type="button" className="gv-btn" disabled={isOff} onClick={() => setEnding(code)}>End it</button>
             </div>

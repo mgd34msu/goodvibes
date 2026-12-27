@@ -223,7 +223,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
             const draft = edited?.id === date.id ? edited.draft : undefined;
             const problem = draft && occasionProblem(draft);
             return (
-              <div key={date.id} className="gv-card" style={{ padding: 8, gap: 6 }}>
+              <div key={date.id} className="gv-card" data-row={date.id} style={{ padding: 8, gap: 6 }}>
                 <div>
                   <strong>{date.title}</strong>
                   <div className="gv-muted" style={SMALL}>{occasionDay(date)} · {OCCASION_KINDS[date.kind]}</div>
@@ -280,7 +280,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
 
           {plans.length > 0 && <div className="gv-section-label">Plans</div>}
           {plans.map((plan) => (
-            <div key={plan.id} className="gv-row-between" style={{ ...SMALL, gap: 6 }}>
+            <div key={plan.id} className="gv-row-between" data-row={plan.id} style={{ ...SMALL, gap: 6 }}>
               <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong>{plan.title}</strong>
                 <div className="gv-muted">{[planDays(plan), plan.destination, plan.notes].filter(Boolean).join(' · ')}</div>

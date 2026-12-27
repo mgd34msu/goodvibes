@@ -48,7 +48,7 @@ import {
   type DriverTurnUsage,
   type ProgramAccount,
 } from '@goodvibes/driver-core';
-import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
+import { mayGoToUsual, type DecisionRouterTier, type NativeDriverSession, type NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
 import type { TurnExecutionContext } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
@@ -464,7 +464,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
   const pendingDelegateReservations = new Set<string>();
-  const coreToolState = new CoreToolSessionState({ folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
+  const coreToolState = new CoreToolSessionState({ memory: sink.toolMemory, folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
   const activeTurnSignalsByTurnId = new Map<string, AbortSignal>();
   const activeTurnSignalsBySessionId = new Map<string, { readonly turnId: string; readonly signal: AbortSignal }>();
 
@@ -1028,7 +1028,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({
-      secretResolver: (k) => secrets.resolveRef(k),
+      // For the search in the web. Perplexity's key is for its models too, whose address can be another.
+      secretResolver: (k) => (mayGoToUsual(k, process.env, (name) => secrets.savedFor(name)) ? secrets.resolveRef(k) : undefined),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       toolsOf: (sessionId) => tools.list(sessionId),
@@ -1222,13 +1223,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       createCodemodeTools({
         registry: tools,
         journal: sink,
-        invokeTool: async (toolName, args, ctx) => {
+        memory: sink.toolMemory,
+        invokeTool: async (toolName, args, ctx, call) => {
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
           const { additionalWorkspaceRoots } = ctx;
           const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots });
+          await call.begin(tool, desc.targetPaths);
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
             ? (parsed as Record<string, unknown>)
@@ -1282,7 +1285,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
           };
-          const gate = await engine.gateToolAction(asked);
+          const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
           if (!gate.allowed) {
             throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
@@ -1308,7 +1311,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...baseCtx,
               judged: {
                 targetPaths: desc.targetPaths ?? [],
-                again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found }),
+                again: ({ label, ...found }) => call.judged(
+                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found, cardTurn }),
+                ),
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),

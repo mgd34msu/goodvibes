@@ -4,6 +4,7 @@ import { Pencil, Trash2 } from 'lucide-react';
 import { POLICY_DECISIONS, emailsOf, policyLine, type AccessPolicy, type CloudflarePart, type PolicyDecision } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { CloudflareList, useCloudflareRead } from './CloudflareList.tsx';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -238,8 +239,7 @@ function CheckSignIn({ call, act, isOff }: Pick<CloudflarePart, 'call' | 'act' |
     });
   };
   return (
-    <details>
-      <summary>Check a sign-in</summary>
+    <Fold name="cloudflare.check" title="Check a sign-in">
       <form className="gv-dest-stack" style={{ gap: 8, marginTop: 8 }} onSubmit={check}>
         <Field label="What Cloudflare sent" help="The text of the header Cf-Access-Jwt-Assertion.">
           <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoComplete="new-password" value={typed.jwt} onText={(jwt) => setTyped({ ...typed, jwt })} />
@@ -252,6 +252,6 @@ function CheckSignIn({ call, act, isOff }: Pick<CloudflarePart, 'call' | 'act' |
         </Field>
         <span><button type="submit" className="gv-btn" disabled={isOff || !typed.jwt.trim()}>Check it</button></span>
       </form>
-    </details>
+    </Fold>
   );
 }

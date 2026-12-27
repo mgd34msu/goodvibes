@@ -21,7 +21,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | Package | Responsibility |
 | --- | --- |
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
-| `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles and exports (tiers `local`, `export`, `log`, `telemetry`), credential detectors, and Luhn+IIN payment card masking |
+| `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles, exports and what the decision model is asked (tiers `local`, `export`, `log`, `telemetry`, `model`), credential detectors, and Luhn+IIN payment card masking |
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
 | `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 146-key `CredentialScopeRegistry` |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |

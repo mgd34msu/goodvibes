@@ -141,7 +141,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
       </span>
       <ReadingLine reading={readings['agents']} what="The ACP agents" onLoad={() => void readAgents(true)} />
       {agents.map((agent) => (
-        <div key={agent.id} className="gv-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+        <div key={agent.id} className="gv-row-between" data-row={agent.id} style={{ flexWrap: 'wrap', gap: 6 }}>
           <span style={{ minWidth: 0 }}>
             <strong>{agent.displayName}</strong>{' '}
             {COMES_FROM[agent.source] && <span className="gv-pill">{COMES_FROM[agent.source]}</span>}{' '}
@@ -169,7 +169,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
       ))}
       {missing.length > 0 && <strong>Not added yet</strong>}
       {missing.map((agent) => (
-        <div key={agent.id} className="gv-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+        <div key={agent.id} className="gv-row-between" data-row={agent.id} style={{ flexWrap: 'wrap', gap: 6 }}>
           <span style={{ minWidth: 0 }}>
             <strong>{agent.displayName}</strong> {!agent.installed && <NotFound />}
             <div className="gv-muted" style={{ fontSize: 12 }}>{agent.description}</div>

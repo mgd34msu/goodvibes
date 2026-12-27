@@ -12,9 +12,16 @@ export function shownArgs({ cmd }: { readonly cmd: readonly string[] }): string[
   const list = readFileSync((cmd[at] ?? '').slice(`${HOST}/real`.length)).subarray(Number(cmd[at + 1]));
   const fields = list.toString('utf8').split('\0');
   const args: string[] = [];
+  // What goes into one folder is there by name only.
+  let [from, folder] = ['', ''];
   for (let i = 0; i + 2 < fields.length; i += 3) {
-    const [kind = '', source = '', path = ''] = fields.slice(i, i + 3);
+    let [kind = '', source = '', path = ''] = fields.slice(i, i + 3);
     if (kind === 'devices' || kind === 'closed') continue;
+    if (kind === 'in') {
+      [from, folder] = [source, path];
+      continue;
+    }
+    if (!path.startsWith('/')) [source, path] = [source || `${from}/${path}`, `${folder}/${path}`];
     if (kind === 'tmpfs' || source === `${HOST}/empty`) args.push('--tmpfs', path);
     else if (source === `${HOST}/null`) args.push('--ro-bind', '/dev/null', path);
     else args.push(kind === 'ro' ? '--ro-bind' : `--${kind}`, source.startsWith(`${HOST}/real`) ? source.slice(`${HOST}/real`.length) : source, path);

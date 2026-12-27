@@ -37,7 +37,7 @@ export function ConnectedHosts({ hosts, currentId, onSwitch, onDisconnect }: {
         const isAway = host.powerState === 'sleeping' || host.powerState === 'offline';
         return (
           <Fragment key={id}>
-            <div className="gv-row-between" style={{ fontSize: 12 }}>
+            <div className="gv-row-between" data-row={id} style={{ fontSize: 12 }}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{name}</strong> <span className="gv-muted">{hostLine(host)}</span></span>
               {id === currentId ? <span className="gv-pill gv-pill-ok">shown now</span> : (
                 <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>

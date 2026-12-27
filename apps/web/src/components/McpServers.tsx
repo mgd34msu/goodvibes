@@ -24,14 +24,15 @@ import {
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { placeBefore, useKeptPlace } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
-import { McpKeyFields, McpServerForm, McpVariableFields } from './McpServerForm.tsx';
+import { McpKeyFields, McpServerForm, McpVariableFields, variablesToKeep } from './McpServerForm.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -83,6 +84,8 @@ function rowsOf({ servers, gone }: Listed): readonly McpServer[] {
 
 function withServers(before: Listed, servers: readonly McpServer[]): Listed {
   const { typedIn } = before;
+  // The first ones that are read: those that are gone still know where they stood before the page was loaded again
+  if (before.servers.length === 0) return { servers, typedIn, gone: before.gone.filter(({ server }) => !serverIn(servers, server.id)) };
   const gone = rowsOf(before).flatMap(({ id }, at) => {
     const server = typedIn.has(id) && !serverIn(servers, id) ? goneIn(before.gone, id) ?? serverIn(before.servers, id) : undefined;
     return server ? [{ server, at }] : [];
@@ -109,11 +112,16 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
   readonly activeCwd?: string | undefined;
   readonly onNotify: Notify;
 }) {
-  const [listed, setListed] = useState(NOTHING_LISTED);
+  const [listed, setListed] = useState<Listed>(() => {
+    const wasGone = placeBefore<Listed['gone']>('places.mcp.gone') ?? [];
+    return { ...NOTHING_LISTED, typedIn: new Set(wasGone.map(({ server }) => server.id)), gone: wasGone };
+  });
   const { servers, typedIn, gone } = listed;
-  const [typed, setTyped] = useState(NOTHING_TYPED);
-  /** The server that is being changed. */
-  const [openId, setOpenId] = usePlaceState<string | undefined>('places.mcp', undefined);
+  useKeptPlace('places.mcp.gone', () => gone);
+  const [typed, setTyped] = useTypedPlace('typed.mcp.new', NOTHING_TYPED, ({ project, variables }) => ({ ...NOTHING_TYPED, project, variables: variablesToKeep(variables) }));
+  /** The server that is being changed. After the page was loaded again also those with something typed in their form. */
+  const [openIds, setOpenIds] = useState<readonly string[]>(() => placeBefore('places.mcp.open') ?? []);
+  useKeptPlace('places.mcp.open', () => [...new Set([...openIds, ...typedIn])]);
   const [reconnectingId, setReconnectingId] = useState<string>();
   const [removing, setRemoving] = useState<McpServer>();
   const [isAskingForProject, setAskingForProject] = useState(false);
@@ -225,7 +233,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
   });
   const setTypedIn = (id: string, isTyped: boolean): void => setListed((now) => withTyped(now, id, isTyped));
   const closeForm = (id: string): void => {
-    setOpenId((now) => (now === id ? undefined : now));
+    setOpenIds((now) => now.filter((other) => other !== id));
     setTypedIn(id, false);
   };
   const formOf = (server: McpServer, about: Pick<ComponentProps<typeof McpServerForm>, 'isRemoved' | 'isWanted' | 'takesKey' | 'save'>) => (
@@ -288,7 +296,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
           const isLeaving = isMcpServerLeaving(server);
           if (was || isLeaving) {
             return (
-              <div key={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div key={id} data-row={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div>
                   <strong>{id}</strong> {isLeaving && <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(server)}</span>}
                   {isLeaving && <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>}
@@ -305,9 +313,9 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
           /** The field is there by itself when the server wants a key, and otherwise on demand. */
           const showsKey = server.needsKey !== undefined && !isSigningIn(server);
           const takesKey = !isSigningIn(server) && !server.signedIn;
-          const isOpen = openId === id || typedIn.has(id);
+          const isOpen = openIds.includes(id) || typedIn.has(id);
           return (
-            <div key={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div key={id} data-row={id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
                 <div style={{ minWidth: 0 }}>
                   <strong>{id}</strong>{' '}
@@ -329,7 +337,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
                   <McpProjectSelect label={`Projects that get the tools of ${id}`} projects={projects} value={server.project ?? ''} onChange={(project) => void giveToProject(id, project)} />
                   {changedTools && <button type="button" className="gv-btn" disabled={isOff} onClick={() => void useTools(id)}>Use these tools</button>}
                   {!showsKey && (
-                    <button type="button" className="gv-btn" aria-expanded={isOpen} onClick={() => (isOpen ? closeForm(id) : setOpenId(id))}>Change</button>
+                    <button type="button" className="gv-btn" aria-expanded={isOpen} onClick={() => (isOpen ? closeForm(id) : setOpenIds([id]))}>Change</button>
                   )}
                   {!isStarting && (
                     <button type="button" className="gv-btn" disabled={isOff} onClick={() => void reconnect(id)}>

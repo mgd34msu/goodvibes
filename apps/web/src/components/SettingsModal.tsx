@@ -36,6 +36,7 @@ import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
@@ -182,8 +183,8 @@ export function SettingsModal(props: {
 
   // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
-  const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
-  const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
+  const [ruleAction, setRuleAction] = usePlaceState<'allow' | 'deny'>('typed.rules.action', 'allow');
+  const [ruleScope, setRuleScope] = usePlaceState<'always' | 'workspace' | 'session'>('typed.rules.where', 'workspace');
   const [ruleCmdPrefix, setRuleCmdPrefix] = useState('');
   const [rulePathPrefix, setRulePathPrefix] = useState('');
   const [neverRunInput, setNeverRunInput] = useState('');
@@ -798,7 +799,7 @@ export function SettingsModal(props: {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
                     const setup = programSetups.of(d.id);
                     return (
-                      <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div key={d.id} data-row={`how ${d.id} is`} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
                           <strong>{d.displayName || d.id}</strong>
                           <span className={`gv-pill ${programState(d) === 'ready' ? 'gv-pill-ok' : ''}`}>{programState(d)}</span>
@@ -905,7 +906,7 @@ export function SettingsModal(props: {
               </div>
             )}</Tab>
 
-            {section === 'permissions' && (
+            <Tab id="permissions" shown={section}>{section === 'permissions' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <AutonomySlider
@@ -1033,7 +1034,7 @@ export function SettingsModal(props: {
                     isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
                   ) : (
                     rules.map((r) => (
-                      <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
                         <span style={LONG_TEXT}>
                           {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
                         </span>
@@ -1105,7 +1106,7 @@ export function SettingsModal(props: {
                   </div>
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
-                    <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <div key={p.id} className="gv-row-between" data-row={p.id} style={{ fontSize: 12 }}>
                       <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
@@ -1199,7 +1200,7 @@ export function SettingsModal(props: {
                   )}
                 </div>
               </div>
-            )}
+            )}</Tab>
 
             <Tab id="voice" shown={section}>{section === 'voice' && isEverythingHere && (
               <div className="gv-dest-stack">
@@ -1247,7 +1248,7 @@ export function SettingsModal(props: {
                       {SPEECH_WORDS.isOff}
                     </SwitchedOff>
                   )}
-                  <SpeechServices client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
+                  <SpeechServices where="settings" client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
                   <Field label={SPEECH_WORDS.reader}>
                     <select
                       className="gv-select"
@@ -1377,7 +1378,7 @@ export function SettingsModal(props: {
               <div className="gv-dest-stack">
                 <ReadingLine reading={readings['modules']} what="The modules" />
                 {filteredModules.map((m) => (
-                  <div key={m.id} className="gv-card">
+                  <div key={m.id} className="gv-card" data-row={m.id}>
                     <div className="gv-row-between">
                       <div>
                         <strong>{m.name}</strong>

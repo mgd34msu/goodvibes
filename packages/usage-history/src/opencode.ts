@@ -269,9 +269,9 @@ async function namesIn(folder: string): Promise<readonly string[]> {
   }
 }
 
-/** A database with what is still in SQLite's own file beside it. */
-export async function databaseFile(path: string): Promise<RecordFile | undefined> {
-  const [file, log] = await Promise.all([recordFile(path), recordFile(`${path}-wal`)]);
+/** A database with what is still in SQLite's own file beside it. `look`: see `recordFile`. */
+export async function databaseFile(path: string, look?: Parameters<typeof recordFile>[1]): Promise<RecordFile | undefined> {
+  const [file, log] = await Promise.all([recordFile(path, look), recordFile(`${path}-wal`, look)]);
   return file && { ...file, size: file.size + (log?.size ?? 0), changedAt: Math.max(file.changedAt, log?.changedAt ?? 0) };
 }
 

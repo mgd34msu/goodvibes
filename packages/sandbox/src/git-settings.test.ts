@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitSettingsCopy } from './git-settings.ts';
-import { ASIDE } from './helper-questions.ts';
+import { ASIDE } from './mount-helper.ts';
 
 const BRANCH = (name: string): string => `[branch "${name}"]\n\tremote = origin\n\tmerge = refs/heads/main\n`;
 

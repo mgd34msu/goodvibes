@@ -1,7 +1,6 @@
 import { BUN_ACCESS, BUN_WITHOUT_RING_CHANGES } from './access-answers.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
-import { ASIDE, QUESTIONS } from './helper-questions.ts';
-import { BUN_ANSWERS, BUN_CALLS, HELPER } from './mount-helper.ts';
+import { ASIDE, BUN_ANSWERS, BUN_CALLS, HELPER, QUESTIONS } from './mount-helper.ts';
 import { LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
 import { BUN_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';

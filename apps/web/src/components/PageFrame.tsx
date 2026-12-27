@@ -1,5 +1,5 @@
 /** A page of a plugin or of an MCP server, kept apart from the web app, in which its own scripts run. */
-import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useInsertionEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { getAppBasePath } from '../lib/desktop-bridge.ts';
 
 export interface PageFrameProps {
@@ -44,11 +44,13 @@ function Frame({ html, title, frameRef, onLoad, onLeft, className, style, panelI
 
   useEffect(() => {
     let isGone = false;
-    void isFramePageKept(url).then((kept) => { if (!isGone) setIsKept(kept); });
+    // Another answer once its tab is opened again would load the page anew
+    void isFramePageKept(url).then((kept) => { if (!isGone) setIsKept((before) => before ?? kept); });
     return () => { isGone = true; };
   }, [url]);
 
-  useEffect(() => {
+  // The page stays while another tab is shown and says only once that it is there, so this goes on meanwhile, unlike the other effects
+  useInsertionEffect(() => {
     if (isKept === null) return undefined;
     let port: MessagePort | undefined;
     const onMessage = (event: MessageEvent): void => {
@@ -63,8 +65,8 @@ function Frame({ html, title, frameRef, onLoad, onLeft, className, style, panelI
       }
       const channel = new MessageChannel();
       port = channel.port1;
-      // The page is left as well when the frame is taken away.
-      port.onmessage = () => { if (ownRef.current) left.current(); };
+      // The page is left as well when the frame is taken away. The port is closed before that.
+      port.onmessage = () => left.current();
       frame.setAttribute('sandbox', SANDBOX);
       frame.contentWindow.postMessage({ framePage: html }, '*', [channel.port2]);
     };
@@ -80,6 +82,8 @@ function Frame({ html, title, frameRef, onLoad, onLeft, className, style, panelI
     <iframe
       key={isKept ? 'kept' : 'fetched'}
       ref={(frame) => {
+        // There is none while another tab is shown, but the page is still there
+        if (!frame) return;
         ownRef.current = frame;
         if (frameRef) frameRef.current = frame;
       }}

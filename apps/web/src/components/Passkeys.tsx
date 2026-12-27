@@ -101,7 +101,7 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
       )}
       <ReadingLine reading={reading} what="Your passkeys" onLoad={() => void readPasskeys({ isByPerson: true })} />
       {passkeys.map((passkey) => (
-        <div key={passkey.credentialId} className="gv-row-between" style={SMALL}>
+        <div key={passkey.credentialId} className="gv-row-between" data-row={passkey.credentialId} style={SMALL}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             {passkey.label}
             {passkey.createdAt !== undefined && (

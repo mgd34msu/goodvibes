@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, readdirSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { openFolder, Pace, readProcesses, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
 import { readAndClose } from './held-files.ts';
@@ -62,6 +62,8 @@ export async function clearUnfinishedContents(gitFolder: string, isLeft: (name: 
 
 async function clearLeftContents(gitFolder: string): Promise<void> {
   const packs = join(gitFolder, 'objects', 'pack');
+  // What lies behind a link isn't cleared, and a command can have put one there.
+  if (realpathSync(packs) !== packs) return;
   const isOld = (name: string): boolean => (lstatSync(join(packs, name), { throwIfNoEntry: false })?.ctimeMs ?? Infinity) < performance.timeOrigin;
   const left = readdirSync(packs).filter((name) => name.startsWith(UNFINISHED_CONTENTS) && isOld(name));
   if (left.length === 0) return;
@@ -107,8 +109,10 @@ async function clearEmptyObjects(top: HeldFolder, gitFolder: string): Promise<Re
   const lost = new Set<string>();
   const pace = new Pace();
   const objects = join(gitFolder, 'objects');
+  // The same here.
+  if (!lstatSync(objects).isDirectory()) return lost;
   for (const part of readdirSync(objects)) {
-    if (!PART_OF_OBJECTS.test(part)) continue;
+    if (!PART_OF_OBJECTS.test(part) || !lstatSync(join(objects, part), { throwIfNoEntry: false })?.isDirectory()) continue;
     const empty = readdirSync(join(objects, part)).filter((name) => lstatSync(join(objects, part, name), { throwIfNoEntry: false })?.size === 0);
     if (empty.length > 0) {
       const all = top.folder('objects');

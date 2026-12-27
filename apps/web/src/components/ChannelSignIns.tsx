@@ -6,6 +6,7 @@ import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { WARNING } from './FormField.tsx';
 import { SignInForm } from './SignInForm.tsx';
+import { Tab } from './Tab.tsx';
 
 export function ChannelSignIns({ client, call, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -31,16 +32,19 @@ export function ChannelSignIns({ client, call, onNotify }: {
       <span className="gv-muted" style={{ fontSize: 12 }}>
         Your channels at {name} use it. It is kept encrypted, and only sent to {fields.every(({ isSecret }) => isSecret) ? name : 'the server you name here'}.
       </span>
-      <SignInForm
-        key={kind}
-        fields={fields}
-        isBusy={isBusy}
-        onSave={(typed) => act(async () => {
-          const found = await saveChannelSignIn(call, chosen, typed);
-          setProblems((now) => ({ ...now, [chosen.kind]: found }));
-          return `Saved the sign-in for ${name}.`;
-        })}
-      />
+      {CHANNEL_SIGN_INS.map((signIn) => (
+        <Tab key={signIn.kind} id={signIn.kind} shown={kind}>
+          <SignInForm
+            fields={signIn.fields}
+            isBusy={isBusy}
+            onSave={(typed) => act(async () => {
+              const found = await saveChannelSignIn(call, signIn, typed);
+              setProblems((now) => ({ ...now, [signIn.kind]: found }));
+              return `Saved the sign-in for ${signIn.name}.`;
+            })}
+          />
+        </Tab>
+      ))}
       {(problems[chosen.kind] ?? []).map((problem) => <div key={problem} role="alert" style={WARNING}>{problem}</div>)}
     </div>
   );

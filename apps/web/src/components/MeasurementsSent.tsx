@@ -5,6 +5,7 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import {
   lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
 } from '@goodvibes/client-runtime/measurements';
+import { usePlaceState } from '../lib/page-place.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -34,7 +35,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const [name, setName] = useState<string>();
   /** What is typed as the key; null removes the stored one. */
   const [key, setKey] = useState<string | null>();
-  const [hours, setHours] = useState<number>(MEASURED_TIMES[0][0]);
+  const [hours, setHours] = usePlaceState<number>('typed.measurements.hours', MEASURED_TIMES[0][0]);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
   const typed = { address, name, key };

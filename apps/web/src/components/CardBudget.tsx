@@ -52,7 +52,7 @@ export function CardBudget({ client, changes, profileId, label, onClose }: {
       {spent && purchases.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing was bought with it yet.</div>}
       <div className="gv-long-list" style={{ maxHeight: 300 }}>
         {purchases.items.map((r) => (
-          <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
+          <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               {r.merchant}{r.unconfirmed ? ' (not confirmed)' : ''} <span className="gv-muted">{new Date(r.createdAt).toLocaleDateString()}</span>
             </span>

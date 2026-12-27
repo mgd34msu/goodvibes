@@ -121,13 +121,21 @@ export const NO_HOME_ACCESS: HomeAccess = { address: '', token: '' };
 /** Where the token comes from, with the names Home Assistant has for it. */
 export const HOME_TOKEN_HELP = 'You make a long-lived access token in Home Assistant, under User profile, Security. Only one of an administrator can tell the rooms.';
 
-export function homeAccessProblem({ address, token }: HomeAccess): string | undefined {
-  if (!/^https?:\/\/\S+$/.test(address.trim())) return 'Enter the address of Home Assistant, such as http://homeassistant.local:8123';
-  return token.trim() ? undefined : 'Enter the access token';
+/** Stands with the other one once Home Assistant is connected. */
+export const HOME_STAYS_HELP = 'What you leave empty stays as it is.';
+
+/** Once Home Assistant is connected, one of the two is enough: the other one stays. */
+export function homeAccessProblem({ address, token }: HomeAccess, isConnected: boolean): string | undefined {
+  const isEnough = isConnected && token.trim() !== '' && address.trim() === '';
+  if (!isEnough && !/^https?:\/\/\S+$/.test(address.trim())) return 'Enter the address of Home Assistant, such as http://homeassistant.local:8123';
+  return isConnected || token.trim() ? undefined : 'Enter the access token';
 }
 
 export async function connectHome(client: Caller, { address, token }: HomeAccess): Promise<void> {
-  await client.call('ha.configure', { baseUrl: address.trim(), token: token.trim() });
+  await client.call('ha.configure', {
+    ...(address.trim() ? { baseUrl: address.trim() } : {}),
+    ...(token.trim() ? { token: token.trim() } : {}),
+  });
 }
 
 /** One of the actions of Home Assistant, as it names them: light.toggle for light.office. */

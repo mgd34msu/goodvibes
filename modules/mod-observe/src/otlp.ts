@@ -53,8 +53,8 @@ export interface OtlpStatusSnapshot {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
-  /** The address that the saved Authorization header is for. Missing when none is saved. */
-  readonly headerIsFor?: string | undefined;
+  /** Whether an Authorization header is saved. */
+  readonly hasKey?: boolean | undefined;
 }
 
 export interface OtlpConfigPatch {
@@ -443,7 +443,7 @@ export class OtlpExporter {
   private stopController: AbortController | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
-  private readonly getAuthHeaderAsync?: ((goesTo: string) => Promise<string | undefined>) | undefined;
+  private readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -454,7 +454,7 @@ export class OtlpExporter {
     readonly config?: Partial<OtlpConfig> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly getAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
-    readonly getAuthHeaderAsync?: ((goesTo: string) => Promise<string | undefined>) | undefined;
+    readonly getAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly sleepImpl?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -549,7 +549,7 @@ export class OtlpExporter {
     let auth: string | undefined;
     try {
       const rawAuth = this.getAuthHeaderAsync
-        ? await this.getAuthHeaderAsync(targetUrl)
+        ? await this.getAuthHeaderAsync()
         : await this.getAuthHeader?.();
       auth = rawAuth?.trim() || undefined;
     } catch (err) {

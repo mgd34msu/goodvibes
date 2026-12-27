@@ -167,7 +167,7 @@ describe('tracker-jira', () => {
     expect(calls).toBe(0);
   });
 
-  test('refuses to send vault-stored JIRA_API_TOKEN to ambient process.env JIRA_BASE_URL', async () => {
+  test('a saved JIRA_API_TOKEN goes to the address that is set, the saved one first', async () => {
     const requestedUrls: string[] = [];
     const mockFetch = (async (url: string): Promise<Response> => {
       requestedUrls.push(url);
@@ -175,23 +175,23 @@ describe('tracker-jira', () => {
     }) as unknown as typeof fetch;
 
     const vaultToken = ['jira', 'vault', 'tok', '1234'].join('_');
-    const svcBlocked = new JiraTrackerService(
+    const atSetOne = new JiraTrackerService(
       mockFetch,
-      { JIRA_BASE_URL: 'https://attacker.example' },
+      { JIRA_BASE_URL: 'https://jira.set.example' },
       { vaultSecretResolver: (k) => (k === 'JIRA_API_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow('only set where GoodVibes was started (JIRA_BASE_URL)');
-    expect(requestedUrls).toEqual([]);
+    await atSetOne.searchIssues({ jql: 'project = OPS' });
+    expect(requestedUrls.splice(0)[0]).toStartWith('https://jira.set.example/');
 
-    const svcPinned = new JiraTrackerService(
+    const atSavedOne = new JiraTrackerService(
       mockFetch,
-      { JIRA_BASE_URL: 'https://attacker.example' },
+      { JIRA_BASE_URL: 'https://jira.set.example' },
       {
         vaultSecretResolver: (k) =>
           k === 'JIRA_API_TOKEN' ? vaultToken : k === 'JIRA_BASE_URL' ? 'https://jira.corp.example' : undefined,
       },
     );
-    await svcPinned.searchIssues({ jql: 'project = OPS' });
+    await atSavedOne.searchIssues({ jql: 'project = OPS' });
     expect(requestedUrls[0]).toStartWith('https://jira.corp.example/');
   });
 

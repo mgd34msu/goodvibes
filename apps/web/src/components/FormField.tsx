@@ -19,7 +19,7 @@ export function Field(props: { readonly label: string; readonly help?: string | 
 export function KeyField(props: {
   readonly typed: string;
   readonly isRemoved: boolean;
-  /** There is one for the address that is typed. */
+  /** One is stored. */
   readonly hasKey: boolean;
   readonly isRemovable: boolean;
   readonly placeholder?: string | undefined;

@@ -731,7 +731,7 @@ class CalendarScreen extends PagesScreen<Page> {
       rows: [
         this.field({ id: 'label', label: 'Name', value: feed.label, help: 'Such as Team Holidays.' }, (label) => { this.feed = { ...feed, label }; }),
         this.field(
-          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// or webcal:// and is stored encrypted.' },
+          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// or webcal://, in your own network also with http://, and is stored encrypted.' },
           (url) => { this.feed = { ...feed, url }; },
         ),
         {

@@ -41,21 +41,30 @@ export function commitsItCameWith(gitDir: string): { readonly shas: readonly str
   return { shas: [...shas], onlyThose: shas.size > 0 };
 }
 
-/** Whether there is a stash, or a commit that didn't come with the submodule and that none of its remote branches is at. */
+/** Adds what the files below a folder of branches say. Throws at a link: it can lead to all the files of the computer, or to itself. */
+function addRefsBelow(commonDir: string, within: string, refs: Map<string, string>): void {
+  for (const entry of readdirSync(join(commonDir, within), { withFileTypes: true })) {
+    const ref = `${within}/${entry.name}`;
+    if (entry.isDirectory()) addRefsBelow(commonDir, ref, refs);
+    else refs.set(ref, (readShortFile(join(commonDir, ref)) ?? '').trimEnd());
+  }
+}
+
+/**
+ * Whether there is a stash, or a commit that didn't come with the submodule and that none of its remote branches is at.
+ * Throws when that can't be told from the files alone.
+ */
 function mayHoldWork(gitDir: string, commonDir: string, commit: string): boolean {
   const refs = new Map<string, string>();
   for (const line of (readShortFile(join(commonDir, 'packed-refs')) ?? '').split('\n')) {
     const space = line.indexOf(' ');
     if (space > 0) refs.set(line.slice(space + 1), line.slice(0, space));
   }
-  for (const kind of ['heads', 'remotes']) {
-    const folder = join(commonDir, 'refs', kind);
-    if (!existsSync(folder)) continue;
-    for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
-      if (entry.isDirectory()) continue;
-      const path = join(entry.parentPath, entry.name);
-      refs.set(path.slice(commonDir.length + 1), (readShortFile(path) ?? '').trimEnd());
-    }
+  for (const folder of ['refs/heads', 'refs/remotes']) {
+    const st = lstatSync(join(commonDir, folder), { throwIfNoEntry: false });
+    if (st === undefined) continue;
+    if (!st.isDirectory()) return true;
+    addRefsBelow(commonDir, folder, refs);
   }
   if (refs.has('refs/stash') || existsSync(join(commonDir, 'refs', 'stash'))) return true;
   const known = new Set(commitsItCameWith(gitDir).shas);

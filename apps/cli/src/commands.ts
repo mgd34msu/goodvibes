@@ -270,6 +270,7 @@ export type WorkspaceModalKind =
   | 'remote'
   | 'linked'
   | 'chat-handover'
+  | 'rooms'
   | 'tailscale'
   | 'measurements'
   | 'outbox'

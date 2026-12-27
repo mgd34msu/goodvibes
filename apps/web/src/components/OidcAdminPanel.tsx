@@ -115,8 +115,6 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
   /** What was changed here and isn't saved yet: what is stored doesn't go over it. */
   const [typed, setTyped] = usePlaceState<Partial<OidcForm>>('typed.oidc', {});
   const [clientSecret, setClientSecret] = useState('');
-  /** What the last save did to the secret of another address. */
-  const [removal, setRemoval] = useState<string>();
   const [isForAll, setForAll] = usePlaceState('typed.oidc.isForAll', false);
   const [account, setAccount] = useState('');
   /** How many of the blocked accounts are drawn. */
@@ -126,7 +124,6 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
     setStatus(undefined);
     setTyped({});
     setClientSecret('');
-    setRemoval(undefined);
     setForAll(false);
     setAccount('');
   });
@@ -152,7 +149,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
     void act(async () => {
       const projectIds = listOf(form.projectIds);
       const scopes = listOf(form.scopes);
-      const { secretProblem } = await callWithStepUp<Pick<OidcStatusSnapshot, 'secretProblem'>>('auth.oidc.configure', {
+      await callWithStepUp('auth.oidc.configure', {
         enabled: form.enabled,
         issuerUrl: form.issuer.trim(),
         clientId: form.clientId.trim(),
@@ -168,9 +165,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
         ...(scopes.length > 0 ? { scopes } : {}),
         ...([form.issuer, form.redirectUri].some(isPlainHere) ? { allowInsecureLoopback: true } : {}),
       });
-      setRemoval(secretProblem);
       await load();
-      if (secretProblem) return `Saved. ${secretProblem}`;
       return form.enabled ? 'Saved. You can sign in with your provider now.' : 'Saved. Signing in this way is switched off.';
     }).then((isSaved) => {
       if (!isSaved) return;
@@ -194,7 +189,6 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
     return clusterRevoked ? `${userId} is no longer blocked here, but your group of computers still blocks it.` : `${userId} can sign in again.`;
   });
 
-  const problem = status?.secretProblem ?? removal;
   const blocked = status?.revokedUsers ?? [];
   return (
     <div className="gv-dest-stack" data-testid="oidc-admin-panel">
@@ -220,7 +214,6 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
             onText={setClientSecret}
           />
         </Field>
-        {problem && <div role="alert" style={WARNING}>{problem}</div>}
         <Field label="Where the provider sends you back to" help="The address of GoodVibes with /api/auth/oidc/callback at its end. The same has to be entered at the provider.">
           {text('redirectUri', 'https://goodvibes.example.com/…')}
         </Field>

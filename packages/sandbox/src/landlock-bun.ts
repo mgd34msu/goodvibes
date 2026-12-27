@@ -1,3 +1,4 @@
+import { BUN_ACCESS, BUN_WITHOUT_RING_CHANGES } from './access-answers.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
 import { BUN_ANSWERS, BUN_CALLS, HELPER } from './mount-helper.ts';
 import { LANDLOCK_HAS_SCOPES, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -198,6 +199,7 @@ const giveRights = (sayTo, stores, own) => {
   if (env.has("PATH")) env.set("PATH", env.get("PATH").split(":").filter((folder) => isOfUse(folder, has, holds)).join(":"));
   return [set, taken];
 };
+${BUN_WITHOUT_RING_CHANGES}
 // Becomes the command. A launcher takes away all rights itself.
 const become = (sayTo) => {
   // What is in the stores, and what belongs to the session, comes from the process above.
@@ -212,6 +214,8 @@ const become = (sayTo) => {
   }
   const [set, taken] = hasLauncher ? [-1, []] : giveRights(sayTo, ...(text ? JSON.parse(text) : [[], []]));
   if (!does("prctl", 38, 1, 0, 0, 0)) failed("prctl");
+  // Before the ninth version of Landlock, the filter leaves out io_uring as a whole.
+  if (hasRight && sayTo && !withoutRingChanges()) failed("io_uring");
   const listener = filter ? setFilter(filter, sayTo ? [44, 12, 8] : [0]) : -1;
   if (set >= 0 && !does("landlock_restrict_self", set, 0)) failed("landlock");
   if (sayTo) {
@@ -1038,7 +1042,10 @@ const move = (folder, at, toFolder, toAt, flags) => {
 const openProject = () => false;
 const actMore = (number, given, how) => {
   const here = 0xffffff9cn;
-  if (!(request.readUInt32LE(20) & 0x80000000)) {
+  const isOlder = !(request.readUInt32LE(20) & 0x80000000);
+  const result = aboutAccess(number, isOlder, given);
+  if (result !== undefined) return result;
+  if (isOlder) {
     // A 32-bit program, which has other numbers. It can also put what it gives for a socket behind the second one.
     if (number === n.old_connect) return connectSocket(how(0), given[1], how(2));
     if (number !== 102) return answerSignal(number, true, given);
@@ -1057,29 +1064,11 @@ const actMore = (number, given, how) => {
     case n.execve: return startProgram(here, given[0], 0);
     case n.execveat: return startProgram(given[0], given[1], how(4));
     case n.truncate: return shorten(given[0], given[1]);
-    case n.fchmodat: return changeMode(given[0], given[1], how(2), 0);
-    case n.fchmodat2: return changeMode(given[0], given[1], how(2), how(3));
-    case n.chmod: return changeMode(here, given[0], how(1), 0);
   }
   return answerSignal(number, false, given);
 };
 ${BUN_SIGNALS}${BUN_PROCESS_FILES}
-// Landlock has no rights for this. So it is done here, where the command may write.
-const changeMode = (folder, at, mode, flags) => {
-  const text = textAt(at);
-  if (text === null) return;
-  const found = /(?:^|\/)config\.lock$/.test(text) ? placeIn(folder, text) : null;
-  let path = found?.f.isCopy ? found.dir + "/" + found.name : null;
-  if (!path) {
-    const open = refer(folder, at, flags & 0x100 ? n.nofollow : 0, text);
-    path = "/proc/self/fd/" + open;
-    if (open < 0 || stat(path)?.device) return;
-    const real = readlink(path) ?? "";
-    if (!folderAt.get(real)?.isInProject && !mayUse(real, true)) return 13;
-  }
-  return does("chmod", path, mode & 0o7777) ? 0 : error;
-};
-
+${BUN_ACCESS}
 // Where a name in a folder lies in a Git folder.
 const gitPlace = ({ dir, name }) => (gits.length ? inGit(readlink(dir) + "/" + name) : undefined);
 // Whether Git would write through a link of this name. All that it has directly in its folder are files.
@@ -1141,7 +1130,7 @@ const nameSocket = (number, at, length) => {
   const path = address.toString("latin1", 2, end < 0 ? length : end);
   if (path === "") {
     // A name that isn't in any folder. Only the commands of the session may talk to it, so it is written down.
-    const socket = socketOf(number);
+    const socket = sameOpen(number);
     if (socket < 0) return;
     if (!does("bind", socket, address, length)) return error;
     const [name, size] = [Buffer.alloc(128), new Uint32Array([128])];
@@ -1157,7 +1146,7 @@ const nameSocket = (number, at, length) => {
   const { f, name, dir } = found;
   if (isThere(found)) return 98;
   const seen = readlink(dir) + "/" + name;
-  const socket = socketOf(number);
+  const socket = sameOpen(number);
   if (socket < 0) return;
   const text = Buffer.from("\x01\0" + (seen.length > 107 ? dir + "/" + name : seen) + "\0", "latin1");
   const result = withUmask(umaskOf(), () => (does("bind", socket, text, text.length) ? 0 : error));
@@ -1171,13 +1160,15 @@ const openProcess = (thread) => {
   if (whose >= 0) opened.push(whose);
   return whose;
 };
-// The same socket that the command has open.
-const socketOf = (number) => {
-  const whose = openProcess(asker);
+// The same socket or file that the command has open. A thread can have its own ones, and only newer kernels can tell.
+const sameOpen = (number) => {
+  let whose = call("pidfd_open", asker, 0x80);
+  if (whose >= 0) opened.push(whose);
+  else whose = openProcess(asker);
   if (whose < 0) return -1;
-  const socket = call("pidfd_getfd", whose, number, 0);
-  if (socket >= 0) opened.push(socket);
-  return socket;
+  const open = call("pidfd_getfd", whose, number, 0);
+  if (open >= 0) opened.push(open);
+  return open;
 };
 
 // A socket of another program is a way out: the one of the person's session starts programs for whoever asks. Landlock has
@@ -1192,7 +1183,7 @@ const connectSocket = (number, at, length) => {
     address = socketAt(address);
     if (typeof address === "number") return hasRight ? undefined : address;
   } else if (hasRight) return;
-  const socket = socketOf(number);
+  const socket = sameOpen(number);
   if (socket < 0) return hasRight ? undefined : error === 1 ? 13 : 9;
   const [result, waits] = connectOnce(socket, address);
   // On its way, or too many are waiting for the other program already. The command waits, but others may ask meanwhile.

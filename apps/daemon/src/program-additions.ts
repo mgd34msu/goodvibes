@@ -3,13 +3,13 @@
  * answered is read from it, and gets its place in the session: when the session is opened, before a message goes to the
  * program, and after its reply.
  */
-import { programKey, type DriverId, type MessageRecord } from '@goodvibes/contracts';
-import { isSamePlace, orAborted, sanitizeDriverErrorText, withAdded, type AddedMessages, type AddedTurn } from '@goodvibes/driver-core';
+import { programKey, type DriverId, type MessageRecord, type ProgramRef, type SessionRecord } from '@goodvibes/contracts';
+import { endedWithProgram, isSamePlace, orAborted, sanitizeDriverErrorText, withAdded, type AddedMessages, type AddedTurn } from '@goodvibes/driver-core';
 import { mapLimit } from '@goodvibes/judgment';
 import { rest } from '@goodvibes/sandbox';
 import { withKeyedLock } from './auth-principals.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
-import { hasConversation } from './driver-reopen.ts';
+import { hasConversation, type ReopenableConversation } from './driver-reopen.ts';
 import { typedContent, typedMessageId } from './own-turns.ts';
 import { programAsking } from './turn-driver.ts';
 
@@ -64,7 +64,7 @@ export class ProgramAdditions {
     const session = isIdle() ? sink.getSession(sessionId) : undefined;
     if (!session || session.driverId === 'native' || session.status === 'closed') return;
     const entry = activeDriverSessions.get(sessionId);
-    if (!entry) await this.askElsewhere(sessionId, session.driverId, () => isIdle() && !activeDriverSessions.has(sessionId));
+    if (!entry) await this.askElsewhere(session, () => isIdle() && !activeDriverSessions.has(sessionId));
     else if (entry.session.driverId === session.driverId) await this.askRunning(sessionId, entry, daemonShutdownAbort.signal, isIdle);
   }
 
@@ -90,13 +90,17 @@ export class ProgramAdditions {
   }
 
   /** Without the session's own program, which only a message starts: the one that is there for all questions of this kind. */
-  private async askElsewhere(sessionId: string, driverId: DriverId, isFree: () => boolean): Promise<void> {
+  private async askElsewhere({ id: sessionId, driverId, acpAgentId }: SessionRecord, isFree: () => boolean): Promise<void> {
     const { sink, drivers, idleDriverSessions, programAccounts, programConversations, programSetups } = this.daemon;
     const driver = drivers.get(driverId);
-    const left = driver?.mayHaveAdded ? idleDriverSessions.earlierConversation(sessionId, driverId, undefined) : undefined;
-    if (!driver?.mayHaveAdded || !left || left.isNonOwner || this.reading.has(sessionId)) return;
+    const left = idleDriverSessions.earlierConversation(sessionId, driverId, acpAgentId);
+    if (!driver || !left || this.reading.has(sessionId)) return;
+    if (!driver.mayHaveAdded || left.isNonOwner || !hasConversation(programAccounts.conversationPlace({ driverId, acpAgentId }), left)) {
+      this.endLostCalls(sessionId, { driverId, acpAgentId }, left);
+      return;
+    }
     const last = sink.getMessage(left.lastMessageId);
-    if (!last || !hasConversation(programAccounts.conversationPlace({ driverId }), left)) return;
+    if (!last) return;
     const { cwd, resume } = left;
     const question = { sessionId, cwd, left: resume, known: resume.known ?? { at: last.updatedAt } };
     this.reading.add(sessionId);
@@ -111,7 +115,7 @@ export class ProgramAdditions {
       const lastMessageId = isFree() && isSame ? this.put(sessionId, left.lastMessageId, added) : undefined;
       if (lastMessageId === undefined) return;
       this.endCalls(sessionId, answer.results);
-      const openCalls = resume.openCalls?.filter((id) => !answer.results?.some(({ callId }) => callId === id));
+      const openCalls = resume.openCalls?.filter(({ callId }) => !answer.results?.some((result) => result.callId === callId));
       const { turnEnds: _ends, ...kept } = left;
       // A program that cannot go back begins anew after a rewind.
       const turns = driver.capabilities.rollback ? withAdded(resume.turns ?? [], added.turns, (turn) => turn) : resume.turns;
@@ -128,6 +132,16 @@ export class ProgramAdditions {
   /** Calls the program went on with after a reply the session shows already. */
   private endCalls(sessionId: string, results: AddedMessages['results']): void {
     for (const { callId, status, ...rest } of results ?? []) this.daemon.engine.emitLateToolResult(sessionId, callId, status, rest);
+  }
+
+  /** The program has ended, its calls with it, and nobody can say how far they had come. */
+  private endLostCalls(sessionId: string, program: ProgramRef, { turnEnds, resume, ...kept }: ReopenableConversation): void {
+    const { openCalls, ...rest } = resume;
+    if (!openCalls?.length) return;
+    const { idleDriverSessions, programConversations } = this.daemon;
+    const outcome = endedWithProgram(programConversations.nameOf(program));
+    this.endCalls(sessionId, openCalls.map(({ callId }) => ({ callId, ...outcome })));
+    idleDriverSessions.conversations.set(sessionId, programKey(program.driverId, program.acpAgentId), { ...kept, resume: rest }, turnEnds);
   }
 
   /** The id of the last message the program has now; undefined when the session does not show the one it had last. */

@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PERL_ACCESS_WHEN_NEEDED } from './access-answers.ts';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { HAS_NO_RIGHT_TO_LINKS } from './git-dir.ts';
@@ -32,10 +33,11 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * - `git`: a Git folder outside the project. In some folders there, no link can be made (`WITHOUT_LINKS`): the command has
  *   every right but that one, and none is made for it here.
  *
- * It is also asked where a signal may go (`signal-answers.ts`). And it opens what a program says about its own processes
- * (`process-files.ts`).
+ * It is also asked where a signal may go (`signal-answers.ts`), and whose permissions may be changed (`access-answers.ts`). And
+ * it opens what a program says about its own processes (`process-files.ts`).
  *
- * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
+ * Every other call goes on as if nobody had looked, and Landlock decides. So what a command can read and write doesn't depend
+ * on this process. When that has ended, what is asked here is refused.
  *
  * A right belongs to a file or folder, not to its name, and all of them are given before the command starts. What comes there
  * later, from this command or another one, has none, so the second process opens it for the command. For what is quicker or
@@ -343,6 +345,8 @@ sub become {
   my ($say) = @_;
   my ($set, @taken) = $has_launcher ? -1 : rules($say);
   syscall($n{prctl}, 38, 1, 0, 0, 0) == 0 or failed('prctl');
+  # Before the ninth version of Landlock, the filter leaves out io_uring as a whole.
+  !$has_right || $say < 0 || without_ring_changes() or failed('io_uring');
   my $listener = -1;
   if ($filter ne '') {
     my $code = pack 'H*', $filter;
@@ -1227,7 +1231,10 @@ sub open_project { return 0 }
 sub act_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;
-  if (!(unpack('x20 L', $request) & 0x80000000)) {
+  my $is_older = !(unpack('x20 L', $request) & 0x80000000);
+  my $error = about_access($number, $is_older, @given);
+  return $error if defined $error;
+  if ($is_older) {
     # A 32-bit program, which has other numbers. It can also put what it gives for a socket behind the second one.
     if ($number == 102) { my $all = memory($given[1], 12) // return 14; @given = unpack 'L3', $all }
     elsif ($number != $n{old_connect}) { return about_signal($number, 1, @given) }
@@ -1244,28 +1251,10 @@ sub act_more {
   return start_program($here, $given[0], 0) if $number == $n{execve};
   return start_program($given[0], $given[1], $given[4]) if $number == $n{execveat};
   return shorten(@given) if $number == $n{truncate};
-  return change_mode(@given[0 .. 2], $number == $n{fchmodat2} ? $given[3] : 0) if $number == $n{fchmodat} || $number == $n{fchmodat2};
-  return change_mode($here, @given[0, 1], 0) if defined $n{chmod} && $number == $n{chmod};
   return about_signal($number, 0, @given);
 }
 ${PERL_SIGNALS_WHEN_NEEDED}${PERL_PROCESS_FILES}
-# Landlock has no rights for this. So it is done here, where the command may write.
-sub change_mode {
-  my ($folder, $at, $mode, $flags) = @_;
-  my $path = path_at($at) // return;
-  my ($f, $name, $dir) = $path =~ m{(?:\A|/)config\.lock\z} ? place_in($folder, $path) : ();
-  if ($f && $f->{is_copy}) { $path = "$dir/$name" }
-  else {
-    my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
-    $path = "/proc/self/fd/$open";
-    return if -c $path;
-    my $real = readlink($path) // '';
-    my $itself = $folder_at{$real};
-    return 13 unless $itself && $itself->{project} || may_use($real, 1);
-  }
-  return chmod($mode & 07777, $path) ? 0 : $! + 0;
-}
-
+${PERL_ACCESS_WHEN_NEEDED}
 # Where a name in a folder lies in a Git folder.
 sub git_place { my ($dir, $name) = @_; return @gits ? in_git((readlink($dir) // '') . "/$name") : undef }
 # Whether Git would write through a link of this name. All that it has directly in its folder are files.
@@ -1334,7 +1323,7 @@ sub name_socket {
   my $path = unpack 'Z*', substr $address, 2;
   if ($path eq '') {
     # A name that isn't in any folder. Only the commands of the session may talk to it, so it is written down.
-    my $socket = socket_of($number);
+    my $socket = same_open($number);
     return if $socket < 0;
     return $! + 0 if syscall($n{bind}, $socket, $address, $length) != 0;
     my ($name, $size) = ("\0" x 128, pack 'L', 128);
@@ -1349,7 +1338,7 @@ sub name_socket {
   return 98 if is_there($f, $name, $dir);
   my $seen = readlink($dir) . "/$name";
   $seen = "$dir/$name" if length $seen > 107;
-  my $socket = socket_of($number);
+  my $socket = same_open($number);
   return if $socket < 0;
   my $was = umask umask_of();
   $address = pack 'S Z*', 1, $seen;
@@ -1370,14 +1359,15 @@ sub open_process {
   push @opened, $process if $process >= 0;
   return $process;
 }
-# The same socket that the command has open.
-sub socket_of {
+# The same socket or file that the command has open. A thread can have its own ones, and only newer kernels can tell.
+sub same_open {
   my ($number) = @_;
-  my $process = open_process($asker);
+  my $process = syscall($n{pidfd_open}, $asker, 0x80);
+  if ($process >= 0) { push @opened, $process } else { $process = open_process($asker) }
   return -1 if $process < 0;
-  my $socket = syscall($n{pidfd_getfd}, $process, $number + 0, 0);
-  push @opened, $socket if $socket >= 0;
-  return $socket;
+  my $open = syscall($n{pidfd_getfd}, $process, ($number & 0xffffffff) + 0, 0);
+  push @opened, $open if $open >= 0;
+  return $open;
 }
 
 # A socket of another program is a way out: the one of the person's session starts programs for whoever asks. Landlock has
@@ -1393,7 +1383,7 @@ sub connect_socket {
     (my $error, $address) = socket_at($address);
     return $has_right ? undef : $error if $error;
   } elsif ($has_right) { return }
-  my $socket = socket_of($number);
+  my $socket = same_open($number);
   return $has_right ? undef : $! == 1 ? 13 : 9 if $socket < 0;
   my ($error, $waits) = connect_once($socket, $address);
   # On its way, or too many are waiting for the other program already. The command waits, but others may ask meanwhile.
@@ -1528,9 +1518,9 @@ export interface LandlockHelper {
   readonly before: readonly string[];
   /** The same for a command that only searches: it is not asked about files that are only read. */
   readonly reading: readonly string[];
-  /** The same where there is no folder to look after: it is asked about sockets and signals only. */
+  /** The same where there is no folder to look after: it is asked about sockets, signals and permissions only. */
   readonly alone: readonly string[];
-  /** The same where Landlock has rights for all sockets too: nothing is asked. */
+  /** The same for a program of GoodVibes itself, where Landlock has rights for all sockets too: nothing is asked. */
   readonly quick?: readonly string[];
 }
 
@@ -1560,8 +1550,8 @@ const lineOf = ([kind, value]: LandlockEntry): string =>
 /** Entries as the helper reads them, for what it asks while the command runs. */
 export const landlockText = (list: readonly LandlockEntry[]): string => list.map(lineOf).join('');
 
-/** The whole command. */
-export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[]): string[] {
+/** The whole command. `isOwnProgram`: it is a Git or a search of GoodVibes itself that starts no other program. */
+export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[], isOwnProgram = false): string[] {
   const parts: string[] = [];
   let part = '';
   let size = 0;
@@ -1577,9 +1567,7 @@ export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, 
   }
   if (part) parts.push(part);
   const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
-  // Programs with windows talk to the screen by a name that isn't in any folder. Landlock can only close all of those.
-  const hasWindows = Boolean(process.env['DISPLAY']) && !/(?:^|\/)git$/.test(argv[0] ?? '');
-  return [...(!isAsked ? (hasWindows ? alone : quick ?? alone) : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
+  return [...(!isAsked ? (isOwnProgram && quick) || alone : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
 }
 
 /** How many processes of a helper stand above a command, one below the other. When nothing is asked, it becomes the command. */

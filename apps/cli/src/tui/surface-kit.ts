@@ -271,23 +271,25 @@ export class SurfaceCanvas {
     }
   }
 
+  /** Fills what is chosen. */
   tint(x: number, y: number, w: number, bg: string): void {
     const row = this.lines[y];
     if (!row) return;
     for (let dx = 0; dx < w; dx += 1) {
       const cx = x + dx;
       const c = row[cx];
-      if (c) row[cx] = { ...c, bg };
+      if (c) row[cx] = { ...c, bg, chosen: true };
     }
   }
 
+  /** Fills what is chosen, from one color to the other. */
   grad(x: number, y: number, w: number, from: string, to: string): void {
     const row = this.lines[y];
     if (!row) return;
     for (let dx = 0; dx < w; dx += 1) {
       const cx = x + dx;
       const c = row[cx];
-      if (c) row[cx] = { ...c, bg: gradientAt(from, to, dx, w) };
+      if (c) row[cx] = { ...c, bg: gradientAt(from, to, dx, w), chosen: true };
     }
   }
 
@@ -362,6 +364,7 @@ export class SurfaceCanvas {
           underline: style.underline ?? false,
           strikethrough: style.strikethrough ?? false,
           chrome: true,
+          ...(prev.chosen && nextBg === prev.bg ? { chosen: true } : {}),
         };
         if (w === 2 && cx + 1 < this.width) {
           row[cx + 1] = { ...row[cx]!, char: '' };

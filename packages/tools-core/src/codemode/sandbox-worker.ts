@@ -674,7 +674,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       textFn.dispose();
     }
 
-    const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+    // With the length asked for beside it. A pattern of groups of four gives up on large pictures.
+    const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
     const imageFn = ctx.newFunction('image', (dataHandle, mimeHandle) => {
       if (hostCallbacksLocked || checkStopped()) {
         return returnSafeError('codemode execution stopped');

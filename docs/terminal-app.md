@@ -70,8 +70,8 @@ The folder you start in becomes a project. In a folder below a project you alrea
 The menu also opens **Purchases**, which shows [what the agent buys](autonomy-and-permissions.md#purchases) and lets you confirm, decline or cancel it, and:
 
 - **Move or Save a Chat**: [Move a chat](web-desktop-and-remote.md#moving-and-saving-a-chat) to another computer, save it as a file in your Downloads folder, or take one in from a file. You see how far it is, and can stop it. It goes on when you close the page.
-- **Pull Requests and Issues**: Those of the open project, with the checks of its branch, at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
-- **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, and take one or give it back.
+- **Pull Requests and Issues**: Those of the open project at GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps, with the checks of its branch, except at Azure DevOps. Open or review one, make a new one, enter the token for the service, or look at another repository.
+- **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, change its text, take one or give it back, and delete it. What the agent puts there or changes shows up by itself.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.
 - **Triggers**: What starts by itself when something happens. See which commands run for a trigger and stop one, take out what waits, read what it did and why something failed, or delete it. You make them in the web app.
 - **Remote Access**: Pair a phone or another computer with a code to scan, rename or remove those that are paired, stop lending a device to the agent, and [reach this computer through a relay](web-desktop-and-remote.md). It also lists your passkeys, which you remove there and make in the web app, and the keys other programs reach GoodVibes with: make one, which is shown once, put a new one in its place, or end it.

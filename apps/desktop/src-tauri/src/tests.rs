@@ -2,6 +2,7 @@ use super::*;
 use crate::daemon::DAEMON_BOOT_LOG_MAX_BYTES;
 #[cfg(unix)]
 use crate::discovery::posix_pid_exists;
+use crate::media::{is_part_of_screen, picture_of};
 use crate::window_state::{WINDOW_ZOOM_MAX, WINDOW_ZOOM_MIN};
 use std::fs;
 use std::io::{Read, Write};
@@ -38,9 +39,9 @@ fn validates_external_urls_strictly() {
     assert!(validate_external_url("https://example.com:0/path").is_err());
     assert!(validate_external_url("https://example.com:notaport/path").is_err());
     assert!(validate_external_url("https://example.com/\nfoo").is_err());
-    assert!(validate_external_url("https://example.com/$(whoami)").is_err());
-    assert!(validate_external_url("https://example.com/;rm").is_err());
-    assert!(validate_external_url("https://example.com/`id`").is_err());
+    assert!(validate_external_url("https://example.com\\.evil.com/path").is_err());
+    let with_signs = "https://en.wikipedia.org/wiki/O'Neill_(x);a|b^c$d?q='1'&t=$x;y";
+    assert_eq!(validate_external_url(with_signs).as_deref(), Ok(with_signs));
 }
 
 #[test]
@@ -1002,8 +1003,8 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
     assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
     assert!(
-        csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
-        "CSP frame-src must lock frames strictly to 'self' and IPv4/IPv6 loopback origins (no external https:)"
+        csp.contains("frame-src 'self' http://127.0.0.1:* http://localhost:*;"),
+        "CSP frame-src must lock frames strictly to 'self' and this computer (no external https:)"
     );
     let frame_src_directive = csp
         .split(';')
@@ -1549,7 +1550,7 @@ fn enforces_canonical_workspace_containment_and_blocks_symlink_escapes() {
 }
 
 #[test]
-fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
+fn takes_a_picture_of_the_screen_with_the_program_that_is_there() {
     // Mode parsing
     assert_eq!(parse_screenshot_mode(None).unwrap(), ScreenshotMode::Region);
     assert_eq!(parse_screenshot_mode(Some("region")).unwrap(), ScreenshotMode::Region);
@@ -1602,58 +1603,24 @@ fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
     // No tools installed returns clear error
     assert!(select_screenshot_backend("linux", ScreenshotMode::Region, true, |_| false).is_err());
 
-    // Base64 encoder sanity
-    assert_eq!(encode_base64(b""), "");
-    assert_eq!(encode_base64(b"f"), "Zg==");
-    assert_eq!(encode_base64(b"fo"), "Zm8=");
-    assert_eq!(encode_base64(b"foo"), "Zm9v");
-    assert_eq!(encode_base64(b"GoodVibes"), "R29vZFZpYmVz");
+    // A choice that is given up is no failure, whatever the program says about it
+    let png = b"\x89PNG\r\n\x1a\nand more".to_vec();
+    let of_region = |is_done, complaint: &str, picture| {
+        picture_of(ScreenshotMode::Region, is_done, complaint, picture)
+    };
+    assert_eq!(of_region(true, "a warning of Qt", png.clone()), Ok(Some(png.clone())));
+    assert_eq!(of_region(true, "a warning of Qt", Vec::new()), Ok(None));
+    assert_eq!(of_region(false, "", Vec::new()), Ok(None));
+    assert_eq!(of_region(false, "selection cancelled\n ", Vec::new()), Ok(None));
+    assert!(of_region(false, "failed to create display", Vec::new())
+        .unwrap_err()
+        .contains("failed to create display"));
+    assert!(of_region(false, "no space left on device", png).is_err());
+    assert!(picture_of(ScreenshotMode::Screen, true, "", Vec::new()).is_err());
 
-    // Valid minimal PNG header (16x12)
-    let mut fake_png = vec![
-        137, 80, 78, 71, 13, 10, 26, 10, // PNG signature
-        0, 0, 0, 13, // IHDR length
-        b'I', b'H', b'D', b'R',
-        0, 0, 0, 16, // width = 16
-        0, 0, 0, 12, // height = 12
-        8, 6, 0, 0, 0,
-    ];
-    assert_eq!(parse_png_dimensions(&fake_png), Some((16, 12)));
-    let res = build_screenshot_result_from_bytes(&fake_png).expect("valid png result");
-    assert!(res.data_url.starts_with("data:image/png;base64,"));
-    assert_eq!(res.width, Some(16));
-    assert_eq!(res.height, Some(12));
-    assert_eq!(res.bytes, fake_png.len());
-
-    // Rejects non-PNG payload and oversized payload (> 8 MiB)
-    assert!(build_screenshot_result_from_bytes(b"not a png").is_err());
-    fake_png.resize(MAX_SCREENSHOT_BYTES + 1, 0);
-    assert!(build_screenshot_result_from_bytes(&fake_png).is_err());
-
-    // Bounded file read enforces size cap and rejects symlinks
-    let dir = temp_test_dir("shot-bounds");
-    let small_path = dir.join("small.png");
-    let mut small_png = vec![
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 8, 0, 0,
-        0, 8,
-    ];
-    fs::write(&small_path, &small_png).expect("write small png");
-    assert_eq!(read_bounded_png_file(&small_path, 64).unwrap(), small_png);
-    assert!(read_bounded_png_file(&small_path, 8).is_err());
-
-    #[cfg(unix)]
-    {
-        let link_path = dir.join("link.png");
-        std::os::unix::fs::symlink(&small_path, &link_path).expect("symlink png");
-        assert!(read_bounded_png_file(&link_path, 64).is_err());
-    }
-
-    small_png.clear();
-    let empty_path = dir.join("empty.png");
-    fs::write(&empty_path, &small_png).expect("write empty");
-    assert!(read_bounded_png_file(&empty_path, 64).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
+    // A monitor can stand left of the first one, or above it
+    assert!(is_part_of_screen("-1920,-200 800x600") && is_part_of_screen("0,0 1x1"));
+    assert!(!is_part_of_screen("0,0") && !is_part_of_screen("0,0 -1x1") && !is_part_of_screen("--1,0 1x1"));
 }
 
 #[test]

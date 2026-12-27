@@ -41,8 +41,6 @@ export interface ContainmentCapabilities {
 interface ProbeOutput {
   readonly stdout: 'pipe' | 'ignore';
   readonly stderr: 'pipe' | 'ignore';
-  /** What it finds open, from `FIRST_FREE_NUMBER` on. */
-  readonly open?: readonly number[] | undefined;
 }
 
 export type BackendSyncProbeRunner = (

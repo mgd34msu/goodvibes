@@ -16,7 +16,7 @@ export interface Refusal {
 const BODY_BYTES = 16 * 1024;
 const WORDS_CHARS = 200;
 
-const SERVICES: Readonly<Record<string, string>> = {
+export const KIND_NAMES: Readonly<Record<string, string>> = {
   telegram: 'Telegram',
   slack: 'Slack',
   discord: 'Discord',
@@ -24,12 +24,16 @@ const SERVICES: Readonly<Record<string, string>> = {
   ntfy: 'ntfy',
   homeassistant: 'Home Assistant',
   matrix: 'Matrix',
-  teams: 'Teams',
+  teams: 'Microsoft Teams',
   mattermost: 'Mattermost',
-  irc: 'The IRC server',
+  irc: 'IRC',
+  webhook: 'Webhook',
 };
 
-export const serviceName = (kind: string): string => SERVICES[kind] ?? 'The webhook';
+/** What answers for a channel, where its service has no name of its own. */
+const ANSWERING: Readonly<Record<string, string>> = { teams: 'Teams', irc: 'The IRC server', webhook: 'The webhook' };
+
+export const serviceName = (kind: string): string => ANSWERING[kind] ?? KIND_NAMES[kind] ?? 'The webhook';
 
 export const noneSaved = (what: string, name: string): string => `No ${what} is saved (${name}).`;
 

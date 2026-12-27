@@ -40,9 +40,9 @@ export type Settings = Map<string, readonly (string | null)[]>;
 
 type Variables = Readonly<Record<string, string>>;
 
-function answerOf(cmd: readonly string[], env: Variables = {}, open?: readonly number[]): Uint8Array | null {
+function answerOf(cmd: readonly string[], env: Variables = {}): Uint8Array | null {
   const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', ...env };
-  const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore', open });
+  const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore' });
   return res.exitCode === 0 ? res.stdout : null;
 }
 
@@ -61,11 +61,11 @@ export const askGitIn = (gitDir: string, ...args: readonly string[]): string | n
 export function askGitForBytes(gitDir: string, variables: Variables, ...args: readonly string[]): Uint8Array | null {
   const argv = ['git', '-C', '/', '--git-dir', gitDir, '-c', 'core.hooksPath=/dev/null', ...args];
   if (!hasGitBox()) return answerOf(argv, variables);
-  const { cmd, env, descriptors, started } = boxGit(argv, '/', { reads: [], writes: [gitDir], seesAll: true });
+  const { cmd, env, ended } = boxGit(argv, '/', { reads: [], writes: [gitDir], seesAll: true });
   try {
-    return answerOf(cmd, { ...env, ...variables }, descriptors);
+    return answerOf(cmd, { ...env, ...variables });
   } finally {
-    started();
+    ended();
   }
 }
 

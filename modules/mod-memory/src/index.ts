@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece } from '@goodvibes/contracts';
 import { matchOfWord, type ReadApart, runSchemaMigrations, TableReads, wordsOf } from '@goodvibes/kernel';
-import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
+import { MOD_MEMORY_MIGRATIONS, NEVER_USED } from './migrations.ts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { doInSteps, Pace, sortedInSteps } from '@goodvibes/sandbox';
@@ -1073,12 +1073,14 @@ export class MemoryStore {
 
   recordUsageOutcome(assessedIds: readonly string[], referencedIds: readonly string[], now = Date.now()): void {
     const refSet = new Set(referencedIds);
+    let isListChanged = false;
     const tx = this.db.transaction(() => {
       for (const id of assessedIds) {
         if (refSet.has(id)) {
-          this.db.query(
-            'UPDATE mod_memories SET assessed_count = assessed_count + 1, referenced_count = referenced_count + 1, last_referenced_at = ? WHERE id = ?',
-          ).run(now, id);
+          const used = this.db.query<{ referenced_count: number }, [number, string]>(
+            'UPDATE mod_memories SET assessed_count = assessed_count + 1, referenced_count = referenced_count + 1, last_referenced_at = ? WHERE id = ? RETURNING referenced_count',
+          ).get(now, id);
+          if (used?.referenced_count === 1) isListChanged = this.takeBackUnused(id) || isListChanged;
         } else {
           this.db.query(
             'UPDATE mod_memories SET assessed_count = assessed_count + 1 WHERE id = ?',
@@ -1087,6 +1089,15 @@ export class MemoryStore {
       }
     });
     tx();
+    if (isListChanged) this.onListChanged?.();
+  }
+
+  /** A memory that was never used until now is no longer marked or suggested for that. One that is also old is suggested again by the next run. */
+  private takeBackUnused(id: string): boolean {
+    const mark = this.db.query("UPDATE mod_memories SET review_state = 'fresh', stale_reason = NULL WHERE id = ? AND review_state = 'stale' AND stale_reason = ?")
+      .run(id, NEVER_USED);
+    const suggestion = this.db.query("DELETE FROM mod_memory_consolidation_proposals WHERE status = 'pending' AND kind = 'stale' AND primary_id = ?").run(id);
+    return mark.changes + suggestion.changes > 0;
   }
 
   usageStats(): {
@@ -1435,7 +1446,7 @@ export class MemoryStore {
   } {
     const staleTargets = !staleOptions ? [] : this.listStale(staleOptions.scope, staleOptions.now)
       .filter(({ isMarked }) => !isMarked)
-      .map(({ id, isUnused }) => ({ id, reason: isUnused ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days' }));
+      .map(({ id, isUnused }) => ({ id, reason: isUnused ? NEVER_USED : 'Inactive >90 days' }));
 
     const existingPending = this.db.query<
       { kind: string; primary_id: string; secondary_id: string | null },
@@ -2006,16 +2017,17 @@ export function createMemoryModule(
             return { evaluatedBy: 'rule', promote: false, containsSecret: true, kind: 'fact', durability: 0 };
           }
           const port = options?.judgmentPort?.();
-          if (!port) {
-            return { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
-          }
-          const [scoreRun, classRun] = await withCallLimit(port, CALL_LIMIT_MS, activeDisposeController.signal, (signal) => Promise.all([
+          const withoutModel = { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
+          if (!port) return withoutModel;
+          const runs = await withCallLimit(port, CALL_LIMIT_MS, activeDisposeController.signal, (signal) => Promise.all([
             curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
             memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal }),
-          ]));
+          ])).catch((error: unknown) => ({ problem: error instanceof Error ? error.message : String(error) }));
           if (!isActive()) {
             throw new Error('Memory module disposed');
           }
+          if ('problem' in runs) return { ...withoutModel, ...runs };
+          const [scoreRun, classRun] = runs;
           const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
           const durability = scoreRun.readings.durability.level;
           const kind = classRun.readings.kind.choice;

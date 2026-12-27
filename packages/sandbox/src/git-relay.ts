@@ -236,8 +236,5 @@ export function makeRelay(folder: string, { own = '', filters, hooks = '', conte
   };
 }
 
-/** The first number of an open file that Git may get besides the usual ones: the shell around it uses the others. */
-export const FIRST_FREE_NUMBER = 6;
-
 /** What Git is started with when it writes into a project, and calls nothing outside. */
 export const thatStays = (privately = false): readonly string[] => ['/bin/sh', '-c', privately ? STAY_PRIVATE : STAY, 'sh'];

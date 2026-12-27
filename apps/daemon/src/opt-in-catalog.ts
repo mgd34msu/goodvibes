@@ -20,6 +20,7 @@ import {
   type RepositoryFinder,
   type SecretChanges,
 } from '@goodvibes/contracts';
+import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
@@ -35,6 +36,7 @@ import type {
   ContractEngine,
   ContractRunLauncherFn,
   ContractWorktreeProvisioner,
+  KanbanBoardStore,
 } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
@@ -889,6 +891,25 @@ export function createDefaultOptInCatalog(deps: {
     deps.exposure.record(info.sessionId, 'mcp', info.origin);
     deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
   };
+  let board: KanbanBoardStore | null = null;
+  let knowledge: KnowledgeGraphStore | null = null;
+  /** The tasks that agents saved in the knowledge go onto the board, as soon as both modules are there. */
+  const moveSavedTasksToBoard = (): void => {
+    if (!board || !knowledge) return;
+    const toBoard = board;
+    try {
+      const projects = new Set(deps.listProjects?.().map(({ id }) => id));
+      knowledge.moveSavedTasks((id) => projects.has(id), (tasks) => toBoard.together(() => {
+        for (const { projectId = BOARD_WITHOUT_PROJECT, title, description, column, isFromOutside } of tasks) {
+          toBoard.createCard({
+            projectId, title, description, status: column, wipCap: Number.MAX_SAFE_INTEGER, tainted: isFromOutside, exposed: isFromOutside,
+          });
+        }
+      }));
+    } catch (err) {
+      console.error(`[goodvibes-daemon] The saved tasks could not be moved to the board: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const createLazyOptInModule = (
     manifest: ModuleManifest,
@@ -975,7 +996,11 @@ export function createDefaultOptInCatalog(deps: {
         getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
-        onReady: deps.onKnowledgeReady,
+        onReady: (store) => {
+          deps.onKnowledgeReady?.(store);
+          knowledge = store;
+          moveSavedTasksToBoard();
+        },
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
         readApart: deps.readApart,
@@ -2017,6 +2042,10 @@ export function createDefaultOptInCatalog(deps: {
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
         onBoardChanged: deps.onBoardChanged,
+        onBoardReady: (store) => {
+          board = store;
+          moveSavedTasksToBoard();
+        },
       });
     }),
     entry('mod-power', async () => {

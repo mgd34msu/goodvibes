@@ -219,7 +219,7 @@ export function detectUnverifiableCommand(
         if (
           compactB64.length === 0
           || compactB64.length % 4 !== 0
-          || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compactB64)
+          || !/^[A-Za-z0-9+/]+={0,2}$/.test(compactB64)
         ) {
           return has('something that is not Base64', `${prefix}cmd_base64`);
         }

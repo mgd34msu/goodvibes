@@ -9,7 +9,7 @@ import { DiffEngine, stringToLine, TerminalBuffer, type SurfaceLayer } from './c
 import { ComposerBuffer, openExternalEditor } from './composer.ts';
 import { buildScreenFrame, TerminalInputDecoder } from './compositor.ts';
 import { wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
-import { placeDisplayText } from './mermaid.ts';
+import { placeDisplayText } from './sequence-diagram.ts';
 import {
   buildAutonomyModal,
   buildMcpWorkspaceModal,

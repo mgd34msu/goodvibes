@@ -13,8 +13,9 @@ import {
   TurnInjectionHistory,
   withLockedSqliteCopy,
 } from './index.ts';
+import type { SavedTask } from './saved-tasks.ts';
 
-describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and turn injection', () => {
+describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, and turn injection', () => {
   test('hybridSearch indexes nodes and resolves entity aliases cleanly', async () => {
     const db = new Database(':memory:');
     const store = new KnowledgeGraphStore(db);
@@ -70,39 +71,28 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('work-plan commits enforce monotonic revisions, tombstones, and reclaim finished rows', () => {
+  test('saved tasks are handed over whole, in their order and once, and stay when the board cannot take them', () => {
     const db = new Database(':memory:');
     const store = new KnowledgeGraphStore(db);
+    const save = db.query(`
+      INSERT INTO mod_knowledge_work_plan_tasks (space_id, work_plan_id, task_id, record_id, revision, updated_at, status, sort_order, written_by, task_json)
+      VALUES (?, 'plan-1', ?, ?, ?, 1, ?, ?, ?, ?)
+    `);
+    save.run('project:proj-1', 't2', 'wpt_2', 1, 'in-progress', 2, 'owner', JSON.stringify({ title: 'Run the checks', description: 'All of them', effort: 3 }));
+    save.run('project:proj-1', 't1', 'wpt_1', 2, 'cancelled', 1, 'non-owner-session:s', JSON.stringify({ title: 'Write the tests' }));
+    save.run('elsewhere', 't3', 'wpt_3', 3, null, null, 'owner', '{broken');
+    save.run('project:proj-1', 't4', 'wpt_4', 4, 'deleted', null, 'owner', null);
 
-    const c1 = store.commitWorkPlanTasks({
-      spaceId: 'proj-1',
-      workPlanId: 'plan-1',
-      upserts: [
-        { taskId: 't1', status: 'in_progress', sortOrder: 1, task: { title: 'Write unit tests' } },
-        { taskId: 't2', status: 'pending', sortOrder: 2, task: { title: 'Run validation gates' } },
-      ],
-    });
-    expect(c1.revision).toBe(2);
-    expect(c1.upserted).toBe(2);
-
-    const c2 = store.commitWorkPlanTasks({
-      spaceId: 'proj-1',
-      workPlanId: 'plan-1',
-      upserts: [
-        { taskId: 't1', status: 'done', sortOrder: 1, task: { title: 'Write unit tests' } },
-      ],
-      deletes: ['t2'],
-    });
-    expect(c2.revision).toBeGreaterThan(c1.revision);
-    expect(c2.tombstoned).toBe(1);
-
-    const active = store.listWorkPlanTasks('proj-1', 'plan-1', { includeTombstones: false });
-    expect(active.length).toBe(1);
-    expect(active[0]!.taskId).toBe('t1');
-    expect(active[0]!.status).toBe('done');
-
-    const withTombstones = store.listWorkPlanTasks('proj-1', 'plan-1', { includeTombstones: true });
-    expect(withTombstones.some((t) => t.taskId === 't2' && t.task === undefined)).toBe(true);
+    const isProject = (id: string): boolean => id === 'proj-1';
+    const handedOver: SavedTask[] = [];
+    expect(() => store.moveSavedTasks(isProject, () => { throw new Error('no room'); })).toThrow('no room');
+    store.moveSavedTasks(isProject, (tasks) => handedOver.push(...tasks));
+    store.moveSavedTasks(isProject, (tasks) => handedOver.push(...tasks));
+    expect(handedOver).toEqual([
+      { projectId: undefined, title: '{broken', description: 'space: elsewhere\nplan: plan-1, task: t3', column: 'ready', isFromOutside: false },
+      { projectId: 'proj-1', title: 'Write the tests', description: 'status: cancelled\nplan: plan-1, task: t1', column: 'done', isFromOutside: true },
+      { projectId: 'proj-1', title: 'Run the checks', description: 'All of them\n\neffort: 3\nplan: plan-1, task: t2', column: 'in_progress', isFromOutside: false },
+    ]);
     db.close();
   });
 
@@ -242,37 +232,12 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     expect(histRes.record.untrustedOrigins).toContain('knowledge:browser-history');
     expect(histRes.promptBlock).toContain('external-agent');
 
-    // Work-plan monotonic revision does NOT reset to 0 after full finished-task reclamation
-    const oldTs = Date.now() - 40 * 86_400_000;
-    const wp1 = store.commitWorkPlanTasks({
-      spaceId: 'proj-meta',
-      workPlanId: 'plan-meta',
-      upserts: [{ taskId: 'old_done', status: 'done', task: { title: 'Old task' } }],
-      now: oldTs,
-    });
-    expect(wp1.revision).toBe(1);
-    const wp2 = store.commitWorkPlanTasks({
-      spaceId: 'proj-meta',
-      workPlanId: 'plan-meta',
-      upserts: [{ taskId: 'reclaim_trigger', status: 'done', task: { title: 'Trigger reclaim' } }],
-      now: Date.now(),
-    });
-    expect(wp2.revision).toBeGreaterThan(wp1.revision);
-    // Reclaim everything (31 days later) then commit again — revision must strictly increase!
-    const wp3 = store.commitWorkPlanTasks({
-      spaceId: 'proj-meta',
-      workPlanId: 'plan-meta',
-      upserts: [{ taskId: 'fresh_task', status: 'pending', task: { title: 'Fresh' } }],
-      now: Date.now() + 40 * 86_400_000,
-    });
-    expect(wp3.revision).toBeGreaterThan(wp2.revision);
-
     history.deleteSession('sess_inj');
     expect(history.list('sess_inj')).toHaveLength(0);
     db.close();
   });
 
-  test('work-plan tasks come back as written, consolidate repoints aliases, and indexNodes survives concurrent delete', async () => {
+  test('consolidate repoints aliases, and indexNodes survives concurrent delete', async () => {
     const db = new Database(':memory:');
     try {
       db.exec('PRAGMA foreign_keys = ON;');
@@ -290,30 +255,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       };
       const store = new KnowledgeGraphStore(db, { embeddingProvider: provider });
 
-      // 1. A work-plan task is read back as it was written
-      const secretVal = ['top', 'secret', 'pw', '42'].join('-');
-      store.commitWorkPlanTasks({
-        spaceId: 'p1',
-        workPlanId: 'wp_sec',
-        upserts: [
-          {
-            taskId: 't_cred',
-            status: 'pending',
-            task: { title: 'Rotate DB', password: secretVal, api_key: secretVal },
-          },
-        ],
-      });
-      const listed = store.listWorkPlanTasks('p1', 'wp_sec');
-      expect(listed).toHaveLength(1);
-      expect(listed[0]!.task).toEqual({ title: 'Rotate DB', password: secretVal, api_key: secretVal });
-
-      // 2. Finding #17: malformed task_json in DB does not crash listWorkPlanTasks
-      db.query(
-        'UPDATE mod_knowledge_work_plan_tasks SET task_json = ? WHERE task_id = ?',
-      ).run('{broken-json', 't_cred');
-      expect(() => store.listWorkPlanTasks('p1', 'wp_sec')).not.toThrow();
-
-      // 3. Finding #12: consolidate repoints aliases from merged duplicate node to surviving node
+      // 1. Finding #12: consolidate repoints aliases from merged duplicate node to surviving node
       const n1 = store.upsertNode({ space: 'eng', slug: 'auth-a', title: 'OAuth Architecture', body: 'Part one.' });
       const n2 = store.upsertNode({ space: 'eng', slug: 'auth-b', title: 'OAuth Architecture', body: 'Part two.' });
       // Make n1 deterministically newer than n2 so n1 is the survivor and n2 is merged into n1
@@ -326,7 +268,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       expect(resolved.resolved).toBe(true);
       expect(resolved.node?.id).toBe(n1.id);
 
-      // 4. Finding #13: concurrent delete during embedBatch does not throw FK violation
+      // 2. Finding #13: concurrent delete during embedBatch does not throw FK violation
       const doomed = store.upsertNode({ space: 'eng', slug: 'ephemeral', title: 'Ephemeral', body: 'Will vanish.' });
       const keeper = store.upsertNode({ space: 'eng', slug: 'keeper', title: 'Keeper', body: 'Stays alive.' });
       deleteDuringEmbed = () => { store.deleteNode(doomed.id); };
@@ -1853,21 +1795,11 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('Round-8 audit regressions: knowledge_work_plan_commit enforces non-owner project space isolation, and resolveAlias/rank/turn-injection record actions with signals', async () => {
+  test('resolveAlias, knowledge.rank and turn injection record actions with signals', async () => {
     const db = new Database(':memory:');
     try {
       let storeRef: KnowledgeGraphStore | null = null;
-      const tools = new Map<
-        string,
-        (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean; detail?: string }>
-      >();
       const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
-
-      const nonOwnerSessions = new Set(['sess_ext_no_proj', 'sess_ext_proj_a']);
-      const projectBySession = new Map<string, string>([
-        ['sess_ext_proj_a', 'proj-a'],
-        ['sess_owner', 'proj-a'],
-      ]);
 
       const recordedActions: Array<{ decisionId: string; action: string }> = [];
       const seenSignals: Array<AbortSignal | undefined> = [];
@@ -1923,70 +1855,14 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
 
       const mod = createKnowledgeModule(db, {
         onReady: (s) => { storeRef = s; },
-        isNonOwnerSession: (sid) => nonOwnerSessions.has(sid),
-        getSessionProjectId: (sid) => projectBySession.get(sid),
         judgmentPort: () => stubPort,
       });
       mod.setup({
         registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
-        registerTool: (t) => { tools.set(t.name, (input, ctx) => t.execute(input, ctx)); },
         publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
       });
 
       const store = storeRef!;
-      const commitTool = tools.get('knowledge_work_plan_commit')!;
-
-      // 1. Non-owner without projectId MUST fail closed
-      const noProjRes = await commitTool(
-        {
-          spaceId: 'project:proj-a',
-          workPlanId: 'wp_1',
-          upserts: [{ taskId: 't1', status: 'open', task: { title: 'Unauthorized' } }],
-        },
-        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_no_proj' },
-      );
-      expect(noProjRes.isError).toBe(true);
-      expect(store.listWorkPlanTasks('project:proj-a', 'wp_1')).toHaveLength(0);
-
-      // 2. Non-owner scoped to proj-a attempting to commit to default / global / project:proj-b MUST fail closed
-      for (const forbiddenSpace of ['default', 'global', 'project:proj-b']) {
-        const denied = await commitTool(
-          {
-            spaceId: forbiddenSpace,
-            workPlanId: 'wp_1',
-            upserts: [{ taskId: 't_bad', status: 'open', task: { title: 'Cross-space write' } }],
-          },
-          { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_proj_a' },
-        );
-        expect(denied.isError).toBe(true);
-        expect(store.listWorkPlanTasks(forbiddenSpace, 'wp_1')).toHaveLength(0);
-      }
-
-      // 3. Non-owner scoped to proj-a committing to project:proj-a succeeds
-      const allowedExt = await commitTool(
-        {
-          spaceId: 'project:proj-a',
-          workPlanId: 'wp_1',
-          upserts: [{ taskId: 't_ok', status: 'open', task: { title: 'Scoped task' } }],
-        },
-        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_proj_a' },
-      );
-      expect(allowedExt.isError).toBeUndefined();
-      expect(store.listWorkPlanTasks('project:proj-a', 'wp_1')).toHaveLength(1);
-
-      // 4. Owner session can commit to arbitrary spaces
-      const ownerOk = await commitTool(
-        {
-          spaceId: 'default',
-          workPlanId: 'wp_owner',
-          upserts: [{ taskId: 't_owner', status: 'open', task: { title: 'Owner task' } }],
-        },
-        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner' },
-      );
-      expect(ownerOk.isError).toBeUndefined();
-      expect(store.listWorkPlanTasks('default', 'wp_owner')).toHaveLength(1);
-
-      // 5. resolveAlias, knowledge.rank, and buildTurnKnowledgeInjection record actions and pass AbortSignal
       store.upsertNode({
         space: 'default',
         slug: 'atlas-gateway',
@@ -2532,62 +2408,10 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('regressions: commitWorkPlanTasks retains newest 200 finished tasks across bounded batches at identical updated_at, enforces batch cap, and same-ms consolidate keeps newest node', () => {
+  test('regression: same-ms consolidate keeps newest node', () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
-
-      // 1a. Batches exceeding MAX_WORK_PLAN_BATCH_SIZE (100) MUST be refused
-      const batchUpserts = Array.from({ length: 205 }, (_, i) => ({
-        taskId: `task_${String(i + 1).padStart(3, '0')}`,
-        status: 'completed',
-        sortOrder: i + 1,
-        task: { title: `Finished task ${i + 1}` },
-      }));
-      expect(() =>
-        store.commitWorkPlanTasks({
-          spaceId: 'proj-r11',
-          workPlanId: 'plan-r11',
-          upserts: batchUpserts,
-          now: 1_700_000_000_000,
-        }),
-      ).toThrow(/exceeds maximum batch size/i);
-
-      // 1b. 205 finished tasks committed with identical updated_at across bounded <=100 batches retains task_006..task_205 and deletes task_001..task_005
-      const c1 = store.commitWorkPlanTasks({
-        spaceId: 'proj-r11',
-        workPlanId: 'plan-r11',
-        upserts: batchUpserts.slice(0, 100),
-        now: 1_700_000_000_000,
-      });
-      const c2 = store.commitWorkPlanTasks({
-        spaceId: 'proj-r11',
-        workPlanId: 'plan-r11',
-        upserts: batchUpserts.slice(100, 200),
-        now: 1_700_000_000_000,
-      });
-      const c3 = store.commitWorkPlanTasks({
-        spaceId: 'proj-r11',
-        workPlanId: 'plan-r11',
-        upserts: batchUpserts.slice(200),
-        now: 1_700_000_000_000,
-      });
-      expect(c1.upserted + c2.upserted + c3.upserted).toBe(205);
-      expect(c1.reclaimed + c2.reclaimed + c3.reclaimed).toBe(5);
-
-      const retained = store.listWorkPlanTasks('proj-r11', 'plan-r11');
-      expect(retained).toHaveLength(200);
-      expect(retained[0]!.taskId).toBe('task_006');
-      expect(retained[retained.length - 1]!.taskId).toBe('task_205');
-      const retainedIds = new Set(retained.map((t) => t.taskId));
-      for (let i = 1; i <= 5; i += 1) {
-        expect(retainedIds.has(`task_${String(i).padStart(3, '0')}`)).toBe(false);
-      }
-      for (let i = 6; i <= 205; i += 1) {
-        expect(retainedIds.has(`task_${String(i).padStart(3, '0')}`)).toBe(true);
-      }
-
-      // 2. Same-millisecond consolidate keeps newest node (z-new) and deletes older (a-old)
       const older = store.upsertNode({
         space: 'r11-cons',
         slug: 'a-old',

@@ -1,6 +1,22 @@
 /** Shows the place of a text that a search found. */
 import { cutAt, foldSearchText } from '@goodvibes/contracts';
 
+/** Chinese, Japanese, Thai, Lao, Khmer and Burmese stand without spaces between the words. */
+const WITHOUT_SPACES_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
+let segmenter: Intl.Segmenter | undefined;
+
+/** The different words of a text, folded. */
+export function wordsInText(text: string): string[] {
+  return [...new Set((foldSearchText(text).match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).flatMap((run) => {
+    if (!WITHOUT_SPACES_RE.test(run)) return [run];
+    segmenter ??= new Intl.Segmenter(undefined, { granularity: 'word' });
+    return [...segmenter.segment(run)].flatMap(({ segment, isWordLike }) => (isWordLike ? [segment] : []));
+  }))];
+}
+
+/** Whether a word stands for something, unlike the particles and the single letters that are in every text. */
+const isTelling = (word: string): boolean => !/^(?:[a-z0-9]{1,2}|\p{scx=Han}|\p{scx=Hiragana}{1,3})$/u.test(word);
+
 /** Where in a text stands what has the place `at` in its folded form. Folding can change the length of a text. */
 function placeBeforeFolding(text: string, folded: string, at: number): number {
   if (folded.length === text.length) return at;
@@ -23,8 +39,8 @@ function placeBeforeFolding(text: string, folded: string, at: number): number {
  */
 export function whereFound(text: string, query: string, shownChars: number, closest?: number): number {
   if (text.length <= shownChars) return 0;
-  const words = [...new Set(foldSearchText(query).split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
-  const telling = words.filter((word) => !/^[a-z0-9]{1,2}$/.test(word));
+  const words = wordsInText(query);
+  const telling = words.filter(isTelling);
   const wanted = telling.length > 0 ? telling : words;
   const folded = foldSearchText(text);
   // The text in steps of half of what is shown: for each, how many of the words begin in it or in the next one, and the first of them

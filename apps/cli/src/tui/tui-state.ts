@@ -73,7 +73,7 @@ import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { withItNotice } from '../tui-helpers.ts';
 import type { TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
-import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi, withLinesAsTheyEnded } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import {
   ComposerBuffer, createPasteBurstGuard, isSamePaste, joinDrafts, unfoldPastes, withoutMessage, withTokens, type ComposerDraft, type PasteBlock,
@@ -2305,8 +2305,8 @@ export function pushRenderedLines(s: TuiSessionState, raw: string, isError = fal
   const inColour = isError ? inErrorColour(s) : undefined;
   // Strip untrusted OSC 8 hyperlinks by default (preventing `!cmd` / plugin / external output
   // from injecting spoofed clickable hyperlinks); preserve validated OSC 8 only for trusted markdown renders.
-  const normalized = (allowOsc8 ? sanitizeTranscriptAnsi(raw) : stripDangerousAnsi(raw)).replace(/\r\n?/g, '\n');
-  const pieces = normalized.split('\n');
+  const clean = allowOsc8 ? sanitizeTranscriptAnsi(raw.replace(/\r\n?/g, '\n')) : stripDangerousAnsi(withLinesAsTheyEnded(raw));
+  const pieces = clean.split('\n');
   if (pieces.length > 1 && pieces[pieces.length - 1] === '') pieces.pop();
   return inColour ? pieces.map(inColour) : pieces;
 }
@@ -2321,8 +2321,9 @@ function textRows(s: TuiSessionState, raw: string, isError = false): readonly Tr
   if (!isLongText(raw)) return pushRenderedLines(s, raw, isError);
   const inColour = isError ? inErrorColour(s) : (line: string): string => line;
   const { cols } = s.getSize();
+  const text = withLinesAsTheyEnded(raw);
   return textGroups(
-    raw.endsWith('\n') ? raw.slice(0, -1) : raw,
+    text.endsWith('\n') ? text.slice(0, -1) : text,
     'text',
     { cols, width: Math.max(2, cols - 4), text: stripDangerousAnsi },
     (piece) => stripDangerousAnsi(piece).split('\n').map(inColour),

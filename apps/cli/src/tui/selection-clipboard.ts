@@ -150,6 +150,7 @@ export class SelectionManager {
               fg: selectedFg,
               bold: false,
               dim: false,
+              chosen: true,
             });
             continue;
           }
@@ -160,6 +161,7 @@ export class SelectionManager {
           fg: selectedFg,
           bold: false,
           dim: false,
+          chosen: true,
         });
       }
     }

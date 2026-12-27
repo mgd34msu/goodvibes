@@ -1,10 +1,11 @@
-/** The board as pages of the terminal app: the cards of a project by their columns, moving and taking one, and what comes onto it. */
+/** The board as pages of the terminal app: the cards of a project by their columns, changing, moving and taking one, and what comes onto it. */
 import {
-  addBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone, whyNotLoaded, type ProgramRpcCall,
+  addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone,
+  whyNotLoaded, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
-  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, cardTakenLine, heldBackLine, incomingCardLine,
+  BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, incomingCardLine, REWORDED_MEANWHILE,
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { withModule } from './modal-keys/loaders.ts';
@@ -15,7 +16,9 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
   | { readonly at: 'board' | 'project' | 'new' | 'newColumn' | 'incoming' | 'source' }
-  | { readonly at: 'card' | 'move'; readonly id: string };
+  | { readonly at: 'card' | 'move' | 'delete'; readonly id: string }
+  /** The card as it was when the user began to reword it. */
+  | { readonly at: 'edit'; readonly from: BoardCard };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
@@ -36,6 +39,7 @@ class BoardScreen extends PagesScreen<Page> {
   /** Empty for all projects. */
   private projectId: string;
   private newCard = NO_CARD;
+  private newText = { title: '', description: '' };
   private item = NO_ITEM;
   /** Counts the readings; the newest is shown. */
   private turn = 0;
@@ -108,10 +112,12 @@ class BoardScreen extends PagesScreen<Page> {
   }
 
   private get projectForNew(): string {
-    return this.projectId || this.openProject || 'default';
+    return this.projectId || this.openProject || BOARD_WITHOUT_PROJECT;
   }
 
-  protected override isFilledIn({ at }: Page): boolean {
+  protected override isFilledIn(page: Page): boolean {
+    const { at } = page;
+    if (page.at === 'edit') return this.newText.title !== page.from.title || this.newText.description !== page.from.description;
     if (at === 'new') return `${this.newCard.title}${this.newCard.description}`.trim() !== '';
     return at === 'incoming' && `${this.item.repo}${this.item.number}${this.item.title}${this.item.author}${this.item.body}`.trim() !== '';
   }
@@ -128,9 +134,14 @@ class BoardScreen extends PagesScreen<Page> {
       case 'incoming': return this.incomingView();
       case 'source': return this.sourceView();
       case 'card':
-      case 'move': {
-        const card = this.cards?.find(({ id }) => id === page.id);
+      case 'move':
+      case 'edit':
+      case 'delete': {
+        const cardId = page.at === 'edit' ? page.from.id : page.id;
+        const card = this.cards?.find(({ id }) => id === cardId);
         if (!card) return { title: 'Card', lines: [{ text: 'This card is not on the board any more.', isWarning: true }], rows: [] };
+        if (page.at === 'edit') return this.editView(card, page.from);
+        if (page.at === 'delete') return this.deleteView(card);
         return page.at === 'card' ? this.cardView(card) : this.columnView(`Where "${onOneLine(card.title)}" goes`, card.status, (status) => {
           this.back();
           if (status !== card.status) this.move(card, status);
@@ -230,6 +241,66 @@ class BoardScreen extends PagesScreen<Page> {
             return `"${title}" is free again`;
           }),
         }] : []),
+        {
+          id: 'edit',
+          label: 'Change its text…',
+          run: () => {
+            this.newText = { title, description };
+            this.open({ at: 'edit', from: card });
+          },
+        },
+        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', id }) },
+      ],
+    };
+  }
+
+  private editView(card: BoardCard, from: BoardCard): View {
+    const { title, description } = this.newText;
+    const isReworded = card.title !== from.title || card.description !== from.description;
+    return {
+      title: `Text of "${onOneLine(from.title)}"`,
+      lines: isReworded ? [{ text: REWORDED_MEANWHILE, isWarning: true }] : [],
+      ...(isReworded ? { written: { text: `${card.title}\n\n${card.description}`.trimEnd() } } : {}),
+      rows: [
+        this.field({ id: 'title', label: 'Title', value: title }, (text) => { this.newText = { ...this.newText, title: text }; }),
+        this.field({ id: 'description', label: 'Description', value: description, whenEmpty: 'if you like', isLong: true }, (text) => { this.newText = { ...this.newText, description: text }; }),
+        {
+          id: 'save',
+          label: 'Save it',
+          decides: true,
+          run: () => {
+            if (!title.trim()) {
+              this.say(failedNotice('Fill in the title first.'));
+              return;
+            }
+            this.change('Saving it', async () => {
+              const saved = await editBoardCard(this.callBoard, card, { title: title.trim(), description: description.trim() });
+              if (!this.isOver() && this.page.at === 'edit') this.back();
+              return `Saved "${saved.title}"`;
+            });
+          },
+        },
+      ],
+    };
+  }
+
+  private deleteView(card: BoardCard): View {
+    return {
+      title: `Delete "${onOneLine(card.title)}" from the board?`,
+      lines: [],
+      rows: [
+        { id: 'keep', label: 'Keep it', run: () => this.back() },
+        {
+          id: 'delete',
+          label: 'Delete',
+          isDanger: true,
+          decides: true,
+          run: () => this.change('Deleting it', async () => {
+            await deleteBoardCard(this.callBoard, card);
+            if (!this.isOver() && this.page.at === 'delete') this.back(2);
+            return `Deleted "${card.title}"`;
+          }),
+        },
       ],
     };
   }

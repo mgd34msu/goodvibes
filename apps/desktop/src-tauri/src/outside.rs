@@ -162,9 +162,45 @@ fn without_additions(now: &Environment, content: &[PathBuf]) -> Environment {
     outside
 }
 
-/// A command for a program of the system or of the user.
+/// Where the user has programs. An app that is opened from the Dock or a menu often knows only the folders of the system.
+fn folders_of_programs() -> Vec<PathBuf> {
+    let path = match own_app_image() {
+        Some(AppImage { outside, .. }) => outside.get(OsStr::new("PATH")).cloned(),
+        None => std::env::var_os("PATH"),
+    };
+    let mut folders: Vec<PathBuf> = path.iter().flat_map(std::env::split_paths).collect();
+    if cfg!(target_os = "macos") {
+        folders.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
+    }
+    folders.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin")));
+    folders
+}
+
+fn can_be_started(file: &Path) -> bool {
+    let Ok(about) = fs::metadata(file) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let is_program = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let is_program = true;
+    is_program && about.is_file()
+}
+
+/// Where a program of the system or of the user is, by its name.
+pub(crate) fn find(program: &str) -> Option<PathBuf> {
+    folders_of_programs()
+        .into_iter()
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(program))
+        .find(|file| can_be_started(file))
+}
+
+/// A command for a program of the system or of the user, by its name or its place.
 pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
+    let program = program.as_ref();
+    let found = program.to_str().filter(|name| !name.contains(['/', '\\'])).and_then(find);
+    let mut command = Command::new(found.as_deref().map_or(program, Path::as_os_str));
     if let Some(AppImage { outside, .. }) = own_app_image() {
         // What the start of a window needed once is not there any more.
         command.env_clear().envs(outside.iter().filter(|(name, _)| std::env::var_os(name).is_some()));

@@ -19,6 +19,7 @@ export interface Cell {
   italic: boolean;
   strikethrough: boolean;
   link?: string | undefined; // OSC 8 hyperlink URL
+  chosen?: boolean | undefined; // filled because it is chosen: turned around where no colors are shown
   chrome?: boolean | undefined; // layout chrome (gutters/frames/lane marks): shown, never copied
   wrapJoin?: string | undefined; // on row[0]: separator stripped on soft-wrap so copy rejoins cleanly
   verbatim?: boolean | undefined; // on row[0]: preserve leading indentation on copy (code/diff blocks)
@@ -146,6 +147,7 @@ export function cloneCell(c: Cell): Cell {
     italic: c.italic,
     strikethrough: c.strikethrough,
     ...(c.link !== undefined ? { link: c.link } : {}),
+    ...(c.chosen !== undefined ? { chosen: c.chosen } : {}),
     ...(c.chrome !== undefined ? { chrome: c.chrome } : {}),
     ...(c.wrapJoin !== undefined ? { wrapJoin: c.wrapJoin } : {}),
     ...(c.verbatim !== undefined ? { verbatim: c.verbatim } : {}),
@@ -1113,6 +1115,7 @@ export class DiffEngine {
     let lastEmitX = -2;
     let lastEmitY = -2;
     const colorCap = this.caps.capability;
+    let isTurned = false;
 
     for (let y = 0; y < newBuf.height; y += 1) {
       if (!fullRedraw && !newBuf.dirtyRows[y] && !(oldBuf?.dirtyRows[y] ?? true)) {
@@ -1186,6 +1189,9 @@ export class DiffEngine {
           if (sgrCodes.length > 0) {
             sgrOut = `\x1b[${sgrCodes.join(';')}m`;
           }
+        } else if ((nc.chosen === true) !== isTurned) {
+          isTurned = !isTurned;
+          sgrOut = isTurned ? '\x1b[7m' : '\x1b[27m';
         }
 
         let linkOut = '';
@@ -1210,6 +1216,7 @@ export class DiffEngine {
       parts.push('\x1b]8;;\x1b\\');
       this.lastLink = '';
     }
+    if (isTurned) parts.push('\x1b[27m');
     if (parts.length > 0 && colorCap !== 'none') {
       parts.push('\x1b[0m');
       this.reset();

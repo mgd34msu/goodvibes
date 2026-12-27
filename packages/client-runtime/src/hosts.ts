@@ -245,9 +245,15 @@ export interface TypedHost {
 
 export const emptyHost = (): TypedHost => ({ label: '', url: '', relayUrl: '', isDefault: false, pairingCode: '' });
 
+/** How another computer is reached at this address. An address of this computer is the near end of a tunnel to it. */
+function wayTo(url: string): RouteKind {
+  const kind = inferRouteKindFromUrl(url);
+  return kind === 'loopback' ? 'ssh' : kind;
+}
+
 /** What a host in the form is reached over, as far as it can be told by now. */
 export const reachedOver = ({ url, relayUrl, routeTier }: TypedHost): RouteKind | undefined =>
-  routeTier ?? (url.trim() ? inferRouteKindFromUrl(url.trim()) : relayUrl.trim() ? 'relay' : undefined);
+  routeTier ?? (url.trim() ? wayTo(url.trim()) : relayUrl.trim() ? 'relay' : undefined);
 
 /** A host the way it is changed in the form. */
 export const typedHostOf = (host: SavedHost): TypedHost => ({
@@ -274,7 +280,7 @@ export function formatRouteTierBadge(tier: RouteKind): string {
 
 /** The host that doesn't let this computer in, to be saved with a new pairing code. */
 export const hostToPair = (saved: readonly SavedHost[], { host }: HostNotPairedError): TypedHost =>
-  typedHostOf(saved.find(({ id }) => id === host.id) ?? { ...host, routeTier: inferRouteKindFromUrl(host.url) });
+  typedHostOf(saved.find(({ id }) => id === host.id) ?? { ...host, routeTier: wayTo(host.url) });
 
 /** The saved host with this name. Saving it once more changes it. */
 export function findHostByName<Host extends SavedHost>(hosts: readonly Host[], label: string): Host | undefined {
@@ -352,7 +358,7 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
     label: label || new URL(url).hostname,
     url,
     ...(relayUrl ? { relayUrl } : {}),
-    routeTier: ownAddress ? typed.routeTier ?? inferRouteKindFromUrl(url) : 'relay',
+    routeTier: ownAddress ? typed.routeTier ?? wayTo(url) : 'relay',
     ...(typed.isDefault ? { isDefault: true } : {}),
   };
   if (!code) return store.save(host, before);

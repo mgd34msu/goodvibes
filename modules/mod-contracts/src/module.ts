@@ -5,6 +5,7 @@ import { defineModule, ledSoOnly, MAY_ONLY, notAllowed, sayMorePages, unrefTimer
 import { isTooLongToRead, type JudgmentPort, type JsonValue, type Selection } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
+import { registerBoardTools } from './board-tools.ts';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
 import type { ForgeTriageScreener } from './triage.ts';
 import {
@@ -95,6 +96,7 @@ export function createContractsModule(
     readonly onReady?: ((engine: ContractEngine | null) => void) | undefined;
     /** A card on the board of this project changed. */
     readonly onBoardChanged?: ((projectId: string) => void) | undefined;
+    readonly onBoardReady?: ((board: KanbanBoardStore | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: ContractEngine | null = null;
@@ -143,7 +145,7 @@ export function createContractsModule(
         'contracts.attempts.add', 'contracts.attempts.pickWinner', 'contracts.attempts.judgeBestOfN',
         'contracts.verifyAttempt', 'contracts.judgeDeliverable', 'contracts.judgeGroup',
         'contracts.verifyCitations', 'contracts.verifyExecutionProof',
-        'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move',
+        'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move', 'kanban.cards.edit', 'kanban.cards.delete',
         'kanban.cards.claim', 'kanban.cards.release', 'kanban.triage.ingest',
       ],
     },
@@ -212,8 +214,17 @@ export function createContractsModule(
       if (options?.attemptSessions) {
         void pickUpAttempts(activeEngine, options.attemptSessions, () => !disposed && gen === generation).catch(() => {});
       }
+      const getActiveBoard = (): KanbanBoardStore => { assertActive(); return getBoard(); };
+      options?.onBoardReady?.(getActiveBoard());
+      registerBoardTools(ctx, {
+        getBoard: getActiveBoard,
+        isNonOwnerSession: options?.isNonOwnerSession,
+        getSessionProjectId: options?.getSessionProjectId,
+        exposure: options?.exposure,
+        taintLedger: options?.taintLedger,
+      });
       registerKanbanRpcs(ctx, {
-        getBoard: () => { assertActive(); return getBoard(); },
+        getBoard: getActiveBoard,
         isPeer,
         isAdmin: options?.isAdminCaller,
         shouldStripHostPaths: shouldStripPaths,
@@ -1505,6 +1516,7 @@ export function createContractsModule(
       engine = null;
       kanbanBoard = null;
       options?.onReady?.(null);
+      options?.onBoardReady?.(null);
     },
   });
 }

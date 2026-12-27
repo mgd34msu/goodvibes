@@ -63,8 +63,6 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * is made of three texts each, with a zero byte after every text:
  *
  * - `own`, `of`, `project`, `git`, `free`, `never`: the folders to watch over. `fixed`, `hidden`, `first`, `missing`: what is protected in other folders.
- *   `later`: what has to be hidden as soon as it is there. `found`: each folder that the command sees, and the file with
- *   further ones that have to be hidden, to which the service adds.
  * - What to mount. `in`: a folder of the command's own is next, with the entries of a real one. What goes into it is there with
  *   its name only, and without what it comes from if that is the entry of this name.
  *
@@ -80,8 +78,7 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  *   of a repository, and its worktrees are watched over as well (`tree-answers.ts`).
  * - Names under `never` are left alone, as is every other call: it goes on as if nobody had looked. So nothing protected
  *   depends on this process. It stays closed by the mounts.
- * - Only where another program replaces a `fixed` or `hidden` file, the mount on it is made once more (`cover_again`), and
- *   where one makes something that is to be hidden, the first one is made then.
+ * - Only where another program replaces a `fixed` or `hidden` file, the mount on it is made once more (`cover_again`).
  *
  * Two things need a newer kernel. Before Linux 5.9, nothing can be handed over, so no file is made for the command. It makes
  * them itself in a folder of its own, also where something is closed in a Git folder, and there they get their second name
@@ -176,7 +173,6 @@ if ($watching) {
   watch() or failed('watching') if $listener >= 0;
 }
 syswrite $tell, 'x';
-close_later() if $listener >= 0;
 my ($ended, $which, $code) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 256);
 my $first = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
 # Where the kernel can't tell about changes, it is looked for them twice a second.
@@ -756,7 +752,6 @@ sub answered {
 export const PERL_WATCHER = String.raw`
 # A folder of the command's own is in %known by its number, and in %apart_from by the real one it stands in for.
 our ($calls, $space, $own_space, $view, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked);
-our (@later, $found, $found_in, @shown_roots);
 our $without_links = qr{${IS_WITHOUT_LINKS}};
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
@@ -768,8 +763,6 @@ sub begin_to_watch {
   while (@all) {
     my ($kind, $first, $second) = splice @all, 0, 3;
     if ($kind eq 'fixed' || $kind eq 'hidden' || $kind eq 'first') { push @covers, { fixed => $kind ne 'hidden', root => $first, path => $second, is_free => $kind eq 'first' } }
-    elsif ($kind eq 'later') { push @later, { root => $first, path => $second } }
-    elsif ($kind eq 'found') { $found = $second; push @shown_roots, $first }
     elsif ($kind eq 'missing') { push @covers, { root => $first, path => $second, is_missing => 1 } }
     else { note_folder(\@folders, $kind, $first, $second) }
   }
@@ -883,37 +876,17 @@ sub follow {
   watch_real($f);
   renew_all($f);
 }
-# What isn't there yet doesn't hold up the command: it has begun by now.
-sub close_later {
-  my %numbers;
-  cover_again($_, 0, \%numbers) for splice @later;
-  return unless defined $found;
-  $found_in = syscall($n{inotify_add_watch}, $changes, "$host/real$found" =~ s{/[^/]+\z}{}r, 0x210003c0);
-  close_found();
-}
-sub close_found {
-  open my $file, '<', "$host/real$found" or return;
-  local $/;
-  for my $path (split /\0/, <$file> // '') {
-    # Not one that the command works in, or that it was given.
-    next if grep { index("$_/", "$path/") == 0 } @shown_roots;
-    my ($root) = grep { index($path, "$_/") == 0 } @shown_roots;
-    cover_again({ root => $root, path => $path }) if defined $root;
-  }
-}
 
-# Every folder on the way is watched, because one of them may be replaced as well. The numbers of the watches save the call
-# for a folder that many are in.
+# Every folder on the way is watched, because one of them may be replaced as well.
 sub cover_again {
-  my ($c, $is_again, $numbers) = @_;
+  my ($c, $is_again) = @_;
   my ($path, $open, $at, %way) = ($c->{path}, -1);
   for (0 .. ($is_again ? 1000 : 0)) {
     my $is_closed;
     $at = "$host/real$c->{root}";
     for (split m{/}, substr $path, 1 + length $c->{root}) {
       # As well as what is watched for there already.
-      my $added = ($numbers && $numbers->{$at}) // syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
-      $numbers->{$at} = $added if $numbers;
+      my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
       if ($added >= 0) { $guarded{$added}{$_}{$path} = $c; $c->{was_open}{$at} = 1 }
       elsif ($! == 13 && $c->{was_open}{$at}) { $is_closed = 1 }
       $at .= "/$_";
@@ -1955,11 +1928,10 @@ sub is_open { my $mode = (stat $_[0]{at})[2] // 0; return ($mode & 0300) == 0300
 
 sub note_changes {
   my ($events, $got) = @_;
-  my (%which, @done, %covers, %written, %again, $is_found);
+  my (%which, @done, %covers, %written, %again);
   for (my $at = 0; $at < $got;) {
     my ($number, $what, undef, $length) = unpack 'l L3', substr $events, $at, 16;
     my $guarded = $guarded{$number};
-    $is_found = 1 if defined $found_in && ($number == $found_in || $what & 0x4000);
     if ($what & 0x4000) {
       # Too many at once.
       look();
@@ -1978,7 +1950,7 @@ sub note_changes {
     $at += 16 + $length;
   }
   # A whole folder comes before what is in it.
-  cover_again($_, 1) for sort { length $a->{path} <=> length $b->{path} } grep { defined $_->{fixed} || $_->{is_missing} } values %covers;
+  cover_again($_, 1) for sort { length $a->{path} <=> length $b->{path} } values %covers;
   for (@done) {
     my ($number, $name) = @$_;
     next if $name eq '.goodvibes-next';
@@ -1996,9 +1968,6 @@ sub note_changes {
   # While the command has the folder closed to itself, it is closed to this process too. So what has come and gone
   # meanwhile is looked for each time its permissions change.
   renew_all($_) for grep { $_ && is_open($_) } @made_in{keys %again};
-  # Last, because the command may only just have been shown the folder that it is in.
-  cover_again($_, 1) for grep { !defined $_->{fixed} && !$_->{is_missing} } values %covers;
-  close_found() if $is_found;
 }
 END_OF_REST
 }
@@ -2522,8 +2491,6 @@ const [known, apartFrom, watched, madeIn, guarded, untold] = [new Map(), new Map
 const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
 const closed = new Set();
 let [hasOwn, hasFree, asked] = [false, false, []];
-const [later, shownRoots] = [[], []];
-let [found, foundIn] = [];
 const WITHOUT_LINKS = /${IS_WITHOUT_LINKS}/;
 // Told when somebody opens a file whose writers are just being looked for: SIGIO.
 call("rt_sigaction", 29, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
@@ -2535,9 +2502,7 @@ const beginToWatch = () => {
   for (let i = 0; i + 2 < parts.length; i += 3) {
     const [kind, first, second] = parts.slice(i, i + 3);
     if (kind === "fixed" || kind === "hidden" || kind === "first") covers.push({ isFixed: kind !== "hidden", root: first, path: second, wasOpen: new Set(), isFree: kind === "first" });
-    else if (kind === "later") later.push({ root: first, path: second, wasOpen: new Set() });
     else if (kind === "missing") covers.push({ isMissing: true, root: first, path: second, wasOpen: new Set() });
-    else if (kind === "found") { found = second; shownRoots.push(first); }
     else noteFolder(folders, kind, first, second);
   }
   // Folders stay open here.
@@ -2640,34 +2605,16 @@ const follow = (f) => {
   watchReal(f);
   renewAll(f);
 };
-// What isn't there yet doesn't hold up the command: it has begun by now.
-const closeLater = () => {
-  const numbers = new Map();
-  for (const cover of later) coverAgain(cover, false, numbers);
-  if (found === undefined) return;
-  foundIn = call("inotify_add_watch", changes, (host + "/real" + found).replace(/\/[^/]+$/, ""), 0x210003c0);
-  closeFound();
-};
-const closeFound = () => {
-  for (const path of (readText(host + "/real" + found) ?? "").split("\0")) {
-    // Not one that the command works in, or that it was given.
-    if (path === "" || shownRoots.some((one) => (one + "/").startsWith(path + "/"))) continue;
-    const root = shownRoots.find((one) => path.startsWith(one + "/"));
-    if (root !== undefined) coverAgain({ root, path, wasOpen: new Set() }, false);
-  }
-};
 
-// Every folder on the way is watched, because one of them may be replaced as well. The numbers of the watches save the call
-// for a folder that many are in.
-const coverAgain = (cover, isAgain, numbers) => {
+// Every folder on the way is watched, because one of them may be replaced as well.
+const coverAgain = (cover, isAgain) => {
   const way = new Map();
   let open = -1;
   for (let i = isAgain ? 1000 : 0; i >= 0; i -= 1) {
     let [at, isClosed] = [host + "/real" + cover.root, false];
     for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
       // As well as what is watched for there already.
-      const added = numbers?.get(at) ?? call("inotify_add_watch", changes, at, 0x210003c0);
-      numbers?.set(at, added);
+      const added = call("inotify_add_watch", changes, at, 0x210003c0);
       if (added >= 0) {
         const names = guarded.get(added) ?? guarded.set(added, new Map()).get(added);
         (names.get(part) ?? names.set(part, new Set()).get(part)).add(cover);
@@ -3602,11 +3549,9 @@ const readChanges = () => {
   const events = Buffer.alloc(16384);
   const got = call("read", changes, events, events.length);
   const [which, covers, again] = [new Map(), new Set(), new Set()];
-  let isFound = false;
   for (let at = 0; at < got;) {
     const [number, what, length] = [events.readInt32LE(at), events.readUInt32LE(at + 4), events.readUInt32LE(at + 12)];
     const names = guarded.get(number);
-    isFound ||= found !== undefined && (number === foundIn || Boolean(what & 0x4000));
     if (what & 0x4000) {
       // Too many at once.
       look();
@@ -3625,7 +3570,7 @@ const readChanges = () => {
     at += 16 + length;
   }
   // A whole folder comes before what is in it.
-  for (const cover of [...covers].sort((one, other) => one.path.length - other.path.length)) if (cover.isFixed !== undefined || cover.isMissing) coverAgain(cover, true);
+  for (const cover of [...covers].sort((one, other) => one.path.length - other.path.length)) coverAgain(cover, true);
   for (const [number, name, isWritten] of which.values()) {
     const f = madeIn.get(number) ?? watched.get(number);
     if (name === ".goodvibes-next" || !f || !isOpen(f)) continue;
@@ -3641,9 +3586,6 @@ const readChanges = () => {
   // While the command has the folder closed to itself, it is closed to this process too. So what has come and gone
   // meanwhile is looked for each time its permissions change.
   for (const f of [...again].map((number) => madeIn.get(number))) if (f && isOpen(f)) renewAll(f);
-  // Last, because the command may only just have been shown the folder that it is in.
-  for (const cover of covers) if (cover.isFixed === undefined && !cover.isMissing) coverAgain(cover, true);
-  if (isFound) closeFound();
   return got > 0;
 };
 const isOpen = (f) => (stat(f.at)?.permissions & 0o300) === 0o300;
@@ -3652,7 +3594,6 @@ if (watching) beginToWatch();
 let listener = readNumber(said[0]) ?? -1;
 if (watching && listener >= 0 && !watch()) failed("watching");
 call("write", told[1], new Int32Array([1]), 4);
-if (listener >= 0) closeLater();
 const poll = Buffer.alloc(24);
 [call("pidfd_open", command, 0), listener, changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
 // Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.

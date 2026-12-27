@@ -82,16 +82,6 @@ export interface SharedCover {
   readonly isFree?: boolean | undefined;
 }
 
-/** What is hidden from a command as soon as it is there, though that may be long after the command has started. */
-export interface LaterCovers {
-  /** Each with the folder shown to the command that it lies in. */
-  readonly named: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>>;
-  /** What isn't there and is deleted at once if the command makes it. */
-  readonly missing?: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> | undefined;
-  /** All folders shown to the command, and a file to which the service adds what it finds, one after the other with a zero byte behind each. */
-  readonly found?: { readonly file: string; readonly roots: Iterable<string> } | undefined;
-}
-
 /**
  * Bubblewrap reads the list of all mounts again after each one it makes, which takes a third of a second for a home folder
  * with 300 entries. So it only makes the first few, and a helper inside the sandbox makes the others with one call each:
@@ -354,13 +344,13 @@ const watchedParts = (watched: readonly WatchedFolder[], canMake = true): readon
 export const submoduleText = (watched: readonly WatchedFolder[], mounts: readonly Mount[]): string =>
   listText([...watchedParts(watched), ...mounts.flatMap(({ kind, source, path }) => [kind, real(source), path])]);
 
-/** What to put in the helper's list. The `closed` mounts become read-only in the end. */
+/** What to put in the helper's list. The `closed` mounts become read-only in the end. `missing` isn't there, and is deleted at once if the command makes it. */
 export function helperList(
   mounts: readonly Mount[],
   closed: readonly string[],
   watched: readonly WatchedFolder[] = [],
   shared: readonly SharedCover[] = [],
-  later: LaterCovers = { named: [] },
+  missing: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> = [],
   canMake = true,
 ): HelperList {
   const toClose = new Set(closed);
@@ -404,9 +394,7 @@ export function helperList(
   const first = listText([
     ...watchedParts(watched, canMake),
     ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
-    ...(later.missing ?? []).flatMap(({ path, root }) => ['missing', root, path]),
-    ...later.named.flatMap(({ path, root }) => ['later', root, path]),
-    ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
+    ...missing.flatMap(({ path, root }) => ['missing', root, path]),
   ]);
   const last = listText([...toClose].flatMap((path) => ['closed', '', path]));
   return { text: `${first}${listText(['devices', '', '', ...system])}${steps.flat().join('')}${last}`, watching: Buffer.byteLength(first) };

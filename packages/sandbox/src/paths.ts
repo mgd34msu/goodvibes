@@ -1,7 +1,6 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { browserFoldersIn, isThere } from './browser-folders.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
@@ -1101,8 +1100,8 @@ export interface OwnProfile {
   readonly writes: readonly string[];
 }
 
-/** Without the folders of browsers, see `closedInHome`. */
-const CLOSED_HOME_SUBPATHS: readonly string[] = [
+/** Everything in the home folder that commands can't read or write, by its path there. */
+export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   HARNESS_PROFILES,
   '.ssh',
   '.aws',
@@ -1129,6 +1128,16 @@ const CLOSED_HOME_SUBPATHS: readonly string[] = [
   '.config/op',
   '.password-store',
   '.local/share/keyrings',
+  '.mozilla',
+  '.cache/mozilla',
+  '.config/google-chrome',
+  '.config/chromium',
+  '.config/BraveSoftware',
+  '.config/microsoft-edge',
+  '.cache/google-chrome',
+  '.cache/chromium',
+  '.cache/BraveSoftware',
+  '.cache/microsoft-edge',
   '.bash_history',
   '.zsh_history',
   '.local/share/fish/fish_history',
@@ -1140,12 +1149,12 @@ const CLOSED_HOME_SUBPATHS: readonly string[] = [
   'Library/Cookies',
   'Library/Messages',
   'Library/Mail',
+  'Library/Safari',
+  'Library/Application Support/Firefox',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Chromium',
+  'Library/Application Support/BraveSoftware',
 ];
-
-/** Everything in this home folder that commands can't read or write, by its path there. */
-export function closedInHome(home: string, has = isThere): readonly string[] {
-  return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home, '', undefined, has)];
-}
 
 export interface MovedProfile {
   /** The link, by the real path of the folder it is in. */
@@ -1168,7 +1177,7 @@ function profilesIn(home: string): string | undefined {
 
 /** What the person has moved out of `HARNESS_PROFILES` and put a link there for, such as to another drive. `home` is a real path. */
 export function movedProfiles(home: string): readonly MovedProfile[] {
-  const top = home !== '' && isThere(join(home, HARNESS_PROFILES)) ? profilesIn(home) : undefined;
+  const top = home !== '' && existsSync(join(home, HARNESS_PROFILES)) ? profilesIn(home) : undefined;
   if (top === undefined) return [];
   const entriesOf = (folder: string): readonly { readonly link: string; readonly path: string }[] => {
     let names: string[];
@@ -1217,25 +1226,6 @@ export function isInHarnessProfile(path: string): boolean {
   const top = profilesIn(home);
   return [...(top === undefined ? [] : [{ path: top, names: 2 }]), ...movedProfiles(home)].some(({ path: folder, names }) =>
     isPathAtOrInside(real, folder) && relative(folder, real).split('/').filter(Boolean).length >= names);
-}
-
-/**
- * Where browsers would keep their data that this person hasn't used yet, by its real path. One can be installed while a command
- * runs, and what the command puts there before that would be used by it. `has` as in `browserFoldersIn`, and `realOf` is
- * `resolveRealOrParent`: many are in one folder, so what leads there is only looked at once.
- */
-export function browsersToCome(home: string, system: 'macos' | 'linux', has = isThere, realOf = remembered(resolveRealOrParent)): string[] {
-  if (home === '') return [];
-  const isMoved = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'CHROME_CONFIG_HOME'].some((name) => process.env[name]);
-  const places = new Set([
-    ...browserFoldersIn(home, '', system, has).map((path) => `${home}/${path}`),
-    ...(isMoved ? collectRelocatedSensitiveEnvPaths(home, process.env, system, has).map(({ path }) => path) : []),
-  ]);
-  return [...places].flatMap((path) => {
-    const cut = path.lastIndexOf('/');
-    const place = `${realOf(path.slice(0, cut))}${path.slice(cut)}`;
-    return has(place) ? [] : [place];
-  });
 }
 
 export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
@@ -1314,6 +1304,10 @@ const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; reado
   { sub: 'gh', kind: 'dir' },
   { sub: 'hub', kind: 'file' },
   { sub: 'op', kind: 'dir' },
+  { sub: 'google-chrome', kind: 'dir' },
+  { sub: 'chromium', kind: 'dir' },
+  { sub: 'BraveSoftware', kind: 'dir' },
+  { sub: 'microsoft-edge', kind: 'dir' },
   { sub: 'git/config', kind: 'file' },
   { sub: 'git/credentials', kind: 'file' },
 ];
@@ -1323,19 +1317,18 @@ const XDG_DATA_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonl
   { sub: 'fish/fish_history', kind: 'file' },
 ];
 
+const XDG_CACHE_SENSITIVE_FOLDERS = ['google-chrome', 'chromium', 'mozilla', 'BraveSoftware', 'microsoft-edge'] as const;
+
 /**
  * Collect relocated sensitive credential/state/dotfile paths configured via environment
  * variables (`GNUPGHOME`, `KUBECONFIG`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
- * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
- * `XDG_CACHE_HOME`, `CARGO_HOME`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
- * `allBrowsersOf` and `has`: see `browserFoldersIn`.
+ * `AZURE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `CARGO_HOME`, `HISTFILE`)
+ * so both Linux `bwrap` and macOS Seatbelt deny them.
  */
 export function collectRelocatedSensitiveEnvPaths(
   homeDir: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
-  allBrowsersOf?: 'macos' | 'linux',
-  has = isThere,
 ): RelocatedSensitiveEntry[] {
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const lexHome = homeDir ? resolve(homeDir) : '';
@@ -1367,7 +1360,7 @@ export function collectRelocatedSensitiveEnvPaths(
     }
   };
 
-  for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR', 'CHROME_USER_DATA_DIR'] as const) {
+  for (const dirVar of ['GNUPGHOME', 'DOCKER_CONFIG', 'GH_CONFIG_DIR', 'CLOUDSDK_CONFIG', 'AZURE_CONFIG_DIR'] as const) {
     add(resolveEnvTarget(env[dirVar]), 'dir');
   }
   for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
@@ -1391,15 +1384,8 @@ export function collectRelocatedSensitiveEnvPaths(
       add(join(xdgData, item.sub), item.kind);
     }
   }
-  for (const [folder, usual] of [
-    [xdgConfig, '.config'],
-    // Only Chrome and Chromium go by this one.
-    [resolveEnvTarget(env['CHROME_CONFIG_HOME']), '.config'],
-    [xdgData, '.local/share'],
-    [resolveEnvTarget(env['XDG_CACHE_HOME']), '.cache'],
-  ] as const) {
-    if (folder) for (const browser of browserFoldersIn(folder, usual, allBrowsersOf, has)) add(join(folder, browser), 'dir');
-  }
+  const xdgCache = resolveEnvTarget(env['XDG_CACHE_HOME']);
+  if (xdgCache) for (const browser of XDG_CACHE_SENSITIVE_FOLDERS) add(join(xdgCache, browser), 'dir');
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
   if (cargoHome) {
     add(join(cargoHome, 'credentials'), 'file');

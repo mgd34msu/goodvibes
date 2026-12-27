@@ -2,14 +2,12 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
-import { otherBrowserFolders } from './browser-profiles.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
 import {
   assertNotForbiddenSystemCwd,
-  browsersToCome,
-  closedInHome,
+  CLOSED_HOME_SUBPATHS,
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   isPathAtOrInside,
@@ -318,10 +316,9 @@ export function buildSeatbeltRules(
   const relocatedEnvTargets = [
     ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
     ...movedProfiles(realHome),
-    ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
   ].map((e) => e.path);
   const nonProductDeniedTargets = [
-    ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
+    ...homeRoots.flatMap((h) => CLOSED_HOME_SUBPATHS.filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     // RubyGems puts everything into `~/.gem` as soon as that is there, and no longer where it has it so far. So that one can't
     // be made for the sake of the closed file in it.
     ...homeRoots.filter((h) => existsSync(join(h, '.local/share/gem')) && !existsSync(join(h, '.gem'))).map((h) => join(h, '.gem')),
@@ -557,14 +554,6 @@ export function buildSeatbeltRules(
     const escaped = escapeSbplString(target);
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
-  }
-  // A browser may be installed while the command runs.
-  for (const target of browsersToCome(realHome, 'macos').flatMap(macPathVariants)) {
-    if (emittedOtherTargets.has(target) || isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
-    emittedOtherTargets.add(target);
-    const escaped = escapeSbplString(target);
-    otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}"))`);
-    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}"))`);
   }
 
   const readAllowExpr = [

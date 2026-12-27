@@ -1,7 +1,7 @@
 /** Which folders in `/home` are the home of an account, and which are another place for a person's files, such as a drive. */
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { closedInHome, isPathAtOrInside, isPathEqual } from './paths.ts';
+import { CLOSED_HOME_SUBPATHS, isPathAtOrInside, isPathEqual } from './paths.ts';
 import { LINUXBREW_FOLDER } from './program-folders.ts';
 
 /** The list of accounts. One that comes from a server isn't in it, nor is a person's on a Mac. */
@@ -27,7 +27,7 @@ export const isPlaceInHomes = (top: string): boolean =>
   canOpen(top, constants.R_OK | constants.X_OK)
   && !isPathAtOrInside(LINUXBREW_FOLDER, top)
   && !homesOfAccounts().some((home) => isPathEqual(home, top))
-  && ![...closedInHome(top), '.bashrc', '.zshrc', '.profile', 'Library'].some((name) => existsSync(join(top, name)));
+  && ![...CLOSED_HOME_SUBPATHS,'.bashrc', '.zshrc', '.profile', 'Library'].some((name) => existsSync(join(top, name)));
 
 /**
  * Whether a command can't be shown this although it is asked for by its path, because it lies in a home folder that isn't
@@ -38,6 +38,6 @@ export function isClosedInOtherHome(path: string, realHome: string, ignoreCase?:
   if (top === undefined || (realHome !== '' && isPathAtOrInside(path, realHome, ignoreCase))) return false;
   if (!canOpen(top, constants.X_OK)) return true;
   if (isPathEqual(path, top, ignoreCase)) return !isPlaceInHomes(top);
-  return closedInHome(top).map((name) => join(top, name))
+  return CLOSED_HOME_SUBPATHS.map((name) => join(top, name))
     .some((closed) => isPathAtOrInside(path, closed, ignoreCase) || (isPathAtOrInside(closed, path, ignoreCase) && existsSync(closed)));
 }

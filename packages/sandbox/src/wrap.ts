@@ -13,7 +13,7 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
-import { browserHome, fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
+import { browserHome } from './browser-home.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { missingLinks, type ForGit } from './git-box.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
@@ -26,7 +26,7 @@ import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
-  behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText,
+  behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
   variableArgs,
 } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
@@ -35,8 +35,7 @@ import { linksInOwnHome } from './own-home.ts';
 import {
   assertIsFolder,
   assertNotForbiddenSystemCwd,
-  browsersToCome,
-  closedInHome,
+  CLOSED_HOME_SUBPATHS,
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
@@ -301,7 +300,6 @@ export function wrapContainedCommand(
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = rememberedEntries();
     const resolveRealOrParent = seatbelt ? remembered(readRealPath) : rememberedRealPaths(pathEntryLstat);
-    const isThere = (path: string): boolean => pathEntryLstat(path) !== null;
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
@@ -313,12 +311,11 @@ export function wrapContainedCommand(
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
     const relocatedEnvEntries = [
-      ...collectRelocatedSensitiveEnvPaths(realHome || rawHome, process.env, undefined, isThere),
+      ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
       ...movedProfiles(realHome),
-      ...otherBrowserFolders(realHome, [options.cwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
     ];
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
-    const closedHomeSubpaths = realHome ? closedInHome(realHome, isThere) : [];
+    const closedHomeSubpaths = realHome ? CLOSED_HOME_SUBPATHS : [];
     const deniedHomeTargets = [
       ...closedHomeSubpaths.map((s) => join(realHome, s)),
       ...productHomes,
@@ -1023,15 +1020,6 @@ export function wrapContainedCommand(
           // Ignore cyclic/unreadable symlink target during overlay discovery
         }
       }
-      // So that nothing the command makes under the name of a browser's folder is there for a browser that is installed later.
-      const toCome = browsersToCome(realHome, 'linux', isThere, resolveRealOrParent).map((path) => ({ path, folder: dirname(path) }));
-      const foldersToCome = new Set(toCome.map(({ folder }) => folder));
-      const alreadyThere = new Set<string>();
-      for (let folder of foldersToCome) {
-        while (isStrictlyInsideAnyRoot(folder, writableBoundRoots) && !pathEntryLstat(folder)) folder = dirname(folder);
-        alreadyThere.add(folder);
-      }
-      for (const folder of alreadyThere) registerOverlayAncestorsForTarget(join(folder, 'a browser'), null, true);
       // Also register intermediate ancestors for nested RO binds, nested read-only cwd,
       // and nonexistent nested safeExtraRoPaths strictly inside writableBoundRoots so Linux VFS
       // blocks `mv <ancestor> <ancestor>.moved` with EBUSY and nonexistent RO targets cannot be
@@ -1410,21 +1398,7 @@ export function wrapContainedCommand(
         ? new GitLinks(boundGitFolders.map(({ path }) => path), helper?.canMake === true, boundSubmodules.map(({ path }) => path), standIns?.diskTime())
         : null;
       if (links) standIns?.watchLinks(links);
-      // A browser may be installed while the command runs, or found where nobody expects one.
-      const found = fileWithBrowserFolders();
-      const rootOf = new Map([...foldersToCome].map((folder) => {
-        let root = folder;
-        while (!hostBoundRoots.has(root) && root !== dirname(root)) root = dirname(root);
-        return [folder, root];
-      }));
-      const later: LaterCovers = {
-        named: toCome.flatMap(({ path, folder }) => {
-          const root = rootOf.get(folder) ?? '/';
-          return root === '/' ? [] : [{ path, root }];
-        }),
-        found: found !== undefined && (isOfSession || isShown(realHome)) ? { file: found, roots: hostBoundRoots } : undefined,
-      };
-      mounts = standIns?.begin(mounts, [...protectedPaths, ...later.named.map(({ path }) => path)], helper?.canMove) ?? mounts;
+      mounts = standIns?.begin(mounts, protectedPaths, helper?.canMove) ?? mounts;
       const networkAndGroup = [
         '--unshare-pid',
         '--unshare-ipc',
@@ -1457,7 +1431,7 @@ export function wrapContainedCommand(
           ].filter(({ path }) => pathEntryLstat(path))
         : [];
       const missing = freeGits.flatMap((git) => git.missing.flatMap((path) => withRoot({ path }, git.path)));
-      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? { ...later, missing } : undefined, helper?.canMake);
+      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? missing : [], helper?.canMake);
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
       const command = closedGit
         ? [...withFirst(CLOSED_GIT_AT), ...before, ...withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT })]

@@ -1,5 +1,5 @@
-/** A thread that finds out who holds a connection or runs a browser: going through all processes must not hold up the conversations. */
-import { holdersOf, openInUsersPrograms, type Holder, type Marking, type Part } from './connection-holder.ts';
+/** A thread that finds out who holds a connection: going through all processes must not hold up the conversations. */
+import { holdersOf, type Holder, type Marking, type Part } from './connection-holder.ts';
 import { ownLoopbackPeerSockets, queryNativeDarwinLoopbackSockets, readProcFileSafe, type DarwinLoopbackSocketProbe } from './loopback-peer.ts';
 
 export interface AskedConnection {
@@ -27,22 +27,12 @@ export interface HolderAnswer {
   readonly processes: number;
 }
 
-/** Files that a browser has open as long as it runs. */
-const OPEN_IN_BROWSERS = /\/(?:cookies\.sqlite|Cookies|Login Data)$/;
-
-/** Asks for the files that browsers of the user have open. */
-export interface BrowserQuestion {
-  readonly marking: Marking | null;
-  /** The first process of every terminal that the user has open in GoodVibes. */
-  readonly terminals: readonly number[];
-}
-
 declare const self: {
-  onmessage: ((event: MessageEvent<HolderQuestion | BrowserQuestion>) => void) | null;
-  postMessage(answer: HolderAnswer | string[]): void;
+  onmessage: ((event: MessageEvent<HolderQuestion>) => void) | null;
+  postMessage(answer: HolderAnswer): void;
 };
 
-function findHolders({ marking, connections, part, refused }: HolderQuestion): HolderAnswer {
+self.onmessage = ({ data: { marking, connections, part, refused } }) => {
   // The system takes some milliseconds to list all connections, however few there are. Once is enough for all that are asked about.
   const lists = new Map<string, string | null>();
   const readProcFile = (path: string): string | null => {
@@ -62,9 +52,5 @@ function findHolders({ marking, connections, part, refused }: HolderQuestion): H
     return refused.has(numbers) ? { numbers, sockets: [], terminals } : { numbers, sockets, terminals };
   });
   const { holders, processes } = holdersOf(asked, { marking, part });
-  return { found: asked.map(({ numbers }, index) => ({ sockets: numbers, holder: holders[index]! })), processes };
-}
-
-self.onmessage = ({ data }) => {
-  self.postMessage('connections' in data ? findHolders(data) : openInUsersPrograms(OPEN_IN_BROWSERS, data.terminals, data));
+  self.postMessage({ found: asked.map(({ numbers }, index) => ({ sockets: numbers, holder: holders[index]! })), processes });
 };

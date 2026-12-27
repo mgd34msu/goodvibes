@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import { browserHome, otherBrowserFolders } from './browser-profiles.ts';
+import { browserHome } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
@@ -13,8 +13,7 @@ import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } f
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
-  browsersToCome,
-  closedInHome,
+  CLOSED_HOME_SUBPATHS,
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
@@ -412,11 +411,10 @@ export function buildLandlockWrappedCommand(
   const relocatedEnvEntries = [
     ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
     ...movedProfiles(realHome),
-    ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
-    ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
+    ...(realHome ? CLOSED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
   ];
@@ -457,9 +455,6 @@ export function buildLandlockWrappedCommand(
   const withoutProductHomes = (paths: readonly string[]): FolderSet => new FolderSet(paths.filter((path) => !expandedProductHomes.some((home) => isPathEqual(path, home))));
   const denied = new FolderSet(expandedDenied);
   const deniedButHomes = withoutProductHomes(expandedDenied);
-  // They close no folder that they would lie in, because there is nothing in it to protect yet. But none is opened as a whole.
-  const toCome = browsersToCome(realHome, 'linux');
-  const browsers = new FolderSet(toCome);
   const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
     isIn(denied, deniedButHomes, candidate, allowV4WorktreeRo) || denied.hasOneIn(candidate);
 
@@ -653,7 +648,7 @@ export function buildLandlockWrappedCommand(
   const readOnly = new FolderSet(effectiveRoExclusions);
   const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean =>
     readOnly.holds(candidate) || isIn(denied, deniedButHomes, candidate, isV4Wt);
-  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, denied, browsers].some((closed) => closed.hasOneIn(rootDir));
+  const hasStrictExclusionInside = (rootDir: string): boolean => [readOnly, denied].some((closed) => closed.hasOneIn(rootDir));
   const held: Held = new Map();
   const worktrees = options.worktrees ?? new Map<string, string>();
   /** Whether this is the folder of a worktree that isn't the command's own. */
@@ -694,7 +689,7 @@ export function buildLandlockWrappedCommand(
       // Fail closed: never grant union-additive RW to a root that still contains excluded subtrees.
       return;
     }
-    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...toCome, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
+    hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
     // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
@@ -726,7 +721,7 @@ export function buildLandlockWrappedCommand(
 
   // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets: then it is added to `inPart`.
   const grantRo = (root: string, isV4Wt: boolean, inPart?: Set<string>): void => {
-    if (!denied.hasOneIn(root) && !browsers.hasOneIn(root)) {
+    if (!denied.hasOneIn(root)) {
       roSet.add(root);
       return;
     }
@@ -750,7 +745,7 @@ export function buildLandlockWrappedCommand(
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
     // keep realCwd readable so directory listings and reads inside realCwd succeed.
-    if (!rwSet.has(realCwd) && !denied.hasOneIn(realCwd) && !browsers.hasOneIn(realCwd)) roSet.add(realCwd);
+    if (!rwSet.has(realCwd) && !denied.hasOneIn(realCwd)) roSet.add(realCwd);
   }
   const effectiveTmp = options.privateTmpDir?.trim()
     ? options.privateTmpDir.trim()
@@ -775,7 +770,7 @@ export function buildLandlockWrappedCommand(
       continue;
     }
     grantRwExcludingSubtrees(realRw, false);
-    if (!rwSet.has(realRw) && !denied.hasOneIn(realRw) && !browsers.hasOneIn(realRw)) {
+    if (!rwSet.has(realRw) && !denied.hasOneIn(realRw)) {
       roSet.add(realRw);
     }
   }

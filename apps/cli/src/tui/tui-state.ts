@@ -204,7 +204,8 @@ export type ActiveWorkspaceModal =
       files: ChangedFileEntry[];
       /** The files marked as reviewed in the scopes that were left. */
       reviewedIn?: Partial<Record<ChangesViewScope, readonly ChangedFileEntry[]>> | undefined;
-      recentCommits: string[];
+      /** The last commits, once they are known. */
+      recentCommits?: readonly string[] | undefined;
       selectedIndex: number;
       diffScrollOffset: number;
       commentMode: boolean;

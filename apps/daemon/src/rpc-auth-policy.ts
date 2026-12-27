@@ -179,7 +179,6 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'browser.open': ADMIN_FORBIDDEN,
   'browser.remediateFailure': ADMIN_FORBIDDEN,
   'browser.screenshot': ADMIN_FORBIDDEN,
-  'browser.secretFill': ADMIN_FORBIDDEN,
   'browser.shutdown': ADMIN_FORBIDDEN,
   'browser.snapshot': ADMIN_FORBIDDEN,
   'browser.snapshotControls': ADMIN_FORBIDDEN,

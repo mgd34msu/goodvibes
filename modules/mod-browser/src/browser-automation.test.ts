@@ -22,7 +22,6 @@ import {
   discoverLocalBrowserProfiles,
   evaluateCdpInterceptedRequest,
   executeSecretFillBatch,
-  isAllowedBrowserSecretKey,
   isFormSubmittingAction,
   keyCanSubmit,
   ORDER_SUBMIT_REFUSAL_FIX,
@@ -268,25 +267,7 @@ describe('mod-browser', () => {
     }
   });
 
-  test('4///P3: CDP Fetch SSRF guard, tab cleanup, secretFill key allowlist + credential battery, actRef fail-closed, & DNS rebinding check', async () => {
-    // P1-2: Secret key policy blocks internal/infra/cloud/vault secrets while allowing user site login secrets
-    for (const blocked of [
-      'payments.card.pay_1',
-      'secret://payments.card.pay_1',
-      'email.account.acc_1',
-      'calendar.account.cal_1',
-      'GOODVIBES_RELAY_IDENTITY',
-      'mcp.github',
-      'GOODVIBES_MCP_OAUTH_LINEAR',
-      'OTEL_EXPORTER_OTLP_AUTH_HEADER',
-      'ANTHROPIC_API_KEY',
-      'AWS_SECRET_ACCESS_KEY',
-      'OP_SERVICE_ACCOUNT_TOKEN',
-    ]) {
-      expect(isAllowedBrowserSecretKey(blocked)).toBe(false);
-    }
-    expect(isAllowedBrowserSecretKey('site.acme.password')).toBe(true);
-
+  test('4///P3: CDP Fetch SSRF guard, tab cleanup, actRef fail-closed, & DNS rebinding check', async () => {
     // P3-1: DNS rebinding block works even with injected fetchImpl when dnsLookupFn is provided
     const fakeFetch: BrowserFetchLike = async () => new Response('<html><body>ok</body></html>', { status: 200 });
     const rebindCtrl = new BrowserController(undefined, fakeFetch, {
@@ -305,7 +286,7 @@ describe('mod-browser', () => {
     expect((await evaluateCdpInterceptedRequest('file:///etc/passwd', resolvePublic)).allowed).toBe(false);
     expect((await evaluateCdpInterceptedRequest('https://shop.example.test/app.js', resolvePublic)).allowed).toBe(true);
 
-    // Full live loopback mock CDP WebSocket server verifying Fetch.enable, requestPaused blocking, actRef, secretFill, getLivePageUrl, and Target.closeTarget
+    // Full live loopback mock CDP WebSocket server verifying Fetch.enable, requestPaused blocking, actRef, getLivePageUrl, and Target.closeTarget
     const cdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let activeWs: { send(data: string): void } | null = null;
     let wsConnectionCount = 0;
@@ -389,14 +370,6 @@ describe('mod-browser', () => {
               replyEval('button');
               return;
             }
-            if (expr.includes('findEl') && expr.includes('#pwd')) {
-              replyEval(true);
-              return;
-            }
-            if (expr.includes('findEl') && expr.includes('#search')) {
-              replyEval(false);
-              return;
-            }
             if (expr.includes('hidden') && expr.includes('#hid')) {
               replyEval('hidden');
               return;
@@ -416,23 +389,9 @@ describe('mod-browser', () => {
       expect(wsConnectionCount).toBe(1);
       client.close();
 
-      let credBatteryCalled = false;
-      const fakePort = {
-        ask: async () => {
-          credBatteryCalled = true;
-          return {
-            answers: {
-              legitimate_surface: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        },
-      };
-
       const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async (host) => (host === 'shop.example.test' ? [{ address: '93.184.216.34' }] : [{ address: '127.0.0.1' }]),
-        secretResolver: (k) => (k === 'site.shop.password' ? 'super-secret-pass' : 'blocked-val'),
       });
 
       const page = await ctrl.open('https://shop.example.test/login', 'sess-cdp');
@@ -457,25 +416,6 @@ describe('mod-browser', () => {
       await expect(ctrl.click(page.pageId, '#del')).rejects.toThrow(/irreversible/i);
       await expect(ctrl.type(page.pageId, '#hid', 'val')).rejects.toThrow(/hidden input/i);
 
-      // P1-2: secretFill refuses blocked keys, refuses non-credential inputs, and succeeds on password input
-      await expect(ctrl.secretFill(page.pageId, '#pwd', 'GOODVIBES_RELAY_IDENTITY', { expectedSite: 'shop.example.test' })).rejects.toThrow(/restricted/i);
-      await expect(ctrl.secretFill(page.pageId, '#pwd', 'site.shop.password', { expectedSite: 'other.example.test' })).rejects.toThrow(/expected site/i);
-      await expect(ctrl.secretFill(page.pageId, '#search', 'site.shop.password', { expectedSite: 'shop.example.test' })).rejects.toThrow();
-      const fillOk = await ctrl.secretFill(page.pageId, '#pwd', 'site.shop.password', { expectedSite: 'shop.example.test' });
-      expect(fillOk.ok).toBe(true);
-
-      // Also verify credential battery wiring when judgmentPort is attached
-      const ctrlWithPort = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async (host) => (host === 'shop.example.test' ? [{ address: '93.184.216.34' }] : [{ address: '127.0.0.1' }]),
-        secretResolver: (k) => (k === 'site.shop.password' ? 'super-secret-pass' : undefined),
-        judgmentPort: () => fakePort as never,
-      });
-      const page2 = await ctrlWithPort.open('https://shop.example.test/login', 'sess-cdp2');
-      await ctrlWithPort.secretFill(page2.pageId, '#pwd', 'site.shop.password', { expectedSite: 'shop.example.test' });
-      expect(credBatteryCalled).toBe(true);
-      ctrlWithPort.close(page2.pageId);
-
       // P2-1: close() sends Target.closeTarget to avoid leaking Chromium tabs
       expect(ctrl.close(page.pageId)).toBe(true);
       await closeTargetReceived;
@@ -486,27 +426,9 @@ describe('mod-browser', () => {
     }
   });
 
-  test('secret URI prefix stripping + daemon-needed scope block, live URL redirect check in secretFill, non-form destructive actRef gate, and RPC confirmed passthrough', async () => {
-    // P0-2: Strip ALL three URI prefixes iteratively & case-insensitively and block daemon-needed keys
-    expect(isAllowedBrowserSecretKey('goodvibes://secrets/payments.card.pay_1')).toBe(false);
-    expect(isAllowedBrowserSecretKey('goodvibes://secrets/goodvibes/payments.card.pay_1')).toBe(false);
-    expect(isAllowedBrowserSecretKey('GOODVIBES://SECRETS/GOODVIBES/email.account.e1')).toBe(false);
-    expect(isAllowedBrowserSecretKey('secret://goodvibes://secrets/calendar.account.c1')).toBe(false);
-    expect(isAllowedBrowserSecretKey('GH_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('HOME_ASSISTANT_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('SMTP_PASSWORD')).toBe(false);
-    expect(isAllowedBrowserSecretKey('HA_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('HF_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('IMAP_PASSWORD')).toBe(false);
-    expect(isAllowedBrowserSecretKey('CALDAV_PASSWORD')).toBe(false);
-    expect(isAllowedBrowserSecretKey('GMAIL_ACCESS_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('NTFY_ACCESS_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('COPILOT_GITHUB_TOKEN')).toBe(false);
-    expect(isAllowedBrowserSecretKey('SEARXNG_URL')).toBe(false);
-    expect(isAllowedBrowserSecretKey('goodvibes://secrets/site.blog.login_password')).toBe(true);
-
-    // P1-5: Live CDP server that redirects location.href after initial open(), and has non-form <button type="button">Delete account</button>
-    let currentHref = 'https://shop.example.test/login';
+  test('non-form destructive actRef gate, and RPC confirmed passthrough', async () => {
+    // P1-5: Live CDP server that has non-form <button type="button">Delete account</button>
+    const currentHref = 'https://shop.example.test/settings';
     const server = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -569,50 +491,14 @@ describe('mod-browser', () => {
     });
 
     try {
-      let batterySeenUrl = '';
-      const credPort = {
-        ask: async (req: { context?: unknown; prompt?: string }) => {
-          batterySeenUrl = JSON.stringify(req);
-          return {
-            answers: { legitimate_surface: { type: 'noul', noul: 0.99 } },
-            recordAction: () => {},
-          };
-        },
-      };
-
       const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async (host) => (
-          host === 'shop.example.test' || host === 'evil-phish.example.test'
-            ? [{ address: '93.184.216.34' }]
-            : [{ address: '127.0.0.1' }]
-        ),
-        secretResolver: (k) => (k === 'site.shop.password' ? 'my-site-pw' : undefined),
-      });
-
-      const page = await ctrl.open('https://shop.example.test/login', 'sess-r2');
-      // Simulate client-side redirect AFTER open() so page.url is stale while live location.href is evil-phish!
-      currentHref = 'https://evil-phish.example.test/steal';
-      await expect(
-        ctrl.secretFill(page.pageId, '#pwd', 'site.shop.password', { expectedSite: 'shop.example.test' }),
-      ).rejects.toThrow(/evil-phish\.example\.test.*does not match expected site/i);
-
-      // Verify battery also sees the live URL rather than stale open() URL
-      const ctrlPort = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        secretResolver: (k) => (k === 'site.shop.password' ? 'my-site-pw' : undefined),
-        judgmentPort: () => credPort as never,
       });
-      currentHref = 'https://shop.example.test/login';
-      const page2 = await ctrlPort.open('https://shop.example.test/login', 'sess-r2b');
-      currentHref = 'https://evil-phish.example.test/fake-login';
-      await ctrlPort.secretFill(page2.pageId, '#pwd', 'site.shop.password', { expectedSite: 'example.test' });
-      expect(batterySeenUrl).toContain('evil-phish.example.test');
-      ctrlPort.close(page2.pageId);
+
+      const page = await ctrl.open('https://shop.example.test/settings', 'sess-r2');
 
       // Non-form <button type="button">Delete account</button> MUST be gated by actRef unless confirmed: true
-      currentHref = 'https://shop.example.test/settings';
       const snap = await ctrl.snapshotControls(page.pageId);
       expect(Boolean(snap.controls[0]?.submits)).toBe(false);
       await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
@@ -2003,12 +1889,6 @@ exec tail -f /dev/null
             recordAction: () => {},
           };
         }
-        if ('legitimate_surface' in qs || opts?.site === 'mod-browser.credential-page') {
-          return {
-            answers: { legitimate_surface: { type: 'noul', noul: 0.99 } },
-            recordAction: () => {},
-          };
-        }
         if ('cause' in qs) {
           return {
             answers: {
@@ -2035,7 +1915,6 @@ exec tail -f /dev/null
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
         cardFieldGuard: guard,
         judgmentPort: () => recordingPort as never,
-        secretResolver: (k) => (k === 'USER_SITE_LOGIN' ? 'MySitePass99!' : undefined),
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r3-browser');
@@ -2059,7 +1938,8 @@ exec tail -f /dev/null
       const preAssess = await ctrl.assessPageSafety(page.pageId);
       expect(preAssess.evaluatedBy).toBe('system-one');
       expect(assessPortCalls).toBe(2);
-      await ctrl.secretFill(page.pageId, '#pw-field', 'USER_SITE_LOGIN', { expectedSite: 'shop.example.test' });
+      const armed = await ctrl.fillSecretBatch(page.pageId, [{ fieldName: 'number', selector: '#pw-field', value: 'MySitePass99!' }]);
+      expect(armed.ok).toBe(true);
       expect(capturedPrompts.join('\n')).not.toContain('MySitePass99!');
 
       // Now page is under active secret containment -> assessPageSafety MUST skip judgmentPort cleanly!
@@ -2117,49 +1997,11 @@ exec tail -f /dev/null
     }
   });
 
-  test('Audit -2 & secretFill rejects unsafe input types & post-battery domain drift, and BrowserController scrubs armed secrets from URLs', async () => {
+  test('Audit -2 & BrowserController scrubs armed secrets from URLs', async () => {
     const armedPan = '0000111122223333';
     const armedCvv = '742';
 
     let currentHref = `https://login.example.test/auth?pan=${armedPan}`;
-    let driftOnBattery = false;
-    let typedCalls = 0;
-
-    interface FakeEl {
-      tagName: string;
-      id: string;
-      attrs: Record<string, string>;
-      value: string;
-      ownerDocument: { readonly location: { readonly origin: string; readonly protocol: string; readonly href: string } };
-      getAttribute(k: string): string | null;
-      focus(): void;
-      dispatchEvent(): boolean;
-    }
-    const makeEl = (tagName: string, id: string, attrs: Record<string, string>): FakeEl => ({
-      tagName,
-      id,
-      attrs,
-      value: '',
-      ownerDocument: {
-        get location() {
-          const u = new URL(currentHref);
-          return { origin: u.origin, protocol: u.protocol, href: currentHref };
-        },
-      },
-      getAttribute(k: string) { return this.attrs[k] ?? null; },
-      focus() {},
-      dispatchEvent() { return true; },
-    });
-
-    const elements: Record<string, FakeEl> = {
-      '#hidden-tok': makeEl('INPUT', 'hidden-tok', { type: 'hidden', name: 'secret_token' }),
-      '#search-tok': makeEl('INPUT', 'search-tok', { type: 'search', name: 'token_search', placeholder: 'Search token' }),
-      '#submit-pw': makeEl('INPUT', 'submit-pw', { type: 'submit', name: 'password_submit' }),
-      '#email-sec': makeEl('INPUT', 'email-sec', { type: 'email', name: 'secret_email' }),
-      '#text-search-otp': makeEl('INPUT', 'text-search-otp', { type: 'text', name: 'otp', placeholder: 'Search OTP' }),
-      '#text-comment-sec': makeEl('INPUT', 'text-comment-sec', { type: 'text', name: 'secret_token', 'aria-label': 'Write a comment' }),
-      '#real-pw': makeEl('INPUT', 'real-pw', { type: 'password', name: 'password', autocomplete: 'current-password' }),
-    };
 
     const server = Bun.serve({
       port: 0,
@@ -2209,21 +2051,6 @@ exec tail -f /dev/null
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: currentHref } } }));
               return;
             }
-            // Evaluate real probeSelector / typeIntoSelector expression against our fake DOM
-            const docStub = {
-              querySelector: (sel: string) => elements[sel] ?? null,
-              querySelectorAll: () => [],
-            };
-            const EventCtor = class { constructor(public type: string) {} };
-            const fn = new Function('document', 'location', 'Event', `return (${expr});`) as (
-              d: unknown,
-              l: unknown,
-              e: unknown,
-            ) => unknown;
-            if (expr.includes('el.value =')) typedCalls += 1;
-            const val = fn(docStub, { origin: 'https://login.example.test', protocol: new URL(currentHref).protocol, href: currentHref }, EventCtor);
-            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: val } } }));
-            return;
           }
           ws.send(JSON.stringify({ id: msg.id, result: {} }));
         },
@@ -2233,24 +2060,9 @@ exec tail -f /dev/null
     try {
       const guard = new DefaultCardFieldGuard();
       const exposure = new ExposureTracker();
-      const fakePort = {
-        ask: async () => {
-          if (driftOnBattery) {
-            // Simulate malicious redirect occurring while credential-surface battery awaits judgment!
-            currentHref = 'https://evil-phish.example.net/steal';
-          }
-          return {
-            answers: { legitimate_surface: { type: 'noul', noul: 0.99 } },
-            recordAction: () => {},
-          };
-        },
-      };
-
       const ctrl = new BrowserController(exposure, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         cardFieldGuard: guard,
-        secretResolver: (k) => (k === 'USER_SITE_PASS' ? 'MySitePass!987' : undefined),
-        judgmentPort: () => fakePort as never,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
       });
 
@@ -2283,38 +2095,6 @@ exec tail -f /dev/null
       });
       const fetchedPage = await fetchCtrl.open(`https://public.example.test/p?pan=${armedPan}`);
       expect(fetchedPage.url).not.toContain(armedPan);
-
-      // 4. Finding 2a: secretFill rejects unsafe input types & non-credential metadata
-      currentHref = 'https://login.example.test/auth';
-      for (const badSelector of [
-        '#hidden-tok',
-        '#search-tok',
-        '#submit-pw',
-        '#email-sec',
-        '#text-search-otp',
-        '#text-comment-sec',
-      ]) {
-        await expect(
-          ctrl.secretFill(cdpPage.pageId, badSelector, 'USER_SITE_PASS', { expectedSite: 'login.example.test' }),
-        ).rejects.toThrow(/Target input for "USER_SITE_PASS" was not found/i);
-      }
-      expect(typedCalls).toBe(0);
-
-      // Legitimate password input succeeds when host stays steady
-      const okFill = await ctrl.secretFill(cdpPage.pageId, '#real-pw', 'USER_SITE_PASS', { expectedSite: 'login.example.test' });
-      expect(okFill.ok).toBe(true);
-      expect(elements['#real-pw']!.value).toBe('MySitePass!987');
-      expect(typedCalls).toBe(1);
-
-      // 5. Finding 2b: post-battery domain-drift TOCTOU MUST refuse before fillSecretBatch!
-      elements['#real-pw']!.value = '';
-      currentHref = 'https://login.example.test/auth';
-      driftOnBattery = true;
-      await expect(
-        ctrl.secretFill(cdpPage.pageId, '#real-pw', 'USER_SITE_PASS', { expectedSite: 'login.example.test' }),
-      ).rejects.toThrow(/drifted/i);
-      expect(elements['#real-pw']!.value).toBe('');
-      expect(typedCalls).toBe(1);
 
       ctrl.close(cdpPage.pageId);
     } finally {
@@ -2530,21 +2310,6 @@ exec tail -f /dev/null
 
       expect((await ctrl.cookies(page.pageId)).cookies.length).toBe(1);
 
-      // fillSecretBatch with requireCredentialInput rejects reset/image/time/week/datetime-local/month
-      for (const badCredSel of ['#reset-pw', '#image-pw', '#time-pw', '#week-pw', '#dt-pw', '#month-pw']) {
-        const res = await ctrl.fillSecretBatch(
-          page.pageId,
-          [{ fieldName: 'pw', selector: badCredSel, value: 'SecretPass123!' }],
-          { sessionId: 'sess-r6-cdp', requireCredentialInput: true },
-        );
-        expect(res.ok).toBe(false);
-        expect(elements[badCredSel]!.value).toBe('');
-      }
-
-      // L1: Failed preflight (0 fields filled) rolls back containment so cookies() still works until a real fill occurs
-      const postFailedCookies = await ctrl.cookies(page.pageId);
-      expect(postFailedCookies.cookies.length).toBe(1);
-
       // fillSecretBatch with verifyPaymentFields rejects reset/image/month-for-number, allows month-for-expiry & tel-for-number
       for (const badPaySel of ['#reset-pan', '#image-pan', '#month-pan']) {
         const res = await ctrl.fillSecretBatch(
@@ -2555,6 +2320,11 @@ exec tail -f /dev/null
         expect(res.ok).toBe(false);
         expect(elements[badPaySel]!.value).toBe('');
       }
+
+      // L1: Failed preflight (0 fields filled) rolls back containment so cookies() still works until a real fill occurs
+      const postFailedCookies = await ctrl.cookies(page.pageId);
+      expect(postFailedCookies.cookies.length).toBe(1);
+
       const okPayRes = await ctrl.fillSecretBatch(
         page.pageId,
         [
@@ -2569,14 +2339,6 @@ exec tail -f /dev/null
 
       // After fillSecretBatch actually fills and arms secret containment on page, cookies() MUST fail closed!
       await expect(ctrl.cookies(page.pageId)).rejects.toThrow(/Refused browser\.cookies while secret containment is active/i);
-
-      const okCredRes = await ctrl.fillSecretBatch(
-        page.pageId,
-        [{ fieldName: 'pw', selector: '#ok-pw', value: 'SecretPass123!' }],
-        { sessionId: 'sess-r6-cdp', requireCredentialInput: true },
-      );
-      expect(okCredRes.ok).toBe(true);
-      expect(elements['#ok-pw']!.value).toBe('SecretPass123!');
 
       ctrl.close(page.pageId);
     } finally {
@@ -2645,7 +2407,7 @@ exec tail -f /dev/null
       }),
     ).toBe(true);
 
-    // --- Finding 4b [P2]: fillSecretBatch probeSelector rejects role="searchbox" and notes/memo/bio/subject/body in BOTH verifyPaymentFields & requireCredentialInput ---
+    // --- Finding 4b [P2]: fillSecretBatch probeSelector rejects role="searchbox" and notes/memo/subject with verifyPaymentFields ---
     type FakeInput = {
       tagName: string;
       id: string;
@@ -2675,15 +2437,10 @@ exec tail -f /dev/null
 
     const elements: Record<string, FakeInput> = {
       '#searchbox-pan': mkInput('card-number', { type: 'text', role: 'searchbox', autocomplete: 'cc-number' }),
-      '#searchbox-pw': mkInput('password', { type: 'password', role: 'searchbox', autocomplete: 'current-password' }),
       '#notes-pan': mkInput('order-notes', { type: 'text', name: 'notes', 'aria-label': 'Card notes' }),
-      '#note-pw': mkInput('secret-note', { type: 'password', name: 'note', autocomplete: 'current-password' }),
       '#memo-pan': mkInput('payment-memo', { type: 'text', placeholder: 'Card memo' }),
-      '#bio-pw': mkInput('user-bio', { type: 'password', name: 'bio' }),
       '#subject-pan': mkInput('msg-subject', { type: 'text', name: 'subject' }),
-      '#body-pw': mkInput('email-body', { type: 'password', name: 'body' }),
       '#ok-pan': mkInput('cc-num', { type: 'tel', role: 'textbox', autocomplete: 'cc-number' }),
-      '#ok-pw': mkInput('login-pw', { type: 'password', role: 'textbox', autocomplete: 'current-password' }),
     };
 
     const server = Bun.serve({
@@ -2750,16 +2507,6 @@ exec tail -f /dev/null
         expect(elements[badPaySel]!.value).toBe('');
       }
 
-      for (const badCredSel of ['#searchbox-pw', '#note-pw', '#bio-pw', '#body-pw']) {
-        const res = await ctrl.fillSecretBatch(
-          page.pageId,
-          [{ fieldName: 'pw', selector: badCredSel, value: 'SecretPass123!' }],
-          { sessionId: 'sess-r7-cdp', requireCredentialInput: true },
-        );
-        expect(res.ok).toBe(false);
-        expect(elements[badCredSel]!.value).toBe('');
-      }
-
       const okPay = await ctrl.fillSecretBatch(
         page.pageId,
         [{ fieldName: 'number', selector: '#ok-pan', value: synthPan }],
@@ -2767,14 +2514,6 @@ exec tail -f /dev/null
       );
       expect(okPay.ok).toBe(true);
       expect(elements['#ok-pan']!.value).toBe(synthPan);
-
-      const okCred = await ctrl.fillSecretBatch(
-        page.pageId,
-        [{ fieldName: 'pw', selector: '#ok-pw', value: 'SecretPass123!' }],
-        { sessionId: 'sess-r7-cdp', requireCredentialInput: true },
-      );
-      expect(okCred.ok).toBe(true);
-      expect(elements['#ok-pw']!.value).toBe('SecretPass123!');
 
       ctrl.close(page.pageId);
     } finally {
@@ -5277,11 +5016,9 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('fillSecretBatch pins caller expectedOrigin against mid-flight drift and secretFill rejects bare TLD / malformed expectedSite', async () => {
+  test('fillSecretBatch pins caller expectedOrigin against mid-flight drift', async () => {
     let liveHref = 'https://login.example.test/signin';
     let liveOrigin = 'https://login.example.test';
-    let flipAfterFirstHrefRead = false;
-    let hrefReadCount = 0;
     let typedValue = '';
     let nonHrefEvalCount = 0;
 
@@ -5325,13 +5062,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
             if (expr === 'String(location.href || "")') {
-              hrefReadCount += 1;
-              const current = liveHref;
-              if (flipAfterFirstHrefRead && hrefReadCount === 1) {
-                liveHref = 'https://evil-phish.example.test/signin';
-                liveOrigin = 'https://evil-phish.example.test';
-              }
-              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: current } } }));
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
             if (expr.includes('document.title')) {
@@ -5360,53 +5091,29 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const ctrl = new BrowserController(new ExposureTracker(), undefined, {
       cdpBaseUrl: `http://127.0.0.1:${server.port}`,
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-      secretResolver: (k) => (k === 'site.login.password' ? 'r25-synthetic-login-pw' : undefined),
     });
 
     try {
       const page = await ctrl.open('https://login.example.test/signin', 'sess-r25-origin');
 
-      // 1. secretFill rejects bare TLD and malformed expectedSite inputs before touching the DOM
-      for (const badSite of ['com', '.com', '.', 'login.example.test.', 'https://login.example.test', 'login.example.test/login', 'login.example.test:443', '*.example.test', '']) {
-        await expect(
-          ctrl.secretFill(page.pageId, '#pwd', 'site.login.password', { expectedSite: badSite }),
-        ).rejects.toThrow(/invalid expectedSite/i);
-      }
-      expect(typedValue).toBe('');
-      expect(nonHrefEvalCount).toBe(0);
-
-      // 2. fillSecretBatch fails closed immediately BEFORE Phase 1/2 if live page drifted from expectedOrigin
+      // 1. fillSecretBatch fails closed immediately BEFORE Phase 1/2 if live page drifted from expectedOrigin
+      const entries = [{ fieldName: 'number', selector: '#pan', value: 'r25-synthetic-number' }];
+      const options = { expectedOrigin: 'https://login.example.test' };
       liveHref = 'https://evil-phish.example.test/signin';
       liveOrigin = 'https://evil-phish.example.test';
-      const driftBatch = await ctrl.fillSecretBatch(
-        page.pageId,
-        [{ fieldName: 'site.login.password', selector: '#pwd', value: 'r25-synthetic-login-pw' }],
-        { requireCredentialInput: true, expectedOrigin: 'https://login.example.test' },
-      );
+      const driftBatch = await ctrl.fillSecretBatch(page.pageId, entries, options);
       expect(driftBatch.ok).toBe(false);
       expect(driftBatch.filled).toEqual([]);
       expect(driftBatch.reason).toMatch(/drifted from expected origin/i);
       expect(nonHrefEvalCount).toBe(0);
       expect(typedValue).toBe('');
 
-      // 3. secretFill TOCTOU: page drifts between initial getLivePageUrl and fillSecretBatch's getLivePageUrl -> fails closed without typing!
+      // 2. Positive control: matching origin succeeds
       liveHref = 'https://login.example.test/signin';
       liveOrigin = 'https://login.example.test';
-      hrefReadCount = 0;
-      flipAfterFirstHrefRead = true;
-      await expect(
-        ctrl.secretFill(page.pageId, '#pwd', 'site.login.password', { expectedSite: 'login.example.test' }),
-      ).rejects.toThrow(/drifted from expected origin/i);
-      expect(nonHrefEvalCount).toBe(0);
-      expect(typedValue).toBe('');
-
-      // 4. Positive control: matching origin and canonical multi-label expectedSite succeeds
-      flipAfterFirstHrefRead = false;
-      liveHref = 'https://login.example.test/signin';
-      liveOrigin = 'https://login.example.test';
-      const ok = await ctrl.secretFill(page.pageId, '#pwd', 'site.login.password', { expectedSite: 'login.example.test' });
+      const ok = await ctrl.fillSecretBatch(page.pageId, entries, options);
       expect(ok.ok).toBe(true);
-      expect(typedValue).toBe('r25-synthetic-login-pw');
+      expect(typedValue).toBe('r25-synthetic-number');
 
       ctrl.close(page.pageId);
     } finally {
@@ -5414,13 +5121,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('blocks hooks.* secret keys, enforces admin riskClass on history/shutdown, closes session pages, and awaits async dispose()', async () => {
-    // 1. P1-4: isAllowedBrowserSecretKey blocks hooks.* vault namespace
-    expect(isAllowedBrowserSecretKey('hooks.url.hook_abc')).toBe(false);
-    expect(isAllowedBrowserSecretKey('HOOKS.URL.hook_abc')).toBe(false);
-    expect(isAllowedBrowserSecretKey('secret://hooks.url.hook_abc')).toBe(false);
-    expect(isAllowedBrowserSecretKey('calendar.subscription.csub_123')).toBe(false);
-
+  test('enforces admin riskClass on history/shutdown, closes session pages, and awaits async dispose()', async () => {
     // 2. P1-2 & P2-1: browser.shutdown, browser.history.profiles, browser.history.read all have riskClass === 'admin'
     const risks = new Map<string, string>();
     const guard = new DefaultCardFieldGuard();
@@ -5557,7 +5258,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('1///non-owner refusal on all browser tools, required expectedSite on secretFill, and cross-session page ownership', async () => {
+  test('1///non-owner refusal on all browser tools, saved passwords by their names, and cross-session page ownership', async () => {
+    const typed: string[] = [];
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
@@ -5615,7 +5317,10 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
                       title: 'Owner Portal',
                       href: 'https://login.example.test/auth',
                       text: 'Welcome owner',
-                      controls: [{ tag: 'button', role: 'button', name: 'Continue', selector: '#go', submits: false, sensitive: false, inForm: false }],
+                      controls: [
+                        { tag: 'button', role: 'button', name: 'Continue', selector: '#go', submits: false, sensitive: false, inForm: false },
+                        { tag: 'input', role: 'textbox', name: 'Password', selector: '#pwd', inputType: 'password', submits: false, sensitive: false, inForm: false },
+                      ],
                     }),
                   },
                 },
@@ -5626,6 +5331,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: JSON.stringify({ title: 'Owner Portal', text: 'Welcome owner', href: 'https://login.example.test/auth' }) } } }));
               return;
             }
+            if (expr.includes('el.value =')) typed.push(expr);
             ws.send(JSON.stringify({ id: parsed.id, result: { result: { value: 'ok' } } }));
             return;
           }
@@ -5640,7 +5346,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
-        secretResolver: (k) => (k === 'site.login.password' ? 'my-r29-pass' : undefined),
+        savedTexts: { names: () => ['site.login.password'], find: async (name) => `what is saved as ${name}` },
       },
     );
 
@@ -5702,21 +5408,12 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       expect(snapOk.isError).toBeUndefined();
       expect(snapOk.output).toContain('Owner Portal');
 
-      // P1-2: secretFill & browser.secretFill RPC fail closed when expectedSite is omitted or invalid
-      await expect(
-        (ctrl.secretFill as unknown as (p: string, s: string, k: string, o?: unknown) => Promise<unknown>)(
-          pageA.pageId,
-          '#pwd',
-          'site.login.password',
-          undefined,
-        ),
-      ).rejects.toThrow(/expectedSite is required/i);
-      await expect(
-        rpcs.get('browser.secretFill')!({ pageId: pageA.pageId, selector: '#pwd', secretKey: 'site.login.password' }),
-      ).rejects.toThrow();
-      await expect(
-        rpcs.get('browser.secretFill')!({ pageId: pageA.pageId, selector: '#pwd', secretKey: 'site.login.password', expectedSite: 'com' }),
-      ).rejects.toThrow();
+      // Beside a password field the agent reads which saved passwords there are, and types one by its name
+      expect(snapOk.output).toContain('Saved by the user: site.login.password.');
+      const typing = await tools.get('browser_type')!.execute({ pageId: pageA.pageId, selector: '#pwd', saved: 'site.login.password' }, ownerACtx);
+      expect(typing.isError).toBeUndefined();
+      expect(typed.at(-1)).toContain('"what is saved as site.login.password"');
+      await expect(tools.get('browser_type')!.execute({ pageId: pageA.pageId, selector: '#pwd' }, ownerACtx)).rejects.toThrow(/Nothing was typed/);
     } finally {
       await mod.dispose?.();
       server.stop(true);
@@ -5875,9 +5572,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('uniform admin riskClass + non-owner & sessionId ownership across all browser RPCs, https/no-userinfo secretFill enforcement, and public/shared hosting suffix rejection', async () => {
-    let liveHref = 'https://shop.co.uk/login';
-    const typedValues: string[] = [];
+  test('uniform admin riskClass + non-owner & sessionId ownership across all browser RPCs', async () => {
+    const liveHref = 'https://shop.co.uk/login';
     const server = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -5917,11 +5613,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
               return;
             }
-            if (expr.includes('el.value =')) {
-              typedValues.push(expr);
-              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
-              return;
-            }
             if (expr.includes('findEl(')) {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
               return;
@@ -5946,7 +5637,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const ctrl = new BrowserController(exposure, fetch, {
       cdpBaseUrl: `http://127.0.0.1:${server.port}`,
       dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
-      secretResolver: (k) => (k === 'site.shop.password' ? 'S3cretPass!R31' : undefined),
     });
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
     const risks = new Map<string, string>();
@@ -5971,7 +5661,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         'browser.actRef',
         'browser.click',
         'browser.type',
-        'browser.secretFill',
         'browser.screenshot',
         'browser.evaluate',
         'browser.cookies',
@@ -5986,7 +5675,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       const pageA = await ctrl.open('https://shop.co.uk/login', 'sess_owner_A');
       const unownedPage = await ctrl.open('https://shop.co.uk/admin');
 
-      // P1-1 (part 2): browser.assessSafety, browser.remediateFailure, browser.secretFill enforce sessionId ownership
+      // P1-1 (part 2): browser.assessSafety, browser.remediateFailure enforce sessionId ownership
       for (const [targetPageId, expectedRe] of [
         [pageA.pageId, /opened in another chat/],
         [unownedPage.pageId, /not opened in a chat/],
@@ -5996,15 +5685,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         ).rejects.toThrow(expectedRe);
         await expect(
           rpcs.get('browser.remediateFailure')!({ pageId: targetPageId, errorMessage: 'timeout', sessionId: 'sess_owner_B' }),
-        ).rejects.toThrow(expectedRe);
-        await expect(
-          rpcs.get('browser.secretFill')!({
-            pageId: targetPageId,
-            selector: '#pwd',
-            secretKey: 'site.shop.password',
-            expectedSite: 'shop.co.uk',
-            sessionId: 'sess_owner_B',
-          }),
         ).rejects.toThrow(expectedRe);
       }
 
@@ -6016,13 +5696,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         ['browser.actRef', { pageId: pageA.pageId, ref: 'e1', action: 'click', sessionId: 'sess_peer_r31' }],
         ['browser.click', { pageId: pageA.pageId, selector: '#go', sessionId: 'sess_peer_r31' }],
         ['browser.type', { pageId: pageA.pageId, selector: '#inp', text: 'hi', sessionId: 'sess_peer_r31' }],
-        ['browser.secretFill', {
-          pageId: pageA.pageId,
-          selector: '#pwd',
-          secretKey: 'site.shop.password',
-          expectedSite: 'shop.co.uk',
-          sessionId: 'sess_peer_r31',
-        }],
         ['browser.screenshot', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
         ['browser.evaluate', { pageId: pageA.pageId, expression: '1+1', sessionId: 'sess_peer_r31' }],
         ['browser.cookies', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
@@ -6034,52 +5707,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       for (const [method, params] of nonOwnerCalls) {
         await expect(rpcs.get(method)!(params)).rejects.toThrow(/led by messages from a channel/);
       }
-
-      // P2-3: validateExpectedSite rejects bare multi-part public suffixes AND shared multi-tenant hosting suffixes
-      for (const badSite of ['co.uk', 'com.au', 'co.jp', 'co.th', 'github.io', 'pages.dev', 'vercel.app', 's3.amazonaws.com', 'ngrok-free.app']) {
-        await expect(
-          ctrl.secretFill(pageA.pageId, '#pwd', 'site.shop.password', { expectedSite: badSite }),
-        ).rejects.toThrow(/public suffixes|shared hosting/i);
-        await expect(
-          rpcs.get('browser.secretFill')!({
-            pageId: pageA.pageId,
-            selector: '#pwd',
-            secretKey: 'site.shop.password',
-            expectedSite: badSite,
-            sessionId: 'sess_owner_A',
-          }),
-        ).rejects.toThrow();
-      }
-
-      // P1-2: browser.secretFill refuses http: and URL userinfo (https://user:pass@...)
-      liveHref = 'http://shop.co.uk/login';
-      await expect(
-        ctrl.secretFill(pageA.pageId, '#pwd', 'site.shop.password', { expectedSite: 'shop.co.uk' }),
-      ).rejects.toThrow(/https: without URL userinfo/i);
-
-      liveHref = 'https://user:pass@shop.co.uk/login';
-      await expect(
-        ctrl.secretFill(pageA.pageId, '#pwd', 'site.shop.password', { expectedSite: 'shop.co.uk' }),
-      ).rejects.toThrow(/https: without URL userinfo/i);
-      expect(typedValues.length).toBe(0);
-
-      // Positive controls: concrete tenant under multi-part public suffix & shared hosting suffix succeed over clean https:
-      liveHref = 'https://shop.co.uk/login';
-      const okPublicSuffixTenant = (await rpcs.get('browser.secretFill')!({
-        pageId: pageA.pageId,
-        selector: '#pwd',
-        secretKey: 'site.shop.password',
-        expectedSite: 'shop.co.uk',
-        sessionId: 'sess_owner_A',
-      })) as { ok: boolean };
-      expect(okPublicSuffixTenant.ok).toBe(true);
-
-      liveHref = 'https://myorg.github.io/login';
-      const okSharedHostTenant = await ctrl.secretFill(pageA.pageId, '#pwd', 'site.shop.password', {
-        expectedSite: 'myorg.github.io',
-      });
-      expect(okSharedHostTenant.ok).toBe(true);
-      expect(typedValues.length).toBe(2);
 
       // Owner session can also call assessSafety & remediateFailure on its own page
       const safety = await rpcs.get('browser.assessSafety')!({ pageId: pageA.pageId, sessionId: 'sess_owner_A' });
@@ -6865,7 +6492,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('PSL-backed validateExpectedSite, ws/wss credential rejection in evaluateCdpInterceptedRequest, and browser.status admin riskClass', async () => {
+  test('ws/wss credential rejection in evaluateCdpInterceptedRequest', async () => {
     // 1. P2-3: evaluateCdpInterceptedRequest rejects ws:// and wss:// URLs with embedded credentials
     const resolvedUrls: string[] = [];
     const resolvePublic = async (url: string): Promise<URL> => {
@@ -6890,132 +6517,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const cleanWss = await evaluateCdpInterceptedRequest('wss://public.example/socket', resolvePublic);
     expect(cleanWss.allowed).toBe(true);
     expect(resolvedUrls).toEqual(['https://public.example/socket']);
-
-    // 2. P3-1 (part 1): browser.status has riskClass === 'admin'
-    let liveHref = 'https://legit-store.myshopify.com/login';
-    const server = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req, srv) {
-        const u = new URL(req.url);
-        if (u.pathname === '/json/version') {
-          return Response.json({ webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/r37` });
-        }
-        if (u.pathname === '/json/new') {
-          return Response.json({
-            id: 't-r37',
-            webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/page/r37`,
-          });
-        }
-        if (u.pathname.startsWith('/devtools/')) {
-          if (srv.upgrade(req)) return;
-        }
-        return new Response('ok');
-      },
-      websocket: {
-        message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string } };
-          if (msg.method === 'Page.navigate') {
-            ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f1' } }));
-            ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
-            return;
-          }
-          if (msg.method === 'Runtime.evaluate') {
-            const expr = msg.params?.expression ?? '';
-            if (expr.includes('document.title') && expr.includes('document.body')) {
-              ws.send(JSON.stringify({
-                id: msg.id,
-                result: { result: { value: JSON.stringify({ title: 'Store Login', text: 'Login form', href: liveHref }) } },
-              }));
-              return;
-            }
-            if (expr === 'String(location.href || "")') {
-              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
-              return;
-            }
-            if (expr.includes('el.value =') || expr.includes('findEl(')) {
-              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
-              return;
-            }
-            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'ok' } } }));
-            return;
-          }
-          ws.send(JSON.stringify({ id: msg.id, result: {} }));
-        },
-      },
-    });
-
-    const ctrl = new BrowserController(new ExposureTracker(), fetch, {
-      cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-      secretResolver: (k) => (k === 'site.store.password' ? 'my-store-pass' : undefined),
-      dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
-    });
-    const mod = createBrowserModule(ctrl);
-    const risks = new Map<string, string>();
-    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-
-    try {
-      await mod.setup({
-        registerRpc: (spec) => {
-          risks.set(spec.method, spec.riskClass);
-          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
-        },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-
-      expect(risks.get('browser.status')).toBe('admin');
-
-      // 3. P1-1: browser.secretFill / validateExpectedSite backed by full Mozilla PSL (ICANN + PRIVATE)
-      const page = await ctrl.open('https://legit-store.myshopify.com/login', 'sess-r37-owner');
-      for (const badSite of [
-        'myshopify.com',
-        'weebly.com',
-        'eu.org',
-        'ltd.uk',
-        'github.io',
-        'co.uk',
-        'vercel.app',
-        'pages.dev',
-        'ts.net',
-        'trycloudflare.com',
-        'foo.ck',
-      ]) {
-        await expect(
-          ctrl.secretFill(page.pageId, '#pwd', 'site.store.password', { expectedSite: badSite }),
-        ).rejects.toThrow(/public suffixes|shared hosting/i);
-        await expect(
-          rpcs.get('browser.secretFill')!({
-            pageId: page.pageId,
-            selector: '#pwd',
-            secretKey: 'site.store.password',
-            expectedSite: badSite,
-            sessionId: 'sess-r37-owner',
-          }),
-        ).rejects.toThrow();
-      }
-
-      // Positive controls: concrete tenants under myshopify.com, co.uk, github.io, and !exception city.kawasaki.jp
-      for (const [href, expectedSite] of [
-        ['https://legit-store.myshopify.com/login', 'legit-store.myshopify.com'],
-        ['https://shop.co.uk/login', 'shop.co.uk'],
-        ['https://myorg.github.io/login', 'myorg.github.io'],
-        ['https://city.kawasaki.jp/login', 'city.kawasaki.jp'],
-      ] as const) {
-        liveHref = href;
-        const ok = (await rpcs.get('browser.secretFill')!({
-          pageId: page.pageId,
-          selector: '#pwd',
-          secretKey: 'site.store.password',
-          expectedSite,
-          sessionId: 'sess-r37-owner',
-        })) as { ok: boolean };
-        expect(ok.ok).toBe(true);
-      }
-    } finally {
-      await ctrl.clear();
-      server.stop(true);
-    }
   });
 
   test('tryOpenViaCdp rethrows explicit cross-origin and non-WebSocket CDP security rejections without falling back to static fetch', async () => {

@@ -19,9 +19,8 @@ import {
 import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import {
-  createBrowserSecretResolver,
-  createBrowserSecretResolverAsync,
   createDefaultOptInCatalog,
+  createSavedTexts,
   createSecretBackedEnv,
 } from './opt-in-catalog.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -1059,31 +1058,24 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
     }
   });
 
-  test('D2 M14 & L16: multi-hop vault indirection blocks daemon-needed/out-of-scope targets and peers.createLink rolls back on secret write error', async () => {
+  test('D2 M14 & L16: a saved name that leads to others is followed to the text, and peers.createLink rolls back on secret write error', async () => {
     const map = new Map<string, string>([
       ['site.login.ok', 'secret://site.alias.ok'],
       ['site.alias.ok', 'benign-site-pw'],
-      ['site.login.leak', 'secret://site.alias.leak'],
-      ['site.alias.leak', 'secret://OPENAI_API_KEY'],
-      ['OPENAI_API_KEY', 'sk-demo-openai-value-9999'],
-      ['site.login.mcp', 'secret://site.alias.mcp'],
-      ['site.alias.mcp', 'secret://mcp.demo.headers'],
-      ['mcp.demo.headers', '{"Authorization":"Bearer demo"}'],
+      ['site.login.kept', 'secret://site.alias.kept'],
+      ['site.alias.kept', 'op://Private/Shop/password'],
       ['site.cycle.a', 'secret://site.cycle.b'],
       ['site.cycle.b', 'secret://site.cycle.a'],
     ]);
-    const rawPort = { get: (k: string) => map.get(k) };
-    const syncBrowser = createBrowserSecretResolver(rawPort);
-    const asyncBrowser = createBrowserSecretResolverAsync(rawPort);
+    const saved = createSavedTexts({
+      get: (k) => map.get(k),
+      names: () => [...map.keys()],
+      fetch: async (place) => (place === 'op://Private/Shop/password' ? 'kept in 1Password' : undefined),
+    });
 
-    expect(syncBrowser('site.login.ok')).toBe('benign-site-pw');
-    expect(await asyncBrowser('site.login.ok')).toBe('benign-site-pw');
-    expect(syncBrowser('site.login.leak')).toBeUndefined();
-    expect(await asyncBrowser('site.login.leak')).toBeUndefined();
-    expect(syncBrowser('site.login.mcp')).toBeUndefined();
-    expect(await asyncBrowser('site.login.mcp')).toBeUndefined();
-    expect(syncBrowser('site.cycle.a')).toBeUndefined();
-    expect(await asyncBrowser('site.cycle.a')).toBeUndefined();
+    expect(await saved.find('site.login.ok')).toBe('benign-site-pw');
+    expect(await saved.find('site.login.kept')).toBe('kept in 1Password');
+    await expect(saved.find('site.cycle.a')).rejects.toThrow('What is saved as site.cycle.a leads back to site.cycle.a.');
 
     // L16: peers.createLink revokes newly created SQLite row if secretPort.set throws
     const db = new Database(':memory:');

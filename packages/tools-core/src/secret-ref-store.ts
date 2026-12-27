@@ -511,7 +511,7 @@ export class OneUseSecretRefStore {
 }
 
 // ---------------------------------------------------------------------------
-// Dereferencing Helper for Allowlisted Sinks (`browser.secretFill`, MCP elicitation, etc.)
+// Dereferencing Helper for Allowlisted Sinks (MCP elicitation, etc.)
 // ---------------------------------------------------------------------------
 
 export interface DereferenceSecretRefOptions {

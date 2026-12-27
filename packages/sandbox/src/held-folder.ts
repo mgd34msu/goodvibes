@@ -64,10 +64,15 @@ export interface HeldFolder {
   remove(name: EntryName): void;
   /** Deletes a folder that has nothing in it. */
   removeEmpty(name: EntryName): void;
-  /** Deletes a file, or a folder with all that is in it. */
-  removeAll(name: EntryName): Promise<void>;
+  /**
+   * macOS: lets a file or a folder be changed and deleted again, if somebody has locked it with `chflags`. No link is followed.
+   * Without effect where that isn't possible.
+   */
+  unlock(name: EntryName): void;
+  /** Deletes a file, or a folder with all that is in it. `evenLocked`: also what was locked, which may be only what commands have made. */
+  removeAll(name: EntryName, how?: 'evenLocked'): Promise<void>;
   /** The same at once, for what is small. If it is there. */
-  removeNow(name: EntryName): void;
+  removeNow(name: EntryName, how?: 'evenLocked'): void;
   /** So that what was renamed is still so after the power has gone. */
   sync(): void;
   /** The same without anything else waiting for it. */
@@ -169,6 +174,7 @@ abstract class Held implements HeldFolder {
   abstract sync(): void;
   abstract synced(): Promise<void>;
   abstract close(): void;
+  abstract unlock(name: EntryName): void;
   protected abstract enter(name: EntryName): Held;
   protected abstract all(): Entry[];
   protected abstract make(name: EntryName, mode: number): void;
@@ -190,10 +196,13 @@ abstract class Held implements HeldFolder {
   /**
    * Goes through a folder with all that is in it, in small steps. `opens`: lets the owner do everything with each folder on the way
    * in. Go, for one, takes the right to change the folders of its packages away. `deletes`: files on the way in, folders on the way
-   * out, also while another program is at work there. Each thing is reached from the opened folder it is in, so it takes no longer
-   * and needs no longer path the deeper it lies.
+   * out, also while another program is at work there. `unlocks`: what is locked as well. Each thing is reached from the opened folder
+   * it is in, so it takes no longer and needs no longer path the deeper it lies.
    */
-  *through(name: EntryName, { opens = false, deletes = false }: { readonly opens?: boolean; readonly deletes?: boolean }): Generator<void, void> {
+  *through(
+    name: EntryName,
+    { opens = false, deletes = false, unlocks = false }: { readonly opens?: boolean; readonly deletes?: boolean; readonly unlocks?: boolean },
+  ): Generator<void, void> {
     const all: Entry = { name, isFolder: true };
     const top: Level = { name: '', folder: this, left: [all] };
     const way = [top];
@@ -206,7 +215,17 @@ abstract class Held implements HeldFolder {
       if (rounds > DELETION_ROUNDS) throw why;
       at.left.push(entry);
     };
+    const removeFile = (file: EntryName): void => {
+      try {
+        folder.remove(file);
+      } catch (err) {
+        if (!unlocks || !isFolderAfterAll(err)) throw err;
+        folder.unlock(file);
+        folder.remove(file);
+      }
+    };
     const goIn = (entry: Entry): void => {
+      if (unlocks) folder.unlock(entry.name);
       if (opens) folder.openIfPossible(entry.name);
       folder = folder.enter(entry.name);
       level = { name: entry.name, folder, left: [] };
@@ -244,7 +263,7 @@ abstract class Held implements HeldFolder {
           const at = level;
           try {
             if (entry.isFolder) goIn(entry);
-            else if (deletes) folder.remove(entry.name);
+            else if (deletes) removeFile(entry.name);
           } catch (err) {
             const isWrong = entry.isFolder ? isOther(err) : isFolderAfterAll(err);
             const other = { name: entry.name, isFolder: !entry.isFolder, refused: entry.refused ?? err };
@@ -275,27 +294,28 @@ abstract class Held implements HeldFolder {
     }
   }
 
-  async removeAll(name: EntryName): Promise<void> {
+  async removeAll(name: EntryName, how?: 'evenLocked'): Promise<void> {
+    const unlocks = how === 'evenLocked';
     try {
       await this.removeTree(name);
     } catch {
-      await doInSteps(this.through(name, { opens: true }));
-      await this.removeTree(name);
+      await doInSteps(this.through(name, { opens: true, unlocks }));
+      await this.removeTree(name, unlocks);
     }
   }
 
-  protected removeTree(name: EntryName): Promise<void> {
-    return doInSteps(this.through(name, { deletes: true }));
+  protected removeTree(name: EntryName, unlocks = false): Promise<void> {
+    return doInSteps(this.through(name, { deletes: true, unlocks }));
   }
 
-  removeNow(name: EntryName): void {
+  removeNow(name: EntryName, how?: 'evenLocked'): void {
     try {
       return this.remove(name);
     } catch (err) {
       if (codeOf(err) === 'ENOENT') return;
       if (!['EISDIR', 'EPERM'].includes(codeOf(err))) throw err;
     }
-    doAtOnce(this.through(name, { opens: true, deletes: true }));
+    doAtOnce(this.through(name, { opens: true, deletes: true, unlocks: how === 'evenLocked' }));
   }
 
   folder(name: EntryName, how?: 'make' | 'replace', mode = 0o777): HeldFolder {
@@ -459,6 +479,9 @@ export class FolderByPath extends Held {
     this.do(() => rmdirSync(placeIn(this.at, name)));
   }
 
+  /** Only an administrator can lock something on Linux. */
+  unlock(): void {}
+
   protected override async removeTree(name: EntryName): Promise<void> {
     await removeTree(placeIn(this.at, name)).catch((err: unknown) => {
       throw this.named(err);
@@ -569,6 +592,43 @@ let listing: ReturnType<typeof loadListing> | undefined;
 const [KIND_AT, NAME_AT] = isMac ? [20, 21] : [18, 19];
 const IS_FOLDER = 4;
 const IS_UNKNOWN = 0;
+
+/** `UF_IMMUTABLE` and `UF_APPEND`, which `chflags uchg` and `chflags uappnd` set. */
+const LOCKS = 0x2 | 0x4;
+/** `struct attrlist`, for the flags of a file alone. */
+const FLAGS_ALONE = new Uint32Array([5, 0x40000, 0, 0, 0, 0]);
+const FLAGS_OF_LINK_ITSELF = 1;
+
+/** Apart from the others, so that those are there where these are not. */
+function loadFlags() {
+  const { i32, u32, u64, ptr } = FFIType;
+  for (const library of LIBRARIES) {
+    try {
+      return dlopen(library, {
+        getattrlistat: { args: [i32, ptr, ptr, ptr, u64, u64], returns: i32 },
+        setattrlistat: { args: [i32, ptr, ptr, ptr, u64, u32], returns: i32 },
+      }).symbols;
+    } catch {
+      // Not the library of this system.
+    }
+  }
+  return null;
+}
+
+let flagCalls: ReturnType<typeof loadFlags> | undefined;
+
+/** `name` ends with a zero. */
+function unlockIn(fd: number, name: Buffer): void {
+  if (flagCalls === undefined) flagCalls = loadFlags();
+  // How long the answer is, and the flags.
+  const found = new Uint32Array(2);
+  const all = flagCalls;
+  if (!all || all.getattrlistat(fd, name, FLAGS_ALONE, found, found.byteLength, FLAGS_OF_LINK_ITSELF) !== 0) return;
+  const [, flags = 0] = found;
+  if ((flags & LOCKS) === 0) return;
+  const without = Uint32Array.of(flags & ~LOCKS);
+  all.setattrlistat(fd, name, FLAGS_ALONE, without, without.byteLength, FLAGS_OF_LINK_ITSELF);
+}
 
 /** What is in an opened folder, wherever that is. Closes it. */
 function entriesOf(fd: number): Entry[] {
@@ -690,6 +750,10 @@ export class FolderByNumber extends Held {
       if (codeOf(err) !== 'EACCES') throw err;
     }
     this.do('change the rights of', name, ({ fchmodat }, fd, text) => fchmodat(fd, text, mode, NOT_THROUGH_LINK));
+  }
+
+  unlock(name: EntryName): void {
+    if (isMac) unlockIn(this.fd, withEnd(name));
   }
 
   target(name: EntryName): Buffer {

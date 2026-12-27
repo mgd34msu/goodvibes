@@ -1444,6 +1444,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
   }
 
+  private addFiles(reply: { readonly id: string; readonly attachments_json: string | null }, files: readonly AttachmentRecord[], now: number): void {
+    const earlier = reply.attachments_json ? JSON.parse(reply.attachments_json) as AttachmentRecord[] : undefined;
+    this.db.query('UPDATE messages SET attachments_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(withToolAttachments(earlier, files)), now, reply.id);
+  }
+
   private applyProjection(event: SessionEvent, now: number): void {
     switch (event.type) {
       case 'project.upserted': {
@@ -1656,11 +1662,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
         ).get(event.sessionId, event.turnId);
         if (msgRow) {
-          if (event.attachments) {
-            const earlier = msgRow.attachments_json ? JSON.parse(msgRow.attachments_json) as AttachmentRecord[] : undefined;
-            this.db.query('UPDATE messages SET attachments_json = ? WHERE id = ?')
-              .run(JSON.stringify(withToolAttachments(earlier, event.attachments)), msgRow.id);
-          }
+          if (event.attachments) this.addFiles(msgRow, event.attachments, now);
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
@@ -1676,6 +1678,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               .run(JSON.stringify(tools), now, msgRow.id);
           }
         }
+        break;
+      }
+      case 'turn.files': {
+        const msgRow = this.db.query<{ id: string; attachments_json: string | null }, [string, string]>(
+          'SELECT id, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        ).get(event.sessionId, event.turnId);
+        if (msgRow) this.addFiles(msgRow, event.attachments, now);
         break;
       }
       case 'turn.completed':

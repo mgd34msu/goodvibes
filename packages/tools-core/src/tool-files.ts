@@ -7,10 +7,10 @@ import { choosePages, pagesBefore, pagesOfWhole, pagesToDraw, partsOfPages, read
 
 const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
 
-/** What a call brought, as attachments of the reply it belongs to. */
-export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined): AttachmentRecord[] {
+/** What a call brought, as attachments of the reply it belongs to. `before` is how many it has there already. */
+export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined, before = 0): AttachmentRecord[] {
   return (files ?? []).map((file, at) => ({
-    id: `${idPrefix(callId)}${at + 1}`,
+    id: `${idPrefix(callId)}${before + at + 1}`,
     name: file.name,
     mimeType: file.mimeType,
     ...(file.dataBase64 === undefined

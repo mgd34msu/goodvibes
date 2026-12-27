@@ -103,19 +103,19 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="share-links">
       <strong className="gv-row"><Link2 size={13} /> Links to this chat</strong>
       <div className="gv-muted" style={SMALL}>A link opens this one chat in a browser, without signing in.</div>
-      <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
+      <div className="gv-row-wrap" style={{ alignItems: 'flex-start' }}>
         <Field label="It lets">
           <select className="gv-select" value={role} onChange={(event) => setRole(event.target.value === 'participate' ? 'participate' : 'view')}>
             <option value="view">read</option>
             <option value="participate">read and write</option>
           </select>
         </Field>
-        <Field label="It works for">
+        <Field label="It works for" help="30 days at most">
           <select className="gv-select" value={ttlMs} onChange={(event) => setTtlMs(Number(event.target.value))}>
             {TIMES.map(([ms, name]) => <option key={ms} value={ms}>{name}</option>)}
           </select>
         </Field>
-        <Field label="It can be opened (times)">
+        <Field label="It can be opened (times)" help={`${MOST_USES.toLocaleString()} at most`}>
           <input className="gv-input" type="number" min={1} max={MOST_USES} style={{ width: 90 }} value={uses} onChange={(event) => setUses(event.target.value)} />
         </Field>
       </div>

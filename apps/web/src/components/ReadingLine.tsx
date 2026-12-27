@@ -36,6 +36,15 @@ export function ReadingLine({ reading, what, onLoad }: {
       ? <div role="alert" style={WARNING}>{what} could not be loaded: {whyNotLoaded(new NotReachedError())}</div>
       : <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
   }
+  // No error: most pages offer to switch it on in the place of all this.
+  if (reading.isOff) {
+    return (
+      <div className="gv-row-wrap gv-muted" style={LINE}>
+        <span>{what} belong to a part of GoodVibes that is switched off.</span>
+        {onLoad && <button type="button" className="gv-btn" onClick={() => onLoad()}>Try again</button>}
+      </div>
+    );
+  }
   if (reading.problem !== undefined) {
     // The form for a missing sign-in names its fields in plain words, so the name the key is stored under says nothing here.
     const problem = reading.code === 'SIGN_IN_NEEDED' ? reading.problem.replace(/ \([A-Z][A-Z0-9_]+\)/, '') : reading.problem;

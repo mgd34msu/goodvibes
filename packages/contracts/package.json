@@ -88,6 +88,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./provider-settings": {
+      "types": "./src/provider-settings.ts",
+      "default": "./src/provider-settings.ts"
+    },
     "./recorder-failure": {
       "types": "./src/recorder-failure.ts",
       "default": "./src/recorder-failure.ts"

@@ -24,6 +24,8 @@ export interface CredentialScopeDeclaration {
    * this high-privilege daemon-internal secret.
    */
   readonly blockInternalSecretRef?: boolean | undefined;
+  /** No secret, but a word such as `global`: it is stored beside a key and stays readable in every text. */
+  readonly isOpen?: true | undefined;
 }
 
 export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[] = [
@@ -64,7 +66,10 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'VLLM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes local vLLM server.' },
   { key: 'AWS_BEARER_TOKEN_BEDROCK', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock bearer token auth.' },
   { key: 'BEDROCK_MANTLE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock Mantle.' },
+  { key: 'BEDROCK_REGION', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'Region the daemon uses Amazon Bedrock in.' },
   { key: 'GOOGLE_VERTEX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Google Vertex AI.' },
+  { key: 'GOOGLE_VERTEX_PROJECT_ID', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'Google Cloud project the daemon uses Google Vertex AI in.' },
+  { key: 'GOOGLE_VERTEX_REGION', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'Region the daemon uses Google Vertex AI in.' },
   { key: 'DEEPINFRA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes DeepInfra.' },
   { key: 'KIMI_CODE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Kimi Code.' },
   { key: 'ZAI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Z.AI.' },
@@ -146,7 +151,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice transcribes audio via Deepgram.' },
   { key: 'GOOGLE_CLOUD_SPEECH_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Google Cloud Speech.' },
   { key: 'AZURE_SPEECH_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Azure Speech.' },
-  { key: 'AZURE_SPEECH_REGION', match: 'exact', scope: 'daemon-needed', why: 'Region of the Azure Speech resource whose key mod-voice uses.' },
+  { key: 'AZURE_SPEECH_REGION', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'Region of the Azure Speech resource whose key mod-voice uses.' },
   { key: 'GOODVIBES_WHISPER_URL', match: 'exact', scope: 'daemon-needed', why: 'Address of the Whisper server mod-voice sends speech to.' },
   { key: 'GOODVIBES_PIPER_URL', match: 'exact', scope: 'daemon-needed', why: 'Address of the Piper server mod-voice has read texts aloud.' },
 

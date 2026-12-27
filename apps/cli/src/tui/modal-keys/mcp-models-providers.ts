@@ -43,6 +43,7 @@ import {
 import { copyNotice, doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
+import { loadModelsOf, openProviderForm } from '../provider-form.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { MCP_OVER_SSH, PROGRAM_OVER_SSH } from '../setting-switches.ts';
 import { pressedInLine } from '../typed-line.ts';
@@ -640,29 +641,13 @@ export function handleProvidersModalKey(
         const ticket = ++tui.modelCatalogLoadSeq;
         wm.loadTicket = ticket;
         const keyName = targetProv.apiKeyEnv ?? `${targetProv.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
-        wm.statusNotice = 'Saving the key and loading the models…';
+        wm.statusNotice = 'Saving the key…';
         wm.refreshing = true;
         actions.renderNow();
         void tui.client.call('secrets.set', { key: keyName, value: val })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const problem = await tui.client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: targetProv.id }).then(
-              (answer) => {
-                const notice = listNotices(answer)[targetProv.id.toLowerCase()];
-                return notice && failedNotice(`Saved the key for ${targetProv.displayName}. ${notice}`);
-              },
-              (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`),
-            );
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const updated = await actions.loadProvidersForModal();
-            if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
-              const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
-              wm.providers = updated;
-              reconcileProviderSelection(wm, currentFocusedId ?? targetProv.id);
-              wm.refreshing = false;
-              wm.statusNotice = problem ?? doneNotice(`Saved the key for ${targetProv.displayName}`);
-              actions.renderNow();
-            }
+            await loadModelsOf(tui, actions, wm, targetProv, `Saved the key for ${targetProv.displayName}`);
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -985,6 +970,8 @@ export function handleProvidersModalKey(
       // entering masked `set-key` mode so stale callbacks can never flip `wm.mode` or swap modals mid-keystroke.
       tui.modalGen += 1;
       actions.cancelSubscriptionAuth(true);
+      wm.statusNotice = undefined;
+      if (openProviderForm(tui, actions, wm, focused)) return;
       wm.mode = 'set-key';
       wm.keyDraft = '';
       wm.setKeyTarget = {
@@ -992,7 +979,6 @@ export function handleProvidersModalKey(
         displayName: focused.displayName,
         apiKeyEnv: focused.apiKeyEnv,
       };
-      wm.statusNotice = undefined;
       actions.renderNow();
     }
   } else if (ev.name === 'backspace') {

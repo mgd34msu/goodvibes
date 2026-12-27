@@ -17,11 +17,13 @@ import {
   mcpServerSignInLine,
   mcpServerStateLabel,
   offersSignIn,
+  onlyMissing,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
   programSetupAction,
   programVersionLine,
+  providerSettingLine,
   toolCountText,
   updateForTerminal,
   type Connection,
@@ -35,6 +37,8 @@ import {
   type ProgramServerRef,
   type ProgramSetup,
   type ProgramSignIn,
+  type ProviderAccess,
+  type ProviderSetting,
   type SignInField,
   type SignInMethod,
 } from '@goodvibes/contracts';
@@ -391,6 +395,9 @@ export interface ProviderModalEntry {
   readonly altApiKeyEnv?: string | undefined;
   readonly configured: boolean;
   readonly hold?: KeyHold | undefined;
+  /** What it needs beside its key. */
+  readonly settings?: readonly ProviderSetting[] | undefined;
+  readonly access?: ProviderAccess | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
@@ -526,7 +533,7 @@ function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): 
   return {
     text: entry.subscriptionProvider
       ? (entry.configured ? '● Signed in' : '○ Not signed in')
-      : entry.configured ? '● Ready' : entry.localOnly ? '○ Not running' : '○ No key yet',
+      : entry.configured ? '● Ready' : `○ ${entry.localOnly ? 'Not running' : onlyMissing(entry) ?? 'No key yet'}`,
     style: { fg: entry.configured ? tokens.success : tokens.warning },
   };
 }
@@ -663,7 +670,7 @@ export function buildProvidersModal(input: {
               ? (p.configured ? 'signed in' : 'not signed in')
               : p.connection?.check === 'running'
                 ? 'checking…'
-                : modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
+                : onlyMissing(p) ?? modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
       rightFg: hold ? tokens.warning : p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
       muted: !p.configured && !hasOwnSignIn(p),
     };
@@ -684,7 +691,7 @@ export function buildProvidersModal(input: {
             ['↑↓', 'move'],
             ...(focused?.program && (!focused.program.method || isSignInElsewhere(focused.program.status))
               ? []
-              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'enter a key'] as const]),
+              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : focused?.settings ? 'set it up' : 'enter a key'] as const]),
             ['ctrl+o', 'models'],
             ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
               ? []
@@ -810,7 +817,10 @@ export function buildProvidersModal(input: {
         lines.push({
           text: `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
           style: { fg: tokens.textMuted },
-        });
+        }, ...(focused.settings ?? []).map((setting) => ({
+          text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
+          style: { fg: setting.value === undefined ? tokens.warning : tokens.textMuted },
+        })));
       } else if (focused.localOnly) {
         lines.push({ text: 'It runs on this computer and needs no key.', style: { fg: tokens.textMuted } });
       }
@@ -830,7 +840,7 @@ export function buildProvidersModal(input: {
                 : 'Press Enter to sign in.')
             : focused.localOnly
               ? 'Press Ctrl+R to look whether it runs, or Ctrl+O for its models.'
-              : 'Press Enter to enter a key, Ctrl+X to remove it, or Ctrl+O for its models.',
+              : `Press Enter to ${focused.settings ? 'set it up, Ctrl+X to remove its key' : 'enter a key, Ctrl+X to remove it'}, or Ctrl+O for its models.`,
           style: { fg: tokens.brand },
         },
       );

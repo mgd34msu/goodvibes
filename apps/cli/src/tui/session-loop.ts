@@ -37,6 +37,8 @@ import {
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
+  type ProviderAccess,
+  type ProviderSetting,
   firstChars,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -151,6 +153,7 @@ import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { openSshScreen } from './ssh-screen.ts';
 import { noteDriverStatuses, showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
+import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
@@ -799,6 +802,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           altApiKeyEnv?: string;
           configured: boolean;
           hold?: KeyHold;
+          settings?: readonly ProviderSetting[];
+          access?: ProviderAccess;
           localOnly?: boolean;
           isConnection?: boolean;
           defaultModels?: readonly string[];
@@ -842,6 +847,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ...(p.altApiKeyEnv ? { altApiKeyEnv: p.altApiKeyEnv } : {}),
         configured: p.configured,
         hold: p.hold,
+        settings: p.settings,
+        access: p.access,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
         defaultModels,
@@ -1898,6 +1905,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             return;
           }
           if (!matched.localOnly) {
+            if (openProviderForm(tui, actions, nextProvModal, matched)) return;
             nextProvModal.mode = 'set-key';
             nextProvModal.setKeyTarget = {
               id: matched.id,

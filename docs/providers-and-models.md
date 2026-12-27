@@ -20,6 +20,8 @@ A list is read whole, however long it takes, as long as something still comes; t
 
 A provider has one key or one sign-in; a new one takes its place. Keys are typed in under **Settings → Providers** or in `/providers` and stored encrypted. When a provider refuses its key or allows no more requests for now, the lists there say `refused` or `rate limited until …` beside it, and so does `goodvibes providers`. After a short rate limit GoodVibes waits and asks again by itself.
 
+Amazon Bedrock and Anthropic on Google Vertex need more than a key: a region, and Google Vertex also the ID of your Google Cloud project. Both are entered in the same place, under **Set it up** in the web app and with `Enter` in `/providers`. Under each field stands what is used now. What you enter there comes before the variables that other programs read as well (`AWS_REGION`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_PROJECT` and so on). Without either, the region is `us-east-1` or `global`, and the project is the one of the Google Cloud sign-in on this computer, if you use that and not a token.
+
 ### Connections to Your Own Proxies and Model Servers
 
 A proxy (LiteLLM and others) or a model server of your own is a connection. In the web app connections are under **Settings → Providers → Connections**, in the terminal app at the top of `/providers`. **Add a connection** needs an address on this computer, in your network or on the internet, and a key if the server wants one:

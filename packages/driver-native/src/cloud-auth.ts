@@ -115,19 +115,19 @@ function rfc3986Encode(str: string): string {
   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-const AWS_REGION_RE = /^[a-z0-9-]+$/i;
+const REGION_RE = /^[a-z0-9-]+$/i;
 
-export function assertValidCloudRegion(region: string, label = 'region'): string {
+export function assertValidCloudRegion(region: string): string {
   const clean = region.trim();
-  if (!clean || !AWS_REGION_RE.test(clean)) {
-    throw new Error(`Invalid ${label}: "${region}"`);
+  if (!REGION_RE.test(clean)) {
+    throw new Error(`"${firstChars(clean, 100)}" is not a region. One has only letters, digits and hyphens, for example us-east5. Enter it under Settings → Providers.`);
   }
   return clean.toLowerCase();
 }
 
 export function resolveBedrockRuntimeBaseUrl(region: string, mantle = false, override?: string): string {
   if (override?.trim()) return override.trim().replace(/\/$/, '');
-  const safeRegion = assertValidCloudRegion(region, 'AWS region');
+  const safeRegion = assertValidCloudRegion(region);
   return mantle
     ? `https://bedrock-mantle.${safeRegion}.api.aws/v1`
     : `https://bedrock-runtime.${safeRegion}.amazonaws.com`;
@@ -184,7 +184,7 @@ export function signAwsSigV4Request(input: {
   readonly now?: Date | undefined;
 }): Record<string, string> {
   const parsed = new URL(input.url);
-  const region = assertValidCloudRegion(input.credentials.region, 'AWS region');
+  const region = assertValidCloudRegion(input.credentials.region);
   const { amzDate, dateStamp } = formatAmzDate(input.now ?? new Date());
   const payloadHash = sha256Hex(input.body ?? '');
 
@@ -331,7 +331,7 @@ export async function listBedrockModels(options: {
 }): Promise<BedrockListedModel[]> {
   const fetchFn = options.fetchImpl ?? fetch;
   const idPrefix = options.idPrefix?.trim() || 'amazon-bedrock';
-  const safeRegion = assertValidCloudRegion(options.region, 'AWS region');
+  const safeRegion = assertValidCloudRegion(options.region);
   const dest = await resolveSafeServiceDestination(
     options.controlPlaneBaseUrl ?? `https://bedrock.${safeRegion}.amazonaws.com`,
     'Bedrock control plane URL',
@@ -477,7 +477,7 @@ function normalizeVertexBaseUrl(rawUrl: string): string {
 
 export function resolveVertexBaseUrl(region: string, override?: string): string {
   if (override?.trim()) return normalizeVertexBaseUrl(override);
-  const r = assertValidCloudRegion(region.trim() || 'global', 'Vertex region');
+  const r = assertValidCloudRegion(region.trim() || 'global');
   if (r === 'global') return 'https://aiplatform.googleapis.com/v1';
   if (r === 'us') return 'https://aiplatform.us.rep.googleapis.com/v1';
   if (r === 'eu') return 'https://aiplatform.eu.rep.googleapis.com/v1';
@@ -492,21 +492,35 @@ export function resolveWellKnownAdcPath(env: Readonly<Record<string, string | un
   return join(gcloudDir, 'application_default_credentials.json');
 }
 
-export function resolveVertexProjectId(env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
-  return (
-    env['ANTHROPIC_VERTEX_PROJECT_ID']?.trim()
-    || env['GOOGLE_CLOUD_PROJECT']?.trim()
-    || env['GOOGLE_CLOUD_PROJECT_ID']?.trim()
-    || undefined
-  );
+/** The project in a sign-in of Google Cloud: the one that pays for a person's, or that a service account belongs to. */
+function projectIn(signIn: Record<string, unknown>): string | undefined {
+  const project = signIn[signIn['type'] === 'service_account' ? 'project_id' : 'quota_project_id'];
+  return (typeof project === 'string' && project.trim()) || undefined;
+}
+
+export function projectOfGoogleSignIn(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  try {
+    return projectIn(asRecord(JSON.parse(readFileSync(resolveWellKnownAdcPath(env), 'utf8'))) ?? {});
+  } catch {
+    // Nobody is signed in, or it can't be read, which is said when it is used.
+    return undefined;
+  }
+}
+
+/** The project to use Google Vertex in. Refuses a missing one, and the name of a project where its ID belongs. */
+export function assertVertexProject(id: string | undefined): string {
+  if (!id?.trim()) {
+    throw new Error('Google Vertex needs the ID of your Google Cloud project. Enter it under Settings → Providers.');
+  }
+  if (!/^[a-z0-9][a-z0-9.:-]*$/i.test(id)) {
+    throw new Error(`"${firstChars(id, 100)}" is not the ID of a Google Cloud project. Google shows the ID beside the name of the project, for example my-project-123456. Enter it under Settings → Providers.`);
+  }
+  return id;
 }
 
 interface AdcServiceAccount {
-  readonly type: 'service_account';
   readonly client_email: string;
   readonly private_key: string;
-  readonly token_uri?: string | undefined;
-  readonly project_id?: string | undefined;
 }
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -535,6 +549,22 @@ export interface VertexAccessToken {
   readonly expiresAt: number;
   readonly projectId?: string | undefined;
   readonly quotaProjectId?: string | undefined;
+}
+
+/** What Google gave for the sign-in of this computer, whatever project it is used in. */
+interface GoogleSignIn extends Pick<VertexAccessToken, 'accessToken' | 'expiresAt'> {
+  readonly ownProject: string | undefined;
+  /** A person's: each call names a project that pays for it. */
+  readonly isPersons: boolean;
+}
+
+function usedIn(project: string | undefined, { accessToken, expiresAt, ownProject, isPersons }: GoogleSignIn): VertexAccessToken {
+  return {
+    accessToken,
+    expiresAt,
+    projectId: project ?? ownProject,
+    quotaProjectId: isPersons ? ownProject ?? project : undefined,
+  };
 }
 
 const ALLOWED_GOOGLE_OAUTH_TOKEN_URIS: ReadonlySet<string> = new Set([
@@ -574,8 +604,8 @@ const unusableSignIn = (path: string): Error =>
   new Error(`GoodVibes can't use the sign-in for Google Cloud in ${path}. Sign in again on this computer with "gcloud auth application-default login", or use the key file of a service account.`);
 
 export class GoogleVertexAuthManager {
-  private cached: { readonly token: VertexAccessToken; readonly adcStamp: string; readonly generation: number } | null = null;
-  private inflight: { readonly adcStamp: string; readonly generation: number; readonly promise: Promise<VertexAccessToken> } | null = null;
+  private cached: { readonly token: GoogleSignIn; readonly adcStamp: string; readonly generation: number } | null = null;
+  private inflight: { readonly adcStamp: string; readonly generation: number; readonly promise: Promise<GoogleSignIn> } | null = null;
   private generation = 0;
 
   constructor(private readonly options?: {
@@ -602,16 +632,15 @@ export class GoogleVertexAuthManager {
     }
   }
 
-  async getAccessToken(explicitToken?: string, signal?: AbortSignal): Promise<VertexAccessToken> {
-    const env = this.options?.env ?? process.env;
+  /** `project`: the one to use it in. Without it that is the one in the sign-in of this computer. */
+  async getAccessToken(explicitToken?: string, signal?: AbortSignal, project?: string): Promise<VertexAccessToken> {
     const now = (this.options?.now ?? Date.now)();
-    if (explicitToken?.trim()) {
-      return {
-        accessToken: explicitToken.trim(),
-        expiresAt: now + 3_600_000,
-        projectId: resolveVertexProjectId(env),
-      };
-    }
+    if (explicitToken?.trim()) return { accessToken: explicitToken.trim(), expiresAt: now + 3_600_000, projectId: project };
+    return usedIn(project, await this.signIn(now, signal));
+  }
+
+  private async signIn(now: number, signal: AbortSignal | undefined): Promise<GoogleSignIn> {
+    const env = this.options?.env ?? process.env;
     const adcPath = this.options?.adcPath ?? resolveWellKnownAdcPath(env);
     const stamp = this.getAdcStamp(adcPath);
     if (
@@ -638,7 +667,7 @@ export class GoogleVertexAuthManager {
       throw createAbortError(signal);
     }
 
-    const promise = this.refreshFromAdc(env, adcPath, stamp, gen, now).finally(() => {
+    const promise = this.refreshFromAdc(adcPath, stamp, gen, now).finally(() => {
       if (this.inflight?.promise === promise) {
         this.inflight = null;
       }
@@ -649,12 +678,11 @@ export class GoogleVertexAuthManager {
   }
 
   private async refreshFromAdc(
-    env: Readonly<Record<string, string | undefined>>,
     adcPath: string,
     adcStamp: string,
     startGen: number,
     now: number,
-  ): Promise<VertexAccessToken> {
+  ): Promise<GoogleSignIn> {
     if (!existsSync(adcPath)) {
       throw new Error(`There is no sign-in for Google Vertex yet. Enter a token under Settings → Providers, or sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`);
     }
@@ -685,9 +713,6 @@ export class GoogleVertexAuthManager {
     const validatedTokenUrl = tokenDest.url.toString();
 
     const form = new URLSearchParams();
-    let projectId = resolveVertexProjectId(env);
-    let quotaProjectId: string | undefined;
-
     if (
       adcType === 'authorized_user'
       && typeof raw['client_id'] === 'string' && raw['client_id']
@@ -698,26 +723,15 @@ export class GoogleVertexAuthManager {
       form.set('client_id', raw['client_id']);
       form.set('client_secret', raw['client_secret']);
       form.set('refresh_token', raw['refresh_token']);
-      const rawQuotaProject = typeof raw['quota_project_id'] === 'string' ? raw['quota_project_id'].trim() : '';
-      quotaProjectId = rawQuotaProject || projectId;
-      projectId = projectId ?? (rawQuotaProject || undefined);
     } else if (
       adcType === 'service_account'
       && typeof raw['client_email'] === 'string' && raw['client_email']
       && typeof raw['private_key'] === 'string' && raw['private_key']
     ) {
-      const sa: AdcServiceAccount = {
-        type: 'service_account',
-        client_email: raw['client_email'],
-        private_key: raw['private_key'],
-        ...(adcTokenUri ? { token_uri: adcTokenUri } : {}),
-        ...(typeof raw['project_id'] === 'string' ? { project_id: raw['project_id'] } : {}),
-      };
+      const sa: AdcServiceAccount = { client_email: raw['client_email'], private_key: raw['private_key'] };
       const assertion = createServiceAccountJwtAssertion(sa, Math.floor(now / 1000), validatedTokenUrl);
       form.set('grant_type', 'urn:ietf:params:oauth:grant-type:jwt-bearer');
       form.set('assertion', assertion);
-      const rawProject = typeof raw['project_id'] === 'string' ? raw['project_id'].trim() : '';
-      projectId = projectId ?? (rawProject || undefined);
     } else {
       throw unusableSignIn(adcPath);
     }
@@ -732,11 +746,11 @@ export class GoogleVertexAuthManager {
     const json = await readSignIn('Google', res);
     if (typeof json['access_token'] !== 'string' || !json['access_token']) throw noSignIn('Google');
     const expiresInSec = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : 3600;
-    const token: VertexAccessToken = {
+    const token: GoogleSignIn = {
       accessToken: json['access_token'],
       expiresAt: now + expiresInSec * 1000,
-      ...(projectId ? { projectId } : {}),
-      ...(quotaProjectId ? { quotaProjectId } : {}),
+      ownProject: projectIn(raw),
+      isPersons: adcType === 'authorized_user',
     };
     if (this.generation === startGen && this.getAdcStamp(adcPath) === adcStamp) {
       this.cached = { token, adcStamp, generation: startGen };
@@ -764,14 +778,14 @@ export function encodeSafePathSegment(raw: string, label: string): string {
 
 export function buildVertexAnthropicUrl(input: {
   readonly baseUrl: string;
-  readonly projectId: string;
+  readonly projectId: string | undefined;
   readonly region: string;
   readonly model: string;
   readonly stream: boolean;
 }): string {
   const cleanModel = input.model.replace(/^anthropic-vertex[/:]/i, '');
-  const safeProjectId = encodeSafePathSegment(input.projectId, 'Vertex project ID');
-  const safeRegion = assertValidCloudRegion(input.region, 'Vertex region');
+  const safeProjectId = encodeURIComponent(assertVertexProject(input.projectId));
+  const safeRegion = assertValidCloudRegion(input.region);
   const safeModel = encodeSafePathSegment(cleanModel, 'Vertex model ID');
   const action = input.stream ? 'streamRawPredict' : 'rawPredict';
   const normalizedBase = normalizeVertexBaseUrl(input.baseUrl);

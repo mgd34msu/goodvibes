@@ -8,6 +8,7 @@ import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.t
 import { LongText } from './LongText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
+import { SecretInput } from './SecretInput.tsx';
 import {
   foundText,
   fromService,
@@ -193,7 +194,7 @@ export function CommandPalette(props: {
           <input
             autoFocus
             className="gv-palette-input"
-            placeholder="Search chats, or find an action"
+            placeholder="Search chats and actions"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -1098,14 +1099,13 @@ export function ConnectionGate(props: {
           )}
           {mode === 'direct' ? (
             <>
-              <input
+              <SecretInput
                 className="gv-input"
                 style={{ width: 150 }}
-                type="password"
                 aria-label="Access token"
                 placeholder="Access token"
                 value={token}
-                onChange={(e) => setToken(e.target.value)}
+                onText={setToken}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') connectDirect();
                 }}

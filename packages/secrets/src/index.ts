@@ -2438,8 +2438,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   allSecretValuesForRedaction(): string[] {
     this.syncFromDiskIfChanged();
     const out = new Set<string>();
-    for (const entry of Object.values(this.entries)) {
-      collectRedactionStringsFromValue(entry.value, out);
+    for (const [key, entry] of Object.entries(this.entries)) {
+      if (!classifyCredentialScope(key)?.isOpen) collectRedactionStringsFromValue(entry.value, out);
     }
     const now = this.nowFn();
     for (const [ref, cached] of this.externalRefCache.entries()) {

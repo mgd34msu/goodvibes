@@ -61,7 +61,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
       <div className="gv-card">
         <strong>Entries in 1Password{countOf(entries.length)}</strong>
         <form
-          className="gv-row"
+          className="gv-row-wrap"
           onSubmit={(event) => {
             event.preventDefault();
             const next = typedVault.trim();
@@ -69,7 +69,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
             load({ isByPerson: true }, next);
           }}
         >
-          <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="Every vault" aria-label="Only the vault" value={typedVault} onChange={(event) => setTypedVault(event.target.value)} />
+          <input {...AS_TYPED} className="gv-input" style={{ flex: '1 1 130px', minWidth: 0 }} placeholder="Every vault" aria-label="Only the vault" value={typedVault} onChange={(event) => setTypedVault(event.target.value)} />
           <button type="submit" className="gv-btn" disabled={!isConnected || typedVault.trim() === vault}>Show only this vault</button>
         </form>
         <ReadingLine reading={reading} what="The entries in 1Password" onLoad={() => load({ isByPerson: true })} />

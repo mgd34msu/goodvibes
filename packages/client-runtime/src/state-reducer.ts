@@ -4,6 +4,7 @@ import type {
   AutonomyLevel,
   ChangingList,
   CheckpointRecord,
+  CopiedHome,
   DriverId,
   DriverStatusRecord,
   EventEnvelope,
@@ -98,6 +99,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** Set when this installation is a copy of one that goes on. */
+  readonly copiedHome?: CopiedHome | undefined;
   /** The questions, lines and widgets of plugins. The service sends all of it anew to each connection. */
   readonly pluginScreen?: PluginScreen | undefined;
   /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
@@ -454,6 +457,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    copiedHome: snap.copiedHome,
     // With limited rights this connection no longer hears of them.
     pluginScreen: snap.rights ? undefined : state.pluginScreen,
     endsAfter: snap.endsAfter,
@@ -1692,6 +1696,8 @@ export function applySessionEvent(
       return { ...state, drivers: ev.drivers };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'settings.copied_home':
+      return { ...state, copiedHome: ev.copiedHome };
     case 'service.ending':
       return { ...state, endsAfter: ev.waitsFor };
     default: {

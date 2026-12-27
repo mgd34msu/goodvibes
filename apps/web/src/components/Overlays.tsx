@@ -4,7 +4,9 @@ import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { noteNewPlace } from '../lib/one-press.ts';
 import { MOD_KEY, SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
+import { useTouch } from '../lib/touch-keyboard.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
+import { KeyName } from './KeyName.tsx';
 import { LongText } from './LongText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
@@ -115,6 +117,7 @@ export function CommandPalette(props: {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const found = useChatSearch(props.open ? props.client : null, query);
+  const isTouch = useTouch();
   const listId = useId();
   const listRef = useRef<HTMLDivElement | null>(null);
   const movedByKey = useRef(false);
@@ -239,7 +242,9 @@ export function CommandPalette(props: {
               }
             }}
           />
-          <kbd className="gv-kbd">Esc</kbd>
+          {isTouch
+            ? <button type="button" className="gv-icon-btn" aria-label="Close the search" onClick={() => props.onClose()}><X size={16} /></button>
+            : <kbd className="gv-kbd">Esc</kbd>}
         </div>
 
         <div ref={listRef} id={listId} className="gv-palette-list" role="listbox" aria-label="Chats and actions">
@@ -266,14 +271,16 @@ export function CommandPalette(props: {
           {filteredActions.map((a, idx) => (
             <button key={a.id} {...rowAt(actionsAt + idx)}>
               <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
-              {a.shortcut && <kbd className="gv-kbd">{a.shortcut}</kbd>}
+              {a.shortcut && <KeyName>{a.shortcut}</KeyName>}
             </button>
           ))}
         </div>
-        <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
-          <span>↑↓ choose · Enter open · Esc close</span>
-          <span>{MOD_KEY}+K / {MOD_KEY}+P</span>
-        </div>
+        {!isTouch && (
+          <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
+            <span>↑↓ choose · Enter open · Esc close</span>
+            <span>{MOD_KEY}+K / {MOD_KEY}+P</span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -5,13 +5,6 @@
 
 const textEncoder = new TextEncoder();
 
-export interface CompactWireIdsOptions {
-  /** Minimum number of times an ID string must appear to be interned (default 2). */
-  readonly minOccurrences?: number | undefined;
-  /** Minimum string length for an ID to be eligible for interning (default 1). */
-  readonly minLength?: number | undefined;
-}
-
 const SINGLE_ID_KEY_RE = /^(?:id|.+Id)$/;
 const MULTI_ID_KEY_RE = /^.+Ids$/;
 const ID_REF_TOKEN_RE = /^\$(0|[1-9]\d*)$/;
@@ -167,12 +160,10 @@ function expandNode(value: unknown, table: readonly string[], depth = 0): unknow
  * Intern repeated `id` / `*Id` / `*Ids` string values inside a JSON-compatible object payload
  * into a top-level `$ids` lookup table with 100% lossless round-trip parity via `expandWireIds`.
  */
-export function compactWireIds<T>(payload: T, options?: CompactWireIdsOptions): T & { readonly $ids?: readonly string[] } {
+export function compactWireIds<T>(payload: T): T & { readonly $ids?: readonly string[] } {
   if (!isPlainRecord(payload)) {
     return payload as T & { readonly $ids?: readonly string[] };
   }
-  const minOccurrences = Math.max(2, Math.trunc(options?.minOccurrences ?? 2));
-  const minLength = Math.max(1, Math.trunc(options?.minLength ?? 1));
 
   const counts = new Map<string, number>();
   const depthState: DepthCheckState = { exceeded: false };
@@ -189,8 +180,8 @@ export function compactWireIds<T>(payload: T, options?: CompactWireIdsOptions): 
   const indexById = new Map<string, number>();
   for (const [id, count] of counts.entries()) {
     if (
-      count >= minOccurrences
-      && id.length >= minLength
+      count >= 2
+      && id.length > 0
       && table.length < MAX_WIRE_ID_TABLE_ENTRIES
       && textEncoder.encode(id).byteLength <= MAX_WIRE_ID_ENTRY_BYTES
     ) {

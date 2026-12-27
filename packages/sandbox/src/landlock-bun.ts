@@ -1126,8 +1126,9 @@ const move = (folder, at, toFolder, toAt, flags) => {
   return result;
 };
 
-// Everything is done in the folders themselves here.
+// Everything is done in the folders themselves here, and nothing can be said of a call before its folder is open.
 const openProject = () => false;
+const isElsewhere = () => false;
 const actMore = (number, given, how) => {
   const here = 0xffffff9cn;
   switch (number) {

@@ -251,11 +251,15 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
   });
   const { rows: mails, total, about, shownQuery, problem, selectedIndex } = screen.mails;
   const more = about?.length ? '+' : '';
+  // None so far, and older ones not read yet: that is no number.
+  const count = mails && (total > 0 || !more)
+    ? shownQuery ? `${total}${more} found` : `${total}${more} ${total === 1 && !more ? 'mail' : 'mails'}`
+    : undefined;
   const isOwn = folder.id === 'sent' || folder.id === 'drafts';
   let y = frame.top;
   drawTabs(frame.canvas, frame.l, y, MAIL_FOLDERS.map(({ id, name }) => ({ id: `mail:${id}`, label: name, active: id === folder.id })), frame.r);
   y += 1;
-  searchRow(frame, y, screen.query, 'Search these mails', mails && (shownQuery ? `${total}${more} found` : `${total}${more} ${total === 1 && !more ? 'mail' : 'mails'}`));
+  searchRow(frame, y, screen.query, 'Search these mails', count);
   y += 2;
   const width = frame.r - frame.l + 1;
   for (const { text, isError } of noticeRows(screen, width, frame.bottom - frame.top + 1)) {

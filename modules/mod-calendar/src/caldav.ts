@@ -415,7 +415,7 @@ export async function caldavRequest(
   }
 }
 
-export const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user name and password.';
+export const CHECK_SIGN_IN = 'Check its address, user name and password.';
 
 export const noCalendarAt = (address: string): CalendarSyncError =>
   new CalendarSyncError('refused', `There is no calendar at ${firstChars(address, MAX_ADDRESS_CHARS)}. Enter the address that your calendar provider gives for CalDAV.`);

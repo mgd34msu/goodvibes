@@ -1256,9 +1256,9 @@ describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => 
     expect(envs.map((e) => e.environmentId)).toEqual(['workstation', 'laptop', 'staging']);
     expect(envs.find((e) => e.environmentId === 'laptop')?.powerState).toBe('sleeping');
 
-    // resumeAll() skips sleeping laptop cleanly
+    // resumeActive() skips sleeping laptop cleanly
     const resumeTimer = new FakeResumeTimer();
-    const resumePromise = pool.resumeAll({ resumeReplacementAfterMs: 150, timer: resumeTimer });
+    const resumePromise = pool.resumeActive({ resumeReplacementAfterMs: 150, timer: resumeTimer });
     resumeTimer.fireAll();
     const resumeResults = await resumePromise;
     expect(resumeResults['laptop']?.skipped).toBe(true);

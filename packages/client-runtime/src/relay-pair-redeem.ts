@@ -27,8 +27,6 @@ export interface RedeemPairingCodeOverRelayOptions {
   readonly socketFactory?: ((url: string, signal?: AbortSignal) => Promise<ClientRelaySocket>) | undefined;
   readonly dialer?: RelayTunnelDialer | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Keep the established tunnel open and include it on the result (defaults to false, closing cleanly). */
-  readonly keepTunnelOpen?: boolean | undefined;
 }
 
 export interface RelayedPairingRedeemResult {
@@ -40,7 +38,6 @@ export interface RelayedPairingRedeemResult {
   readonly scopes: readonly string[];
   readonly offers: readonly string[];
   readonly pairing: ParsedRelayPairingPayload;
-  readonly tunnel?: RelayTunnelConnection | undefined;
 }
 
 const DEFAULT_RELAY_PAIR_REDEEM_TIMEOUT_MS = 15_000;
@@ -226,7 +223,6 @@ export async function redeemPairingCodeOverRelay(
       scopes,
       offers,
       pairing: parsedPairing,
-      ...(opts.keepTunnelOpen ? { tunnel } : {}),
     };
     return result;
   } catch (err) {
@@ -237,12 +233,10 @@ export async function redeemPairingCodeOverRelay(
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener('abort', onExternalAbort);
-    if (tunnel && (!succeeded || !opts.keepTunnelOpen)) {
-      try {
-        tunnel.close(succeeded ? 'pairing-redeemed' : 'pairing-failed');
-      } catch {
-        /* ignore close errors */
-      }
+    try {
+      tunnel?.close(succeeded ? 'pairing-redeemed' : 'pairing-failed');
+    } catch {
+      /* ignore close errors */
     }
   }
 }

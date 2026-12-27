@@ -411,10 +411,10 @@ export function WorkView(props: {
       if (how === 'delete') {
         await callWithStepUp('contracts.delete', { contractId: id }, { idempotencyKey: newIdempotencyKey() });
         if (!isCurrentHost(reqClient, reqHostGen)) return;
-        // It is on no page, so all of them are read
-        listedContractsRef.current = undefined;
-        await loadContracts();
-        if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Deleted "${title}"`, 'success');
+        const others = contractsRef.current.filter((contract) => contract.id !== id);
+        setContracts(others);
+        setSelectedContractId((shown) => (shown === id ? others[0]?.id ?? null : shown));
+        onNotify(`Deleted "${title}"`, 'success');
         return;
       }
       const { updated } = await callWithStepUp<{ updated: boolean }>(

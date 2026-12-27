@@ -16,6 +16,7 @@ import {
   stripRedirectFdPrefix,
 } from './delimiters.ts';
 import { DoneBefore } from './done-before.ts';
+import { NamesSet } from './names-set.ts';
 import { OneForSeveral, isSameList, isSameStart, isSameVariable } from './one-for-several.ts';
 import {
   parseCommandASTBounded,
@@ -698,6 +699,7 @@ class Reader {
   private readonly scriptTexts = new Map<string, string | undefined>();
 
   private readonly used = new Set<string>();
+  private readonly namesSet = new NamesSet();
   /** How often something came to what names can mean everywhere. What was found out before that has to be found out again. */
   protected changes = 0;
   protected startFolder = '/';
@@ -951,6 +953,7 @@ class Reader {
     const node = parsed.ok ? parsed.ast : parsed.runs;
     if (!node) return world;
     this.noteNames(source);
+    this.namesSet.add(source);
     const isNew = isFromValue || !parsed.ok;
     return this.once(isNew ? `\0new\0${source}` : source, world, (start) => this.within(source, start, () => {
       if (isNew) this.inValue += 1;
@@ -1803,7 +1806,11 @@ class Reader {
     if (DECLARES.has(base)) return this.declareWords(base, args, world);
     const again = (next: readonly string[], inside: World): World => this.runNamed(name, next, inside, false);
     switch (base) {
-      case 'eval': return this.text(this.textOf(args[0] === '--' ? args.slice(1) : args), world, this.isPut);
+      case 'eval': {
+        const text = this.textOf(args[0] === '--' ? args.slice(1) : args);
+        if (this.texts.any(text, 'unknown', isUnknown)) this.canSetAny();
+        return this.text(text, world, this.isPut);
+      }
       case '.':
       case 'source': return this.source(args, world);
       case 'command':
@@ -2139,6 +2146,18 @@ class Reader {
     return Object.assign(ended, { args: world.args, outer: world.outer });
   }
 
+  /** Something is carried out here that isn't known. */
+  private canSetAny(): void {
+    if (this.namesSet.canBeAny) return;
+    this.namesSet.canBeAny = true;
+    this.changes += 1;
+  }
+
+  /** Whether it is certain that a name without a value holds nothing. Elsewhere it can have one that isn't known here. */
+  private isNowhere(name: string, world: World): boolean {
+    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.namesSet.isNowhere(name);
+  }
+
   /** A script by its path: one that this command wrote before, or one that is there. */
   private withScript(path: string, world: World, then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World): World {
     if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then), (mark) => this.canLeadTo(mark, path, world, true));
@@ -2171,7 +2190,10 @@ class Reader {
   private source([path = '', ...others]: readonly string[], world: World): World {
     if (isList(path)) return this.cleared('.', [path, ...others], 0, world, (next, inside) => this.source(next, inside));
     return this.withScript(this.plain(path), world, (script, inside) => {
-      if (!script) return inside;
+      if (!script) {
+        this.canSetAny();
+        return inside;
+      }
       const { args } = inside;
       if (others.length > 0) inside.args = others;
       const after = this.text(script.text, inside, script.isNew);
@@ -3090,6 +3112,11 @@ class Reader {
       if (value !== undefined) value = byName(value);
       // Of one that stands for another it is the name of that.
       else if (names !== name) value = this.withEach(names, world, (each) => (each === name ? byName(this.valueOf(world, name, '0') ?? UNSET) : each));
+    }
+    // For `${X-…}` and the like that it isn't set is enough.
+    if (value === undefined && prefix === '' && names === name && !/^:?[-=?]/.test(rest) && this.isNowhere(name, world)) {
+      if (/^:?\+/.test(rest)) rest = '';
+      value = '';
     }
     if (prefix === '#') {
       put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));

@@ -292,6 +292,8 @@ export const MessageRecordSchema = z.object({
   isSteered: z.boolean().optional(),
   /** The chat was shortened for the model: this is what it reads instead of the messages from before. */
   isSummary: z.boolean().optional(),
+  /** Written in the program's own app, or in the same chat on another computer, and put here later. It is no new reply. */
+  isFromElsewhere: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

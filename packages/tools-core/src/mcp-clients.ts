@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileSizeText, lastChars, unrefTimer, type McpLeftOutTool } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, readableErrorBody, unrefTimer, type McpLeftOutTool } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markForProgram, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
@@ -15,6 +15,7 @@ import {
   letFinish,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
+  readBoundedTextStream,
   removeTreeSync,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
@@ -723,8 +724,6 @@ function whyNotFound({ command: [program = ''] = [], cwd, env }: McpServerConfig
     : `GoodVibes finds no program "${program}" on this computer. Install it, or name it with its full path.`;
 }
 
-const httpErrorText = (serverId: string, status: number): string => `The MCP server "${serverId}" answered with an error (HTTP ${status})`;
-
 /** What a server said, without the keys GoodVibes itself calls that server with. */
 function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpServerConfig, token?: McpOAuthTokenRecord): string {
   return redactKnownValues(said, [
@@ -732,6 +731,21 @@ function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpSe
     ...namedArguments(command).flatMap((named) => secretValuesIn(named)),
     token?.accessToken, token?.refreshToken, token?.clientSecret,
   ]);
+}
+
+/** More than any sentence takes. */
+const MAX_ERROR_BYTES = 64 * 1024;
+
+/** The error a server answers with by the status of its answer, and what it says about it. */
+async function httpError(resp: Response, config: McpServerConfig, token: McpOAuthTokenRecord | undefined): Promise<Error & { readonly status: number }> {
+  const { status } = resp;
+  // Nobody knows when a stream ends.
+  const isStream = (resp.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
+  const written = isStream ? '' : await readBoundedTextStream(resp, MAX_ERROR_BYTES).then(({ text }) => text, () => '');
+  if (isStream) await cancelResponseBody(resp);
+  // JSON can write a key in another way than it is known.
+  const said = withoutOwnKeys(readableErrorBody(withoutOwnKeys(written, config, token)) ?? '', config, token);
+  return Object.assign(new Error(`The MCP server "${config.id}" answered with an error (HTTP ${status})${said ? `: ${said}` : ''}`), { status });
 }
 
 function refusedRedirect(config: McpServerConfig, resp: Response, token: McpOAuthTokenRecord | undefined): McpHttpRedirectError {
@@ -1368,10 +1382,7 @@ export class McpHttpSseClient extends McpClientBase {
         }
         throw this.refused(challenge);
       }
-      if (!r.ok || !r.body) {
-        await cancelResponseBody(r);
-        throw Object.assign(new Error(httpErrorText(this.config.id, r.status)), { status: r.status });
-      }
+      if (!r.ok || !r.body) throw await httpError(r, this.config, this.oauthToken);
       return r;
     };
 
@@ -1653,10 +1664,7 @@ export class McpHttpSseClient extends McpClientBase {
       if (typeof limit === 'number' && tooLate.aborted) this.noticeSilence();
       return fail(err);
     }
-    if (!resp.ok) {
-      await cancelResponseBody(resp);
-      return fail(new Error(httpErrorText(this.config.id, resp.status)));
-    }
+    if (!resp.ok) return fail(await httpError(resp, this.config, this.oauthToken));
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (resp.status === 200 && ct.includes('application/json')) {
       try {
@@ -2105,12 +2113,7 @@ export class McpHttpClient extends McpClientBase {
       return this.send(method, params, { ...internalOpts, allowSessionRenew: false });
     }
 
-    if (!resp.ok) {
-      await cancelResponseBody(resp);
-      const err = new Error(httpErrorText(this.config.id, resp.status)) as Error & { status?: number };
-      err.status = resp.status;
-      throw err;
-    }
+    if (!resp.ok) throw await httpError(resp, this.config, this.oauthToken);
 
     try {
       this.applySessionHeader(resp, isInit);

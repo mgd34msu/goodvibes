@@ -505,7 +505,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           uiNotify: (n) => { uiNotifications.push(n); },
           uiPrompt: async (req) => {
             uiPrompts.push(req);
-            if (req.kind === 'select') return req.choices[1];
+            if (req.kind === 'select') return req.choices?.[1];
             if (req.kind === 'confirm') return true;
             return 'v4-release';
           },

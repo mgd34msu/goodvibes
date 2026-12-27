@@ -3,7 +3,6 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
-import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
@@ -158,11 +157,7 @@ export const seatbeltStart = (cwd: string | undefined, gitVars: Readonly<Record<
   return ['/bin/sh', '-c', SEATBELT_START, 'sh', cwd ?? '', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
 };
 
-/**
- * The sockets below some folders, for programs on this computer. Through one of a program outside the sandbox another could
- * be started there, so a command reaches only those in folders that it can write to, and databases. `(allow network*)`
- * alone opens all of them.
- */
+/** The sockets below some folders: what a command without a network can still use, between its own programs. */
 const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readonly string[] =>
   folders.map((path) => `(${what} network-outbound (remote unix-socket (subpath "${path}")))\n(${what} network-bind (local unix-socket (subpath "${path}")))`);
 
@@ -790,15 +785,16 @@ export function buildSeatbeltRules(
     ...otherDenyWriteRules,
     ...profileWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...ancestorUnlinkDenyRules,
-    isolateNetwork ? '(deny network*)' : '(allow network*)',
     '(allow system-socket (socket-domain AF_UNIX))',
-    '(deny network-outbound (remote unix-socket))',
-    // Host names are looked up through the first one.
-    ...(isolateNetwork ? [] : [`(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog") (regex #"^${DATABASE_SOCKETS}$"))`]),
-    ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
-    ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets].map(escapeSbplString)),
-    ...socketRules('allow', [...ownWritable, ...profileWritable]),
-    ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
+    ...(isolateNetwork
+      ? [
+          '(deny network*)',
+          ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
+          ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets].map(escapeSbplString)),
+          ...socketRules('allow', [...ownWritable, ...profileWritable]),
+          ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
+        ]
+      : ['(allow network*)']),
   ];
   const closed = [...emittedProductTargets, ...emittedOtherTargets];
   return {

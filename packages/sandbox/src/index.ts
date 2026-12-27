@@ -283,6 +283,8 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  afterAskingGit,
+  askGitBeforehand,
   inputOf,
   keepLauncher,
   launchDetachedCommand,

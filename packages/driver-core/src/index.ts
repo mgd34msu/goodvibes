@@ -84,6 +84,7 @@ export {
   LEFT_RUNNING,
   lostWorkNote,
   STOPPED_ON_FAILURE_NOTE,
+  WENT_ON,
   type DriverBackgroundWork,
   type DriverCallOutcome,
 } from './background-work.ts';

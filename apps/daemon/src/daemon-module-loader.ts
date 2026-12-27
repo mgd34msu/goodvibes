@@ -1408,11 +1408,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     forceFilesystemOnly: rec?.['forceFilesystemOnly'] === true,
                     ...(typeof askedTurns === 'number' && Number.isInteger(askedTurns) && askedTurns > 0 ? { rollbackTurns: askedTurns } : {}),
                   };
-                  try {
-                    return sanitizeGitResult(await withKeyedLock(sessionMutationLocks, sessionId, () => goBackInChat(daemonCtx, sessionId, asked, find)));
-                  } finally {
-                    ctx.listChanged?.('git');
-                  }
+                  return sanitizeGitResult(await withKeyedLock(sessionMutationLocks, sessionId, () => goBackInChat(daemonCtx, sessionId, asked, find)));
                 },
               });
             },

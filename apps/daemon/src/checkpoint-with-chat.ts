@@ -24,12 +24,12 @@ export interface WayBack<T> {
  * of the session.
  */
 export async function goBackInChat<T extends { readonly driverRolledBack: boolean }>(
-  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver'>,
+  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'registry' |'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver'>,
   sessionId: string,
   asked: { readonly rollbackTurns?: number | undefined; readonly forceFilesystemOnly?: boolean | undefined },
   find: () => Promise<WayBack<T>>,
 ): Promise<T & { readonly onlyFiles?: string }> {
-  const { engine, sink, policy, activeDriverSessions, idleDriverSessions, nativeDriver } = daemon;
+  const { engine, sink, policy, registry, activeDriverSessions, idleDriverSessions, nativeDriver } = daemon;
   return engine.whileNoTurnBegins(sessionId, async () => {
     const chat = sink.getSession(sessionId);
     if (!chat) throw noSuchChat();
@@ -48,7 +48,7 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
         rollbackDriver: async () => (
           await activeDriverSessions.get(sessionId)?.session.rollback?.(turns, firstPromptOfLastTurns(messages, turns)) ?? false),
       }),
-    });
+    }).finally(() => registry.listChanged('git'));
     if (turns !== undefined && !restored.driverRolledBack) {
       await idleDriverSessions.closeOf(sessionId);
       await nativeDriver?.evictSession(sessionId).catch(() => {});

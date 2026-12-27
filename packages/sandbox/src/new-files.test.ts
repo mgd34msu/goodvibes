@@ -3,8 +3,10 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
+import { openFolder } from './held-folder.ts';
 import { shownArgs } from './mounts.testing.ts';
 import { detectMountHelper } from './mounts.ts';
+import { moveBetween } from './move-entry.ts';
 import { listStandInRoots } from './paths.ts';
 
 const hasBubblewrap = detectBubblewrapPath() !== null;
@@ -165,6 +167,22 @@ describe('new files of a command whose folder is the home folder', () => {
     const { stdout } = await running;
     expect([stdout, closed(), text('.ssh/id')]).toEqual(['', before, 'key']);
     expect(existsSync(join(home, 'project', 'part', 'linked'))).toBe(false);
+  });
+
+  test('a file that comes up at the last moment where one of a command goes stays, and so does the one of the command', () => {
+    for (const folder of ['made', 'made/folder', 'folder']) mkdirSync(join(home, folder));
+    writeFileSync(join(home, 'made', 'taken.txt'), 'late');
+    const [from, to] = [openFolder(join(home, 'made')), openFolder(home)];
+    try {
+      // GoodVibes has looked before, and nothing was there.
+      const move = (name: string, as = name): boolean => moveBetween(from, name, to, lstatSync(join(home, 'made', name)), as);
+      expect([move('taken.txt'), move('taken.txt', 'folder'), move('folder'), move('folder', 'taken.txt')]).toEqual([false, false, false, false]);
+      expect([text('taken.txt'), text('made/taken.txt'), existsSync(join(home, 'made', 'folder'))]).toEqual(['mine', 'late', true]);
+      expect([move('taken.txt', 'free.txt'), move('folder', 'free'), text('free.txt'), readdirSync(join(home, 'made'))]).toEqual([true, true, 'late', []]);
+    } finally {
+      from.close();
+      to.close();
+    }
   });
 
   test('files left behind by a crash are put in their place at the next start', () => {

@@ -159,8 +159,10 @@ function readingsOf({ first, isFirstOpen, step, others, own, rest, canBeAsInFile
   if (isAsInFile && canBeAsInFile && wanted.every((one) => one.startsWith(wanted[0] ?? ''))) return [wanted];
   const readings: (readonly (string | undefined)[])[] = [];
   const areOthersRight = others.length > 0 && others.every(({ given, there }) => given === there);
-  // Behind a line without indentation, some line would be one step further in at most. So its indentation was only left out.
-  const isLeftOut = isFirstOpen && (areOthersRight || (others.length === 0 && rest.length > 0 && rest.every(({ length }) => length > step)));
+  // Behind a line without indentation, some line would be one step further in at most. So its indentation was only left out,
+  // if the others go in from it as lines of this file do, one step at a time.
+  const areFromFile = rest.length > 0 && rest.every(({ length }, i) => length > step && length <= ((i > 0 ? rest[i - 1] : first?.there) ?? '').length + step);
+  const isLeftOut = isFirstOpen && (areOthersRight || (others.length === 0 && areFromFile));
   if (!isLeftOut) {
     const levels = first ? [first, ...others] : others;
     const fit = fitFrom(levels, [levels.map(({ given }) => given), wanted]);

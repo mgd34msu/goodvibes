@@ -483,10 +483,11 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
     const token = typeof bodyObj['token'] === 'string' ? bodyObj['token'].trim() : '';
     const passcode = typeof bodyObj['passcode'] === 'string' ? bodyObj['passcode'] : undefined;
+    const openingId = typeof bodyObj['openingId'] === 'string' ? bodyObj['openingId'] : undefined;
     const mode = bodyObj['mode'] === 'ticket' ? 'ticket' : 'cookie';
     const includeTicket = bodyObj['includeTicket'] === true;
 
-    const redeemed = (await getShareStore()).redeemShareLink({ token, passcode });
+    const redeemed = (await getShareStore()).redeemShareLink({ token, passcode, openingId });
     if (!redeemed.ok) {
       const status =
         redeemed.reason === 'passcode_required' || redeemed.reason === 'invalid_passcode'

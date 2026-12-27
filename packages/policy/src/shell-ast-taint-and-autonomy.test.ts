@@ -5097,6 +5097,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         { field: 'cardCode', value: '456' },
         { name: 'security code', value: '789' },
         { 'user password': 'supersecretpassword' },
+        { args: ['-H', 'Authorization:', 'supersecretpassword'] },
         { a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: { m: { cvv: '123' } } } } } } } } } } } } } },
         { file: JSON.stringify({ a: [[[[[[[[[[[[[{ securityCode: '456' }]]]]]]]]]]]]] }, null, 2) },
       ]) {

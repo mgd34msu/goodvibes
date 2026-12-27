@@ -717,7 +717,8 @@ export class GoodVibesClient {
     }
     if (ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') {
       const tracker = ev.type === 'turn.delta' ? this.deliveredDeltaLen : this.deliveredThinkingLen;
-      const delivered = tracker.get(ev.assistantMessageId) ?? 0;
+      const known = tracker.get(ev.assistantMessageId);
+      const delivered = known ?? 0;
       const offset = ev.offset;
       if (offset === undefined || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
         tracker.set(ev.assistantMessageId, delivered + ev.delta.length);
@@ -732,6 +733,11 @@ export class GoodVibesClient {
       }
       if (offset > delivered) {
         if (envelope.seq === 0) return null;
+        // The beginning came before a gap in the events. Where this piece belongs tells who listens what they lack.
+        if (known === undefined) {
+          tracker.set(ev.assistantMessageId, end);
+          return envelope;
+        }
         // Durable delta with offset gap: align with mergeDeltaText(), which appends `delta`
         // onto `existing` so the resulting length is `delivered + ev.delta.length`.
         tracker.set(ev.assistantMessageId, delivered + ev.delta.length);

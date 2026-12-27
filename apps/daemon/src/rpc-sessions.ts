@@ -111,6 +111,7 @@ import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel, whyNotIdle } from './turn-driver.ts';
+import { turnOutcome } from './turn-outcome.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
@@ -1179,6 +1180,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const restored = await readyToRewind({ sessionId: p.sessionId, upToMessageId, restoreWorkspace: p.restoreWorkspace });
       return { ...send(p.sessionId, upToMessageId), ...(restored ? { restored } : {}) };
     }),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.outcome',
+    riskClass: 'read',
+    description: 'Say how the reply to a message stands and what is written of it, with the replies that went on with it after a restart, a pause or an instruction',
+    inputSchema: z.object({ sessionId: z.string().min(1), messageId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      if (!sink.getSession(p.sessionId)) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      return cleanRpcOutputForPrincipal(await turnOutcome(daemon, p.sessionId, p.messageId), requestPrincipalStorage.getStore(), buildExportRedactionContext());
+    },
   });
 
   ctx.registerRpc({

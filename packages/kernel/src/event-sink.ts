@@ -699,6 +699,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             turnId: m.turn_id,
             assistantMessageId: m.id,
             partialContent: m.content,
+            isCutOff: true,
           },
         });
       }
@@ -2297,6 +2298,36 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): ReadEventsSinceResult {
     this.flushStreamingDeltas();
     return readEventsSince(this.db, sinceSeq, sessionId, mostMissed);
+  }
+
+  /** The turn that went on with one a pause had cut off, as far as the events of that time are still kept. */
+  turnResumedFrom(sessionId: string, turnId: string): string | undefined {
+    return this.db.query<{ turnId: string }, [string, string]>(
+      "SELECT json_extract(payload_json, '$.turnId') AS turnId FROM events WHERE session_id = ? AND type = 'turn.started' AND json_extract(payload_json, '$.goesOnFrom') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId, turnId)?.turnId;
+  }
+
+  /** Whether the end of GoodVibes cut a turn off, as far as the events of that time are still kept. */
+  wasCutOff(sessionId: string, turnId: string): boolean {
+    return this.db.query<{ isCutOff: number | null }, [string, string]>(
+      "SELECT json_extract(payload_json, '$.isCutOff') AS isCutOff FROM events WHERE session_id = ? AND type = 'turn.cancelled' AND json_extract(payload_json, '$.turnId') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId, turnId)?.isCutOff === 1;
+  }
+
+  /** The reply of a turn, also when it is on another branch than the one the session shows. */
+  replyOfTurn(sessionId: string, turnId: string): MessageRecord | undefined {
+    const found = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(sessionId, turnId);
+    return found ? this.getMessage(found.id) : undefined;
+  }
+
+  /** What was first sent right after a reply. */
+  sentAfter({ sessionId, id }: Pick<MessageRecord, 'sessionId' | 'id'>): MessageRecord | undefined {
+    const found = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND parent_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1",
+    ).get(sessionId, id);
+    return found ? this.getMessage(found.id) : undefined;
   }
 
   listProjects(): ProjectRecord[] {

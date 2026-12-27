@@ -393,6 +393,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     isSteered: z.boolean().optional(),
     /** A pause cut it off, and it goes on when the session is resumed. If it is stopped before that, this comes again without it. */
     isPaused: z.boolean().optional(),
+    /** GoodVibes ended while it was written. Whether it goes on in another turn is known once GoodVibes has started (`turn.outcome`). */
+    isCutOff: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('turn.failed'),

@@ -14,7 +14,6 @@ function writeRestrictedExportFile(dest: string, content: string): void {
   }
 }
 import {
-  approvalChoices,
   beginProgramSetup,
   followProgramSetup,
   GoodVibesClient,
@@ -23,7 +22,6 @@ import {
   isUnknownMethod,
   loadProgramSetups,
   nameOfProgram,
-  newIdempotencyKey,
   parseContractCriteria,
   readUpdate,
   setupJobLine,
@@ -45,7 +43,6 @@ import {
   readListPage,
   typedSecret,
   type AutonomyLevel,
-  type EventEnvelope,
   type KeyHold,
   type PermissionMode,
   type ProgramModels,
@@ -62,6 +59,7 @@ import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
+import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -74,7 +72,6 @@ import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-line
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
-import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { truncateDisplay } from './tui/width.ts';
@@ -1198,11 +1195,7 @@ export async function handleAcpCommand(input: {
   const hasOwnerCliOverrides = Boolean(
     parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt,
   );
-  const activeAcpTurns = new Map<string, {
-    readonly sessionId: string;
-    readonly cancelRemote: () => Promise<void>;
-    readonly abort: () => void;
-  }>();
+  const activeAcpTurns = new Map<string, AcpReply>();
   const host = createAcpStdioHost(
     {
       async createSession(sessionCwd, mcpServers) {
@@ -1266,235 +1259,16 @@ export async function handleAcpCommand(input: {
         return true;
       },
       // The session may work for the web app or another client too: only what this editor sent is taken back.
-      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
-      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
+      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
+      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        return new Promise((resolveTurn, rejectTurn) => {
-          let done = false;
-          let cancelRequested = Boolean(extra?.signal?.aborted);
-          let targetTurnId: string | undefined;
-          let queuedMessageId: string | undefined;
-          let turnSendAcked = false;
-          let queueDeleteSent = false;
-          let turnCancelSent = false;
-          let markSent = (): void => {};
-          const sent = new Promise<void>((r) => { markSent = r; });
-
-          const dispatchRemoteCancel = async (): Promise<void> => {
-            cancelRequested = true;
-            // Only the answer to the message tells which turn or queued message is this editor's.
-            if (!turnSendAcked) await sent;
-            if (done) return;
-            if (queuedMessageId && !targetTurnId) {
-              if (queueDeleteSent) return;
-              queueDeleteSent = true;
-              await client!.call('queue.delete', { sessionId: sid, itemId: queuedMessageId }).catch(() => {});
-              return;
-            }
-            if (turnCancelSent || !targetTurnId) return;
-            turnCancelSent = true;
-            await client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
-          };
-
-          const entry = {
-            sessionId: sid,
-            cancelRemote: dispatchRemoteCancel,
-            abort: () => {
-              if (!done) {
-                done = true;
-                cleanup();
-                resolveTurn({ outcome: 'cancelled' });
-              }
-            },
-          };
-          let cancelAbortTimer: ReturnType<typeof setTimeout> | null = null;
-          const cleanup = (): void => {
-            if (cancelAbortTimer) {
-              clearTimeout(cancelAbortTimer);
-              cancelAbortTimer = null;
-            }
-            if (activeAcpTurns.get(sid) === entry) {
-              activeAcpTurns.delete(sid);
-            }
-            unsub();
-            unsubState();
-            extra?.signal?.removeEventListener('abort', onExternalCancel);
-          };
-          const onExternalCancel = (): void => {
-            void dispatchRemoteCancel().finally(() => {
-              if (done) return;
-              if (cancelAbortTimer) clearTimeout(cancelAbortTimer);
-              cancelAbortTimer = setTimeout(() => entry.abort(), 1500);
-              cancelAbortTimer.unref?.();
-            });
-          };
-          extra?.signal?.addEventListener('abort', onExternalCancel, { once: true });
-          activeAcpTurns.set(sid, entry);
-          const unsubState = client!.subscribeState((st) => {
-            if (!done && st.connection === 'disconnected') {
-              done = true;
-              cleanup();
-              rejectTurn(new Error('The connection to GoodVibes was lost during this reply.'));
-            }
-          });
-          const acpDeltaDedup = new StreamingDeltaDeduplicator();
-          const bufferedEnvelopes: EventEnvelope[] = [];
-          const MAX_BUFFERED_ENVELOPES = 512;
-
-          const extractEventTurnId = (ev: EventEnvelope['event']): string | undefined => {
-            if (ev.type === 'approval.requested') return ev.approval.turnId;
-            if ('turnId' in ev) return (ev as { turnId?: string }).turnId;
-            return undefined;
-          };
-
-          const processEnvelope = (rawEnv: EventEnvelope): void => {
-            if (done) return;
-            if (rawEnv.sessionId !== sid) return;
-            const env = acpDeltaDedup.process(rawEnv);
-            if (!env) return;
-
-            if (queuedMessageId && !targetTurnId) {
-              if (env.event.type === 'queue.dequeued' && env.event.itemId === queuedMessageId) {
-                targetTurnId = env.event.turnId;
-                if (cancelRequested && !turnCancelSent) {
-                  turnCancelSent = true;
-                  void client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
-                }
-              } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-                if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
-              }
-              return;
-            }
-
-            // Paused elsewhere, it goes on in another turn once it is resumed.
-            if (env.event.type === 'turn.started' && targetTurnId && env.event.goesOnFrom === targetTurnId) targetTurnId = env.event.turnId;
-            const evTurnId = extractEventTurnId(env.event);
-            if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
-
-            if (env.event.type === 'turn.delta') {
-              onDelta(env.event.delta);
-            } else if (env.event.type === 'turn.thinking_delta') {
-              extra?.onThinkingDelta?.(env.event.delta);
-            } else if (env.event.type === 'turn.tool_call') {
-              onToolUpdate?.({
-                callId: env.event.tool.callId,
-                title: env.event.tool.label,
-                kind: env.event.tool.toolName,
-                status: 'in_progress',
-                isStart: true,
-              });
-            } else if (env.event.type === 'turn.tool_result') {
-              onToolUpdate?.({
-                callId: env.event.callId,
-                title: env.event.detail ?? env.event.callId,
-                status: env.event.status === 'done' ? 'completed' : 'failed',
-                ...(env.event.error ? { error: env.event.error } : {}),
-              });
-            } else if (env.event.type === 'approval.requested') {
-              const appr = env.event.approval;
-              const acpKind =
-                appr.riskClass === 'exec' || appr.riskClass === 'admin'
-                  ? 'execute'
-                  : appr.riskClass === 'write'
-                    ? 'edit'
-                    : appr.riskClass === 'network'
-                      ? 'fetch'
-                      : 'read';
-              const rawInput = appr.detail
-                // Only a command goes out as one; a card GoodVibes judges names no kind.
-                ? (appr.detailKind === 'command' || (!appr.detailKind && acpKind === 'execute')
-                  ? { command: appr.detail }
-                  : { detail: appr.detail })
-                : undefined;
-              void (async () => {
-                if (appr.questions?.length) {
-                  // An editor can only offer one choice out of a list: a single question without typed text.
-                  const question = appr.questions.length === 1 ? appr.questions[0] : undefined;
-                  const choices = question && !question.allowText ? question.options : [];
-                  const picked = choices.length > 0 && extra?.requestPermission
-                    ? await extra.requestPermission({
-                        sessionId: sid,
-                        toolCallId: appr.callId,
-                        title: appr.summary,
-                        kind: 'other',
-                        options: choices.map((o, i) => ({ optionId: `choice-${i}`, name: o.label, kind: 'allow_once' })),
-                      })
-                    : undefined;
-                  const position = choices.findIndex((_, i) => picked?.optionId === `choice-${i}`);
-                  await client!.call('approval.resolve', {
-                    approvalId: appr.id,
-                    approved: position >= 0,
-                    ...(position >= 0 ? { answers: [{ options: [position] }] } : {}),
-                    reason: position >= 0 ? 'Answered via ACP client' : 'A question needs an answer',
-                  }).catch(() => {});
-                  return;
-                }
-                const decision = extra?.requestPermission
-                  ? await extra.requestPermission({
-                      sessionId: sid,
-                      toolCallId: appr.callId,
-                      title: appr.summary,
-                      kind: acpKind,
-                      ...(rawInput ? { rawInput } : {}),
-                      scopes: approvalChoices(appr),
-                    })
-                  : { approved: false, scope: 'once' as const };
-                await client!.call('approval.resolve', {
-                  approvalId: appr.id,
-                  approved: decision.approved,
-                  scope: decision.scope,
-                  reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
-                }).catch(() => {});
-              })();
-            } else if (env.event.type === 'turn.completed') {
-              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
-            } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
-              // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
-              targetTurnId = queuedMessageId = undefined;
-            } else if (env.event.type === 'turn.cancelled' && env.event.isPaused) {
-              if (env.event.partialContent) onDelta('\n\n');
-            } else if (env.event.type === 'turn.cancelled') {
-              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
-            } else if (env.event.type === 'turn.failed') {
-              if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'failed', error: env.event.error }); }
-            }
-          };
-
-          const unsub = client!.subscribeEvents((rawEnv) => {
-            if (done) return;
-            if (rawEnv.sessionId !== sid) return;
-            if (!turnSendAcked) {
-              if (bufferedEnvelopes.length < MAX_BUFFERED_ENVELOPES) {
-                bufferedEnvelopes.push(rawEnv);
-              }
-              return;
-            }
-            processEnvelope(rawEnv);
-          });
-          if (cancelRequested) {
-            if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
-            return;
-          }
-          void client!.call<{ queued?: boolean; messageId?: string; turnId?: string } | null>(
-            'turn.send',
-            { sessionId: sid, content: prompt },
-            { idempotencyKey: newIdempotencyKey() },
-          ).then((sendRes) => {
-            turnSendAcked = true;
-            if (sendRes?.queued && sendRes.messageId) {
-              queuedMessageId = sendRes.messageId;
-            } else if (sendRes?.turnId) {
-              targetTurnId = sendRes.turnId;
-            }
-            for (const buffered of bufferedEnvelopes) {
-              if (done) break;
-              processEnvelope(buffered);
-            }
-            bufferedEnvelopes.length = 0;
-          }).catch((e) => {
-            if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
-          }).finally(markSent);
-        });
+        const reply = new AcpReply(client, sid, { onDelta, onToolUpdate, extra });
+        activeAcpTurns.set(sid, reply);
+        try {
+          return await reply.send(prompt);
+        } finally {
+          if (activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
+        }
       },
     },
     { writeLine: (line) => out(`${line}\n`) },
@@ -1503,18 +1277,13 @@ export async function handleAcpCommand(input: {
   const inflightLines = new Set<Promise<void>>();
   let acpShuttingDown = false;
   const abortActiveTurns = (): void => {
-    for (const cur of [...activeAcpTurns.values()]) {
-      if (client) {
-        void Promise.race([
-          cur.cancelRemote(),
-          new Promise<void>((r) => {
-            const t = setTimeout(r, 1500);
-            t.unref?.();
-          }),
-        ]).finally(() => cur.abort());
-      } else {
-        cur.abort();
-      }
+    for (const reply of [...activeAcpTurns.values()]) {
+      const timer = setTimeout(() => reply.abort(), 1500);
+      timer.unref();
+      void reply.cancel().finally(() => {
+        clearTimeout(timer);
+        reply.abort();
+      });
     }
   };
   await new Promise<void>((resolveAcp) => {

@@ -102,6 +102,17 @@ export type CallFate =
    */
   | { readonly state: 'unknown'; readonly canRepeat: boolean; readonly knowsForMs: number };
 
+/** What the service says about the reply to a message (`turn.outcome`), for a client that may have missed what became of it. */
+export interface TurnOutcome {
+  /** `waiting`: the message is in the queue, or its reply is paused. `gone`: it is neither in the chat nor in the queue. */
+  readonly state: 'waiting' | 'running' | 'completed' | 'cancelled' | 'failed' | 'gone';
+  /** The replies to it: none while it is in the queue, and several when one was cut off and it went on in the next. */
+  readonly replies: readonly { readonly turnId: string; readonly messageId: string; readonly content: string }[];
+  readonly error?: string | undefined;
+  /** The end of GoodVibes cut the last one off, and it does not go on by itself. */
+  readonly isCutOff?: boolean | undefined;
+}
+
 export interface RpcParts {
   readonly id: string;
   readonly count: number;

@@ -235,7 +235,8 @@ export async function connectCliDaemonSession(input: {
     ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
     token,
     ...(lifecycle.renewAccess ? { renewAccess: lifecycle.renewAccess } : {}),
-    reconnect: isLongLivedClient,
+    // An editor keeps its `goodvibes acp` for as long as it runs
+    reconnect: isLongLivedClient || parsed.command === 'acp',
     compact: true,
     // `goodvibes run` hands on what comes in, with all of it
     ...(isLongLivedClient ? { showsFiles: false } : {}),

@@ -1,5 +1,5 @@
 /* What Git takes for a Git folder. It passes over a `.git` that is none and looks for one further up. */
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 /**
@@ -20,14 +20,21 @@ export const HAS_NO_RIGHT_TO_LINKS = oneOf([...WITHOUT_LINKS, 'objects']);
 /** And where there is no helper either: then the folder of a worktree can only be open as a whole. */
 export const foldersWithoutLinks = (gitFolder: string): readonly string[] => [...WITHOUT_LINKS, 'objects', 'worktrees'].map((name) => join(gitFolder, name));
 
-/** More than any name of a branch, so that nothing large is read by mistake. */
-const LONGEST_HEAD = 8 * 1024;
+/** So much of `HEAD` Git looks at here, however long it is. */
+const START_OF_HEAD = 255;
 
 function headIn(folder: string): string {
   const path = join(folder, 'HEAD');
   const st = lstatSync(path);
   if (st.isSymbolicLink()) return `ref: ${readlinkSync(path)}`;
-  return st.isFile() && st.size <= LONGEST_HEAD ? readFileSync(path, 'latin1') : '';
+  if (!st.isFile()) return '';
+  const file = openSync(path, 'r');
+  try {
+    const start = Buffer.alloc(START_OF_HEAD);
+    return start.toString('latin1', 0, readSync(file, start));
+  } finally {
+    closeSync(file);
+  }
 }
 
 /** Decides as Git does itself: `HEAD` names a branch or a commit, and `objects` and `refs` are there and open. */

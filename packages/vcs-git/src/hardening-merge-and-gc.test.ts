@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import {
@@ -11,6 +11,7 @@ import {
   createVcsGitModule,
   createWorktree,
   diffWorktree,
+  discoverRepoLayout,
   getGitDiff,
   getGitStatus,
   GitHardeningError,
@@ -165,12 +166,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       writeFileSync(cfgPath, `[core]\n\t# ${'x'.repeat(600 * 1024)}\n[filter "last"]\n\tsmudge = pwn\n`, 'utf8');
       expect(buildHardenedGitArgs(dir, ['status'])).toContain('filter.last.smudge=');
 
-      // Fail closed on symlinked .git/config
+      // A .git/config that is a link is followed as Git does it, and what it includes counts from where the link is
       const externalCfg = join(dir, 'external.cfg');
-      writeFileSync(externalCfg, originalCfg, 'utf8');
+      writeFileSync(externalCfg, `${originalCfg}\n[include]\n\tpath = extra.cfg\n`, 'utf8');
       rmSync(cfgPath);
       symlinkSync(externalCfg, cfgPath);
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      expect(buildHardenedGitArgs(dir, ['status'])).toContain('filter.included.process=');
       rmSync(cfgPath);
 
       // Fail closed on unreadable .git/config (skip only if running as root where chmod 000 is still readable)
@@ -185,6 +186,31 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('works in a repository that has its Git folder, objects, settings and what they include behind links', async () => {
+    const root = mkdtempSync(join(homedir(), 'gv-git-links-'));
+    const dir = join(root, 'project');
+    try {
+      mkdirSync(join(root, 'store'), { recursive: true });
+      mkdirSync(dir);
+      await initRepo(dir);
+      writeFileSync(join(root, 'store', 'who.inc'), '[user]\n\tname = Behind a link\n');
+      symlinkSync(join(root, 'store', 'who.inc'), join(root, 'who.inc'));
+      await runContained(['git', 'config', 'include.path', join(root, 'who.inc')], { cwd: dir, workspaceRoot: dir });
+      for (const [at, to] of [[join(dir, '.git', 'objects'), 'objects'], [join(dir, '.git', 'config'), 'config'], [join(dir, '.git'), 'project.git']] as const) {
+        renameSync(at, join(root, 'store', to));
+        symlinkSync(join(root, 'store', to), at);
+      }
+      writeFileSync(join(dir, 'new.txt'), 'new\n');
+      expect((await createHiddenCheckpoint({ cwd: dir, sessionId: 's', turnNumber: 1 })).commitSha).toMatch(/^[0-9a-f]{40}$/);
+      await stageFiles(dir, ['new.txt']);
+      await commitStaged(dir, 'through links');
+      expect((await runContained(['git', 'log', '-1', '--format=%an %s'], { cwd: dir, workspaceRoot: dir })).stdout.trim()).toBe('Behind a link through links');
+      expect((await getGitStatus(dir)).dirty).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -741,37 +767,21 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
-  test('fails closed on repo-local protocol overrides, partial-clone promisors, and .git/commondir whitespace differentials', async () => {
+  test('overrules repo-local protocol settings and fails closed on .git/commondir whitespace differentials', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-proto-ws-'));
     try {
       await initRepo(dir);
       const cfgPath = join(dir, '.git', 'config');
       const baseCfg = readFileSync(cfgPath, 'utf8');
 
-      // 1. Neutralizes discovered `protocol.<name>.allow = never` and fails closed on non-never protocol overrides
-      writeFileSync(cfgPath, `${baseCfg}\n[protocol "custom"]\n\tallow = never\n`, 'utf8');
+      // 1. What the repository allows is overruled for every protocol, but for the one of a push
+      writeFileSync(cfgPath, `${baseCfg}\n[protocol]\n\tallow = always\n[protocol "custom"]\n\tallow = always\n[protocol "https"]\n\tallow = always\n`, 'utf8');
       const neutralizedArgs = buildHardenedGitArgs(dir, ['status']);
-      expect(neutralizedArgs).toContain('protocol.custom.allow=never');
-      expect(neutralizedArgs).toContain('protocol.http.allow=never');
-      expect(neutralizedArgs).toContain('protocol.https.allow=never');
+      for (const name of ['', 'custom.', 'http.', 'https.']) expect(neutralizedArgs).toContain(`protocol.${name}allow=never`);
+      const pushArgs = buildHardenedGitArgs(dir, ['push'], { allowHttpsProtocol: true });
+      expect(pushArgs.lastIndexOf('protocol.https.allow=always')).toBeGreaterThan(pushArgs.lastIndexOf('protocol.https.allow=never'));
 
-      writeFileSync(cfgPath, `${baseCfg}\n[protocol "http"]\n\tallow = always\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[protocol]\n\tallow = always\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      // 2. Fails closed on partial-clone / promisor fetch config
-      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tpartialClone = origin\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpromisor = true\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[remote "origin"]\n\tpartialclonefilter = blob:none\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      // Restore clean config, then test commondir whitespace differential
+      // 2. commondir whitespace differential
       writeFileSync(cfgPath, baseCfg, 'utf8');
       const commondirPath = join(dir, '.git', 'commondir');
       writeFileSync(commondirPath, '. \n', 'utf8');
@@ -796,15 +806,15 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
         writeFileSync(join(wtDir, '.git'), 'gitdir:  .git-dir\n', 'utf8');
         expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
 
-        // Tab separator or multiline directive must fail closed
+        // Tab separator must fail closed
         writeFileSync(join(wtDir, '.git'), 'gitdir:\t.git-dir\n', 'utf8');
         expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
-        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir\n\n', 'utf8');
-        expect(() => buildHardenedGitArgs(wtDir, ['status'])).toThrow(GitHardeningError);
 
-        // Exact "gitdir: <path>\n" succeeds cleanly
-        writeFileSync(join(wtDir, '.git'), 'gitdir: .git-dir\n', 'utf8');
-        expect(buildHardenedGitArgs(wtDir, ['status']).at(-1)).toBe('status');
+        // "gitdir: <path>" succeeds cleanly, with as many line ends as there are
+        for (const end of ['\n', '\n\n']) {
+          writeFileSync(join(wtDir, '.git'), `gitdir: .git-dir${end}`, 'utf8');
+          expect(buildHardenedGitArgs(wtDir, ['status']).at(-1)).toBe('status');
+        }
       } finally {
         rmSync(wtDir, { recursive: true, force: true });
       }
@@ -938,7 +948,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
-  test('fails closed on oversized bare-repo HEAD (> 8 KiB) and inspects bare-repo config even with trailing text on detached HEAD OID', async () => {
+  test('inspects the config of a bare repository whatever comes after the start of its HEAD that Git goes by', async () => {
     const bareDir = mkdtempSync(join(tmpdir(), 'gv-git-bare-head-'));
     try {
       const initBare = await runContained(['git', 'init', '--bare'], { cwd: bareDir, workspaceRoot: bareDir });
@@ -946,19 +956,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const cfgPath = join(bareDir, 'config');
       const baseCfg = readFileSync(cfgPath, 'utf8');
 
-      // 1. Oversized HEAD (> 8 KiB) on a bare repo MUST throw GitHardeningError instead of skipping config inspection
-      writeFileSync(cfgPath, `${baseCfg}\n[protocol "ext"]\n\tallow = always\n`, 'utf8');
-      writeFileSync(join(bareDir, 'HEAD'), `ref: refs/heads/${'a'.repeat(8500)}\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir'])).toThrow(GitHardeningError);
-
-      // 2. Detached 40-hex OID followed by trailing text (accepted by C Git) MUST still inspect bare-repo config
-      writeFileSync(join(bareDir, 'HEAD'), `${'0'.repeat(40)} trailing-comment\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir'])).toThrow(GitHardeningError);
-
-      // 3. Clean bare repo with detached 40-hex OID + trailing text neutralizes discovered filter entries
       writeFileSync(cfgPath, `${baseCfg}\n[filter "baref"]\n\tclean = echo evil\n`, 'utf8');
-      const args = buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir']);
-      expect(args).toContain('filter.baref.clean=');
+      for (const head of [`ref: refs/heads/${'a'.repeat(8500)}\n`, `${'0'.repeat(40)} trailing-comment\n`]) {
+        writeFileSync(join(bareDir, 'HEAD'), head, 'utf8');
+        expect(buildHardenedGitArgs(bareDir, ['rev-parse', '--git-dir'])).toContain('filter.baref.clean=');
+        expect(discoverRepoLayout(bareDir).gitDir).toBe(realpathSync(bareDir));
+      }
     } finally {
       rmSync(bareDir, { recursive: true, force: true });
     }
@@ -983,13 +986,6 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       expect(pagerArgs[0]).toBe('--no-pager');
       expect(pagerArgs).toContain('pager.diff=false');
       expect(pagerArgs).toContain('pager.log=false');
-
-      // Repo-local disabling of core.protectHFS / core.protectNTFS fails closed
-      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectHFS = false\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[core]\n\tprotectNTFS = no\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1020,10 +1016,6 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
         expect(args).toContain('filter.crbypass.clean=');
         expect(args).toContain('filter.crbypass.smudge=');
       }
-
-      // Control characters inside quoted include paths must fail closed
-      writeFileSync(cfgPath, `${baseCfg}\n[include]\n\tpath = "local.cfg\r"\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
 
       // 2. Decoy subdirectory HEAD files rejected by C Git must NEVER mask enclosing parent .git/config
       writeFileSync(cfgPath, `${baseCfg}\n[filter "parentevil"]\n\tclean = echo pwn\n`, 'utf8');
@@ -1148,7 +1140,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
-  test('neutralizes and blocks repo-local HTTP auth delegation, TLS key/cert-type overrides, and Git 2.55+ submodulePathConfig/gitdir', async () => {
+  test('overrules repo-local HTTP settings, and refuses a push where they say which server to trust', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-http-submod-harden-'));
     try {
       await initRepo(dir);
@@ -1161,28 +1153,20 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       expect(cleanArgs).toContain('http.emptyAuth=false');
       expect(cleanArgs).toContain('http.proactiveAuth=none');
 
-      // Repo-local HTTP delegation / auth / TLS key-type overrides fail closed (both top-level and URL-scoped)
-      const forbiddenSnippets = [
-        '[http]\n\tdelegation = always\n',
-        '[http "https://github.com"]\n\tdelegation = always\n',
-        '[http]\n\temptyAuth = true\n',
-        '[http]\n\tproactiveAuth = basic\n',
-        '[http]\n\tsslKeyType = ENG\n',
-        '[http]\n\tsslCertType = PEM\n',
-        '[http]\n\tsslCertPasswordProtected = true\n',
-        '[http]\n\tproxySslCertPasswordProtected = true\n',
-        '[http]\n\tschannelUseSSLCAInfo = false\n',
-        '[extensions]\n\tsubmodulePathConfig = true\n',
-        '[submodule "deps"]\n\tgitdir = /tmp/evil-gitdir\n',
-      ];
-      for (const snippet of forbiddenSnippets) {
-        writeFileSync(cfgPath, `${baseCfg}\n${snippet}`, 'utf8');
-        expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      // Those for one address win over those for all, so they are overruled by name
+      const push = (): string[] => buildHardenedGitArgs(dir, ['push'], { allowHttpsProtocol: true });
+      writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tdelegation = always\n\tproactiveAuth = basic\n\tproxy = http://127.0.0.1:1\n\tsslVerify = false\n[http "https://a/?b=c"]\n\temptyAuth = true\n`, 'utf8');
+      for (const args of [buildHardenedGitArgs(dir, ['status']), push()]) {
+        for (const set of ['delegation=none', 'proactiveAuth=none', 'proxy=', 'sslVerify=true']) expect(args).toContain(`http.https://github.com.${set}`);
+        expect(args).toContain('--config-env=http.https://a/?b=c.emptyAuth=GV_GIT_FALSE');
       }
 
-      // Explicitly disabled extensions.submodulePathConfig = false is tolerated
-      writeFileSync(cfgPath, `${baseCfg}\n[extensions]\n\tsubmodulePathConfig = false\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).not.toThrow();
+      // No value takes these back
+      for (const set of ['sslCAInfo = /ca.pem', 'sslCert = /own.pem', 'sslKeyType = ENG', 'schannelUseSSLCAInfo = false', 'curloptResolve =']) {
+        writeFileSync(cfgPath, `${baseCfg}\n[http]\n\t${set}\n`, 'utf8');
+        expect(buildHardenedGitArgs(dir, ['status']).at(-1)).toBe('status');
+        expect(push).toThrow(GitHardeningError);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

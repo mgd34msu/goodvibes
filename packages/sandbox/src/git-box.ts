@@ -26,6 +26,8 @@ export interface GitReach {
   /** The same in GoodVibes' own folder: no command can put something else in their place. */
   readonly ownReads?: readonly string[] | undefined;
   readonly ownWrites?: readonly string[] | undefined;
+  /** Links that Git goes through to something of all that. */
+  readonly links?: readonly string[] | undefined;
   /** It may read everything, with the person's own settings. For a run that takes no file of the project and so can't give one away. */
   readonly seesAll?: boolean | undefined;
 }
@@ -37,6 +39,8 @@ export interface ForGit {
   readonly reads: readonly string[];
   /** Folders. */
   readonly writes: readonly string[];
+  /** Links that it goes through to something it is shown. */
+  readonly links?: readonly string[] | undefined;
 }
 
 export interface BoxedGit {
@@ -110,10 +114,24 @@ const bySetpriv = (setpriv: string, known: readonly string[], rules: readonly Ru
   '--',
 ];
 
-function byBubblewrap(bwrap: string, cwd: string, { reads, writes, ownReads = [], ownWrites = [], seesAll = false }: GitReach, argv: readonly string[]): readonly string[] {
+/** Those that are not there in a sandbox without being made, each to be made. The folders of the computer have their own. */
+export function missingLinks(links: readonly string[], isShown: (path: string) => boolean): readonly Mount[] {
+  return links.flatMap((path) => {
+    if (isShown(path) || LINUX_FOLDERS.some((folder) => isPathAtOrInside(path, folder))) return [];
+    try {
+      return [{ kind: 'symlink' as const, source: realpathSync(path), path }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function byBubblewrap(bwrap: string, cwd: string, { reads, writes, ownReads = [], ownWrites = [], links = [], seesAll = false }: GitReach, argv: readonly string[]): readonly string[] {
+  const shown = [...reads, ...ownReads, ...writes, ...ownWrites];
   const mounts: readonly Mount[] = [
     ...[...reads, ...ownReads].map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
     ...[...writes, ...ownWrites].map((path) => ({ kind: 'bind', source: path, path }) as const),
+    ...(seesAll ? [] : missingLinks(links, (path) => shown.some((folder) => isPathAtOrInside(path, folder)))),
   ];
   return [
     bwrap, ...(seesAll ? ['/'] : findSystemFolders().filter((path) => !path.startsWith('/dev/'))).flatMap((path) => ['--ro-bind', path, path]),

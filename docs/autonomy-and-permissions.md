@@ -17,7 +17,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases). What opens or unlocks something in your home through [Home Assistant](modules-and-mcp.md#personal-channels--smart-home-8) runs only when you approved exactly that on its card, so the agent can't do it where no card comes.
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 

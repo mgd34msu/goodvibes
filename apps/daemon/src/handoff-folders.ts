@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { assertWithinWorkspace, removeTreeSync } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, removeTree } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/vcs-git';
 import { isAdminPrincipal, isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { logProblem } from './log-problem.ts';
 import { folderInWorktree } from './project-places.ts';
 import { projectOfFolder } from './work-project.ts';
 
@@ -514,13 +515,25 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
     await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
       await removeWorktree(repoRoot, worktree, true, { ...c, evenLocked: true }).catch(() => {});
-      removeTreeSync(worktree);
+      await removeTree(worktree);
     });
   }
   // Git that is stopped while it makes the folder takes the folder away again, but not the branch.
   await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
   const refs = await execHardenedGit(repoRoot, ['for-each-ref', '--format=%(refname)', `refs/goodvibes/handoff/${slug}/`], c).catch(() => undefined);
   await setCommitNames(repoRoot, refs?.ok ? refs.stdout.split('\n').flatMap((name) => (name ? [[name, undefined] as const] : [])) : [], c).catch(() => {});
+}
+
+/** Removes these, except for those that are in use. What can't be deleted now stays on the list for the next start. */
+async function dropEach(daemon: DaemonContext, arrivals: readonly ArrivingWorktree[], isUsed: (arriving: ArrivingWorktree) => boolean = () => false): Promise<void> {
+  for (const arriving of arrivals) {
+    try {
+      if (!isUsed(arriving)) await dropArriving(daemon, arriving);
+      setArriving(daemon, (all) => all.filter(({ slug }) => slug !== arriving.slug));
+    } catch (err) {
+      logProblem('What was made for a chat that did not arrive could not be deleted', err, daemon.dataDir);
+    }
+  }
 }
 
 /** Removes what was made for sessions that never arrived because GoodVibes ended in the middle. */
@@ -531,11 +544,10 @@ export async function dropCutOffArrivals(daemon: DaemonContext): Promise<void> {
     ...(s.worktreePath ? [real(s.worktreePath)] : []),
     ...daemon.sink.listSessionWorkspaces(s.id).flatMap((root) => (root.worktreePath ? [real(root.worktreePath)] : [])),
   ]);
-  for (const arriving of cutOff) {
-    const folder = real(worktreeFolder(daemon, arriving.slug));
-    if (!used.some((path) => below(folder, path) !== undefined)) await dropArriving(daemon, arriving);
-    setArriving(daemon, (all) => all.filter(({ slug }) => slug !== arriving.slug));
-  }
+  await dropEach(daemon, cutOff, ({ slug }) => {
+    const folder = real(worktreeFolder(daemon, slug));
+    return used.some((path) => below(folder, path) !== undefined);
+  });
 }
 
 export interface ArrivedPlace {
@@ -679,8 +691,7 @@ export async function arriveHandoffFolders(
   const making: ArrivingWorktree[] = [];
   const isMine = ({ slug }: ArrivingWorktree): boolean => making.some((own) => own.slug === slug);
   const undo = async (): Promise<void> => {
-    for (const arriving of [...making].reverse()) await dropArriving(daemon, arriving);
-    setArriving(daemon, (all) => all.filter((arriving) => !isMine(arriving)));
+    await dropEach(daemon, [...making].reverse());
     made.clear();
   };
 

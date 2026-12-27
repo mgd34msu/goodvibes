@@ -21,6 +21,7 @@ export interface ShortcutSpec {
 
 export interface ShortcutKeyInput {
   readonly key: string;
+  readonly code?: string | undefined;
   readonly ctrlKey: boolean;
   readonly metaKey: boolean;
   readonly altKey: boolean;
@@ -232,10 +233,16 @@ export function findShortcutCollisions(
   return collisions;
 }
 
+/** With Option held, a key of a Mac writes a sign of its own, such as `ń` or `‘`, or the beginning of one: `Dead`. */
+const isOptionKey = (key: string): boolean => key === 'Dead' || key > '\x7f';
+
 export function matchesShortcutChord(input: ShortcutKeyInput, chord: ShortcutChord): boolean {
-  const keyLower = input.key.toLowerCase();
   const targetKey = chord.key.toLowerCase();
-  if (keyLower !== targetKey) return false;
+  // Otherwise the letter counts, wherever a keyboard has it.
+  const isKey = chord.alt && isOptionKey(input.key)
+    ? input.code === `Key${targetKey.toUpperCase()}`
+    : input.key.toLowerCase() === targetKey;
+  if (!isKey) return false;
 
   const hasMod = input.ctrlKey || input.metaKey;
   if (Boolean(chord.mod) !== hasMod) return false;

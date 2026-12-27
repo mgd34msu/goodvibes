@@ -1,8 +1,9 @@
 /** Writes into both copies of `own-copies.ts` what is typed: into the one of this window and the shared one. */
+import { sharedText, shareText } from './large-texts.ts';
 import {
   asideOf, fieldsOf, isEmpty, isSame, serviceNote, setAside, setOwnCopy, textOf, type Aside, type Fields,
 } from './own-copies.ts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { safeGetLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 /** Takes the newest of what was put aside for a place that is free now. */
 function takeAside(key: string, aside: readonly Aside[], field?: string): { readonly text: unknown; readonly others: readonly Aside[] } {
@@ -36,27 +37,24 @@ function sharedAfter(key: string, shared: unknown, now: unknown, was: unknown, f
 /** @param was what this window held there until now */
 export function keepText(key: string, now: string, was: string): void {
   setOwnCopy(key, now);
-  const text = sharedAfter(key, safeGetLocalStorage(key) ?? '', now, was);
-  if (typeof text === 'string' && text !== '' && safeSetLocalStorage(key, text)) return;
-  // Nothing is left of what was kept before when it can't be written
-  if (now === '' || safeGetLocalStorage(key) === was) safeRemoveLocalStorage(key);
+  const text = sharedAfter(key, sharedText(key) ?? '', now, was);
+  void shareText(key, typeof text === 'string' ? text : '');
 }
 
 /** As `keepText`, for several fields under one key. Those that this window doesn't change stay as another has written them. */
 export function keepFields(key: string, now: Fields, was: Fields): void {
   setOwnCopy(key, textOf(now));
-  const shared: Record<string, unknown> = { ...fieldsOf(safeGetLocalStorage(key)) };
+  const shared: Record<string, unknown> = { ...fieldsOf(sharedText(key)) };
   for (const name of new Set([...Object.keys(was), ...Object.keys(now)])) {
     if (now[name] === was[name]) continue;
     const text = sharedAfter(key, shared[name], now[name], was[name], name);
     if (isEmpty(text)) delete shared[name];
     else shared[name] = text;
   }
-  const text = textOf(shared);
-  if (text === '' || !safeSetLocalStorage(key, text)) safeRemoveLocalStorage(key);
+  void shareText(key, textOf(shared));
 }
 
 export function forgetText(key: string): void {
   setOwnCopy(key, '');
-  safeRemoveLocalStorage(key);
+  void shareText(key, '');
 }

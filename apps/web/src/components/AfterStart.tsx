@@ -12,6 +12,7 @@ import type { Notify } from '../lib/use-client-calls.ts';
 import { NewVersion } from './NewVersion.tsx';
 import { NoticeRoom } from './NoticeRoom.tsx';
 import { RefusedEntries } from './RefusedEntries.tsx';
+import { UnkeptText } from './UnkeptText.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
 function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
@@ -77,6 +78,7 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
       <Ending store={store} />
       <WaitingCalls store={store} onNotify={onNotify} />
       <RefusedEntries />
+      <UnkeptText />
       <NewVersion store={store} isConnected={isConnected} />
     </>
   );

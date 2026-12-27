@@ -3,8 +3,9 @@
  * once, so it is here from the start. All else about it is in `drafts.ts`, which comes with the chat.
  */
 import { isOfService, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { shareText } from './large-texts.ts';
 import { forgetAside, keptIn, keptText, ownCopy, SERVICE_PREFIX, setOwnCopy, shareAgain } from './own-copies.ts';
-import { forgetStored, safeGetLocalStorage, safeRemoveLocalStorage, withBrowserStore } from './safe-browser.ts';
+import { forgetStored, safeGetLocalStorage, withBrowserStore } from './safe-browser.ts';
 
 export const TEXT_PREFIX = 'gv_draft:';
 export const SENT_PREFIX = 'gv_sent:';
@@ -67,7 +68,7 @@ function forgetIts(sessionId: string, isIts: (service: string | undefined) => bo
   void changeKeptFiles(sessionId, ({ id }) => !(own.includes(id) ? isOwn : isShared));
   const names = PREFIXES.map((prefix) => prefix + sessionId);
   for (const name of names) forgetAside(name, isIts);
-  if (isShared) names.forEach(safeRemoveLocalStorage);
+  if (isShared) for (const name of names) void shareText(name, '');
   for (const name of names) {
     if (isOwn) setOwnCopy(name, '');
     else shareAgain(name);

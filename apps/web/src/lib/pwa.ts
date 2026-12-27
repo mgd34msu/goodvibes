@@ -161,8 +161,15 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     if (env?.removeWindowListener) env.removeWindowListener(type, fn);
     else if (typeof window !== 'undefined') window.removeEventListener(type, fn);
   };
-  const doReload = (): void => {
-    keepPage();
+  let isLossKnown = false;
+  const doReload = async (): Promise<void> => {
+    const isKept = keepPage();
+    // The page says what can't be kept. Whoever presses again after that loads it all the same.
+    if (isKept !== true && !(await isKept) && !isLossKnown) {
+      isLossKnown = true;
+      reloadedForUpdate = false;
+      return;
+    }
     if (env?.reload) env.reload();
     else if (typeof window !== 'undefined') window.location.reload();
   };
@@ -249,7 +256,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     if (reloadOnControllerChange) {
       if (!reloadedForUpdate) {
         reloadedForUpdate = true;
-        doReload();
+        void doReload();
       }
       return;
     }

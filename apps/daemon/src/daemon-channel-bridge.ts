@@ -107,6 +107,11 @@ export interface DaemonChannelBridge {
       readonly allowAdminImplicitBind?: boolean | undefined;
       /** Another machine may answer it when this one can't, so nothing is said in the chat yet. */
       readonly mayGoElsewhere?: boolean | undefined;
+      /**
+       * Another machine got it, and it only comes here as a code for a bank. `isOneOfSeveral`: a bank asks about a
+       * purchase on another machine too. `shownAs` is the name of a channel that this machine doesn't have.
+       */
+      readonly onlyForBank?: { readonly isOneOfSeveral: boolean; readonly shownAs?: string | undefined } | undefined;
     },
     /** False when no session here can take it. Rejects when GoodVibes ends before one has. */
   ) => Promise<boolean>;
@@ -653,14 +658,16 @@ export function createDaemonChannelBridge(deps: {
       }
     }
     // A code for the user's bank belongs where the purchase was made, also when it is written in another chat.
-    const forBank = fromOutside ? undefined : live.activePaymentsHandle?.chatForCode(text, targetSessionId);
-    if (forBank === 'several') {
+    const { onlyForBank } = opts ?? {};
+    const forBank = fromOutside ? undefined : live.activePaymentsHandle?.chatForCode(text, onlyForBank ? undefined : targetSessionId);
+    if (forBank === 'several' || (forBank && onlyForBank?.isOneOfSeveral)) {
       channelReplies.tellNotTaken(chat, 'Several payments are waiting for their bank, and this could be for any of them. Write it in the app, in the chat of the purchase.');
       return true;
     }
     const purchaseChat = forBank && sink.getSession(forBank.chat);
     const isForBank = purchaseChat !== undefined && purchaseChat.status !== 'closed';
     if (isForBank) targetSessionId = purchaseChat.id;
+    else if (onlyForBank) return false;
     if (!targetSessionId) {
       let project: ProjectRecord | undefined;
       try {
@@ -738,7 +745,7 @@ export function createDaemonChannelBridge(deps: {
       }
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
-        chatLine(chat, text),
+        chatLine({ ...chat, channelId: onlyForBank?.shownAs ?? chat.channelId }, text),
         { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId: msg.id, ...(attachments.length > 0 ? { attachments } : {}) },
       ));
       if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));

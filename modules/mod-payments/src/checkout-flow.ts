@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { redactPaymentCards } from '@goodvibes/redaction';
-import { joinCode } from './bank-checks.ts';
+import { isCodeForBank, joinCode } from './bank-checks.ts';
 import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
@@ -132,11 +132,36 @@ const DECLINES_RE = /^(?:deny|denied|decline|declined)\b/i;
 const STOPS_RE = /^(?:no|cancel|stop|abort)\b/i;
 
 const SEVERAL_WAIT = 'Several purchases are waiting, so nothing was decided. Answer in the app.';
-const NO_CARD_DATA_HERE =
+export const NO_CARD_DATA_HERE =
   'This was not passed on, because it looks like a card number or a security code. Those are only taken in the app, never in a chat service. If it was one, delete the message here. If it was something else, write it in other words.';
 
 /** What the user wrote holds a card number or a security code, or looks like it, where none is taken. */
 class CardDataInReply extends Error {}
+
+/** A short number on its own, or one that is called a security code. A bank that waits may have sent such a one. */
+const readsAsSecurityCode = (text: string): boolean => STANDALONE_CODE_PUNCT_RE.test(text) || CVV_MARKER_REPLY_RE.test(text);
+
+/** What purchases on one or more machines wait for. */
+export interface WaitingPurchases {
+  /** One of them for "confirm" or "decline". */
+  readonly isToDecide: boolean;
+  /** One of them for what its bank asks. */
+  readonly isAtBank: boolean;
+}
+
+/** Those on the user's other machines that wait for a reply from the same chat, so nobody knows which one it is for. */
+export interface OtherPurchases extends WaitingPurchases {
+  /** The chat has been told already that the reply decides nothing. */
+  readonly isTold: boolean;
+}
+
+/** What a text is that was written in the chat these purchases are asked about in: a clear answer to one of them, a code for its bank, card data, or something else. */
+export function readReplyTo({ isToDecide, isAtBank }: WaitingPurchases, text: string): 'answer' | 'code' | 'cardData' | 'other' {
+  const said = stripInvisibleFormatChars(text.trim());
+  if (hasCardNumber(said) || (!isAtBank && readsAsSecurityCode(said))) return 'cardData';
+  if (CONFIRMS_RE.test(said) || DECLINES_RE.test(said) ? isToDecide : STOPS_RE.test(said)) return 'answer';
+  return isAtBank && isCodeForBank(said) ? 'code' : 'other';
+}
 
 const OTP_OR_CVV_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])\d{3,8}(?!\d|[.,]\d)/g;
 const OTP_GROUPED_DIGITS_RE = /(?<![\d$€£¥₹₩]|\d[.,])(?:\d{3,4}[\s-]\d{3,4}|\d(?:[\s-]\d){2,7})(?!\d|[.,]\d)/g;
@@ -723,8 +748,7 @@ export class PurchaseWindowManager {
     readonly replyText: string;
     readonly transport: PaymentEntryTransport;
     readonly windowId?: string | undefined;
-    /** Purchases on the user's other machines wait for a reply too. */
-    readonly isOneOfSeveral?: boolean | undefined;
+    readonly others?: OtherPurchases | undefined;
   }): Promise<OwnerReplyOutcome> {
     // Approval/denial/abort replies may arrive over local-cli, local-webui, or paired-channel.
     // Sensitive card/CVV entry is gated separately by assertAllowedCardEntryTransport (local-cli/local-webui ONLY).
@@ -739,12 +763,20 @@ export class PurchaseWindowManager {
       active = this.getWindow(params.windowId);
     } else {
       const said = stripInvisibleFormatChars(trimmed);
-      const candidates = CONFIRMS_RE.test(said) || DECLINES_RE.test(said) ? this.listWaitingForDecision() : this.listWaitingForReply();
-      if (candidates.length > 1 || (params.isOneOfSeveral && candidates.length > 0)) {
+      const isDecision = CONFIRMS_RE.test(said) || DECLINES_RE.test(said);
+      const candidates = isDecision ? this.listWaitingForDecision() : this.listWaitingForReply();
+      const [latest] = candidates;
+      if (latest && (candidates.length > 1 || (isDecision ? params.others?.isToDecide : params.others))) {
         // The answer is for one of them, so none of them has gone unanswered.
         for (const candidate of candidates) this.leaveUnclear(candidate.id);
-        if (params.transport === 'paired-channel' && (CONFIRMS_RE.test(said) || DECLINES_RE.test(said) || STOPS_RE.test(said))) {
-          this.listener?.onAnsweredByChannel(candidates[0]!, SEVERAL_WAIT);
+        if (params.transport === 'paired-channel') {
+          if (this.holdsCardData(trimmed, candidates, params.others?.isAtBank === true)) {
+            this.listener?.onAnsweredByChannel(latest, NO_CARD_DATA_HERE);
+            throw new CardDataInReply('Refused card number or security code in owner reply.');
+          }
+          if (!params.others?.isTold && (isDecision || STOPS_RE.test(said))) {
+            this.listener?.onAnsweredByChannel(latest, SEVERAL_WAIT);
+          }
         }
         return {
           handled: false,
@@ -753,7 +785,7 @@ export class PurchaseWindowManager {
           reason: `Ambiguous reply: ${candidates.length > 1 ? `${candidates.length} active purchase windows are` : 'more than one active purchase window is'} awaiting a reply — specify windowId explicitly.`,
         };
       }
-      active = candidates[0] ?? null;
+      active = latest ?? null;
     }
 
     if (
@@ -776,6 +808,15 @@ export class PurchaseWindowManager {
     } finally {
       this.leaveUnclear(active.id);
     }
+  }
+
+  /** Whether a text that can be for each of these purchases holds a card number or a security code, or looks like it. */
+  private holdsCardData(text: string, waiting: readonly PurchaseWindowRecord[], isBankWaiting: boolean): boolean {
+    const isAtBank = isBankWaiting || waiting.some(({ id, state }) => state === 'awaiting_security_code' && this.isOrderSent(id));
+    const said = [...new Set([text, stripInvisibleFormatChars(text)])].map((each) => (isAtBank ? joinCode(each) : each));
+    return hasCardNumber(text)
+      || said.some((each) => waiting.some(({ sessionId }) => this.redactor?.containsLiveMaterial(each, sessionId)))
+      || (!isAtBank && said.some(readsAsSecurityCode));
   }
 
   /** An answer that neither confirmed nor declined is still an answer: the purchase waits for a clear one. */
@@ -825,15 +866,7 @@ export class PurchaseWindowManager {
         };
       }
       // Refuse trailing-punctuated standalone 3-4 digit codes or CVV/security-code markers BEFORE calling judgmentPort
-      if (
-        !isAtBank
-        && (
-          STANDALONE_CODE_PUNCT_RE.test(trimmed)
-          || STANDALONE_CODE_PUNCT_RE.test(cleanedTrimmed)
-          || CVV_MARKER_REPLY_RE.test(trimmed)
-          || CVV_MARKER_REPLY_RE.test(cleanedTrimmed)
-        )
-      ) {
+      if (!isAtBank && (readsAsSecurityCode(trimmed) || readsAsSecurityCode(cleanedTrimmed))) {
         throw new CardDataInReply('Refused security code or CVV marker in owner reply; enter only the bare 3–4 digit code over local-cli or local-webui.');
       }
       // Run deterministic owner abort BEFORE calling System One so "no"/"cancel"/"stop"/"abort"
@@ -877,12 +910,7 @@ export class PurchaseWindowManager {
 
     const cleanedApprovalReply = stripInvisibleFormatChars(trimmed);
     // Refuse raw CVV/security-code markers and standalone 3-4 digit codes during purchase approval
-    if (
-      STANDALONE_CODE_PUNCT_RE.test(trimmed)
-      || STANDALONE_CODE_PUNCT_RE.test(cleanedApprovalReply)
-      || CVV_MARKER_REPLY_RE.test(trimmed)
-      || CVV_MARKER_REPLY_RE.test(cleanedApprovalReply)
-    ) {
+    if (readsAsSecurityCode(trimmed) || readsAsSecurityCode(cleanedApprovalReply)) {
       throw new CardDataInReply('Refused security code or CVV marker in purchase approval reply.');
     }
 

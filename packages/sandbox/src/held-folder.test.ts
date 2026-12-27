@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openFolder, putWholeIn, writeWholeIn } from './held-folder.ts';
@@ -43,6 +43,39 @@ test('a new file is open to the same people as one that any other program makes 
   } finally {
     process.umask(umask);
     folder.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a folder that is deeper than any path is long goes whole, and nothing goes that a link in it leads to', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-held-')));
+  const mine = join(dir, 'mine');
+  mkdirSync(join(mine, 'folder'), { recursive: true });
+  writeFileSync(join(mine, 'folder', 'file'), 'mine');
+  const top = openFolder(dir);
+  const makeDeep = (name: string): void => {
+    let folder = top.folder(name, 'make');
+    for (let level = 0; level < 300; level += 1) {
+      folder.makeLink('link', Buffer.from(mine));
+      closeSync(folder.open('file', constants.O_WRONLY | constants.O_CREAT));
+      const next = folder.folder('a-folder-with-a-name', 'make');
+      folder.close();
+      folder = next;
+    }
+    folder.close();
+    // As Go does with its packages.
+    top.chmod(name, 0o500);
+  };
+  try {
+    for (const name of ['all', 'now']) {
+      makeDeep(name);
+      if (name === 'all') await top.removeAll(name);
+      else top.removeNow(name);
+      expect(top.names()).toEqual(['mine']);
+      expect(readFileSync(join(mine, 'folder', 'file'), 'utf8')).toBe('mine');
+    }
+  } finally {
+    top.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

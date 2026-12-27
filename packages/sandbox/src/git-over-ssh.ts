@@ -8,7 +8,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { ONLY_NAMED, type CommandAccess } from './git-access.ts';
 import { standInFor } from './git-over-http.ts';
 import { addressOf, type ServerRepository } from './git-remotes.ts';
-import { personalSetting } from './git-ways.ts';
+import { partsOf, portFlags, sshArgv, sshOfPerson, targetName, whatHelpsSsh } from './git-ssh.ts';
 import type { Arriving } from './held-request.ts';
 import { write } from './passed-on.ts';
 import { quote } from './shell.ts';
@@ -18,30 +18,34 @@ export interface Opened {
   readonly arriving: Arriving;
 }
 
-/** The file beside `SSH_SCRIPT` that says how it finds GoodVibes: the port, and in the next line who asks. */
+/** The file beside the one with `sshScript` that says how it finds GoodVibes: the port, and in the next line who asks. */
 export const ASKS_BY = 'asks';
 
 /**
- * Git starts this in place of `ssh`. Only bash can open a connection by itself. Whatever GoodVibes doesn't do for the command goes to
- * the `ssh` of the sandbox, which has none of the person's keys. The connections: 3 says how it goes, 4 is what Git sends, 5 what the
- * server answers, and 6 what SSH has to say.
+ * Git starts this in place of `ssh`. Only bash can open a connection by itself. Whatever GoodVibes doesn't do for a command goes to
+ * the `ssh` of the sandbox, which has none of the person's keys. For a Git of GoodVibes itself, `isOwn`, it goes nowhere: what that runs
+ * in can let it get to them. The connections: 3 says how it goes, 4 is what Git sends, 5 what the server answers, and 6 what SSH has to
+ * say.
  */
-export const SSH_SCRIPT = `#!/bin/sh
+export const sshScript = (isOwn: boolean): string => `#!/bin/sh
+gv_other() {
+  ${isOwn ? 'echo \'GoodVibes has not started SSH for this.\' >&2; exit 128' : 'exec ssh "$@"'}
+}
 if [ -z "\${BASH_VERSION-}" ]; then
   command -v bash > /dev/null 2>&1 && exec bash "$0" "$@"
-  exec ssh "$@"
+  gv_other "$@"
 fi
 set +o posix
 { read -r gv_port && read -r gv_token; } 2> /dev/null < "\${0%/*}/${ASKS_BY}"
 gv_at=/dev/tcp/127.0.0.1/$gv_port
-case "$*" in *$'\\n'*) exec ssh "$@" ;; esac
-{ exec 3<> "$gv_at"; } 2> /dev/null || exec ssh "$@"
+case "$*" in *$'\\n'*) gv_other "$@" ;; esac
+{ exec 3<> "$gv_at"; } 2> /dev/null || gv_other "$@"
 printf '%s\\n' "SSH $gv_token $# \${GIT_PROTOCOL:--}" "$@" >&3
 read -r gv_said gv_id <&3
 case $gv_said in
   yes) ;;
   refused) printf '%s\\n' "$gv_id" >&2; exit 128 ;;
-  *) exec 3>&-; exec ssh "$@" ;;
+  *) exec 3>&-; gv_other "$@" ;;
 esac
 exec 4<> "$gv_at" 5<> "$gv_at" 6<> "$gv_at" || exit 255
 printf 'IN %s\\n' "$gv_token $gv_id" >&4
@@ -137,34 +141,6 @@ function commandFor({ path }: ServerRepository, asked: string): { readonly comma
   return undefined;
 }
 
-const placeOf = ({ host }: ServerRepository): { readonly host: string; readonly port?: string | undefined } => {
-  const [, name = host, port] = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(host) ?? [];
-  return { host: name, port };
-};
-
-/** What the person's Git starts, for a shell. */
-function sshCommand(folder: string): readonly string[] {
-  const line = process.env['GIT_SSH_COMMAND'] || personalSetting(folder, 'core.sshcommand');
-  if (line) return ['sh', '-c', `${line} "$@"`, line];
-  return [process.env['GIT_SSH'] || 'ssh'];
-}
-
-/** What helps when SSH got nowhere. */
-function whatHelps(said: string, { user, host, port }: Pick<Call, 'user' | 'host' | 'port'>): string | undefined {
-  const name = `${user === undefined ? '' : `${user}@`}${host}`;
-  const command = `ssh ${port === undefined ? '' : `-p ${port} `}${name}`;
-  if (/REMOTE HOST IDENTIFICATION HAS CHANGED/.test(said)) {
-    return `${host} has another key than the one this computer knows it by, and GoodVibes doesn't accept that for you. If the server really has a new one, remove the old one in a terminal with "ssh-keygen -R ${host}" and connect once with "${command}".`;
-  }
-  if (/^Host key verification failed\.|^No \S+ host key is known for /m.test(said)) {
-    return `This computer doesn't know the key of ${host} yet, and GoodVibes doesn't accept one for you. Connect once in a terminal with "${command}", compare the key with the one that ${host} publishes, and try it again.`;
-  }
-  if (/Permission denied \(/.test(said)) {
-    return `This computer has no SSH key that ${name} takes without asking. Give the server the public one, or, if the key has a passphrase, hand it to your SSH agent with "ssh-add", and try it again.`;
-  }
-  return undefined;
-}
-
 /** Hands on what comes, as fast as it is taken. */
 async function pass(from: Arriving, to: Socket): Promise<void> {
   try {
@@ -209,13 +185,13 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
   };
   const [input, output, errors] = [wait('IN', `${access.token} ${id}`), wait('OUT', `${access.token} ${id}`), wait('ERR', `${access.token} ${id}`)];
   const [asking, saying] = [wait('TO', own), wait('FROM', own)];
-  const { folder, user } = repository;
-  const place = placeOf(repository);
-  const proc = access.start([
-    // The server gets no way to the person's SSH agent and screen.
-    'bash', '-c', START, 'bash', ...sshCommand(folder), '-a', '-x', ...call.options, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    ...(protocol === '' ? [] : ['-o', 'SendEnv=GIT_PROTOCOL']), ...(place.port === undefined ? [] : ['-p', place.port]), `${user === undefined ? '' : `${user}@`}${place.host}`, what.command,
-  ], folder, `${listener}\n${own}\n`, protocol === '' ? {} : { GIT_PROTOCOL: protocol });
+  const { folder } = repository;
+  const { host, port } = partsOf(repository);
+  const ssh = sshOfPerson(folder);
+  const proc = access.start(
+    ['bash', '-c', START, 'bash', ...sshArgv(ssh.quiet, [...call.options, ...portFlags(ssh, port), targetName(repository, host), what.command])],
+    folder, `${listener}\n${own}\n`, protocol === '' ? {} : { GIT_PROTOCOL: protocol },
+  );
   let hasEnded = false;
   // Its connection may be noticed only after it has ended.
   const isOver = proc.exited.then(() => new Promise<undefined>((resolve) => { unrefTimer(setTimeout(() => resolve(undefined), 2_000)); }));
@@ -263,7 +239,7 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
     hasEnded = true;
     if (code === 0 && what.command.startsWith('git-receive-pack ')) access.hasPushedTo(repository);
     await Promise.all([answering, reading]);
-    const helps = code === 0 ? undefined : whatHelps(said, call);
+    const helps = code === 0 ? undefined : whatHelpsSsh(said, repository);
     if (helps !== undefined) await write((await errors).socket, `${access.tell(helps)}\n`);
     (await errors).socket.end();
     control.socket.off('close', stop);
@@ -276,17 +252,17 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
   }
 }
 
-/** Answers `SSH_SCRIPT`, which was called with these arguments. `listener` is the port that it has called. */
+/** Answers a `sshScript`, which was called with these arguments. `listener` is the port that it has called. */
 export async function answerForSsh(control: Opened, args: readonly string[], protocol: string, access: CommandAccess, listener: number): Promise<void> {
   const { socket } = control;
   const call = readCall(args);
   const repository = call && access.find((one) => {
-    const { host, port } = placeOf(one);
+    const { host, port } = partsOf(one);
     return one.protocol === 'ssh' && one.user === call.user && host === call.host && (port ?? '22') === (call.port ?? '22') && commandFor(one, call.command) !== undefined;
   });
   const what = repository && commandFor(repository, call.command);
   if (!call || !repository || !what || !Bun.which('bash')) {
-    if (call && !repository) access.tell(`${ONLY_NAMED} That leaves out what this command wanted of ${call.user === undefined ? '' : `${call.user}@`}${call.host}: ${call.command}.`);
+    if (call && !repository) access.tell(`${ONLY_NAMED} That leaves out what this command wanted of ${targetName(call, call.host)}: ${call.command}.`);
     socket.end('no\n');
     return;
   }

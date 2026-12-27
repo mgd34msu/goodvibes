@@ -4,7 +4,7 @@
  * that they trust.
  */
 import {
-  everyGitSetting, forgetGitSettings, isTrustedFolder, noSignIn, ONLY_WHERE_TRUSTED, personIn, refusedSignIn, type AsPerson, type GitFilterPlan, type SignInSource,
+  everyGitSetting, forgetGitSettings, isTrustedFolder, noSignIn, ONLY_WHERE_TRUSTED, personIn, readServerAddress, refusedSignIn, type AsPerson, type GitFilterPlan, type SignInSource,
 } from '@goodvibes/sandbox';
 import { explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type RepositoryFilters, type WayToServer } from './hardening.ts';
 
@@ -30,7 +30,16 @@ export function signInFor(folder: string, layout: DiscoveredRepoLayout, addresse
   return { ...person, servers: [...new Set([...addresses, ...proxies].flatMap(serverIn))] };
 }
 
-const NOT_SIGNED_IN = /^fatal: (?:Authentication failed|could not read (?:Username|Password)) /m;
+export const isOverSsh = (address: string): boolean => readServerAddress(address)?.protocol === 'ssh';
+
+/** What Git says when SSH got nowhere, without the lines that help nobody. `reasons` stand in place of what SSH said about the same. */
+export function explainSsh(stderr: string, reasons: readonly string[]): string {
+  const lines = stderr.split(/\r?\n/);
+  if (reasons.length > 0) return [...lines.filter((line) => /^remote: ./.test(line)), ...reasons].join('\n');
+  return lines.filter((line) => !/^(?:Please make sure you have the correct access rights|and the repository exists\.)$/.test(line)).join('\n').trim();
+}
+
+const NOT_SIGNED_IN =/^fatal: (?:Authentication failed|could not read (?:Username|Password)) /m;
 
 /** What to say in place of Git's own words when the sign-in has failed. Otherwise those are given back. `signIn` is undefined where there was to be none. */
 export function explainSignIn(folder: string, stderr: string, signIn: GitFilterPlan['signIn'], ways: readonly WayToServer[]): string {

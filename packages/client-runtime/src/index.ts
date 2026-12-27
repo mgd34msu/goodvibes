@@ -21,6 +21,7 @@ export * from './machine-group.ts';
 export * from './linked-computers.ts';
 export * from './remote-access.ts';
 export * from './purchases.ts';
+export * from './shops.ts';
 export * from './plugin-log.ts';
 export * from './running-hooks.ts';
 export * from './ssh-runs.ts';
@@ -64,16 +65,7 @@ export {
   applySessionDetail,
   applySessionEvent,
   applyShellSnapshot,
-  askedElsewhereLine,
-  backgroundWorkLine,
   createInitialClientState,
-  elsewhereLine,
-  fleetNodeStatus,
-  isStopping,
-  SECRET_WANTED,
-  secretEndText,
-  secretPromptIn,
-  suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
@@ -82,6 +74,7 @@ export {
   type SessionSignalSummary,
   type SessionSuspensionSummary,
 } from './state-reducer.ts';
+export * from './state-lines.ts';
 export { limitedLine, whenLoaded } from './limited-rights.ts';
 
 export {

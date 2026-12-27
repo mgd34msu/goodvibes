@@ -30,6 +30,7 @@ import {
 import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
 import { DRIVER_IDS, firstChars, isAtWork, isBranchName, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
+import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
@@ -54,7 +55,7 @@ import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';

@@ -4,8 +4,8 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import { ChatFiles, HANDOVER_WORDS as WORDS, saveChat, takeInChat, type ChatFileNow } from '@goodvibes/client-runtime/chat-handover';
 import { firstChars } from '@goodvibes/contracts';
 import { fileAtHand } from './file-at-hand.ts';
+import { safeBase64UrlToUint8Array } from './file-bytes.ts';
 import { errMsg } from './rpc-helpers.ts';
-import { safeBase64UrlToUint8Array } from './safe-browser.ts';
 import { saveFile } from './save-file.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import type { Notify } from './use-client-calls.ts';

@@ -1,5 +1,5 @@
 /** GoodVibes on other computers, as a person saves it: signing in there, connecting, and calling until it answers. */
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, isCalledAfter, ownNameBeside, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere, whyNotOverRelay } from './host-address.ts';
@@ -53,9 +53,14 @@ export const neverPaired = (host: NamedHost): HostNotPairedError =>
 export const noLongerPaired = (host: NamedHost): HostNotPairedError =>
   new HostNotPairedError(host, `${quoted(host)} no longer lets this computer in. It needs a new pairing code from there.`);
 
-/** What is said when a host has removed this computer. */
-export const removedBy = (host: Pick<SavedHost, 'label'>): string =>
-  `${quoted(host)} has removed this computer. What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.`;
+/**
+ * What is said when a host has removed this computer.
+ * @param hasOtherWay this computer can still go to it over another connection, and keeps what was typed for its chats
+ */
+export const removedBy = (host: Pick<SavedHost, 'label'>, hasOtherWay = false): string =>
+  `${quoted(host)} has removed this computer. ${hasOtherWay
+    ? 'There is another way to it, so what you typed there is kept.'
+    : 'What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.'}`;
 
 /** The key without its address, as long as the host is still at that one. */
 export function keyForAddress(host: NamedHost, { address, ...key }: HostKey & { readonly address?: string | undefined }): HostKey {
@@ -123,12 +128,18 @@ export interface HostAccess {
 export const isOverRelayOnly = ({ url, relayUrl }: Pick<SavedHost, 'url' | 'relayUrl'>): boolean =>
   relayUrl !== undefined && sameEndpointUrl(url, relayUrl);
 
+/** What a host is called in the list. Another one with that name keeps it, and this one gets a number. */
+const nameInList = (name: string, saved: readonly NamedHost[], id: string | undefined): string =>
+  ownNameBeside(name, saved.filter((host) => host.id !== id).map(({ label }) => label));
+
 /**
  * The host as it is to be stored once it has told what its computer is called. Nothing when it has a name of its own
  * already, and isn't called after the relay that leads to it.
  */
-export const withOwnName = <Host extends SavedHost>(host: Host, computerName: string | undefined): Host | undefined =>
-  computerName && isOverRelayOnly(host) && host.label === new URL(host.url).hostname ? { ...host, label: computerName } : undefined;
+export const withOwnName = <Host extends SavedHost>(host: Host, computerName: string | undefined, saved: () => readonly NamedHost[]): Host | undefined =>
+  computerName && isOverRelayOnly(host) && isCalledAfter(new URL(host.url).hostname, host.label)
+    ? { ...host, label: nameInList(computerName, saved(), host.id) }
+    : undefined;
 
 export async function accessWith(host: SavedHost, key: HostKey | undefined): Promise<HostAccess> {
   const address = isOverRelayOnly(host) ? null : normalizeDaemonWsUrl(host.url);
@@ -355,7 +366,7 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
     id: before?.id ?? (typed.id !== undefined && typed.id !== 'local' && HOST_ID.test(typed.id) && !typed.id.includes('..')
       ? typed.id
       : newHostId(label, url, saved)),
-    label: label || new URL(url).hostname,
+    label: nameInList(label || new URL(url).hostname, saved, before?.id),
     url,
     ...(relayUrl ? { relayUrl } : {}),
     routeTier: ownAddress ? typed.routeTier ?? wayTo(url) : 'relay',

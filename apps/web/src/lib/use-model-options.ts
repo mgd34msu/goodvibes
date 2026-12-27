@@ -17,8 +17,8 @@ import {
   type ProgramModels,
   type ProgramRef,
 } from '@goodvibes/contracts/programs';
-import { hasOpenModal } from './modal-portal.ts';
-import { evaluateThinkingKeydown } from './keyboard-shortcut-guards.ts';
+import { evaluateThinkingKeydown } from './chat-keys.ts';
+import { hasOpenModal } from './modal-stack-state.ts';
 
 export interface ModelOptionsControl {
   readonly view: ModelOptionsView | undefined;

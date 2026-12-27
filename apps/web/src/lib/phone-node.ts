@@ -1,5 +1,6 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DeviceAbility, LentDevice, WhyNotDone } from '@goodvibes/contracts';
+import { isPasskeyMissing } from './asking-in-turn.ts';
 import { matchesCurrentSwScope } from './desktop-bridge.ts';
 import { showNote } from './notes.ts';
 import {
@@ -12,7 +13,7 @@ import {
   safeRemoveLocalStorage,
   safeSetLocalStorage,
 } from './safe-browser.ts';
-import { isPasskeyMissing, unwrapStepUpRawClient } from './step-up-rpc.ts';
+import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 export type DeviceCapabilityId = DeviceAbility;
 export type DeviceGrantDecision = 'ask' | 'allow' | 'deny';

@@ -4,8 +4,8 @@
  */
 import { basename } from 'node:path';
 import { findDollarParenClose, findParamExpansionClose } from './delimiters.ts';
-import { parseCommandASTBounded, type ShellNode } from './parser.ts';
-import type { ShellWord } from './word-parser.ts';
+import { parseCommandASTBounded, type ParseShellResult, type ShellNode } from './parser.ts';
+import { otherReadings, type ShellWord } from './word-parser.ts';
 
 /** What stands in TMPDIR, TEMP and TMP. An empty text for one that isn't set. */
 export type TemporaryFolders = Readonly<Record<string, string>>;
@@ -62,8 +62,19 @@ export function withTemporaryFolders(text: string, known: KnownFolders): { reado
 
 function writeOut(text: string, folders: TemporaryFolders): WrittenOut {
   const parsed = parseCommandASTBounded(text);
+  if (!parsed.ok) return { text, isHandedOn: false };
+  const written = writeOutParsed(text, parsed, folders);
+  if (parsed.endsOtherwise !== 'in bash') return written;
+  // A here-document in it ends elsewhere in bash. There the same has to come of it.
+  const others = otherReadings(text, parsed, false).map((other) => writeOut(other, folders));
+  const after = otherReadings(written.text, parsed, false);
+  if (others.length !== after.length || others.some((other, i) => other.text !== after[i])) return { text, isHandedOn: false };
+  return { text: written.text, isHandedOn: written.isHandedOn && others.every(({ isHandedOn }) => isHandedOn) };
+}
+
+function writeOutParsed(text: string, parsed: ParseShellResult, folders: TemporaryFolders): WrittenOut {
   // In `((…))` and after `coproc` a name alone is enough to set it.
-  if (!parsed.ok || parsed.endsOtherwise === 'in bash' || (/(?<!\$)\(\(|\bcoproc\b/.test(text) && NAMED_RE.test(text))) return { text, isHandedOn: false };
+  if (/(?<!\$)\(\(|\bcoproc\b/.test(text) && NAMED_RE.test(text)) return { text, isHandedOn: false };
   const nodes = parsed.ast ? [...nodesIn(parsed.ast)] : [];
   if (nodes.some(changesThem)) return { text, isHandedOn: false };
   let isHandedOn = !STARTS_OTHERWISE_RE.test(text);

@@ -154,7 +154,6 @@ import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
 import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
-import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { LongMarkdown } from './long-markdown.ts';
 import { StreamingMarkdownRenderer } from './renderer.ts';
@@ -184,7 +183,6 @@ export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
   | ChannelScreen
-  | PurchaseScreen
   | PagesModal
   | ContractChangeScreen
   | {
@@ -206,7 +204,8 @@ export type ActiveWorkspaceModal =
       files: ChangedFileEntry[];
       /** The files marked as reviewed in the scopes that were left. */
       reviewedIn?: Partial<Record<ChangesViewScope, readonly ChangedFileEntry[]>> | undefined;
-      recentCommits: string[];
+      /** The last commits, once they are known. */
+      recentCommits?: readonly string[] | undefined;
       selectedIndex: number;
       diffScrollOffset: number;
       commentMode: boolean;

@@ -78,6 +78,8 @@ export interface ClusterTransport {
   rechallengeUnauthenticatedPeers?(): void;
   isOutboundPeer?(peerId: string): boolean;
   isOutboundPeerAuthenticated?(peerId: string): boolean;
+  /** The machines that are linked now. */
+  connectedPeerIds?(): readonly string[];
   /** The bytes that still wait to go out to that machine, for all machines the most of them; undefined when none is connected. */
   waitingBytes?(peerId: string | '*'): number | undefined;
 }
@@ -198,7 +200,10 @@ export interface PersistedGroupMaterial {
 
 export interface ClusterMemberView {
   readonly nodeId: string;
+  /** What it is called, unlike any other machine that is in the group. */
   readonly label: string;
+  /** What its computer is called, which others may be too. */
+  readonly hostName: string;
   readonly version: string;
   readonly identityPublicPem: string;
   readonly agreementPublicPem: string;

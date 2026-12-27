@@ -3,7 +3,8 @@ import type { FleetNodeRecord } from '@goodvibes/contracts';
 import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
 import type { ProgramRpcCall } from './program-models.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
-import { fleetNodeStatus, getOwn, type ClientRuntimeState } from './state-reducer.ts';
+import { fleetNodeStatus } from './state-lines.ts';
+import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
 
 /** How far agents of agents are moved in at most. */
 const DEEPEST = 4;

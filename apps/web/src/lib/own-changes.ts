@@ -4,8 +4,8 @@
  * reads by itself. Where that needs the passkey, nothing is left to say about a change that is shown already.
  */
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { isPasskeyMissing } from './asking-in-turn.ts';
 import type { ReadPart, WhyRead } from './readings.ts';
-import { isPasskeyMissing } from './step-up-rpc.ts';
 
 const PARTS = ['calendar', 'checkins', 'payments', 'purchases', 'profile', 'sshHosts', 'linkedComputers', 'accessKeys'] as const;
 

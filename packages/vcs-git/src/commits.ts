@@ -54,7 +54,7 @@ export class UserCommits {
   private readonly ended = new Map<string, EndedCommit>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly looks = new Map<string, Promise<unknown>>();
-  private isEnding = false;
+  private readonly ending = new AbortController();
 
   constructor(
     private readonly containment: VcsContainmentOptions,
@@ -67,7 +67,7 @@ export class UserCommits {
   }
 
   private findHooks(place: Place): Promise<CommitHooks> {
-    return findCommitHooks(place.worktree, place.gitFolder, buildHardenedGitEnv(buildSanitizedEnv(process.env)));
+    return findCommitHooks(place.worktree, place.gitFolder, buildHardenedGitEnv(buildSanitizedEnv(process.env)), this.ending.signal);
   }
 
   private trustOf(cwd: string): { readonly folder: string; readonly isTrusted: boolean } {
@@ -155,7 +155,7 @@ export class UserCommits {
     try {
       const [hooks, head] = await Promise.all([
         this.findHooks(place),
-        execHardenedGit(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], this.containment),
+        execHardenedGit(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], { ...this.containment, signal: this.ending.signal }),
       ]);
       const { isTrusted } = this.trustOf(cwd);
       if (hooks.fault && isTrusted) {
@@ -168,7 +168,7 @@ export class UserCommits {
       under = { id, startedAt, hooks, hookRun, stoppedBy: null };
       this.underWay.set(place.worktree, under);
       // From here on, `dispose()` stops it.
-      if (this.isEnding) throw new Error('GoodVibes is ending. Nothing was committed.');
+      this.ending.signal.throwIfAborted();
       forgetOldCommitNotes();
       const begun: CommitNote = { id, startedAt, parent: head.ok ? head.stdout.trim() : null, hooks, runFolder: hookRun?.folder };
       note = begun;
@@ -182,7 +182,7 @@ export class UserCommits {
       return this.end(place, note, { outcome: { id, result: describeCommit(made, under) }, isCutOff: false });
     } catch (err) {
       const error = (under && describeRefusal(under)) ?? (err instanceof Error ? err.message : String(err));
-      return this.end(place, note, { outcome: { id, error }, isCutOff: this.isEnding });
+      return this.end(place, note, { outcome: { id, error }, isCutOff: this.ending.signal.aborted });
     } finally {
       this.underWay.delete(place.worktree);
       under?.hookRun?.finish();
@@ -225,7 +225,7 @@ export class UserCommits {
 
   /** Stops the commits that are being made. What they have not committed stays staged. */
   async dispose(): Promise<void> {
-    this.isEnding = true;
+    this.ending.abort(new Error('GoodVibes is ending. Nothing was committed.'));
     const end = (force: boolean): void => {
       for (const under of this.underWay.values()) {
         under.stoppedBy ??= 'GoodVibes';

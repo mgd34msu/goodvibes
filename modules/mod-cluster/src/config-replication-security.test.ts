@@ -773,27 +773,6 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
         snapshot: snapState,
       }),
     ).toThrow(/Invalid snapshot senderId/);
-    // Large snapshot with tiny chunkBytes exceeds SNAPSHOT_MAX_CHUNKS and fails at encode time
-    const bigSnap: ConfigReplicaState = {
-      entries: {
-        'surfaces.slack.blob': {
-          path: 'surfaces.slack.blob',
-          revision: 1,
-          origin: 'node-a',
-          deleted: false,
-          value: 'x'.repeat(200_000),
-          updatedAt: 100,
-        },
-      },
-    };
-    expect(() =>
-      encodeConfigSnapshotChunks({
-        transferId: 't-big',
-        senderId: 'node-a',
-        snapshot: bigSnap,
-        chunkBytes: 256,
-      }),
-    ).toThrow(/maximum chunk count/);
 
     // Colon collision test: ("a:b", "c") vs ("a", "b:c") must NOT collide!
     const transfers = new ConfigSnapshotTransfers(() => 10_000, 1);

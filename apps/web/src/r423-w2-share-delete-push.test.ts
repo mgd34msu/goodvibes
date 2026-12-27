@@ -1,10 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import {
-  extractShareTokenFromLocation,
-  formatSessionDeleteOutcome,
-  redeemShareToken,
-} from './App.tsx';
+import { extractShareTokenFromLocation, formatSessionDeleteOutcome } from './App.tsx';
 import { syncPushMetadataToServiceWorker } from './lib/push-client.ts';
+import { redeemShareToken } from './lib/share-redeem.ts';
 
 describe('R423-W2 WebUI helpers: guest share links, safe session delete, and SW push metadata sync', () => {
   test('extractShareTokenFromLocation parses hash and query share URLs and scrubs the token cleanly', () => {

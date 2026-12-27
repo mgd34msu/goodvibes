@@ -58,6 +58,12 @@ function hostnameOf({ state }: CloudflareManagerRuntimeContext): string {
   return normalizeHostname(daemonHostname || (provisioned?.accountId === accountId ? provisioned.tunnel?.hostname : ''));
 }
 
+/** The one that was set up, unless Cloudflare is switched off. It is read for every request to the service. */
+export function nameInUse({ state }: CloudflareManagerRuntimeContext): string | undefined {
+  const { enabled, daemonHostname } = state.readConfig();
+  return (enabled && normalizeHostname(daemonHostname)) || undefined;
+}
+
 export function keptPreviewNames({ state }: Pick<CloudflareManagerRuntimeContext, 'state'>): readonly Kept[] {
   return state.readProvisioned()?.dns?.filter(({ preview }) => preview) ?? [];
 }

@@ -51,7 +51,7 @@ export function allowedOrigins(sink: Settings): string[] {
   return Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string') : [];
 }
 
-/** Where GoodVibes may be opened from besides this computer: the allowed origins, and the Cloudflare Tunnel. */
+/** Where GoodVibes may be opened from besides this computer, as the settings say: the allowed origins, and a tunnel that the person runs. */
 export function readAllowedRemoteOrigins(sink: Settings): string[] {
   const origins = allowedOrigins(sink);
   const tunnel = sink.getSetting<unknown>(TUNNEL_HOSTNAME_SETTING, null);

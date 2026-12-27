@@ -3,8 +3,10 @@ import {
   chmodSync,
   closeSync,
   constants,
+  futimesSync,
   linkSync,
   lstatSync,
+  lutimesSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -30,6 +32,7 @@ import { openOrMakeFolder } from './held-folder.ts';
 import { HelperQuestions } from './helper-questions.ts';
 import { KeptRights, permissionsStay } from './kept-rights.ts';
 import { rightsInSubmodule } from './landlock.ts';
+import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, savedBeside } from './move-entry.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
@@ -123,18 +126,42 @@ function fileId(st: Stats): string {
 }
 
 /**
- * The permissions of what is only there to have something mounted on it. The entry itself says so, because the helper
- * renames and removes such entries, and because it still has to be known after a crash. Nobody could use a file or folder
- * like that. The folder can be listed, so that it can be deleted like any other.
+ * The permissions of what is only there to have something mounted on it. Nobody could use a file or folder like that. The
+ * folder can be listed, so that it can be deleted like any other. Its time tells it from what the command makes.
  */
 const MOUNT_POINT_MODE = { folder: 0o400, file: 0o100 } as const;
+
+function makeMountPoint(path: string, isFolder: boolean): void {
+  if (isFolder) {
+    mkdirSync(path, { mode: MOUNT_POINT_MODE.folder });
+    lutimesSync(path, MOUNT_POINT_TIME, MOUNT_POINT_TIME);
+    return;
+  }
+  const fd = openSync(path, 'wx', MOUNT_POINT_MODE.file);
+  try {
+    futimesSync(fd, MOUNT_POINT_TIME, MOUNT_POINT_TIME);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function isMountPoint(path: string): boolean {
   const st = lstatOrNull(path);
   if (st === null) return false;
-  const mode = st.mode & 0o7777;
-  // The helper opens the one of a file for writing now and then, for which it may be written to for a moment.
-  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
+  const isAsMade = st.mtimeMs === MOUNT_POINT_TIME * 1000;
+  // The helper writes to the one of a file now and then, but nobody reads it.
+  return st.isDirectory() ? isAsMade : st.isFile() && st.size === 0 && (isAsMade || st.atimeMs === MOUNT_POINT_TIME * 1000);
+}
+
+/** Deletes a link, or a file or folder with nothing in it. */
+function removeEmpty(path: string): void {
+  const st = lstatOrNull(path);
+  try {
+    if (st?.isDirectory()) rmdirSync(path);
+    else if (st?.isSymbolicLink() || (st?.isFile() && st.size === 0)) unlinkSync(path);
+  } catch {
+    // Not empty.
+  }
 }
 
 /**
@@ -638,11 +665,12 @@ export class StandInFolders {
         .filter((path) => !covered.has(firstPart(path)) && !bound.has(firstPart(path)));
       return { ...f, covered: [...covered], links: Object.fromEntries(links), hidden };
     });
-    // Written before the command starts, so that a crash leaves nothing whose place isn't known.
-    this.write(LIST_NAME, JSON.stringify(this.folders));
     this.folders.forEach((folder, i) => {
       this.prepare(folder, wanted.get(this.seenAt.get(folder.path) ?? folder.target)?.points ?? new Map(), before[i]?.links ?? {});
     });
+    // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
+    // no list: a crash can leave one that doesn't have its time yet.
+    this.write(LIST_NAME, JSON.stringify(this.folders));
     this.closedAt.clear();
     for (const [path, mode] of this.modes) {
       if ((mode & OWNER) === OWNER) continue;
@@ -702,9 +730,8 @@ export class StandInFolders {
     for (const name of Object.keys(links)) if (!isKept(name)) unlinkSync(join(folder.path, name));
     for (const [name, isFolder] of wanted) {
       if (points.has(name)) continue;
-      const path = join(folder.path, name);
-      if (isFolder) mkdirSync(path, { mode: MOUNT_POINT_MODE.folder });
-      else closeSync(openSync(path, 'wx', MOUNT_POINT_MODE.file));
+      if (this.written.has(LIST_NAME)) this.forget(LIST_NAME);
+      makeMountPoint(join(folder.path, name), isFolder);
       points.set(name, isFolder);
     }
     for (const [name, to] of Object.entries(folder.links)) {
@@ -1085,14 +1112,7 @@ export class StandInFolders {
     const known = new Set([...folder.bound, ...folder.covered]);
     for (const name of namesIn(folder.path)) {
       const path = join(folder.path, name);
-      if (!known.has(name) && !isMountPoint(path)) continue;
-      const st = lstatOrNull(path);
-      try {
-        if (st?.isDirectory()) rmdirSync(path);
-        else if (st?.isFile() && st.size === 0) unlinkSync(path);
-      } catch {
-        // Not empty.
-      }
+      if (!lstatOrNull(path)?.isSymbolicLink() && (known.has(name) || isMountPoint(path))) removeEmpty(path);
     }
     for (const [name, to] of Object.entries(folder.links)) {
       const path = join(folder.path, name);
@@ -1145,13 +1165,13 @@ export class StandInFolders {
     try {
       folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
     } catch {
-      // No list: the command never started, so the folders are empty.
+      // Without a list, the command never started, so there are only mount points and links in the folders. One that can't be read
+      // doesn't say that.
+      const isUnused = !lstatOrNull(join(dir, LIST_NAME));
       for (const name of namesIn(dir)) {
-        try {
-          rmdirSync(join(dir, name));
-        } catch {
-          // Not empty: leave it.
-        }
+        const path = join(dir, name);
+        if (isUnused && /^\d+$/.test(name)) for (const one of namesIn(path)) removeEmpty(join(path, one));
+        if (lstatOrNull(path)?.isDirectory()) removeEmpty(path);
       }
     }
     for (const folder of folders) removeSecondNames(folder);

@@ -630,7 +630,7 @@ export function buildModelWorkspaceModal(input: {
       : view.mode === 'providers'
         ? `${providersText(view.providerMatches.length)} · ${modelsText(input.models.length)}`
         : view.mode === 'search'
-          ? `${providersText(view.providerMatches.length)} · ${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
+          ? `${view.providerMatches.length > 0 ? `${providersText(view.providerMatches.length)} · ` : ''}${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
           : modelsText(view.modelMatches.length);
 
   const providerHints: readonly KitHint[] = input.isLimited ? [] : [['ctrl+r', 'refresh'], ['ctrl+p', 'auth']];

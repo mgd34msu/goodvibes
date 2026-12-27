@@ -318,9 +318,9 @@ export const AccountModelsSchema = z.object({
     name: z.string().trim().max(200).optional(),
     thinking: z.array(z.string().trim().min(1).max(40)).max(20).readonly().optional(),
   })).readonly().optional(),
-  hidden: z.array(z.string().max(300)).max(2_000).readonly().optional(),
-  favourites: z.array(z.string().max(300)).max(2_000).readonly().optional(),
-  order: z.array(z.string().max(300)).max(2_000).readonly().optional(),
+  hidden: z.array(z.string().max(300)).readonly().optional(),
+  favourites: z.array(z.string().max(300)).readonly().optional(),
+  order: z.array(z.string().max(300)).readonly().optional(),
 }) satisfies z.ZodType<AccountModels>;
 
 /** The account of an outside program with what the user set for it, without any secret. */

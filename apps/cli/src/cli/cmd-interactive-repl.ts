@@ -339,7 +339,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           autonomyLevel: getInlineAutonomyLevel(),
           themeId: state.themeId,
           gitBranch: s.branchName,
-          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+          // The line comes when a reply has ended, which this chat's own row may only say a moment later.
+          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running' && n.sessionId !== state.activeSessionId).length,
           pendingApprovals: st.approvals.filter((a) => a.sessionId === state.activeSessionId).length,
           queuedCount: (st.queuedBySession[state.activeSessionId] ?? []).length,
         },

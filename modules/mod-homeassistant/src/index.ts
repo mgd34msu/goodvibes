@@ -320,7 +320,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
     throw new Error('That is no address of Home Assistant. Write it like http://homeassistant.local:8123.');
   }
   if (typed.username || typed.password) throw new Error("The address of Home Assistant can't have a user name or password in it.");
-  const safe = assertSafeServiceBaseUrl(raw, 'Home Assistant URL');
+  const safe = assertSafeServiceBaseUrl(raw, 'the address of Home Assistant');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
@@ -674,7 +674,7 @@ export class HomeAssistantClient {
 
   private async resolveDestination(baseUrl: string, signal: AbortSignal): Promise<ResolvedDestination> {
     if (this.fetchImpl === fetch || this.dnsLookupFn) {
-      return resolveSafeServiceDestination(baseUrl, 'Home Assistant URL', {
+      return resolveSafeServiceDestination(baseUrl, 'the address of Home Assistant', {
         ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
         signal,
       });

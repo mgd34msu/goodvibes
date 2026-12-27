@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { createSystemOnePort } from '@goodvibes/judgment';
+import { BlockedAddressError } from '@goodvibes/sandbox';
 import { HookChainEngine, createHooksModule } from './index.ts';
 
 describe('mod-hooks', () => {
@@ -140,7 +141,7 @@ describe('mod-hooks', () => {
           url: 'http://169.254.169.254/latest/meta-data/',
           priority: 10,
         }),
-      ).toThrow(/metadata/i);
+      ).toThrow(/never connects/);
       expect(() =>
         cmdEngine.register({
           name: 'http-imds-internal',
@@ -153,7 +154,7 @@ describe('mod-hooks', () => {
           allowInternal: true,
           priority: 10,
         }),
-      ).toThrow(/cloud metadata/i);
+      ).toThrow(/never connects/);
       expect(() =>
         cmdEngine.register({
           name: 'http-userinfo',
@@ -165,7 +166,7 @@ describe('mod-hooks', () => {
           url: 'https://user:pass@hooks.example.test/cb',
           priority: 10,
         }),
-      ).toThrow(/credential/i);
+      ).toThrow(/has a user name or password in it/);
       expect(() =>
         cmdEngine.register({
           name: 'http-file',
@@ -177,7 +178,7 @@ describe('mod-hooks', () => {
           url: 'file:///etc/passwd',
           priority: 10,
         }),
-      ).toThrow(/Unsupported URL scheme|http:\/\/ or https:\/\//i);
+      ).toThrow(/has to begin with http:\/\/ or https:\/\//);
 
       // Defense-in-depth: directly tampered SQLite row with metadata URL still fails closed on dispatchAsync
       db.query(
@@ -188,7 +189,7 @@ describe('mod-hooks', () => {
       });
       expect(imdsRes.allowed).toBe(false);
       expect(imdsRes.decision).toBe('deny');
-      expect(imdsRes.reason).toMatch(/metadata/i);
+      expect(imdsRes.reason).toMatch(/never connects/);
 
       cmdEngine.clear();
       cmdEngine.register({
@@ -525,7 +526,7 @@ describe('mod-hooks', () => {
         dnsLookupFn: async () => [{ address: '169.254.169.254' }],
       });
       expect(imdsRebind.allowed).toBe(false);
-      expect(imdsRebind.reason).toMatch(/restricted|cloud metadata/i);
+      expect(imdsRebind.reason).toMatch(/never connects there/);
       const pinnedRoute = await pinEng.dispatchAsync('pre-tool', 'tool_pin', {
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
       });
@@ -777,7 +778,7 @@ describe('mod-hooks', () => {
             runner: 'http',
             url: badUrl,
           }),
-        ).toThrow(/Blocked private or metadata host/i);
+        ).toThrow(BlockedAddressError);
       }
 
       // 2. Public hostname resolving to private/loopback IP fails closed when allowInternal is false
@@ -795,7 +796,7 @@ describe('mod-hooks', () => {
         dnsLookupFn: async () => [{ address: '127.0.0.1' }],
       });
       expect(rebindRes.allowed).toBe(false);
-      expect(rebindRes.reason).toMatch(/restricted IP/i);
+      expect(rebindRes.reason).toMatch(/leads to 127\.0\.0\.1, which is this computer/);
 
       // 3. Tampered legacy/DB row with allow_internal=0 and loopback URL still fails closed on dispatchAsync
       db.query(
@@ -803,7 +804,7 @@ describe('mod-hooks', () => {
       ).run('hook_tampered_loopback', 'tampered-loopback', 'pre-tool', 'tampered_tool', 'allow', 'blocked', 1, 'http', null, `http://127.0.0.1:${server.port}/hook`, 0, 0);
       const tamperedRes = await eng.dispatchAsync('pre-tool', 'tampered_tool');
       expect(tamperedRes.allowed).toBe(false);
-      expect(tamperedRes.reason).toMatch(/Blocked private or metadata host/i);
+      expect(tamperedRes.reason).toMatch(/127\.0\.0\.1 is this computer/);
 
       // 4. Explicit allowInternal: true allows loopback hook, persists across DB reload, AND still rejects cloud metadata!
       const internalRule = eng.register({
@@ -836,7 +837,7 @@ describe('mod-hooks', () => {
           url: 'http://169.254.169.254/latest/meta-data/',
           allowInternal: true,
         }),
-      ).toThrow(/cloud metadata/i);
+      ).toThrow(/never connects/);
     } finally {
       server.stop(true);
       db.close();

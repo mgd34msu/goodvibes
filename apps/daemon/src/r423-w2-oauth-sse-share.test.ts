@@ -120,7 +120,7 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         allowPrivateHost: true,
       });
       expect(refusedMeta.ok).toBe(false);
-      expect(refusedMeta.message ?? '').toMatch(/metadata/i);
+      expect(refusedMeta.message ?? '').toMatch(/never connects/);
 
       // 3. With allowHttp + allowPrivateHost on loopback HTTP, start succeeds AND oauthComplete succeeds
       //    even without repeating flags (inherited from flow metadata for browser callback compatibility)

@@ -821,6 +821,14 @@ export interface OpenedFile extends FoundFile {
   readonly close: () => void;
 }
 
+/** The SSH host a call of a tool goes to. */
+export interface CallHost {
+  /** Who signs in where. What the user allows or refuses there for longer than once counts for this. */
+  readonly address: string;
+  /** What the user calls it. */
+  readonly name: string;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -840,6 +848,8 @@ export interface ModuleToolRegistration {
    * is turned away before the user would be asked about it.
    */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
+  /** For a tool with commands that run on SSH hosts: on which one this call does. */
+  readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

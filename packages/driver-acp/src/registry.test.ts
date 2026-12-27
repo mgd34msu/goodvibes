@@ -120,7 +120,7 @@ describe('DynamicAcpRegistry & First-Party ACP Adapters', () => {
 
     await expect(registry.fetchRegistryManifest('http://registry.example.com/acp.json')).rejects.toThrow(/https/i);
     await expect(registry.fetchRegistryManifest('https://127.0.0.1/acp.json')).rejects.toThrow();
-    await expect(registry.fetchRegistryManifest('https://registry.example.com/acp.json')).rejects.toThrow(/redirect/i);
+    await expect(registry.fetchRegistryManifest('https://registry.example.com/acp.json')).rejects.toThrow(/sends on to another address/);
 
     const privateDnsRegistry = new DynamicAcpRegistry({
       dnsLookupFn: async () => [{ address: '10.0.0.5' }],

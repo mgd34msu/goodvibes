@@ -6,6 +6,7 @@ import { readableErrorBody, refusal } from '@goodvibes/contracts';
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
+  BlockedAddressError,
   isRestrictedHost,
   NoAnswerError,
   pinnedHttpRequestAnyAddress,
@@ -156,7 +157,7 @@ async function sendPatiently(url: string, headers: Record<string, string>, net: 
     ...(signal ? { signal } : {}),
   };
   const target = new URL(url);
-  const { addresses } = await resolveSafeServiceDestination(target.origin, 'The address', {
+  const { addresses } = await resolveSafeServiceDestination(target.origin, 'the address', {
     dnsLookupFn,
     allowUnresolvedDns: fetchImpl !== fetch && !dnsLookupFn,
     signal,
@@ -168,11 +169,10 @@ async function sendPatiently(url: string, headers: Record<string, string>, net: 
 
 /** Why no answer came from there, in a sentence. */
 export function whySilent(error: unknown, url: string): string {
-  if (error instanceof NoAnswerError || error instanceof TooLargeError) return error.message;
-  const { host, hostname } = new URL(url);
+  if (error instanceof NoAnswerError || error instanceof TooLargeError || error instanceof BlockedAddressError) return error.message;
+  const { host } = new URL(url);
   const said = error instanceof Error ? error.message : String(error);
   if (error instanceof Error && error.name === 'TimeoutError') return `${said}.`;
-  if (/cloud metadata/i.test(said)) return `${hostname} leads to the credentials of a cloud machine and is never asked.`;
   return `${host} can't be reached: ${said}`;
 }
 

@@ -67,14 +67,14 @@ async function resolveBundleRemoteDestination(
     throw new BundlePinRefusal(`${ONLY_OVER_HTTPS} Enter the address without the user name and the password in it.`);
   }
   if (!allowQuery && (parsed.search || parsed.hash)) {
-    throw new BundlePinRefusal('Query parameters and fragments are not allowed in git bundle URL.');
+    throw new BundlePinRefusal('The address has a ? or # in it. Leave it out with everything behind it.');
   }
   const host = parsed.hostname.toLowerCase();
   if (allowLocalhostUrl && LOOPBACK_BUNDLE_HOSTS.has(host)) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new BundlePinRefusal(`Unsupported loopback bundle URL scheme: ${parsed.protocol}`);
     }
-    return resolveSafeServiceDestination(trimmed, 'bundle URL', {
+    return resolveSafeServiceDestination(trimmed, 'the address of the plugin', {
       allowQuery,
       preserveTrailingSlash: true,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),

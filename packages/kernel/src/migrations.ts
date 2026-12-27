@@ -1208,6 +1208,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'messages', 'is_from_elsewhere', 'INTEGER');
     },
   },
+  {
+    version: 30,
+    name: 'core_v4_answers_for_one_host',
+    checksumSource: '-- additive:permission_rules(host)',
+    up(db) {
+      ensureColumn(db, 'permission_rules', 'host', 'TEXT');
+    },
+  },
 ];
 
 /**

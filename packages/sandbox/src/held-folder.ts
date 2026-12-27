@@ -1,13 +1,13 @@
 import {
   closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, read as readFile, readdirSync,
-  readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
+  readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type BigIntStats, type Dirent, type Stats,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
-import { carryOver, onlyRights, setWholeMode } from './carry-over.ts';
+import { carryOver, giveLinkTimes, onlyRights, setWholeMode } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { NO_FOLDER, renameIfFree } from './exchange-paths.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
@@ -47,8 +47,8 @@ export interface HeldFolder {
   chmod(name: EntryName, mode: number): void;
   /** Where a link leads. */
   target(name: EntryName): Buffer;
-  /** Makes a link under a name that is free. */
-  makeLink(name: EntryName, target: Buffer): void;
+  /** Makes a link under a name that is free. `original`: what the system says of the link it is a copy of, for when that was changed. */
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void;
   /** Gives a file a second name, which is free, in a folder on the same drive. */
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   /**
@@ -159,7 +159,7 @@ abstract class Held implements HeldFolder {
   abstract openUp(name: EntryName): void;
   abstract chmod(name: EntryName, mode: number): void;
   abstract target(name: EntryName): Buffer;
-  abstract makeLink(name: EntryName, target: Buffer): void;
+  abstract makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void;
   abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   abstract copyIn(from: string | number, name: string): Promise<void>;
   abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
@@ -425,8 +425,9 @@ export class FolderByPath extends Held {
     return this.do(() => readlinkSync(placeIn(this.at, name), 'buffer'));
   }
 
-  makeLink(name: EntryName, target: Buffer): void {
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void {
     this.do(() => symlinkSync(target, placeIn(this.at, name)));
+    if (original) giveLinkTimes(placeIn(this.at, name), original);
   }
 
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {
@@ -696,8 +697,9 @@ export class FolderByNumber extends Held {
     return found.subarray(0, this.do('read', name, ({ readlinkat }, fd, text) => Number(readlinkat(fd, text, found, found.length))));
   }
 
-  makeLink(name: EntryName, target: Buffer): void {
+  makeLink(name: EntryName, target: Buffer, original?: BigIntStats): void {
     this.do('make a link', name, ({ symlinkat }, fd, text) => symlinkat(withEnd(target), fd, text));
+    if (original) giveLinkTimes(name, original, this.fd);
   }
 
   alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {

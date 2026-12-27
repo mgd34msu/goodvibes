@@ -21,7 +21,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { setWholeMode } from './carry-over.ts';
+import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { LaterGitFolders } from './git-later.ts';
 import { type DiskTime, GitLinks } from './git-links.ts';
@@ -223,6 +223,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   } else if (st.isSymbolicLink() && linkTargetOrNull(source) === linkTargetOrNull(target)) {
+    giveLinkTimes(target, lstatSync(source, { bigint: true }));
     unlinkSync(source);
     return;
   } else if (!st.isFile() && !st.isSymbolicLink()) {

@@ -1,7 +1,8 @@
-import { closeSync, constants, fchmodSync, fstatSync, futimesSync, linkSync, lstatSync, readlinkSync, readSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, linkSync, lstatSync, readlinkSync, symlinkSync, unlinkSync, type BigIntStats, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
-import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { carryWhole, copyContent, giveLinkTimes, setWholeMode } from './carry-over.ts';
+import { openFolder, TO_READ, type HeldFolder } from './held-folder.ts';
 import { openForOwner, OWNER, withoutHandle } from './rights.ts';
 import { unfinishedName } from './unfinished-files.ts';
 
@@ -10,7 +11,6 @@ import { unfinishedName } from './unfinished-files.ts';
  * meanwhile, and that is never replaced: nothing has changed then, and the answer is false.
  */
 
-const COPIED_AT_ONCE = 1024 * 1024;
 const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 const codeOf = (err: unknown): string => (err instanceof Error && 'code' in err ? String(err.code) : '');
@@ -19,7 +19,7 @@ const codeOf = (err: unknown): string => (err instanceof Error && 'code' in err 
 const hasNoSecondName = (err: unknown): boolean => ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK'].includes(codeOf(err));
 
 /** A socket or pipe is of no use once its command has ended. */
-const isKept = (st: Stats): boolean => st.isFile() || st.isDirectory() || st.isSymbolicLink();
+const isKept = (st: Pick<Stats, 'isFile' | 'isDirectory' | 'isSymbolicLink'>): boolean => st.isFile() || st.isDirectory() || st.isSymbolicLink();
 
 /** No name of a file or folder is longer than this on Linux and macOS. */
 const LONGEST_NAME_BYTES = 255;
@@ -56,8 +56,11 @@ export function moveToFreeName(from: string, folder: string, name: string, st: S
   }
   if (!st.isDirectory()) {
     try {
-      if (st.isSymbolicLink()) symlinkSync(readlinkSync(from), target);
-      else linkSync(from, target);
+      if (st.isSymbolicLink()) {
+        const original = lstatSync(from, { bigint: true });
+        symlinkSync(readlinkSync(from), target);
+        giveLinkTimes(target, original);
+      } else linkSync(from, target);
       unlinkSync(from);
       return true;
     } catch (err) {
@@ -78,37 +81,93 @@ export function moveToFreeName(from: string, folder: string, name: string, st: S
   }
 }
 
-/** Copies a file, a link or a folder with its permissions and times. */
+/** Where something is in a copy: the names of the folders from the top one on, and its own. */
+type Way = readonly [string, ...string[]];
+
+/** What is being copied. */
+interface Copy {
+  /** The folder it goes to. */
+  readonly top: HeldFolder;
+  /** The files that have several names, by their number. With all names in one folder, each is still one file in the copy. */
+  readonly files: Map<string, Way>;
+  /** The folders that are closed to their owner. They stay open until all is copied, the inner ones first in here. */
+  readonly closed: { readonly way: Way; readonly mode: number }[];
+}
+
+/** Copies a file, a link or a folder with all that belongs to it. */
 function copyBetween(from: HeldFolder, name: string, to: HeldFolder, as: string): void {
+  const copy: Copy = { top: to, files: new Map(), closed: [] };
+  copyEntry(from, name, to, [as], copy);
+  for (const { way, mode } of copy.closed) atEndOf(to, way, (folder, own) => folder.chmod(own, mode));
+}
+
+/** Does something in the folder that a way ends in. */
+function atEndOf(top: HeldFolder, [first, ...others]: Way, act: (folder: HeldFolder, name: string) => void): void {
+  const [next, ...rest] = others;
+  if (next === undefined) return act(top, first);
+  const folder = top.folder(first);
+  try {
+    atEndOf(folder, [next, ...rest], act);
+  } finally {
+    folder.close();
+  }
+}
+
+function copyEntry(from: HeldFolder, name: string, to: HeldFolder, way: Way, copy: Copy): void {
   const at = join(from.path, name);
-  const st = lstatSync(at);
-  if (st.isSymbolicLink()) return to.makeLink(as, from.target(name));
+  const as = way.at(-1) ?? name;
+  const st = lstatSync(at, { bigint: true });
+  if (st.isSymbolicLink()) return to.makeLink(as, from.target(name), st);
   if (!isKept(st)) return;
+  const id = st.isFile() && st.nlink > 1n ? `${st.dev}:${st.ino}` : undefined;
+  if (id !== undefined && isLinked(copy, copy.files.get(id), to, as)) return;
   const closed = openForOwner(at, st.isDirectory() ? OWNER : 0o400);
   try {
-    if (!st.isDirectory()) return copyFile(from, name, to, as, st);
-    copyFolder(from, name, to, as, st);
+    if (st.isDirectory()) copyFolder(from, name, to, way, copy, st);
+    else copyFile(from, name, to, as, st);
   } finally {
     if (closed !== undefined) from.chmod(name, closed);
   }
-  to.chmod(as, st.mode & 0o7777);
+  if (id !== undefined) copy.files.set(id, way);
 }
 
-function copyFolder(from: HeldFolder, name: string, to: HeldFolder, as: string, st: Stats): void {
+/** Gives a copy that is there already one more name. Not every drive can. */
+function isLinked({ top }: Copy, way: Way | undefined, to: HeldFolder, as: string): boolean {
+  if (!way) return false;
+  try {
+    atEndOf(top, way, (folder, name) => folder.alsoAs(name, to, as));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function copyFolder(from: HeldFolder, name: string, to: HeldFolder, way: Way, copy: Copy, st: BigIntStats): void {
+  const as = way.at(-1) ?? name;
   const inside = from.folder(name);
   try {
     const made = to.folder(as, 'make');
     try {
-      for (const one of inside.names()) copyBetween(inside, one, made, one);
+      for (const one of inside.names()) copyEntry(inside, one, made, [...way, one], copy);
     } finally {
       made.close();
     }
   } finally {
     inside.close();
   }
-  const fd = to.open(as, TO_READ);
+  const fd = from.open(name, TO_READ);
   try {
-    futimesSync(fd, st.atime, st.mtime);
+    const made = to.open(as, TO_READ);
+    try {
+      carryWhole(fd, made, st);
+      const mode = fstatSync(made).mode & 0o7777;
+      if ((mode & OWNER) !== OWNER) {
+        setWholeMode(made, mode | OWNER);
+        copy.closed.push({ way, mode });
+      }
+    } finally {
+      closeSync(made);
+    }
   } finally {
     closeSync(fd);
   }
@@ -131,16 +190,14 @@ function isStillAt(made: number, folder: HeldFolder, name: string): boolean {
 }
 
 /** EEXIST also when another program has put something in the place of the copy before it was complete. */
-function copyFile(from: HeldFolder, name: string, to: HeldFolder, as: string, st: Stats): void {
+function copyFile(from: HeldFolder, name: string, to: HeldFolder, as: string, st: BigIntStats): void {
   const fd = from.open(name, TO_READ);
   try {
     const made = to.open(as, NEW_FILE);
     try {
-      const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
-      for (let bytes = readSync(fd, piece); bytes > 0; bytes = readSync(fd, piece)) writeAllSync(made, piece.subarray(0, bytes));
-      futimesSync(made, st.atime, st.mtime);
+      copyContent(fd, made);
       if (!isStillAt(made, to, as)) throw Object.assign(new Error(`EEXIST: something else is at "${join(to.path, as)}" by now`), { code: 'EEXIST' });
-      fchmodSync(made, st.mode & 0o7777);
+      carryWhole(fd, made, st);
     } catch (err) {
       if (isStillAt(made, to, as)) to.remove(as);
       throw err;

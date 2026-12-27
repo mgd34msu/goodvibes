@@ -79,8 +79,11 @@ function choiceOf(field: Field): string | undefined {
   return /^(?:checkbox|radio)$/.test(field.type) ? (stateOf(field) === 'true' ? 'on' : 'off') : undefined;
 }
 
-/** The tab it stands on. The new page has only the tab that is shown at first. */
-const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
+/** The page and the tab it stands on. The new page has only what is shown at first. */
+const tabOf = (element: Element): string => {
+  const tab = element.closest('[data-tab]');
+  return tab ? `${tab.parentElement ? tabOf(tab.parentElement) : ''} ${tab.getAttribute('data-tab')}` : '';
+};
 /**
  * With the row and the title of the form it is in, since many are called "Name". How many there are is in brackets there, and
  * changes with a search.
@@ -162,8 +165,9 @@ export const openPanels = (): readonly Element[] => [...document.querySelectorAl
 /** Whether nothing else is typed, open or running on the page that would be disturbed if it were loaded again now. */
 export function isPageAtRest(): boolean {
   const box = messageField();
-  // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself.
-  return filledFields().every((field) => field.matches('[data-opens-panel]'))
+  // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself. What is kept and out of sight, as
+  // the message begun in the chat behind another page, is there again afterwards.
+  return filledFields().every((field) => field.matches('[data-opens-panel]') || (fieldsBefore.get(field)?.isKept && field.getClientRects().length === 0))
     && !(isField(box) && box.value)
     && ![...holds.values()].some((isBusy) => isBusy())
     && !openDialog()

@@ -29,7 +29,6 @@ import {
 } from '@goodvibes/contracts';
 import { deleteChatSummaries } from './chat-summaries.ts';
 import { deleteContextEdits, deleteOrphanContextEdits } from './model-conversation.ts';
-import { deleteToolMemory } from './tool-memory.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
 // ---------------------------------------------------------------------------
@@ -1044,7 +1043,6 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   deleteContextEdits(db, sessionId);
   deleteNotes(db, sessionId);
   deleteChatSummaries(db, sessionId);
-  deleteToolMemory(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------

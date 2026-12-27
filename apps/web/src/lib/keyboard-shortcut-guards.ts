@@ -6,6 +6,12 @@ import {
 
 const MODAL_DOM_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop';
 
+const HIDDEN = '[style*="display: none"]';
+
+/** Whether something is open. What stands on a page behind the one that is shown doesn't count. */
+export const isOnScreen = (selector: string, doc: Pick<Document, 'querySelector'> | null | undefined): boolean =>
+  Boolean(doc?.querySelector?.(`:is(${selector}):not(${HIDDEN}, ${HIDDEN} *)`));
+
 function asHtmlElement(node: unknown): HTMLElement | null {
   if (!node || typeof node !== 'object') return null;
   const candidate = node as Partial<HTMLElement>;
@@ -47,10 +53,7 @@ export function isEditableKeyTarget(target: unknown): boolean {
   return matchesClosest(el, '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]');
 }
 
-export function hasOpenModalInDom(doc?: Pick<Document, 'querySelector'> | null): boolean {
-  if (!doc || typeof doc.querySelector !== 'function') return false;
-  return Boolean(doc.querySelector(MODAL_DOM_SELECTOR));
-}
+export const hasOpenModalInDom = (doc?: Pick<Document, 'querySelector'> | null): boolean => isOnScreen(MODAL_DOM_SELECTOR, doc);
 
 export type AppGlobalShortcutAction =
   | 'palette'

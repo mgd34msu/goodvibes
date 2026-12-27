@@ -18,6 +18,7 @@ import { countOf, isRead, useListReading, useReadingByItself, useReadings, type 
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
@@ -169,7 +170,11 @@ export function LibraryView(props: {
   const skillReadGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    hostGenRef.current += 1;
+    skillReadGenRef.current += 1;
+    renderModalGenRef.current += 1;
+  });
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeTabRef = useRef<LibraryTab>(tab);
@@ -177,7 +182,7 @@ export function LibraryView(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    isThere.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
@@ -216,17 +221,6 @@ export function LibraryView(props: {
   const { readings, load } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
   const shown = client && isTabOff ? undefined : tab;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      skillReadGenRef.current += 1;
-      renderModalGenRef.current += 1;
-      renderingTplRef.current = false;
-    };
-  }, []);
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
@@ -320,9 +314,10 @@ export function LibraryView(props: {
   };
 
   useEffect(() => {
-    setConfirmAction(null);
     skillReadGenRef.current += 1;
     if (tab !== 'skills') setHistorySkillId(null);
+    // A question ends when its tab or the page is left
+    return () => setConfirmAction(null);
   }, [tab, state.connection, activeCwd, client]);
   // The other tabs show one list, which reads itself
   useReadingByItself(client, isConnected, news[tab], (why) => {

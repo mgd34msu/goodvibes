@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
+import { firstChars } from '@goodvibes/contracts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
@@ -9,6 +10,8 @@ const LARGE_DIFF_THRESHOLD = 300;
 const DIFF_WINDOW_SIZE = 160;
 const DIFF_WINDOW_OVERSCAN = 40;
 const DIFF_LINE_HEIGHT_PX = 18;
+/** Of a longer line, as in a minified file, only the beginning is drawn: with millions of characters the page stands still. */
+const MAX_LINE_CHARS = 10_000;
 
 interface FlatDiffRow {
   readonly key: string;
@@ -302,7 +305,9 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             if (!line) return null;
             return (
               <div key={row.key} className={`gv-diff-line ${line.kind}`}>
-                {line.text || ' '}
+                {line.text.length > MAX_LINE_CHARS
+                  ? `${firstChars(line.text, MAX_LINE_CHARS)}… ${(line.text.length - MAX_LINE_CHARS).toLocaleString('en-US')} more characters`
+                  : line.text || ' '}
               </div>
             );
           })}

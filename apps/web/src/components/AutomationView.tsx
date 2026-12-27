@@ -313,8 +313,8 @@ export function AutomationView(props: {
   };
 
   useEffect(() => {
-    setConfirmAction(null);
     if (state.connection === 'connected') setOffTab(undefined);
+    return () => setConfirmAction(null);
   }, [tab, state.connection, client]);
   /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
   const news = tab === 'ci'
@@ -867,6 +867,7 @@ export function AutomationView(props: {
         </>
       <Tab id="schedules" shown={shown}>
         <SchedulesPanel
+          where="work"
           client={client}
           isConnected={state.connection === 'connected'}
           projects={state.projects}

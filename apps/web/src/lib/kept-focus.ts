@@ -21,6 +21,8 @@ let isMoving = false;
 
 const isField = (el: Element | null): boolean => el?.matches(FIELD) === true;
 const isDisabled = (el: HTMLElement): boolean => el.matches(':disabled');
+/** It is gone, or on a page or a tab that isn't shown now. */
+const isAway = (el: HTMLElement): boolean => el.getClientRects().length === 0;
 
 /** Whether somebody may still be typing into the field that has gone away. The rest must not land in another one. */
 const isTyping = (): boolean => focused !== null && isField(focused) && !isDisabled(focused) && !hasEndedTyping();
@@ -78,8 +80,11 @@ function moveFrom(): void {
 
 function move(): void {
   isMoving = false;
-  if (!focused || (document.activeElement && document.activeElement !== document.body)) return;
-  if (focused.isConnected) {
+  if (!focused) return;
+  const now = document.activeElement;
+  // Some browsers leave the focus on what is hidden
+  if (now && now !== document.body && !(now === focused && isAway(focused))) return;
+  if (!isAway(focused)) {
     moveTo(focused);
     return;
   }
@@ -92,6 +97,13 @@ function moveSoon(): void {
   if (isMoving) return;
   isMoving = true;
   requestAnimationFrame(move);
+}
+
+/** Another page or tab is shown now, in `box`. The focus goes there from the one that stood there before. */
+export function goOnIn(box: Element | null): void {
+  if (!focused?.isConnected || !box || !isAway(focused)) return;
+  place = { parent: box, next: null };
+  moveSoon();
 }
 
 function onChange(records: readonly MutationRecord[]): void {
@@ -128,7 +140,7 @@ export function keepFocus(): void {
     const left = focused;
     setTimeout(() => {
       // A click beside everything, for example.
-      if (!left || left !== focused || !left.isConnected || isDisabled(left) || document.activeElement === left) return;
+      if (!left || left !== focused || isAway(left) || isDisabled(left) || document.activeElement === left) return;
       focused = null;
       changes.disconnect();
     });

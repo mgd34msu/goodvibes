@@ -42,8 +42,8 @@ export interface Pages<Page, Visit> {
   search: string;
   editor?: PageEditor<Visit> | undefined;
   statusNotice?: string | undefined;
-  /** The row the selection stands on, and since when. */
-  underSelection?: { readonly id: string | undefined; readonly since: number } | undefined;
+  /** The row the selection stands on, and since when. With `isMoved` the person has just chosen another one, which isn't known yet. */
+  underSelection?: { readonly id: string | undefined; readonly since: number; readonly isMoved?: boolean | undefined } | undefined;
   /** When the page put the selection on the first entry of what came late. */
   begunAt?: number | undefined;
 }
@@ -67,13 +67,13 @@ export interface PagesOnScreen {
 }
 
 /** The person went on to another row, or typed what brought another one up. */
-const MOVED = { id: undefined, since: 0 } as const;
+const MOVED = { id: undefined, since: 0, isMoved: true } as const;
 
 /** The selection stays where it is when the rows of a page change by themselves: another one can come to stand under it. */
 function noteUnderSelection<Page, Visit>(screen: Pages<Page, Visit>, { rows }: View<Visit>): void {
   const id = rows[Math.min(rows.length - 1, screen.selectedIndex)]?.id;
   const { underSelection } = screen;
-  if (underSelection === MOVED) screen.underSelection = { id, since: 0 };
+  if (underSelection?.isMoved) screen.underSelection = { id, since: underSelection.since };
   else if (id !== underSelection?.id) screen.underSelection = { id, since: Date.now() };
 }
 
@@ -239,6 +239,7 @@ export function escapeOnPage<Page, Visit>(screen: Pages<Page, Visit>): boolean {
   } else if (screen.search) {
     screen.search = '';
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else {
     return false;
   }
@@ -579,13 +580,9 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   click(hitId: string): void {
-    const at = rowOfHit(hitId);
-    if (this.screen.editor || at === undefined) return;
-    if (at !== this.screen.selectedIndex) this.isTouched = true;
-    this.screen.selectedIndex = at;
-    // A click on what has only just come up doesn't get here: `handleTerminalEvent` looks at the place that was clicked.
-    this.screen.begunAt = undefined;
-    this.screen.underSelection = MOVED;
+    const { selectedIndex: before } = this.screen;
+    if (!selectClicked(this.screen, hitId)) return;
+    if (this.screen.selectedIndex !== before) this.isTouched = true;
     this.press({ kind: 'key', name: 'return' }, 'choose');
   }
 
@@ -606,4 +603,16 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
 export function rowOfHit(hitId: string): number | undefined {
   const at = hitId.startsWith('page:') ? Number.parseInt(hitId.slice('page:'.length), 10) : Number.NaN;
   return Number.isInteger(at) ? at : undefined;
+}
+
+/** Selects the row a click is on, for Enter to do what it does; `false` when the click counts for none. */
+export function selectClicked<Page, Visit>(screen: Pages<Page, Visit>, hitId: string): boolean {
+  const at = rowOfHit(hitId);
+  if (screen.editor || at === undefined) return false;
+  screen.selectedIndex = at;
+  // Where another row came to stand by itself, a click doesn't get here: `handleTerminalEvent` looks at the place that was clicked.
+  screen.begunAt = undefined;
+  // On a page that has only just been opened, no row that decides something has been read yet.
+  screen.underSelection = { ...MOVED, since: screen.underSelection?.since ?? 0 };
+  return true;
 }

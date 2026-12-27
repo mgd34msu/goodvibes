@@ -99,7 +99,7 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
 
 /** With what the client adds by itself. */
 export interface ClientWireOptions extends GoodVibesClientOptions {
-  /** The name under which it gets its events with `textsOnce`, so that loading a session can say which ones those are. */
+  /** The name under which it gets its events with `textsOnce`, so that loading a session can say which ones those are, and a call where it is to be told of its end. */
   readonly stream?: string | undefined;
 }
 

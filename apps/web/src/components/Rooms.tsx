@@ -6,6 +6,7 @@ import {
   ABOUT_ROOMS,
   addAgentTo,
   agentsIn,
+  agentsWorkIn,
   askForRoom,
   createRoom,
   isInRoom,
@@ -21,7 +22,7 @@ import {
   writeInRoom,
   type RoomPage,
 } from '@goodvibes/client-runtime/rooms';
-import { DRIVER_IDS, type DriverId, type RoomRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, type DriverId, type ProjectRecord, type RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -40,6 +41,9 @@ interface RoomsProps {
   readonly isConnected: boolean;
   /** Counts up with everything that happens in a room. */
   readonly changes: number | undefined;
+  readonly projects: readonly ProjectRecord[];
+  /** The project of the open chat. The agents of a new room work there. */
+  readonly projectId: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: Notify;
 }
@@ -53,7 +57,7 @@ const SMALL = { fontSize: 12 } as const;
 const timeOf = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
 
 export function Rooms(props: RoomsProps) {
-  const { client, call, isConnected, changes, onNotify } = props;
+  const { client, call, isConnected, changes, projects, projectId, onNotify } = props;
   const [chosenId, setChosenId] = usePlaceState<string | undefined>('rooms.chosen', undefined);
   const [title, setTitle] = useState('');
   const { list, reading, load } = useListReading<RoomRecord>(client, isConnected, changes, loadRooms);
@@ -68,10 +72,11 @@ export function Rooms(props: RoomsProps) {
     if (chosenId === undefined && firstId !== undefined) setChosenId(firstId);
   }, [chosenId, firstId]);
 
+  const worksIn = agentsWorkIn(projects, projectId);
   const create = async (): Promise<void> => {
     const emptied = emptiedSince();
     const isMade = await act(async () => {
-      const room = await createRoom(call, title, undefined);
+      const room = await createRoom(call, title, projectId);
       setChosenId(room.id);
       return roomIsMade(room);
     });
@@ -117,6 +122,7 @@ export function Rooms(props: RoomsProps) {
             <Plus size={12} /> Add the room
           </button>
         </form>
+        {title.trim() && worksIn !== undefined && <div className="gv-muted" style={SMALL}>{worksIn}</div>}
       </div>
       {[...new Set([...list.items.map(({ id }) => id), ...(shownId === undefined ? [] : [shownId])])].map((id) => (
         <Tab key={id} id={id} shown={shownId}><Room {...props} roomId={id} /></Tab>
@@ -125,7 +131,7 @@ export function Rooms(props: RoomsProps) {
   );
 }
 
-function Room({ client, call, isConnected, changes, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
+function Room({ client, call, isConnected, changes, projects, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
   const [page, setPage] = useState<RoomPage>();
   const [text, setText] = useState('');
   const [newAgent, setNewAgent] = usePlaceState<DriverId | undefined>(`typed.rooms.agent ${roomId}`, undefined);
@@ -148,6 +154,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
   const agents = room ? agentsIn(room) : [];
   const programs = room ? programsToAdd(room) : [];
   const program = programs.find((id) => id === newAgent) ?? programs[0];
+  const worksIn = agentsWorkIn(projects, room?.projectId);
 
   const change = (run: () => Promise<string> | ReturnType<typeof writeInRoom>): Promise<boolean> => act(async () => {
     const done = await run();
@@ -165,6 +172,7 @@ function Room({ client, call, isConnected, changes, onSelectSession, onNotify, r
       <ReadingLine reading={readings['room']} what="The messages of this room" onLoad={() => void load({ isByPerson: true })} />
       {room && (
         <>
+          {worksIn !== undefined && <div className="gv-muted" style={SMALL}>{worksIn}</div>}
           {agents.map((agent) => {
             const { id, displayName, driverId } = agent;
             const chatId = agentChats[id];

@@ -4,6 +4,7 @@ import {
   ABOUT_ROOMS,
   addAgentTo,
   agentsIn,
+  agentsWorkIn,
   createRoom,
   isInRoom,
   joinRoom,
@@ -180,10 +181,6 @@ class RoomScreen extends PagesScreen<Page> {
     });
   }
 
-  private nameOfProject(projectId: string | undefined): string | undefined {
-    return this.client.getState().projects.find(({ id }) => id === projectId)?.name;
-  }
-
   protected view(page: Page): View {
     switch (page.at) {
       case 'list': return this.listView();
@@ -197,6 +194,7 @@ class RoomScreen extends PagesScreen<Page> {
 
   private listView(): View {
     const { rows, total, problem } = this.list;
+    const { projects } = this.client.getState();
     return {
       title: '',
       lines: [
@@ -209,7 +207,7 @@ class RoomScreen extends PagesScreen<Page> {
         ...headed(total === 1 ? '1 room' : `${total.toLocaleString()} rooms`, (rows ?? []).map((room) => ({
           id: room.id,
           label: inRow(room.title),
-          detail: this.nameOfProject(room.projectId),
+          detail: projects.find(({ id }) => id === room.projectId)?.name,
           right: dayOrTime(room.updatedAt),
           run: () => this.openRoom(room),
         }))),
@@ -219,8 +217,7 @@ class RoomScreen extends PagesScreen<Page> {
   }
 
   private worksIn(projectId: string | undefined): string | undefined {
-    const project = this.nameOfProject(projectId);
-    return project === undefined ? undefined : `Its agents work in the project ${project}.`;
+    return agentsWorkIn(this.client.getState().projects, projectId);
   }
 
   private askName(): void {

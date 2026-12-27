@@ -26,7 +26,7 @@ const TABS = [
 
 export function SessionOpsPanel({ client, state, activeSessionId, onSelectSession, onNotify }: {
   readonly client: GoodVibesClient | null;
-  readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'listChanges' | 'roomChanges'>;
+  readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'projects' | 'sessions' | 'suspendedBySession' | 'lastSignalBySession' | 'listChanges' | 'roomChanges'>;
   readonly activeSessionId?: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onNotify: Notify;
@@ -64,7 +64,7 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
           <Tab id="links" shown={tab}><ShareLinks {...all} session={session} /></Tab>
         </div>
       )}
-      <Tab id="rooms" shown={tab}><Rooms {...all} changes={state.roomChanges} onSelectSession={onSelectSession} /></Tab>
+      <Tab id="rooms" shown={tab}><Rooms {...all} changes={state.roomChanges} projects={state.projects} projectId={session?.projectId} onSelectSession={onSelectSession} /></Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

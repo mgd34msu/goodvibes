@@ -1,5 +1,5 @@
 /** Rooms, conversations that several agents are asked from: how the apps read and change them, and what they say about it. */
-import { DRIVER_IDS, notAskedByReason, type DriverId, type NotAsked, type RoomMessage, type RoomParticipant, type RoomRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, notAskedByReason, type DriverId, type NotAsked, type ProjectRecord, type RoomMessage, type RoomParticipant, type RoomRecord } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const ABOUT_ROOMS = 'In a room you ask several agents in one conversation: write @ and the name of the one that should answer. Each answers in a chat of its own.';
@@ -53,6 +53,12 @@ export const isInRoom = ({ participants }: RoomRecord): boolean => participants.
 export function programsToAdd(room: RoomRecord): readonly DriverId[] {
   const agents = agentsIn(room);
   return DRIVER_IDS.filter((id) => !agents.some(({ driverId }) => driverId === id));
+}
+
+/** Says where the agents of a room work, when that project is known here. */
+export function agentsWorkIn(projects: readonly ProjectRecord[], projectId: string | undefined): string | undefined {
+  const project = projects.find(({ id }) => id === projectId);
+  return project && `Its agents work in the project ${project.name}.`;
 }
 
 /** Makes a room whose agents work in this project. */

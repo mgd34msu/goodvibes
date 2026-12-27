@@ -97,8 +97,13 @@ export interface CommandRepositories {
   readonly hasOwnSsh: boolean;
 }
 
-/** `folders` are those of the project, and `clones` the addresses that the command clones from. Undefined when there is nothing to sign in to. */
-export function repositoriesFor(folders: readonly string[], clones: readonly string[]): CommandRepositories | 'not trusted' | undefined {
+const goesOnFromParent = (address: string): boolean => /^\.\.?\//.test(address);
+
+/**
+ * `folders` are those of the project, `clones` the addresses that the command clones from, and `newSubmodules` those that it makes
+ * submodules of. Undefined when there is nothing to sign in to.
+ */
+export function repositoriesFor(folders: readonly string[], clones: readonly string[] = [], newSubmodules: readonly string[] = []): CommandRepositories | 'not trusted' | undefined {
   const known: ServerRepository[] = [];
   const names: OtherName[] = [];
   const parents: { readonly top: string; readonly addresses: readonly string[]; readonly files: readonly string[] }[] = [];
@@ -130,7 +135,8 @@ export function repositoriesFor(folders: readonly string[], clones: readonly str
     hasOwnSsh ||= files.some((file) => valuesOf(file, /^core\.sshcommand$/).length > 0);
   }
   if (trusted === undefined) return 'not trusted';
-  for (const address of clones) {
+  const added = newSubmodules.flatMap((address) => (goesOnFromParent(address) ? parents.flatMap(({ addresses }) => addresses.map((parent) => fromParent(parent, address))) : [address]));
+  for (const address of [...clones, ...added]) {
     const place = readServerAddress(whereTo(address, names));
     if (place) known.push({ ...place, canPush: false, folder: trusted });
   }
@@ -142,7 +148,7 @@ export function repositoriesFor(folders: readonly string[], clones: readonly str
       const list = join(top, '.gitmodules');
       if (seen.has(top) || !existsSync(list)) return;
       seen.add(top);
-      const all = [...valuesOf(list, /^submodule\.[^]+\.url$/), ...own].flatMap((address) => (/^\.\.?\//.test(address) ? above.map((parent) => fromParent(parent, address)) : [address]));
+      const all = [...valuesOf(list, /^submodule\.[^]+\.url$/), ...own].flatMap((address) => (goesOnFromParent(address) ? above.map((parent) => fromParent(parent, address)) : [address]));
       for (const address of all) {
         const place = readServerAddress(whereTo(address, names));
         if (place && known.some((one) => one.canPush && isSameServer(one, place))) found.push({ ...place, canPush: false, folder: top });

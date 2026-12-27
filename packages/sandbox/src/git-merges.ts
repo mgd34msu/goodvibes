@@ -98,6 +98,7 @@ export function mergeScript(
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
     forGit: { reads: [joins], writes: [], pipes: [joins] },
+    isAwaited: true,
   });
   const start = Buffer.from(cmd.map(quote).join(' ')).toString('latin1');
   return { script: `exec ${start} ${programs.map((program) => quote(commandWith(program))).join(' ')}\n`, release, keepFor };

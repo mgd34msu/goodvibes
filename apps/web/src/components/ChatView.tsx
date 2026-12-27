@@ -76,6 +76,7 @@ import {
   useDriverState,
   useElsewhereLine,
   useHasCursor,
+  useIsSessionCurrent,
   useIsSessionLoaded,
   useIsStopping,
   useOlderMessageCount,
@@ -146,12 +147,16 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { FromHere, MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import type { OpenedChat, SentAgain } from './ReadOut.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 import { useChatVoice } from './useChatVoice.ts';
 
+const ReadOut = lazy(() =>
+  import('./ReadOut.tsx').then((m) => ({ default: m.ReadOut })),
+);
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
 );
@@ -186,6 +191,12 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
+/** A message that was sent in the place of an earlier one. `session` is the copy of the chat it went to, when it went to one. */
+interface Resent {
+  readonly messageId?: string | undefined;
+  readonly session?: SessionRecord | undefined;
+}
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
   readonly isStopping: boolean;
@@ -269,6 +280,7 @@ export function ChatView(props: {
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
   const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
+  const isCurrent = useIsSessionCurrent(effectiveStore, activeSessionId);
   const isFirstConnecting = useClientStore(effectiveStore, (known) =>
     known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
@@ -427,6 +439,17 @@ export function ChatView(props: {
   const [retryingTurn, setRetryingTurn] = useState(false);
   const branchActionInFlightRef = useRef(false);
   const branchActionGenRef = useRef(0);
+  const sentAgainRef = useRef<SentAgain | undefined>(undefined);
+  /** Kept here because the part that reads out may be there later than the first reply. */
+  const openedRef = useRef<OpenedChat | undefined>(undefined);
+  if (openedRef.current?.chatId !== activeSessionId) {
+    openedRef.current = activeSessionId !== undefined && (isFresh || isCurrent) ? {
+      chatId: activeSessionId,
+      switchedAt: effectiveStore.getSnapshot().switchedAtCursorBySession?.[activeSessionId],
+      messages: isFresh ? [] : storeMessages,
+      notes: isFresh ? [] : storeNotes,
+    } : undefined;
+  }
   const [branchActionBusy, setBranchActionBusy] = useState(false);
   const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
@@ -1165,8 +1188,8 @@ export function ChatView(props: {
    */
   const resend = (
     { id: messageId, content }: Pick<MessageRecord, 'id' | 'content'>, inCopy: boolean, idempotencyKey = newIdempotencyKey(),
-  ): Promise<{ readonly session?: SessionRecord }> =>
-    callWithStepUp<{ readonly session?: SessionRecord }>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
+  ): Promise<Resent> =>
+    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
       .catch((err: unknown) => {
         throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
       });
@@ -1186,7 +1209,7 @@ export function ChatView(props: {
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const { session: branch } = await resend(
+      const { session: branch, messageId } = await resend(
         sent ? { id: message.id, content: withOtherText(message.content, sent.text.trim()) } : message,
         true,
         sent?.key,
@@ -1195,7 +1218,10 @@ export function ChatView(props: {
       if (sent) endEdited(message.id, sent.text);
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       // Another chat that was opened meanwhile stays open
-      if (branch && activeSessionIdRef.current === reqSessionId) onSelectSession(branch.id, { freshlyCreated: true });
+      if (branch && activeSessionIdRef.current === reqSessionId) {
+        sentAgainRef.current = { chatId: branch.id, messageId };
+        onSelectSession(branch.id, { freshlyCreated: true });
+      }
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
@@ -1500,7 +1526,6 @@ export function ChatView(props: {
       <section
         ref={scroll.boxRef}
         className="gv-chat-scroll"
-        aria-live="polite"
         onScroll={() => {
           scroll.onScroll();
           history.loadNearTop();
@@ -1751,6 +1776,9 @@ export function ChatView(props: {
         })()}
       </div>
       </section>
+      <Suspense fallback={null}>
+        <ReadOut store={effectiveStore} chatId={activeSessionId} isCurrent={isFresh || isCurrent} openedRef={openedRef} sentAgainRef={sentAgainRef} />
+      </Suspense>
 
       {programTrouble && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">

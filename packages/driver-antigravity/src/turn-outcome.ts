@@ -3,14 +3,15 @@
  * well, and now and then it does not answer a finished one at all. Its own log of the conversation, an
  * SQLite file, has the truth: every step is a row, and the last one tells.
  */
-import { Database } from 'bun:sqlite';
-import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import type { Database } from 'bun:sqlite';
+import { closeSync, lstatSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { AcpPromptFailure, AcpPromptWatch } from '@goodvibes/driver-acp';
 import { byteFields } from '@goodvibes/driver-core/protobuf';
 import { limitReached, modelFailure } from './model-error.ts';
+import { inOwnFolder, openFileIn, readEnd } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
-import { conversationDatabase } from './session-files.ts';
+import { conversationDatabase, openConversation } from './session-files.ts';
 
 /** `agy`'s numbers for the kinds of steps, and for a step that is done. */
 const STEP = { message: 14, answer: 15, error: 17 } as const;
@@ -36,7 +37,7 @@ interface Step {
 type Row = Readonly<Record<string, unknown>>;
 
 function read<T>(path: string, query: (log: Database) => T): T | undefined {
-  const log = new Database(path, { readonly: true });
+  const log = openConversation(path);
   try {
     log.exec('PRAGMA busy_timeout = 100');
     const columns = log.query<{ n: number }, []>("SELECT count(*) AS n FROM pragma_table_info('steps')").get()?.n ?? 0;
@@ -73,7 +74,7 @@ class PromptWatch implements AcpPromptWatch {
   private readonly isSteer: boolean;
 
   constructor(
-    private readonly paths: Pick<AntigravityProfilePaths, 'geminiDir' | 'appDataDir'>,
+    private readonly paths: Pick<AntigravityProfilePaths, 'profileDir' | 'appDataDir'>,
     private readonly sessionId: string,
     turnStart: PromptWatch | undefined,
   ) {
@@ -88,13 +89,8 @@ class PromptWatch implements AcpPromptWatch {
     this.turnBegan = first && (first.file === undefined || first.file === this.sentAt?.file) ? first : this.sentAt;
   }
 
-  private log(): { readonly path: string; readonly id: string } | undefined {
-    const found = conversationDatabase(this.paths, this.sessionId);
-    return found && { path: found.path, id: `${found.info.dev}:${found.info.ino}` };
-  }
-
   private mark(): Mark | undefined {
-    const log = this.log();
+    const log = conversationDatabase(this.paths, this.sessionId);
     if (!log) {
       // Something else in its place, such as a link, is not this conversation's log.
       const isTaken = lstatSync(join(this.paths.appDataDir, 'conversations', `${this.sessionId}.db`), { throwIfNoEntry: false });
@@ -105,15 +101,15 @@ class PromptWatch implements AcpPromptWatch {
 
   outcome(stopReason: string, isUnanswered = false): AcpPromptFailure | 'completed' | undefined {
     const { sentAt, turnBegan } = this;
-    const log = sentAt && this.log();
     const writtenJustNow = !isUnanswered;
     let ending: { readonly error: string; readonly hadAnswered: boolean } | 'whole' | undefined;
-    if (log && turnBegan && (sentAt.file === undefined || sentAt.file === log.id)) {
-      try {
+    try {
+      const log = sentAt && conversationDatabase(this.paths, this.sessionId);
+      if (log && turnBegan && (sentAt.file === undefined || sentAt.file === log.id)) {
         ending = read(log.path, (db) => this.ending(db, sentAt.step, turnBegan.step));
-      } catch {
-        // Locked or broken: as if there were no log.
       }
+    } catch {
+      // Locked or broken: as if there were no log.
     }
     const error = typeof ending === 'object' ? ending : undefined;
     // `agy` refuses a prompt for one reason only.
@@ -146,7 +142,7 @@ class PromptWatch implements AcpPromptWatch {
 }
 
 export function watchAntigravityPrompt(
-  paths: Pick<AntigravityProfilePaths, 'geminiDir' | 'appDataDir'>,
+  paths: Pick<AntigravityProfilePaths, 'profileDir' | 'appDataDir'>,
   sessionId: string,
   turnStart: AcpPromptWatch | undefined,
 ): AcpPromptWatch {
@@ -158,16 +154,18 @@ const DISK_FULL_EXIT = 2;
 const LOG_TAIL_BYTES = 256 * 1024;
 
 /** Why `agy` ended by itself, when its log file says that the disk is full. */
-export function antigravityDiskFull(exitCode: number | undefined, logFile: string): Error | undefined {
+export function antigravityDiskFull(
+  exitCode: number | undefined,
+  { profileDir }: Pick<AntigravityProfilePaths, 'profileDir'>,
+  logFile: string,
+): Error | undefined {
   if (exitCode !== DISK_FULL_EXIT) return undefined;
-  let tail = '';
+  let tail: string;
   let file: number | undefined;
   try {
-    file = openSync(logFile, 'r');
-    const { size } = lstatSync(logFile);
-    const bytes = Buffer.alloc(Math.min(size, LOG_TAIL_BYTES));
-    readSync(file, bytes, 0, bytes.length, size - bytes.length);
-    tail = bytes.toString('utf8');
+    file = inOwnFolder(profileDir, dirname(logFile), (folder) => openFileIn(folder, basename(logFile)));
+    if (file === undefined) return undefined;
+    tail = readEnd(file, LOG_TAIL_BYTES).end.toString('utf8');
   } catch {
     return undefined;
   } finally {

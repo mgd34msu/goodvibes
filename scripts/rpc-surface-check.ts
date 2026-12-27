@@ -374,6 +374,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'hooks.stop': 'ui',
   'hooks.traces': 'internal',
   'hooks.update': 'ui',
+  'jira.issueTypes.list': 'ui',
   'jira.issues.create': 'ui',
   'jira.issues.search': 'ui',
   'jira.issues.transition': 'agent',

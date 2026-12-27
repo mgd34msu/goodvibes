@@ -21,12 +21,17 @@ export interface Route {
   /** What one message holds, counted by `sizeOf`. Without it every text goes out whole. */
   readonly limit?: number | undefined;
   readonly sizeOf?: ((text: string) => number) | undefined;
+  /** Before a message is sent, and before `onMessage`: keeps what `isThere` needs to find it. */
+  goesOut?(id: string): void;
   /**
    * The same message has the same `id` each time. Throws when no answer came. After `stop` none is waited for any more.
    * `end` says that GoodVibes ends, which only a service that takes a message line by line has to look at.
    */
   send(message: string, id: string, stop: AbortSignal | undefined, end: AbortSignal): Promise<Sent>;
-  /** Whether the service has a message that was sent at `since` or later; undefined when it doesn't tell. */
+  /**
+   * Whether the service has a message that was sent at `since` or later; undefined when it doesn't tell. Throws when it
+   * could not be asked, and is asked again then.
+   */
   isThere?(message: string, id: string, since: number): Promise<boolean | undefined>;
   /** So long the service makes no second message when one with the same `id` comes again. */
   readonly onceForMs?: number | undefined;
@@ -66,7 +71,7 @@ export const AGAIN_AFTER_MS: readonly number[] = [2_000, 8_000];
 /** When a service takes no more for the moment and doesn't say until when. */
 const FIRST_PAUSE_MS = 4_000;
 /** When it wants to be left alone for longer, the user is told and the text is kept. */
-const LONGEST_PAUSE_MS = 5 * 60_000;
+export const LONGEST_PAUSE_MS = 5 * 60_000;
 /** A service that finds a message of this size too long does not say what it means. */
 const SMALLEST = 100;
 /** When GoodVibes ends, an answer is still waited for so long. One that works gives it by then, and a silent one doesn't hold up the end. */
@@ -162,7 +167,17 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
     const id = idOf(onceId, rest);
     if (triedAt !== undefined) {
       const asked = route.isThere?.(message, id, triedAt);
-      const isThere = asked && await atLast(asked, givenUp, 0).catch(() => undefined);
+      let isThere: boolean | undefined;
+      try {
+        isThere = asked && await atLast(asked, givenUp, 0);
+      } catch {
+        const wait = AGAIN_AFTER_MS[tries];
+        if (wait !== undefined && !stop?.aborted && !end.aborted) {
+          tries += 1;
+          await pause(wait, [stop, end]);
+          continue;
+        }
+      }
       if (isThere) {
         goOnWith(next);
         continue;
@@ -173,6 +188,7 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
       mayRepeat = false;
     }
     const begunAt = Date.now();
+    route.goesOut?.(id);
     options.onMessage?.(rest, triedAt ?? begunAt);
     let sent: Sent;
     try {

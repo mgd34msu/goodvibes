@@ -22,7 +22,8 @@ import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, acco
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
-import { saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
+import { numberRowOf, saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
+import { TelegramDelivery, TelegramSends } from './telegram-sends.ts';
 import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TELEGRAM_WAIT_S, TelegramTurn } from './telegram-turn.ts';
 import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './earlier-fetches.ts';
 import { HeardChannels } from './heard.ts';
@@ -326,6 +327,9 @@ function assertValidTelegramToken(token: string): string {
   return clean;
 }
 
+/** The ID of the bot, which its token begins with. */
+const telegramBotOf = (token: string): string => token.slice(0, token.indexOf(':'));
+
 function updateIdOf(update: unknown): number | undefined {
   return UpdateSchema.safeParse(update).data?.update_id;
 }
@@ -597,6 +601,7 @@ export class ChannelManager implements MessageTaker {
   private readonly telegramTurn = new TelegramTurn();
   private readonly earlierFetches = new EarlierFetches();
   private readonly telegramNumbers = new Map<string, TelegramNumbers>();
+  private readonly telegramSends: TelegramSends;
   /** What has been heard from Telegram; 'unknown' when another machine has asked since, undefined when nobody has since the start. */
   private telegramHeard: HeardUpTo | 'unknown' | undefined;
   /** When this installation was updated from 4.4.0 or an earlier version. */
@@ -665,6 +670,7 @@ export class ChannelManager implements MessageTaker {
       "SELECT applied_at AS at FROM schema_migrations WHERE namespace = 'mod-channels-profiles' AND version = 5",
     ).get()?.at ?? 0;
     this.offsets = new DurableChannelOffsetStore(this.db);
+    this.telegramSends = new TelegramSends(this.db, this.offsets);
     this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db);
     this.dlq = new ChannelDeadLetterStore(this.db);
     this.dedup = new InboundMessageDedup(this.db);
@@ -978,6 +984,7 @@ export class ChannelManager implements MessageTaker {
     this.waiting.removeOf(id);
     this.delegatedReviews.deleteByChannel(id);
     this.offsets.deleteOffset(id);
+    this.telegramSends.deleteByChannel(id);
     this.health.deleteByChannel(id);
     this.db.query('DELETE FROM mod_channel_messages WHERE channel_id = ?').run(id);
     this.changed();
@@ -1124,7 +1131,7 @@ export class ChannelManager implements MessageTaker {
   }
 
   private setTelegramBot(token: string): string {
-    const botId = token.slice(0, token.indexOf(':'));
+    const botId = telegramBotOf(token);
     if (botId !== this.telegramBotId) {
       this.telegramBotId = botId;
       this.earlierFetches.clear();
@@ -1304,9 +1311,8 @@ export class ChannelManager implements MessageTaker {
     return said;
   }
 
-  /** The messages of a Telegram bot are numbered in one row, except in the supergroups, which have a row of their own each. */
   private numbersIn(chatId: string): TelegramNumbers {
-    const row = chatId.startsWith('-100') ? chatId : '';
+    const row = numberRowOf(chatId);
     const numbers = this.telegramNumbers.get(row) ?? new TelegramNumbers();
     this.telegramNumbers.set(row, numbers);
     return numbers;
@@ -2276,7 +2282,14 @@ export class ChannelManager implements MessageTaker {
         })
       : {};
     if (!isCurrent()) return undefined;
-    return Array.isArray(body.result) ? body.result : [];
+    const updates: readonly unknown[] = Array.isArray(body.result) ? body.result : [];
+    // What goes out from now on has a higher number than these.
+    const newest = new Map(updates.flatMap((update) => {
+      const { message } = NumberedUpdateSchema.safeParse(update).data ?? {};
+      return message ? [[String(message.chat.id), message.message_id] as const] : [];
+    }));
+    for (const [chatId, number] of newest) this.telegramSends.saw({ botId: telegramBotOf(token), chatId }, number);
+    return updates;
   }
 
   /**
@@ -3439,10 +3452,31 @@ export class ChannelManager implements MessageTaker {
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
+        const chat = { botId: telegramBotOf(token), chatId: telegramChatId };
+        const place = `telegram:${chat.botId}:${telegramChatId}`;
+        const { sharing } = this.options ?? {};
+        const sends = this.telegramSends;
+        const telegram = new TelegramDelivery({
+          sends,
+          numbers: this.numbersIn(telegramChatId),
+          chat,
+          ask: this.askingTelegram(token),
+          isAnother: async (number) => {
+            const known = { place, id: telegramMessageId(number) };
+            return this.isTaken(known) || await sharing?.isKnown(known) === true;
+          },
+          onArrived: (number, from) => {
+            if (!sharing?.isShared(place)) return;
+            this.noteSent(profile, telegramMessageId(number));
+            this.numbersIn(telegramChatId).sent(number, { chatId: telegramChatId, from, to: Date.now() });
+          },
+        });
+        let isFirstTry = false;
         route = {
           service,
           limit: TELEGRAM_CHARS,
-          send: async (message, _id, stop) => {
+          goesOut: (id) => { isFirstTry = sends.goesOut(id, profile.id, chat); },
+          send: async (message, id, stop) => {
             const from = Date.now();
             const resp = await post(
               `https://api.telegram.org/bot${token}/sendMessage`,
@@ -3450,15 +3484,16 @@ export class ChannelManager implements MessageTaker {
               JSON.stringify({ chat_id: telegramChatId, text: message }),
               stop,
             );
-            const place = placeOf(profile.kind, profile.target, this.telegramBotId);
-            if (!resp.ok || place === undefined || !this.options?.sharing?.isShared(place)) return sentOf(resp, TELEGRAM_STATUSES);
-            const number = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result.message_id;
-            if (number !== undefined) {
-              this.noteSent(profile, telegramMessageId(number));
-              this.numbersIn(telegramChatId).sent(number, { chatId: telegramChatId, from, to: Date.now() });
+            if (!resp.ok) {
+              if (isFirstTry && resp.status < 500) sends.forget(id);
+              return sentOf(resp, TELEGRAM_STATUSES);
             }
+            const number = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result.message_id;
+            // It has arrived, whatever comes of the rest.
+            if (number !== undefined) await telegram.arrived(message, id, number, from, stop).catch(() => {});
             return {};
           },
+          isThere: (message, id, since) => telegram.isThere(message, id, since),
         };
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');

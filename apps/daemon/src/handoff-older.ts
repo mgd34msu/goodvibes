@@ -370,7 +370,7 @@ export async function chatFromOlder(dataDir: string, sent: unknown): Promise<Cha
   const envelope = chatIn(OlderEnvelopeSchema, 'bundle' in sent ? sent : { bundle: sent });
   const { bundle, targetProjectId, folders: sentFolders, warnings = [] } = envelope;
   if (bundle.git && !sentFolders) {
-    throw new Error('GoodVibes on the computer the session comes from is too old to send files along. Update it there, then send the session again.');
+    throw new Error('GoodVibes on the computer the chat comes from is too old to send files along. Update it there, then move the chat again.');
   }
   const files: FileOfChat[] = [];
   let folders: HandoffFolders | undefined;

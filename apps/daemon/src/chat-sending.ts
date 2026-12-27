@@ -396,19 +396,19 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     if (moving.isTold || moving.isUnderWay) note(moving.sessionId, text, tone);
   };
   const stays = ({ shown: { to, isTakenIn } }: Moving): string => (isTakenIn
-    ? `This session does not move to ${to}. It was being taken in there just then, so look whether it is there as well.`
-    : `This session does not move to ${to}.`);
+    ? `This chatdoes not move to ${to}. It was being taken in there just then, so look whether it is there as well.`
+    : `This chatdoes not move to ${to}.`);
 
   const follow = async (wanted: ChatMove, moving: Moving, call: RpcCall | undefined): Promise<MovedChat> => {
     const { to } = wanted;
     const stop = (): void => {
-      if (!moving.isThere) moving.stop.abort(shutdown.aborted ? shutdown.reason : new StoppedError('The session stays here.'));
+      if (!moving.isThere) moving.stop.abort(shutdown.aborted ? shutdown.reason : new StoppedError('The chat stays here.'));
     };
     shutdown.addEventListener('abort', stop, { once: true });
     call?.signal.addEventListener('abort', stop, { once: true });
     try {
       const moved = await run(wanted, moving, call);
-      end(moving, [`This session moved to ${to}.`, ...moved.warnings].join('\n'));
+      end(moving, [`This chatmoved to ${to}.`, ...moved.warnings].join('\n'));
       return moved;
     } catch (err) {
       // The next start says that it is still here.
@@ -418,7 +418,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
         throw moving.stop.signal.reason;
       }
       const why = whyNotTaken(err);
-      end(moving, `This session could not move to ${to}: ${why}`, 'error');
+      end(moving, `This chatcould not move to ${to}: ${why}`, 'error');
       throw new Error(why);
     } finally {
       shutdown.removeEventListener('abort', stop);
@@ -431,26 +431,26 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const { sessionId, to } = wanted;
     assertCanMove(sessionId);
     const before = moves.get(sessionId);
-    if (before?.isUnderWay) throw new Error(`This session is on its way to ${before.shown.to} already.`);
+    if (before?.isUnderWay) throw new Error(`This chatis on its way to ${before.shown.to} already.`);
     const waits = isWorking(sessionId);
     const moving: Moving = {
       sessionId, stop: new AbortController(), shown: { to, isWaiting: waits }, shownAt: -Infinity, isUnderWay: false, isTold: waits, isThere: false,
     };
     moves.set(sessionId, moving);
-    before?.stop.abort(new StoppedError(`This session moves to ${to} now.`));
+    before?.stop.abort(new StoppedError(`This chatmoves to ${to} now.`));
     keep();
-    if (waits && before?.shown.to !== to) note(sessionId, `This session moves to ${to} as soon as the work in it is finished.`);
+    if (waits && before?.shown.to !== to) note(sessionId, `This chatmoves to ${to} as soon as the work in it is finished.`);
     return { waits, moved: follow(wanted, moving, waits ? undefined : call) };
   };
 
   for (const [sessionId, { to }] of Object.entries(sink.getSetting<Readonly<Record<string, ShownMove>>>(MOVING_KEY, {}))) {
-    note(sessionId, `GoodVibes was restarted before this session could move to ${to}. It is still here: send it again.`, 'error');
+    note(sessionId, `GoodVibes was restarted before this chat could move to ${to}. It is still here: move it again.`, 'error');
   }
   keep();
   sink.subscribe(({ event }) => {
     if (event.type !== 'session.deleted') return;
     const moving = moves.get(event.sessionId);
-    if (moving && !moving.isThere) moving.stop.abort(new StoppedError('The session was deleted.'));
+    if (moving && !moving.isThere) moving.stop.abort(new StoppedError('The chat was deleted.'));
     else void tidy(event.sessionId).catch(() => {});
   });
 
@@ -461,7 +461,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       const moving = moves.get(sessionId);
       if (!moving || moving.isThere) return false;
       end(moving, stays(moving));
-      moving.stop.abort(new StoppedError('The session stays here.'));
+      moving.stop.abort(new StoppedError('The chat stays here.'));
       return true;
     },
   };

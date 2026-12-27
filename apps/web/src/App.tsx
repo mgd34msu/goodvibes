@@ -404,7 +404,7 @@ export function App() {
       aboutToChange();
       toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3500);
+    }, Math.max(3_500, message.length * 60)); // as long as it takes to read
     toastTimersRef.current.set(id, timer);
   }, []);
   useEffect(() => tellOfClicks(notify), [notify]);

@@ -59,7 +59,15 @@ const MOD_CI_WATCH_V4_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN newest_
 /** The runs whose failure is known. A watch from before that is failing learns the present one with the next answer. */
 const MOD_CI_WATCH_V5_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failed_runs_json TEXT;';
 
-const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+/** Since when there have been no checks, whether the branch was seen there, and why the watch has ended without everything having passed. */
+const MOD_CI_WATCH_V6_DDL = `
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN waits_since INTEGER;
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN was_there INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN ended_by TEXT;
+  UPDATE mod_ci_watch_targets SET was_there = 1 WHERE last_status != 'pending';
+`;
+
+const CI_WATCH_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
   ['last_job_log_excerpt', 'TEXT'],
@@ -119,6 +127,14 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CI_WATCH_V5_DDL,
     up(db: Database): void {
       db.exec(MOD_CI_WATCH_V5_DDL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_ci_watch_v6_ends_by_itself',
+    checksumSource: MOD_CI_WATCH_V6_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V6_DDL);
     },
   },
 ];

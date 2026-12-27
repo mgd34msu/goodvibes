@@ -40,8 +40,9 @@ import {
   type RunOfCheck,
 } from '@goodvibes/sandbox';
 import { commitStaged, execHardenedGit, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import { type AnswerForMarks, BRANCHES_AT_ONCE, isNeverAnswered, marksIn, questionForMarks } from './branch-marks.ts';
 import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
-import { GITHUB_COM, type GitHubServer, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
+import { GITHUB_COM, type GitHubServer, questionAddress, readGitHubAddress, type SavedKeys, serverInForce } from './server.ts';
 
 export { ForgeGitHardeningError };
 
@@ -607,6 +608,8 @@ export class GitHubForgeService {
   private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   private readonly useBubblewrap: boolean;
   private readonly workflows = new Map<string, string>();
+  /** The repositories, each with the token, that GitHub tells no marks of. */
+  private readonly withoutMarks = new Set<string>();
 
   constructor(private readonly options: GitHubForgeOptions = {}) {
     this.given = options.apiBaseUrl !== undefined ? readGitHubAddress(options.apiBaseUrl) : options.token !== undefined ? GITHUB_COM : undefined;
@@ -726,7 +729,7 @@ export class GitHubForgeService {
   }
 
   private async requestJsonWithHeaders<T>(
-    path: string,
+    path: string | ((access: GitHubAccess) => string),
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
     label: string,
     maxBytes = MAX_GITHUB_RESPONSE_BYTES,
@@ -735,7 +738,7 @@ export class GitHubForgeService {
     const { token } = access;
     const to = this.fetchImpl === fetch || this.dnsLookupFn !== undefined ? await this.destinationOf(access) : undefined;
     try {
-      const resp = await requestFromService('GitHub', new URL(`${access.apiBaseUrl}${path}`), {
+      const resp = await requestFromService('GitHub', new URL(typeof path === 'string' ? `${access.apiBaseUrl}${path}` : path(access)), {
         method: init.method ?? 'GET',
         headers: this.headers(token),
         body: init.body,
@@ -985,6 +988,30 @@ export class GitHubForgeService {
     const commits = await this.unlessForbidden(() => this.requestJson<Array<{ sha?: string }>>(
       `${repository}/commits?sha=${encodeURIComponent(ref)}&per_page=1`, {}, 'GitHub commits'));
     return commits?.[0]?.sha;
+  }
+
+  /**
+   * A mark for each of these branches, all of them asked for at once: it is another one as soon as the branch or
+   * anything about its checks has changed. One without a mark has to be asked for by itself: it is no branch there, or
+   * GitHub doesn't tell, as without a token.
+   */
+  async marksOfBranches(owner: string, repo: string, branches: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    const { token } = this.access();
+    if (token === undefined) return new Map();
+    const asker = Bun.hash(`${token} ${owner}/${repo}`).toString(36);
+    if (this.withoutMarks.has(asker)) return new Map();
+    const parts = Array.from({ length: Math.ceil(branches.length / BRANCHES_AT_ONCE) }, (_, at) => branches.slice(at * BRANCHES_AT_ONCE, (at + 1) * BRANCHES_AT_ONCE));
+    const found = await Promise.all(parts.map(async (part) => {
+      const body = questionForMarks(safeSlug(owner, 'owner'), safeSlug(repo, 'repo'), part);
+      const { data: answer } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body }, 'GitHub branches')
+        .catch((err: unknown) => {
+          if (err instanceof GitHubForbiddenError) this.withoutMarks.add(asker);
+          throw err;
+        });
+      if (isNeverAnswered(answer)) this.withoutMarks.add(asker);
+      return marksIn(answer, part);
+    }));
+    return new Map(found.flat().map(([branch, mark]) => [branch, `${asker} ${mark}`]));
   }
 
   /** The workflow file as it was for the commit of the run, which never changes. */

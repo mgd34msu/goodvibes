@@ -1059,6 +1059,7 @@ export function createDefaultOptInCatalog(deps: {
               ...(pl.webUrl ? { detailsUrl: pl.webUrl } : {}),
               ...(pl.mergeRequest !== undefined ? { mergeRequest: pl.mergeRequest } : {}),
               ...(pl.startedBy !== undefined ? { startedBy: pl.startedBy } : {}),
+              ...(pl.isLeftOver ? { isLeftOver: true as const } : {}),
             };
           });
         }
@@ -1119,6 +1120,10 @@ export function createDefaultOptInCatalog(deps: {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
             newestCommit,
+            marksOfBranches: async (owner, repo, branches) => {
+              await warmExternalSecrets();
+              return githubForge.marksOfBranches(owner, repo, branches);
+            },
             sessions: deps.ciRepairSessions,
             forgeAddresses: deps.forgeAddresses,
           },

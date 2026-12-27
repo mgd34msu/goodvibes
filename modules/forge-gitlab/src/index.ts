@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  BranchNotThereError,
   cantBe,
   cantBeRead,
   chatsOf,
@@ -67,6 +68,8 @@ export interface GitLabWatchedPipeline extends GitLabPipelineCheck {
   readonly failedAt?: string | undefined;
   /** The number of the first pipeline, for one that it or one of those has started. */
   readonly startedBy?: number | undefined;
+  /** Its branch has been deleted, and nothing of it runs any more. */
+  readonly isLeftOver?: true | undefined;
 }
 
 export interface GitLabIssue {
@@ -164,6 +167,8 @@ const MAX_KNOWN_ENDS = 500;
 const MAX_KNOWN_CONFIGURATIONS = 20;
 /** GitLab lets a pipeline start others, and those once more. */
 const MAX_STARTED_DEPTH = 2;
+/** Nothing happens in a pipeline like this until somebody presses something. */
+const RUNS_NO_MORE: ReadonlySet<string> = new Set(['success', 'failed', 'canceled', 'skipped', 'manual']);
 
 export class GitLabForgeService {
   private readonly pipelineEnds = new Map<string, string>();
@@ -331,10 +336,11 @@ export class GitLabForgeService {
   /**
    * The pipelines that decide on a branch: the newest of the branch itself and of each open merge request from it, as
    * far as they ran for its latest commit, and what these have started. The same for a merge request. Without one for
-   * that commit there are none yet.
+   * that commit there are none yet. Of a branch that has been deleted, the last ones are all there is to go by.
    */
   async decidingPipelines(projectPath: string, of: { readonly ref: string; readonly mergeRequest?: number | undefined }): Promise<GitLabWatchedPipeline[]> {
-    const first = await this.pipelinesFor(projectPath, of);
+    const { pipelines: first, goneBranch } = await this.pipelinesFor(projectPath, of);
+    if (goneBranch !== undefined && first.length === 0) throw new BranchNotThereError('GitLab', goneBranch);
     const started = await Promise.all(first.map(async ({ id: startedBy, mergeRequest, ...pipeline }) => {
       const commit = pipeline.commit ?? pipeline.sha;
       const own = await this.pipelinesStartedBy(projectPath, { ...pipeline, id: startedBy });
@@ -344,6 +350,7 @@ export class GitLabForgeService {
       ...pipeline,
       commit: pipeline.commit ?? pipeline.sha,
       failedAt: ['failed', 'canceled'].includes(pipeline.status) ? await this.endOf(projectPath, pipeline) : undefined,
+      ...(goneBranch !== undefined && RUNS_NO_MORE.has(pipeline.status) ? { isLeftOver: true as const } : {}),
     })));
   }
 
@@ -398,35 +405,45 @@ export class GitLabForgeService {
     return merged;
   }
 
-  private async pipelinesFor(projectPath: string, of: { readonly ref: string; readonly mergeRequest?: number | undefined }): Promise<GitLabWatchedPipeline[]> {
+  private async pipelinesFor(
+    projectPath: string,
+    of: { readonly ref: string; readonly mergeRequest?: number | undefined },
+  ): Promise<{ readonly pipelines: readonly GitLabWatchedPipeline[]; readonly goneBranch?: string | undefined }> {
     const project = `/projects/${validateProjectPath(projectPath)}`;
     if (of.mergeRequest !== undefined) {
       const request = await this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests/${of.mergeRequest}`));
       if (isRecord(request)) {
         const branch = String(request['source_branch'] ?? '');
-        const [ofBranch, head] = isOwnBranch(request)
+        const isOwn = isOwnBranch(request);
+        const [ofBranch, head] = isOwn
           ? await Promise.all([this.newestPipeline(projectPath, { ref: branch }), this.latestCommit(project, branch)])
           : [];
-        return this.pipelinesOfRequest(project, request, ofBranch, head);
+        const pipelines = await this.pipelinesOfRequest(project, request, ofBranch, head);
+        return { pipelines, goneBranch: isOwn && head === undefined && await this.showsCommits(project) ? branch : undefined };
       }
       // One from a fork is listed in the other project, while its pipelines are here
       const newest = await this.newestPipeline(projectPath, { mergeRequest: of.mergeRequest });
-      return newest ? [newest] : [];
+      return { pipelines: newest ? [newest] : [] };
     }
     const [requests, ofBranch, head] = await Promise.all([
       this.unlessMissing(() => this.everyRow(`${project}/merge_requests`, { state: 'opened', source_branch: of.ref })),
       this.newestPipeline(projectPath, of),
       this.latestCommit(project, of.ref),
     ]);
+    const goneBranch = head === undefined && await this.showsCommits(project) ? of.ref : undefined;
     const own = (requests ?? []).filter(isOwnBranch);
     if (own.length > 0) {
       const found = await Promise.all(own.map((request) => this.pipelinesOfRequest(project, request, ofBranch, head)));
-      return [...new Map(found.flat().map((pipeline) => [pipeline.id, pipeline])).values()];
+      return { pipelines: [...new Map(found.flat().map((pipeline) => [pipeline.id, pipeline])).values()], goneBranch };
     }
-    // The branch is gone, after a merge for example: its last pipeline is all there is to go by.
-    if (head === undefined) return ofBranch ? [ofBranch] : [];
+    if (head === undefined) return { pipelines: ofBranch ? [ofBranch] : [], goneBranch };
     const elsewhere = await this.pipelinesOfRequestsElsewhere(project, head);
-    return [...(ofBranch?.sha === head ? [ofBranch] : []), ...elsewhere];
+    return { pipelines: [...(ofBranch?.sha === head ? [ofBranch] : []), ...elsewhere] };
+  }
+
+  /** GitLab says the same of a branch that is not there and of commits that the token may not read. */
+  private async showsCommits(project: string): Promise<boolean> {
+    return (await this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits?per_page=1`))) !== undefined;
   }
 
   /** The commit a branch or tag is at. */

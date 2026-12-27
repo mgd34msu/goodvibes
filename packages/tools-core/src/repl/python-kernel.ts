@@ -656,11 +656,11 @@ export class PythonPtcKernelManager {
         : {};
       active.hostToolCalls += 1;
       active.inFlightToolCalls += 1;
-      active.limit.callStarted(name);
+      active.limit.callStarted();
       session.toolCallCount += 1;
       const callEnded = (): void => {
         active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
-        active.limit.callEnded(name);
+        active.limit.callEnded();
       };
       void this.handleToolCallback(name, args, active.ctx).then(
         (res) => {
@@ -840,11 +840,7 @@ export class PythonPtcKernelManager {
       ctx.signal.addEventListener('abort', onAbort, { once: true });
 
       limit = new ScriptClock(timeoutMs, () => {
-        const calls = session.activeEval?.id === reqId ? session.activeEval.inFlightToolCalls : 0;
-        stop(
-          `Python PTC evaluation timed out after ${timeoutMs}ms and was stopped${calls > 0 ? ', and with it a tool call that was still running or waiting for approval' : ''}. The variables of this Python session are gone.`,
-          { timedOut: true },
-        );
+        stop(`Python PTC evaluation timed out after ${timeoutMs}ms and was stopped. The variables of this Python session are gone.`, { timedOut: true });
       });
 
       session.activeEval = {
@@ -1006,7 +1002,7 @@ export function createPythonPtcTool(
     inputSchema: z.object({
       code: z.string().min(1).describe('Python 3 source code to run in the persistent session kernel'),
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),
-      timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms, not counting the time calls to MCP servers take'),
+      timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms, not counting the time while a tool it called works or waits for approval'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),

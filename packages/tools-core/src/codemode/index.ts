@@ -342,7 +342,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
-        hardLimit?.callStarted(msg.name);
+        hardLimit?.callStarted();
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
@@ -380,7 +380,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-            hardLimit?.callEnded(msg.name);
+            hardLimit?.callEnded();
           });
       }
     };
@@ -542,7 +542,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
-      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time calls to MCP servers take (clamped to [1000, settings.timeoutMs])'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),

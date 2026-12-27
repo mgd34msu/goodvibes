@@ -124,6 +124,7 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           params,
           standalone: parsed.standalone,
           dataDir,
+          errOut,
           standaloneDaemonOptions: options.standaloneDaemonOptions,
         }),
       withDaemonRpc: <T>(fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>) =>
@@ -131,13 +132,14 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           {
             standalone: parsed.standalone,
             dataDir,
+            errOut,
             standaloneDaemonOptions: options.standaloneDaemonOptions,
           },
           fn,
         ),
       callRunningService: async <T>(method: string, params: Record<string, unknown>) =>
         (await runningService(dataDir))
-          ? { result: await invokeOneShotDaemonRpc<T>({ method, params, standalone: false, dataDir, requireLiveDaemon: true }) }
+          ? { result: await invokeOneShotDaemonRpc<T>({ method, params, standalone: false, dataDir, errOut, requireLiveDaemon: true }) }
           : undefined,
     });
   }

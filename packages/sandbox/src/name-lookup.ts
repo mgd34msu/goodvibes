@@ -6,6 +6,7 @@
  * takes longer than name servers do, those are asked from here as well, which holds no thread.
  */
 import { lookup } from 'node:dns/promises';
+import { isIP, type LookupFunction } from 'node:net';
 import { availableParallelism } from 'node:os';
 import { askNameServers, askServers, IPV4_RECORD } from './name-servers.ts';
 import { unrefTimer } from './spawn.ts';
@@ -132,6 +133,20 @@ export async function lookUpName(name: string, signal?: AbortSignal): Promise<Fo
     if (question.askers === 0) settle(question, () => {});
   }
 }
+
+/**
+ * For connections of `net` and `tls` to a name. Without it Bun asks the name servers itself, the ones of the network in which
+ * this program was started, and goes in a circle when nothing listens there, see `name-servers.ts`.
+ */
+export const lookUpForSocket: LookupFunction = (name, { all }, tell) => {
+  lookUpName(name).then((found) => {
+    const addresses = found.map(({ address }) => ({ address, family: isIP(address) }));
+    const [first] = addresses;
+    if (!first) tell(Object.assign(new Error('getaddrinfo ENODATA'), { code: 'ENODATA', syscall: 'getaddrinfo' }), '');
+    else if (all) tell(null, addresses);
+    else tell(null, first.address, first.family);
+  }, (err: Error) => tell(err, ''));
+};
 
 const ASK_FOR_NEW_NAME_MS = 500;
 /** So long each name server of the domain is waited for. */

@@ -20,7 +20,7 @@ export function FramedPreview({ url, isFromService, title, viewportMode }: Previ
   readonly isFromService: boolean;
 }) {
   const [isThere, setIsThere] = useState(false);
-  const isApart = !isFromService && new URL(url, window.location.href).origin !== window.location.origin;
+  const isApart = !isFromService && new URL(url).origin !== globalThis.location?.origin;
   return (
     <>
       {!isThere && <div className="gv-card gv-muted" role="status">Loading the page…</div>}

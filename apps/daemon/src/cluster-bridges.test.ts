@@ -486,7 +486,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(releasedChildren).toContain(child1Id);
       expect(daemon.fleet.getProcessNode(`sub_${child1Id}`)?.status).toBe('error');
       const child1Msgs = daemon.sink.listMessages(child1Id);
-      expect(child1Msgs.some((m) => m.role === 'assistant' && m.content.includes('disconnected'))).toBe(true);
+      expect(child1Msgs.findLast((m) => m.role === 'assistant')).toMatchObject({ deliveryState: 'failed', error: expect.stringContaining('could not be reached') });
 
       // 5. Spawn second remote delegated session -> partition & advance clock past heartbeat/lease timeout -> reconcileStaleWorkers cleans up!
       expect(workerCluster.emitHeartbeatNow()).toBe(true);

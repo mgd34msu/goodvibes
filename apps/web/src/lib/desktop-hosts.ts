@@ -200,16 +200,30 @@ export async function removeHost(host: SavedHost): Promise<void> {
 /**
  * A host has removed this computer. The key to it goes, unless another window has paired with it again. The host stays in
  * the list, to be paired with again.
+ * @param hasOtherWay it can still be reached over another connection
  * @param isLeft the window was on it and has gone to this computer
+ * @param sayAside for one that nobody has opened: the line of the window is for the host it is on or goes to, and several
+ * can have something to say when the app starts
  */
-export async function forgetRemovedHost(envId: string, token: string | undefined, isLeft: boolean): Promise<void> {
+export async function forgetRemovedHost(
+  envId: string,
+  token: string | undefined,
+  hasOtherWay: boolean,
+  isLeft: boolean,
+  sayAside?: (text: string) => void,
+): Promise<void> {
   const host = view.hosts.find(({ id }) => id === hostOfEnvironment(envId));
   if (!host) return;
   if ((await readKey(host).catch(() => undefined))?.token === token) forgetSealed(nameOfKey(host));
+  const text = removedBy(host, hasOtherWay);
+  if (sayAside) {
+    sayAside(text);
+    return;
+  }
   // The form for a new code says it too
   if (view.form) return;
   const where = isLeft ? 'This window is on this computer now.' : whereWindowIs();
-  showHosts({ note: { text: `${removedBy(host)} ${where}`, host, helps: 'pairing', isOfMove: isLeft } });
+  showHosts({ note: { text: `${text} ${where}`, host, helps: 'pairing', isOfMove: isLeft } });
 }
 
 export const accessOf = async (host: SavedHost) => accessWith(host, await readKey(host));
@@ -238,7 +252,7 @@ export async function openHost(pool: MultiEnvironmentConnectionPool, host: Saved
   if (isOpen && client === before) return envId;
   const call = connectOrFail(client, host.id).then(
     () => {
-      const named = withOwnName(host, client.getState().computerName);
+      const named = withOwnName(host, client.getState().computerName, () => view.hosts);
       if (named) {
         pool.registerEnvironment({ environmentId: envId, label: named.label, routes: access.routes, powerState: 'online' });
         void storeHost(named).catch(() => { /* It is stored the next time. */ });

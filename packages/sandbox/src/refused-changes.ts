@@ -1,7 +1,7 @@
 import { dlopen, FFIType, type Pointer } from 'bun:ffi';
 import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
 import { constants as osConstants } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ClosedNames } from './git-steps.ts';
 import { realPath, remembered } from './paths.ts';
 
@@ -24,15 +24,18 @@ let refusals: readonly string[] | undefined;
 /** How programs say that they weren't allowed to: in English, and in the language of this computer. */
 function wordsOfRefusal(): readonly string[] {
   if (refusals) return refusals;
-  const words = new Set(['permission denied']);
+  const isMac = process.platform === 'darwin';
+  // The sandbox of macOS says the second one.
+  const words = new Set(['permission denied', ...(isMac ? ['operation not permitted'] : [])]);
   try {
-    const { newlocale, strerror_l: errorIn } = dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+    const { newlocale, strerror_l: errorIn } = dlopen(isMac ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
       newlocale: { args: [FFIType.i32, FFIType.cstring, FFIType.ptr], returns: FFIType.ptr },
       strerror_l: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.cstring },
     }).symbols;
     // The bit for the language of messages is this one on Linux and on macOS alike. An empty name is what the variables say.
     const own = newlocale(1 << 5, Buffer.from('\0'), null);
-    if (own !== null) words.add(String(errorIn(osConstants.errno.EACCES, own as Pointer)).toLowerCase());
+    const { EACCES, EPERM } = osConstants.errno;
+    if (own !== null) for (const number of isMac ? [EACCES, EPERM] : [EACCES]) words.add(String(errorIn(number, own as Pointer)).toLowerCase());
   } catch {
     // Then it is recognised in English only.
   }
@@ -195,6 +198,16 @@ function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): reado
     const path = join(folder, name);
     return held.has(path) ? closedIn(path, held) : [path];
   });
+}
+
+/**
+ * What to tell when a program couldn't write to the settings of a repository itself, where only the `git` that stands first on
+ * `PATH` can save something in them: `files`.
+ */
+export function explainRefusedSettings(files: readonly string[], cwd: string, said: string): readonly string[] {
+  const named = new Set(said.split('\n').flatMap(namesIn).map((name) => resolve(cwd, name).replace(/\.lock$/, '')));
+  return files.filter((file) => named.has(file)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
+    + 'can be saved there, but only by a Git that is called by its name, as in `git branch --set-upstream-to`.');
 }
 
 /**

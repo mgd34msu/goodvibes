@@ -8,6 +8,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./agent-elsewhere": {
+      "types": "./src/agent-elsewhere.ts",
+      "default": "./src/agent-elsewhere.ts"
+    },
     "./board": {
       "types": "./src/board.ts",
       "default": "./src/board.ts"
@@ -36,9 +40,9 @@
       "types": "./src/file-head.ts",
       "default": "./src/file-head.ts"
     },
-    "./file-text": {
-      "types": "./src/file-text.ts",
-      "default": "./src/file-text.ts"
+    "./file-size": {
+      "types": "./src/file-size.ts",
+      "default": "./src/file-size.ts"
     },
     "./fleet-rows": {
       "types": "./src/fleet-rows.ts",

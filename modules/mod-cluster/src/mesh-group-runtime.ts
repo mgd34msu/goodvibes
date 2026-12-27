@@ -180,6 +180,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       state: {
         nodeId: this.nodeId,
         label: this.label,
+        hostName: this.label,
         version: this.version,
         identityPublicPem: nodeKeys.identityPublicPem,
         agreementPublicPem: nodeKeys.agreementPublicPem,
@@ -600,7 +601,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       origin: this.nodeId,
       state: {
         nodeId: candidateNodeId,
-        label: input.candidateLabel,
+        label: this.nameOnLettingIn(candidateNodeId, input.candidateLabel),
+        hostName: input.candidateLabel,
         version: input.candidateVersion,
         identityPublicPem: input.candidatePublicKeys.identityPublicPem,
         agreementPublicPem: input.candidatePublicKeys.agreementPublicPem,
@@ -1096,6 +1098,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         this.pendingPeerChallenges.delete(id);
         this.pendingOutboundClientChallenges.delete(id);
         this.pendingConfigSnapshotPeers.delete(id);
+        this.snapshotsOut.forget(id);
         this.fencingSyncEligiblePeers.delete(id);
         try {
           this.transport?.revokePeerAuth?.(id);
@@ -1241,6 +1244,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         }
       }
     }
+    if (!this.disposed && !this.isGroupTransitionInFlight() && !this.isMemberRevoked(this.nodeId)) this.resendConfigSnapshots();
     return { gen: staged.nextGen, delta: staged.delta };
   }
 

@@ -25,6 +25,7 @@ import { AddressCards } from './address-cards.ts';
 import { EarlierMachines, LEAD } from './earlier-machines.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupJoining } from './group-joining.ts';
+import { MAX_MACHINE_NAME_CHARS } from './machine-names.ts';
 import { MemberWorkers } from './member-workers.ts';
 import { MeshLinks } from './mesh-links.ts';
 import {
@@ -755,6 +756,13 @@ export class ClusterService {
     return isKnown;
   }
 
+  /** Gives a machine of the group a name, on all of its machines; without one it is called after its computer again. */
+  renameMachine(nodeId: string, name: string): string {
+    const given = this.workers.rename(nodeId, name);
+    this.tellChanged();
+    return given;
+  }
+
   removeWorker(nodeId: string): boolean {
     const name = this.workers.nameOfMember(nodeId);
     if (name !== undefined) {
@@ -915,6 +923,7 @@ const CLUSTER_CAPABILITIES = [
   'cluster.group.forget',
   'cluster.group.rotateKeys',
   'cluster.group.rename',
+  'cluster.group.renameMachine',
   'cluster.group.leave',
   'cluster.group.members',
   'cluster.authority.mutate',
@@ -1151,6 +1160,13 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           getService().group.renameGroup(p.name);
           return { ok: true };
         },
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.renameMachine',
+        riskClass: 'admin',
+        description: 'Give a machine of the group a name of its own, for all of its machines; an empty one calls it after its computer again',
+        inputSchema: z.object({ id: z.string().trim().min(1), name: z.string().trim().max(MAX_MACHINE_NAME_CHARS) }).strict(),
+        handler: async (p) => ({ name: getService().renameMachine(p.id, p.name) }),
       });
       ctx.registerRpc({
         method: 'cluster.group.leave',

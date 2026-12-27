@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isCalledAfter, isSameName, ownNameBeside } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
@@ -35,13 +36,16 @@ import {
   assertReplicableConfigSecretKey,
   classifyConfigPath,
   ConfigSnapshotTransfers,
-  encodeConfigSnapshotChunks,
+  cutConfigSnapshot,
   sealReplicatedSecretForMembers,
+  SNAPSHOT_FIRST_CHUNKS,
   type ConfigReplicaEntry,
   type ConfigReplicaState,
+  type ConfigSnapshotChunk,
   type HeldConfigEdit,
   type SealedConfigSecretBundle,
 } from './config-replication.ts';
+import { ConfigSnapshotsOut } from './config-snapshots-out.ts';
 import {
   CLUSTER_ROLE_NAMES,
   clusterRoleGate,
@@ -68,6 +72,7 @@ import {
   secretsMatch,
   signWithIdentity,
 } from './group-crypto.ts';
+import { hostNameIn, machineNamePath, withOwnNames, type GivenName } from './machine-names.ts';
 import {
   canonicalJson,
   ClusterKeyring,
@@ -139,6 +144,12 @@ export abstract class ClusterGroupStateBase {
   protected synced = false;
   protected snapshotTransfers: ConfigSnapshotTransfers;
   protected readonly pendingConfigSnapshotPeers = new Map<string, number>();
+  protected readonly snapshotsOut = new ConfigSnapshotsOut({
+    now: () => this.clock.now(),
+    keyGeneration: () => this.keyring.getCurrentGeneration(),
+    send: (chunk, nodeId) => this.sendConfigSnapshotChunk(chunk, nodeId),
+    sendCurrent: (nodeId) => { this.sendConfigSnapshot(nodeId); },
+  });
   protected readonly admissionFailures = new Map<string, number[]>();
   protected readonly admissionInFlight = new Map<string, number>();
   protected globalAdmissionFailures: number[] = [];
@@ -625,6 +636,7 @@ export abstract class ClusterGroupStateBase {
     this.globalAdmissionFailures = [];
     this.globalAdmissionInFlight = 0;
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     this.pendingLocalVersionBroadcast = false;
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
@@ -958,12 +970,9 @@ export abstract class ClusterGroupStateBase {
         ? localEntry.state.version
         : null;
     const isVersionCurrent = attestedVersion !== null && compareVersions(this.version, attestedVersion) <= 0;
-    // A name typed in when this machine was added to the group stays.
-    const shownLabel = localEntry.state.label;
-    const label = typeof shownLabel === 'string' && shownLabel.trim() && shownLabel !== this.nodeId && shownLabel !== this.formerLabel
-      ? shownLabel
-      : this.label;
-    if (isVersionCurrent && label === shownLabel) {
+    const hostName = typeof localEntry.state.hostName === 'string' ? localEntry.state.hostName : this.formerLabel ?? this.label;
+    const label = this.ownNameIn(localEntry, hostName);
+    if (isVersionCurrent && label === localEntry.state.label && hostName === this.label) {
       return;
     }
     if (localEntry.revision >= Number.MAX_SAFE_INTEGER) {
@@ -978,6 +987,7 @@ export abstract class ClusterGroupStateBase {
         ...localEntry.state,
         nodeId: this.nodeId,
         label,
+        hostName: this.label,
         version: isVersionCurrent ? attestedVersion : this.version,
         identityPublicPem: this.material.nodeKeys.identityPublicPem,
         agreementPublicPem: this.material.nodeKeys.agreementPublicPem,
@@ -996,6 +1006,49 @@ export abstract class ClusterGroupStateBase {
     } else {
       this.pendingLocalVersionBroadcast = true;
     }
+  }
+
+  /**
+   * What this machine stands in the group as, apart from a name the person has given it. That changes with the name of the
+   * computer, and when another machine has the name already; one that was typed in as it was let in stays.
+   */
+  private ownNameIn({ state: { label } }: AuthorityEntry, hostName: string): string {
+    if (typeof label !== 'string' || !label.trim() || label === this.nodeId || (hostName !== this.label && isCalledAfter(hostName, label))) {
+      return ownNameBeside(this.label, this.namesOfOthers(this.nodeId));
+    }
+    return this.givenName(this.nodeId) ? label : this.name;
+  }
+
+  /** What this machine is called: in its group, or after its computer while it is in none. */
+  get name(): string {
+    return this.nameAmong(this.isMemberRevoked(this.nodeId) ? [] : this.listMembers());
+  }
+
+  private nameAmong(members: readonly ClusterMemberView[]): string {
+    return members.find(({ nodeId, revoked }) => nodeId === this.nodeId && !revoked)?.label ?? this.label;
+  }
+
+  /** What a machine that is let in is called: as before, if it was in the group and that name is free. */
+  protected nameOnLettingIn(nodeId: string, hostName: string): string {
+    const others = this.namesOfOthers(nodeId);
+    const former = this.authority && this.listMembersFrom(this.authority).find((member) => member.nodeId === nodeId);
+    return former && former.hostName === hostName && !others.some((name) => isSameName(name, former.label))
+      ? former.label
+      : ownNameBeside(hostName, others);
+  }
+
+  /** What the other machines that are in the group are called now, and what they were called before the person named them. */
+  protected namesOfOthers(nodeId: string): string[] {
+    const stored = this.authority ? this.listMembersFrom(this.authority) : [];
+    return [...this.listMembers(), ...stored].filter((other) => !other.revoked && other.nodeId !== nodeId).map(({ label }) => label);
+  }
+
+  /** The name the person has given a machine, on any machine of the group. */
+  givenName(nodeId: string): GivenName | undefined {
+    const path = machineNamePath(nodeId);
+    const setting = this.heldEdits.get(path) ?? this.configState.entries[path];
+    if (!setting || setting.deleted || typeof setting.value !== 'string' || !setting.value.trim()) return undefined;
+    return { name: setting.value, givenAt: 'queuedAt' in setting ? setting.queuedAt : setting.updatedAt };
   }
 
   protected initElection(): void {
@@ -1171,6 +1224,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     try {
       transport?.setInboundAuthenticator?.(null);
@@ -1222,6 +1276,7 @@ export abstract class ClusterGroupStateBase {
         this.pendingPeerChallenges.delete(peerId);
         this.pendingOutboundClientChallenges.delete(peerId);
         this.pendingConfigSnapshotPeers.delete(peerId);
+        this.snapshotsOut.forget(peerId);
         this.fencingSyncEligiblePeers.delete(peerId);
         for (const fn of [...this.peerDisconnectListeners]) {
           try {
@@ -1706,7 +1761,14 @@ export abstract class ClusterGroupStateBase {
     return bundle;
   }
 
-  /** Send a full chunked SHA-256 config snapshot to peers. */
+  private sendConfigSnapshotChunk(chunk: ConfigSnapshotChunk, targetPeer: string | '*'): boolean {
+    return this.broadcastEnvelope('config.snapshot.chunk', chunk, targetPeer) !== null;
+  }
+
+  /**
+   * Send a full chunked SHA-256 config snapshot to peers. A long one goes to each of them at its own speed, and after
+   * the one that is on its way there already. Returns how many chunks it has, or 0 when it goes to none of them now.
+   */
   sendConfigSnapshot(targetPeer: string | '*' = '*', epoch?: number): number {
     if (this.disposed) {
       throw new Error('Cluster group runtime is disposed');
@@ -1720,16 +1782,26 @@ export abstract class ClusterGroupStateBase {
     if (!this.material || !this.transport) return 0;
     const currentKey = this.keyring.getCurrentKey();
     if (!currentKey || currentKey.revoked) return 0;
-    const chunks = encodeConfigSnapshotChunks({
+    const machines = targetPeer === '*' ? this.linkedMachines() : [targetPeer];
+    if (machines.length > 0 && machines.every((nodeId) => this.snapshotsOut.goBehind(nodeId))) return 0;
+    const snapshot = cutConfigSnapshot({
       transferId: `snap_${randomUUID().slice(0, 10)}`,
       senderId: this.nodeId,
       snapshot: this.configState,
       epoch: epoch ?? Math.max(1, this.keyring.getCurrentGeneration()),
     });
     let sent = 0;
-    for (const chunk of chunks) {
-      if (this.broadcastEnvelope('config.snapshot.chunk', chunk, targetPeer) !== null) {
-        sent += 1;
+    if (snapshot.totalChunks > SNAPSHOT_FIRST_CHUNKS) {
+      for (const nodeId of machines) {
+        if (this.snapshotsOut.goBehind(nodeId)) continue;
+        this.snapshotsOut.begin(nodeId, snapshot);
+        sent = snapshot.totalChunks;
+      }
+    } else {
+      // It has all that is in one still on its way.
+      this.snapshotsOut.forget(targetPeer === '*' ? undefined : targetPeer);
+      for (let index = 0; index < snapshot.totalChunks; index += 1) {
+        if (this.sendConfigSnapshotChunk(snapshot.chunk(index), targetPeer)) sent += 1;
       }
     }
     if (sent > 0 && targetPeer !== '*') {
@@ -1740,6 +1812,19 @@ export abstract class ClusterGroupStateBase {
       this.pendingConfigSnapshotPeers.set(targetPeer, currentKey.gen);
     }
     return sent;
+  }
+
+  private linkedMachines(): readonly string[] {
+    const linked = this.transport?.connectedPeerIds?.() ?? this.listActiveAgreementMembers().map((member) => member.nodeId);
+    return linked.filter((nodeId) => nodeId !== this.nodeId && this.findActiveMemberEntry(nodeId) !== null);
+  }
+
+  /** The group has another key. What is on its way under the one before may be refused, so it begins again. */
+  protected resendConfigSnapshots(alsoTo: Iterable<string> = []): void {
+    for (const nodeId of new Set([...this.snapshotsOut.machines, ...alsoTo])) {
+      this.snapshotsOut.forget(nodeId);
+      if (this.findActiveMemberEntry(nodeId)) this.sendConfigSnapshot(nodeId);
+    }
   }
 
   getConfigReplica(): ConfigReplicaState {
@@ -1801,7 +1886,7 @@ export abstract class ClusterGroupStateBase {
       inGroup: this.material !== null && !isRemoved,
       ...(isRemoved ? { removedFrom: this.material?.groupName } : {}),
       nodeId: this.nodeId,
-      label: this.label,
+      label: this.nameAmong(isRemoved ? [] : members),
       version: this.version,
       groupId: this.material?.groupId ?? null,
       groupName: this.material?.groupName ?? null,
@@ -1887,6 +1972,7 @@ export abstract class ClusterGroupStateBase {
       out.push({
         nodeId: logicalNodeId,
         label: typeof entry.state.label === 'string' ? entry.state.label : logicalNodeId,
+        hostName: hostNameIn(entry.state) ?? logicalNodeId,
         version: typeof entry.state.version === 'string' ? entry.state.version : '0.0.0',
         identityPublicPem: typeof entry.state.identityPublicPem === 'string' ? entry.state.identityPublicPem : '',
         agreementPublicPem: typeof entry.state.agreementPublicPem === 'string' ? entry.state.agreementPublicPem : '',
@@ -1899,7 +1985,7 @@ export abstract class ClusterGroupStateBase {
 
   listMembers(): ClusterMemberView[] {
     if (!this.authority) return [];
-    return this.listMembersFrom(this.authority);
+    return withOwnNames(this.listMembersFrom(this.authority), (nodeId) => this.givenName(nodeId));
   }
 
   protected listActiveAgreementMembersFrom(doc: AuthorityDocument): Array<{ readonly nodeId: string; readonly agreementPublicPem: string }> {
@@ -1994,6 +2080,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     this.admissionFailures.clear();
     this.admissionInFlight.clear();

@@ -289,6 +289,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'cluster.group.leave': ADMIN_FORBIDDEN,
   'cluster.group.members': ADMIN_FORBIDDEN,
   'cluster.group.rename': ADMIN_FORBIDDEN,
+  'cluster.group.renameMachine': ADMIN_FORBIDDEN,
   'cluster.group.request': ADMIN_FORBIDDEN,
   'cluster.group.rotateKeys': ADMIN_FORBIDDEN,
   'cluster.heartbeat': ADMIN_FORBIDDEN,

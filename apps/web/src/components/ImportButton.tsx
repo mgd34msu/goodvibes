@@ -1,11 +1,6 @@
-import { createContext, useContext } from 'react';
+import { useContext } from 'react';
 import { Download } from 'lucide-react';
-
-/**
- * Opens "Import conversations": with a program (its `programKey`) for all folders, without one for the
- * current project and all programs.
- */
-export const OpenImport = createContext<((program?: string) => void) | undefined>(undefined);
+import { OpenImport } from '../lib/open-import.ts';
 
 /** The way into "Import conversations" from a project, a new conversation and the settings of a program. */
 export function ImportButton(props: { readonly className: string; readonly program?: string | undefined; readonly iconSize?: number | undefined }) {

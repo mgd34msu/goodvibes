@@ -65,16 +65,7 @@ export {
   applySessionDetail,
   applySessionEvent,
   applyShellSnapshot,
-  askedElsewhereLine,
-  backgroundWorkLine,
   createInitialClientState,
-  elsewhereLine,
-  fleetNodeStatus,
-  isStopping,
-  SECRET_WANTED,
-  secretEndText,
-  secretPromptIn,
-  suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
@@ -83,6 +74,7 @@ export {
   type SessionSignalSummary,
   type SessionSuspensionSummary,
 } from './state-reducer.ts';
+export * from './state-lines.ts';
 export { limitedLine, whenLoaded } from './limited-rights.ts';
 
 export {

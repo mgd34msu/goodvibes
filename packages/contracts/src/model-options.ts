@@ -2,7 +2,7 @@
  * What the user can set for a model beside its name, in one shape for every program.
  * Without zod, so the web app's first load stays small.
  */
-import type { AutonomyLevel } from './core-records.ts';
+import type { AutonomyLevel } from './autonomy.ts';
 
 /** The ids of options that mean the same in every program, whatever the program calls them. */
 export const THINKING_OPTION = 'thinking';

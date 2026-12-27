@@ -28,14 +28,13 @@ import {
   type DaemonReadyEvent,
 } from './desktop-bridge.ts';
 import { saveHost } from './desktop-hosts.ts';
+import { safeAtob, safeBase64UrlToUint8Array } from './file-bytes.ts';
 import {
   assessPairingOrigin,
   getDefaultPairingOrigin,
   savePairingOrigin,
 } from './pairing-origin.ts';
 import {
-  safeAtob,
-  safeBase64UrlToUint8Array,
   safeGetLocalStorage,
   safeSetLocalStorage,
 } from './safe-browser.ts';

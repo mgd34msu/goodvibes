@@ -20,6 +20,7 @@ import {
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
+import { ownNameBeside } from '@goodvibes/contracts';
 import { pluginMessageIn } from '@goodvibes/contracts/plugin-screen';
 import {
   ClientStore,
@@ -40,7 +41,7 @@ import {
 } from '../lib/desktop-bridge.ts';
 import { aboutToChange } from '../lib/click-place.ts';
 import { forgetDeletedDraft } from '../lib/kept-drafts.ts';
-import { loadPart, noteServiceAway } from '../lib/lazy-part.ts';
+import { loadAhead, loadPart, noteServiceAway, whenIdle } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import {
@@ -70,6 +71,7 @@ import {
   type DirectPairing,
   type Pairing,
 } from '../lib/relay-pairings.ts';
+import type { AskedRemoval, RemovedAt } from '../lib/removed-while-closed.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
@@ -179,12 +181,9 @@ export interface UseClientPoolResult {
   readonly handleSignOut: () => void;
 }
 
-/** What a machine is called among the others, with its id where two have the same name. */
-function machineName(machines: readonly Machine[], envId: string): string {
-  const machine = machines.find(({ connections }) => connections.includes(envId));
-  if (!machine?.label) return envId;
-  return machines.some((one) => one !== machine && one.label === machine.label) ? `${machine.label} · ${envId}` : machine.label;
-}
+/** What a machine is called among the others. */
+const machineName = (machines: readonly Machine[], envId: string): string =>
+  machines.find(({ connections }) => connections.includes(envId))?.label ?? envId;
 
 /** In a browser the page can come from anywhere, in the desktop app it is GoodVibes itself. */
 const listMachines = (records: readonly EnvironmentPoolRecord[], activeEnvId: string): readonly Machine[] =>
@@ -296,7 +295,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, []);
 
   /** To be called when the computer of a connection has removed this device. */
-  const leaveRemovedRef = useRef<(record: EnvironmentPoolRecord) => Promise<void>>(() => Promise.resolve());
+  const leaveRemovedRef = useRef<(removed: RemovedAt, asked?: AskedRemoval) => Promise<void>>(() => Promise.resolve());
 
   const ensurePool = useCallback((): MultiEnvironmentConnectionPool => {
     if (!poolRef.current || poolRef.current.isDisposed) {
@@ -441,7 +440,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       if (pool.getClient(pairing.environmentId)) continue;
       pool.registerEnvironment({ ...reachedBy(pairing), token: pairing.token, powerState: 'online' });
     }
-  }, []);
+    if (!isTauriDesktop() && pairings.every(({ environmentId }) => environmentId === activeEnvIdRef.current)) return;
+    whenIdle(() => void loadAhead(() => import('../lib/removed-while-closed.ts').then(({ askComputers }) => {
+      void askComputers(pool, pairings, () => activeEnvIdRef.current, (...removal) => leaveRemovedRef.current(...removal)).catch(() => {});
+    })));
+  }, [activeEnvIdRef]);
 
   // Initial daemon bootstrap on mount
   useEffect(() => {
@@ -1038,7 +1041,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const fullRelayId = `relay:${parsedRelayHost}:${relay.rendezvousId.trim()}`;
     const targetEnvId = opts?.environmentId?.trim() || fullRelayId;
     const targetRouteId = opts?.routeId?.trim() || fullRelayId;
-    const targetLabel = opts?.label?.trim() || relay.label || ANOTHER_COMPUTER;
+    const others = listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current)
+      .filter(({ connections }) => !connections.includes(targetEnvId));
+    const ownLabel = opts?.label?.trim() || relay.label;
+    const targetLabel = ownLabel ? ownNameBeside(ownLabel, others.flatMap(({ label }) => label ?? [])) : ANOTHER_COMPUTER;
 
     setSignedOut(false);
     initialPairPendingRef.current = false;
@@ -1218,13 +1224,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
   // Its connection has ended by itself, and nothing of it is held on the screens any more. The rest is what the browser keeps.
-  leaveRemovedRef.current = async ({ environmentId: envId, serviceId }) => {
+  leaveRemovedRef.current = async ({ environmentId: envId, serviceId }, asked) => {
     const pool = poolRef.current;
-    const token = pool?.getToken(envId);
+    const token = asked?.token ?? pool?.getToken(envId);
     const isOnScreen = (): boolean => activeEnvIdRef.current === envId;
     // Another tab may have paired with it again meanwhile
     const again = (await readPairings()).find((kept) => kept.environmentId === envId && kept.token !== token);
-    if (!pool || poolRef.current !== pool || pool.isDisposed) return;
+    // Opened just now, its connection says it
+    if (!pool || poolRef.current !== pool || pool.isDisposed || (asked && isOnScreen())) return;
     if (again) {
       if (isOnScreen()) connectClient(addressOf(again), again.token, { ...reachedBy(again), forceReset: true });
       else pool.registerEnvironment({ ...reachedBy(again), token: again.token, powerState: 'online' });
@@ -1234,11 +1241,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const machines = listMachines(records, activeEnvIdRef.current);
     const label = machines.find(({ connections }) => connections.includes(envId))?.label;
     const otherWay = serviceId ? records.find((one) => one.environmentId !== envId && one.connected && one.serviceId === serviceId) : undefined;
-    await forgetComputer(envId, otherWay ? undefined : serviceId, machines.length > 1);
+    const hasOtherWay = asked?.hasOtherWay || otherWay !== undefined;
+    await forgetComputer(envId, hasOtherWay ? undefined : serviceId, machines.some(({ connections }) => !connections.includes(envId)));
     if (envId.startsWith(HOST_ENV)) {
       const isLeft = isOnScreen() && await handleSwitchHost('local');
       const { forgetRemovedHost } = await loadPart(() => import('../lib/desktop-hosts.ts'));
-      await forgetRemovedHost(envId, token, isLeft);
+      await forgetRemovedHost(envId, token, hasOtherWay, isLeft, asked && ((text) => notify(text, 'error')));
     } else {
       forgetPairing(envId);
       if (isOnScreen()) {
@@ -1248,8 +1256,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         else if (client) beginAnew(envId, client, undefined);
         if (!otherWay) return;
       }
-      notify(`${label ?? 'The other computer'} has removed this device. ${otherWay
-        ? 'This page is still connected to it another way.'
+      notify(`${label ?? 'The other computer'} has removed this device. ${hasOtherWay
+        ? 'There is another way to it, so what you typed there is kept.'
         : 'What was kept here of your chats there is deleted.'}`, 'error');
     }
     if (!isOnScreen()) pool.removeEnvironment(envId);

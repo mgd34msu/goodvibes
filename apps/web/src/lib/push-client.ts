@@ -1,4 +1,5 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { safeBase64UrlToUint8Array } from './file-bytes.ts';
 import {
   PUSH_DEVICE_ID_KEY,
   PUSH_ENDPOINT_KEY,
@@ -8,7 +9,6 @@ import {
   resolvePushHostScope,
 } from './push-scope.ts';
 import {
-  safeBase64UrlToUint8Array,
   safeGetLocalStorage,
   safeRemoveLocalStorage,
   safeSetLocalStorage,

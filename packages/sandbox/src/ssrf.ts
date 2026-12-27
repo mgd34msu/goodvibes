@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
-import { fileSizeText } from '@goodvibes/contracts/file-text';
+import { fileSizeText } from '@goodvibes/contracts/file-size';
 import { isNeverSentCode, sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo, takingAt } from './connection-checks.ts';

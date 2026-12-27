@@ -20,14 +20,17 @@ import {
   leaveMachineGroup,
   letMachineIn,
   letOthersReach,
+  LONGEST_MACHINE_NAME,
   MACHINE_GROUP_MODULE,
   MACHINE_GROUP_WORDS as WORDS,
   machineLine,
   makeNewJoinKey,
+  newNameFor,
   readGroupOfAnother,
   readMachines,
   removeEnteredByHand,
   removeMachine,
+  renameMachine,
   requestToJoin,
   stopBeingReachable,
   typedPort,
@@ -289,7 +292,7 @@ function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
   );
 }
 
-function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, onRemove }: {
+function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, onRename, onRemove }: {
   readonly machine: GroupMachine;
   readonly worker: WorkingMachine | undefined;
   readonly isOff: boolean;
@@ -297,9 +300,12 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   readonly onConnect: (address?: string) => Promise<boolean>;
   readonly onDisconnect: () => void;
   readonly onWork: (worker: WorkingMachine) => void;
+  /** Settles with whether that worked. */
+  readonly onRename: (name: string) => Promise<boolean>;
   readonly onRemove: () => void;
 }) {
   const [address, setAddress] = usePlaceState<string | undefined>(`typed.machines.address ${machine.id}`, undefined);
+  const [newName, setNewName] = usePlaceState<string | undefined>(`typed.machines.name ${machine.id}`, undefined);
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
   return (
@@ -308,21 +314,33 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machine)}</span>
         </span>
-        {!isThis && (
-          <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
-            {isDisconnected && (
-              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name}`} onClick={() => void onConnect()}>{WORDS.connectAgain}</button>
-            )}
-            {isConnected && !isDisconnected && (
-              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Disconnect ${name}`} onClick={onDisconnect}>{WORDS.disconnect}</button>
-            )}
-            {isAway && address === undefined && (
-              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name} by address`} onClick={() => setAddress('')}>{WORDS.connect}</button>
-            )}
-            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Remove ${name} from the group`} onClick={onRemove}>{WORDS.remove}</button>
-          </span>
-        )}
+        <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+          {!isThis && isDisconnected && (
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name}`} onClick={() => void onConnect()}>{WORDS.connectAgain}</button>
+          )}
+          {!isThis && isConnected && !isDisconnected && (
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Disconnect ${name}`} onClick={onDisconnect}>{WORDS.disconnect}</button>
+          )}
+          {!isThis && isAway && address === undefined && (
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name} by address`} onClick={() => setAddress('')}>{WORDS.connect}</button>
+          )}
+          {newName === undefined && (
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Rename ${name}`} onClick={() => setNewName(name)}>{WORDS.rename}</button>
+          )}
+          {!isThis && <button type="button" className="gv-btn" disabled={isOff} aria-label={`Remove ${name} from the group`} onClick={onRemove}>{WORDS.remove}</button>}
+        </span>
       </div>
+      {newName !== undefined && (
+        <Form onSubmit={() => { if (!isOff) void onRename(newName).then((isDone) => { if (isDone) setNewName(undefined); }); }}>
+          <Field label={newNameFor(name)} help={WORDS.aboutName}>
+            <span className="gv-row">
+              <input className="gv-input" style={{ flex: 1, minWidth: 0 }} autoFocus maxLength={LONGEST_MACHINE_NAME} value={newName} onChange={(event) => setNewName(event.target.value)} />
+              <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff}>Save</button>
+              <button type="button" className="gv-btn" onClick={() => setNewName(undefined)}>Leave it</button>
+            </span>
+          </Field>
+        </Form>
+      )}
       {worker && (
         <label className="gv-row" style={SMALL}>
           <Switch label={`${WORDS.takesWork}: ${name}`} isOn={!worker.draining} disabled={isOff} onChange={() => onWork(worker)} />
@@ -496,6 +514,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
               onConnect={(address) => change(() => connectMachine(call, machine, address))}
               onDisconnect={() => void change(() => disconnectMachine(call, machine))}
               onWork={(worker) => void change(() => changeTakesWork(call, worker, machine.name))}
+              onRename={(name) => change(() => renameMachine(call, machine, name))}
               onRemove={() => ask({
                 title: 'Remove This Machine From the Group?',
                 message: aboutRemovingMachine(machine.name),

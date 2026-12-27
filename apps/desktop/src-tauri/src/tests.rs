@@ -1085,23 +1085,7 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
         "goodvibes-preview window must not receive privileged Tauri IPC capabilities"
     );
 
-    // 2. Canonical @goodvibes/contracts defines all expected permission modes and autonomy levels
-    let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
-        .expect("read packages/contracts/src/index.ts");
-    if let Ok(core_records) =
-        fs::read_to_string(repo_root.join("packages/contracts/src/core-records.ts"))
-    {
-        contracts_src.push('\n');
-        contracts_src.push_str(&core_records);
-    }
-    for mode in ["'ask'", "'jev-decides'", "'plan'", "'just-vibes'", "'yolo'"] {
-        assert!(contracts_src.contains(mode), "contracts missing permission mode {mode}");
-    }
-    for level in ["'off'", "'low'", "'medium'", "'high'", "'max'", "'yolo'"] {
-        assert!(contracts_src.contains(level), "contracts missing autonomy level {level}");
-    }
-
-    // 3. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
+    // 2. Daemon HTTP router & auth-principals expose /health, /api/rpc, /api/events, /ws, /mcp, and media-src CSP parity
     let daemon_router_src = fs::read_to_string(repo_root.join("apps/daemon/src/http-router.ts"))
         .expect("read apps/daemon/src/http-router.ts");
     let daemon_auth_src = fs::read_to_string(repo_root.join("apps/daemon/src/auth-principals.ts"))

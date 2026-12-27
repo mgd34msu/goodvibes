@@ -45,11 +45,6 @@ export const waitsForAnswer = (workflowName: string): string => `Waits for your 
 /** Of a step that a restart cut off while its tool may have been at work. Another machine that did the step says it with the same words. */
 export const MAY_HAVE_BEEN_DONE = 'It is not known whether this was done.';
 
-/** A run that starts, waits, goes on or ends says so with a node of the fleet that has this before its id. */
-export const WORKFLOW_NODE_PREFIX = 'svc_workflow_';
-/** The same for the checks of a commit or pull request that are watched. */
-export const CI_WATCH_NODE_PREFIX = 'svc_ci_watch_';
-
 export const MessagePartSchema = z.discriminatedUnion('kind', [
   /** Reply text from `at` in the message's content up to the next text; `text` when the content no longer has it. */
   z.object({ kind: z.literal('text'), at: z.number().int().nonnegative(), text: z.string().optional() }),

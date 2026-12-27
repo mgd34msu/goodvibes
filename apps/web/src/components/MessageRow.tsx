@@ -18,13 +18,13 @@ import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, S
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
-import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
+import { safeCopyText } from '../lib/copy-text.ts';
+import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
-import { safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';

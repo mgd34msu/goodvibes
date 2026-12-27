@@ -2,6 +2,7 @@ import { types as utilTypes } from 'node:util';
 import { collectCommandSpans } from './commands.ts';
 import { standsOutAsSecret } from './credential-names.ts';
 import { isLongNumber } from './exact-json.ts';
+import { ShellCode } from './shell-code.ts';
 import { applySpans, mergeSpans, type RedactionSpan } from './spans.ts';
 import { TextScan } from './text-scan.ts';
 
@@ -47,7 +48,8 @@ function wordOf(entry: unknown): string | undefined {
 function hideInWords(words: readonly string[]): readonly string[] {
   if (!words.some((word) => OPTION_RE.test(word))) return words;
   const spans: RedactionSpan[] = [];
-  collectCommandSpans(new TextScan(JSON.stringify(words), true), spans);
+  const scan = new TextScan(JSON.stringify(words), true);
+  collectCommandSpans(scan, spans, new ShellCode(scan));
   if (spans.length === 0) return words;
   spans.sort((a, b) => a.start - b.start);
   let next = 0;
@@ -59,7 +61,7 @@ function hideInWords(words: readonly string[]): readonly string[] {
     end = start + written.length + 1;
     let hidden: RedactionSpan | undefined;
     for (; next < spans.length && spans[next]!.start < end; next += 1) {
-      // What ends earlier is in a command that is one word of the list, and is hidden with that word.
+      // What ends earlier is in a command that is one word of the list, and is hidden when that word is looked through.
       if (spans[next]!.end === end - 1) hidden ??= spans[next];
     }
     if (hidden === undefined) return word;

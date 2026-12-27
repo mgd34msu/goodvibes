@@ -12,14 +12,15 @@ import { findKnownValues, readableAddress } from './known-values.ts';
 import { hidePasswordsInList } from './lists.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
+import { ShellCode } from './shell-code.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { collectStatementSpans } from './statements.ts';
 import { TextCleaner } from './text-cleaner.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
- * What is taken out of a text, and where. The conversation, everything a model gets and everything an
- * agent writes stay as they are: secrets are hidden in logs only.
+ * What is taken out of a text, and where. The conversation, everything an agent's model gets and everything
+ * an agent writes stay as they are: secrets are hidden in logs, and from the decision model.
  *
  *  1. `local`     — Masks verified credentials and payment card material ONLY.
  *                   NEVER hides the owner's `/home/<user>` path or username, and
@@ -31,9 +32,11 @@ import { HEADER_END_RE, TextScan } from './text-scan.ts';
  *  4. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
  *                   keys pass string values (still cleaned as a log); all undeclared
  *                   string fields are withheld as `[REDACTED_TEXT]`.
+ *  5. `model`     — `local`, and passwords on command lines and in named fields, for the actions the
+ *                   decision model is asked about. What a shell runs stays in its sight.
  */
 
-export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry';
+export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry' | 'model';
 
 export interface ExportRedactionContext {
   readonly homeDirectory?: string | undefined;
@@ -311,8 +314,11 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
   return true;
 }
 
-/** What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. */
-type Reading = 'text' | 'log';
+/**
+ * What a text is looked through for. In a log and for the decision model, passwords on command lines and in named fields are
+ * hidden as well. `command`: for the decision model, and all of the text is a command.
+ */
+type Reading = 'text' | 'log' | 'model' | 'command';
 
 function findSecretSpans(text: string, secretValues: readonly string[], reading: Reading): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
@@ -344,10 +350,16 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
   collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
   // Where the name is not joined to the value: `<password>...</password>`, `mysql -p...`, `IDENTIFIED BY '...'`
-  if (reading === 'log') {
-    collectFieldSpans(scan, patternSpans);
-    collectCommandSpans(scan, patternSpans);
-    collectStatementSpans(scan, patternSpans);
+  if (reading !== 'text') {
+    const code = reading === 'log' ? undefined : new ShellCode(scan);
+    const fieldSpans: RedactionSpan[] = [];
+    collectFieldSpans(scan, fieldSpans);
+    collectStatementSpans(scan, fieldSpans);
+    collectCommandSpans(scan, patternSpans, code);
+    for (const span of fieldSpans) {
+      const hidden = code && reading === 'command' ? endSpanAt(text, span, code.endOfText(span.start, span.end)) : span;
+      if (hidden) patternSpans.push(hidden);
+    }
   }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
@@ -357,6 +369,13 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   collectPaymentCardSpans(text, patternSpans);
 
   return mergeSpans(text, [...exactSpans, ...patternSpans]);
+}
+
+/** The part of a span in front of `end`, or nothing when only quotes are left. */
+function endSpanAt(text: string, span: RedactionSpan, end: number): RedactionSpan | undefined {
+  if (end >= span.end) return span;
+  if (/^["'`\\]*$/.test(text.slice(span.start, end))) return undefined;
+  return { ...span, end, ...(span.quotePrefix === undefined ? {} : { replacement: `${span.quotePrefix}[REDACTED]` }) };
 }
 
 function hideSecretsIn(text: string, secretValues: readonly string[], reading: Reading): string {
@@ -450,6 +469,14 @@ function hideSecrets(text: string, secretValues: readonly string[], reading: Rea
   return out;
 }
 
+/**
+ * Mask credentials, cards and passwords on command lines and in named fields, for what the decision model is asked about.
+ * `isCommand`: a shell runs the text, so whatever runs in place of a password (`password="$(...)"`) has to stay.
+ */
+export function redactForModel(text: string, secretValues: readonly string[] = [], isCommand = false): string {
+  return hideSecrets(text, secretValues, isCommand ? 'command' : 'model');
+}
+
 /** Mask credentials, cards and who the owner is, for logs, traces and support bundles. */
 export function redactLogText(text: string, ctx: ExportRedactionContext = {}): string {
   return redactExportText(hideSecrets(text, ctx.secretValues ?? [], 'log'), ctx);
@@ -505,6 +532,7 @@ export function* redactExportInSteps(text: string, ctx: ExportRedactionContext =
 
 function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext, { identity }: RedactionBudget): string {
   if (tier === 'local') return redactLocalText(text, ctx.secretValues);
+  if (tier === 'model') return redactForModel(text, ctx.secretValues);
   return tier === 'export' ? hideIdentity(text, identity, ctx) : redactLogText(text, ctx);
 }
 
@@ -556,7 +584,7 @@ function classifyKey(
     const flat = normalizeToken(key);
     if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   }
-  if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
+  if (tier !== 'local' && tier !== 'model' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
   if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';
@@ -684,7 +712,7 @@ interface FieldName {
 
 const isForLogs = (tier: RedactionTier): boolean => tier === 'log' || tier === 'telemetry';
 /** Whether passwords are hidden that only the words in front of them show as such. */
-const readsCommands = (tier: RedactionTier): boolean => tier === 'log';
+const readsCommands = (tier: RedactionTier): boolean => tier === 'log' || tier === 'model';
 
 /** The program that the lists in an object are for: `{ command: 'curl', args: [...] }`. */
 function programIn(value: object): string | undefined {

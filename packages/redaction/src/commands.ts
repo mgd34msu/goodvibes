@@ -1,6 +1,7 @@
 import { isSecretContent, nameStrength } from './credential-names.ts';
 import { isEmptyContent, isReference } from './references.ts';
 import { startsSentence } from './sentences.ts';
+import { QUOTE_IN_QUOTES, type ShellCode } from './shell-code.ts';
 import type { RedactionSpan } from './spans.ts';
 import { isLetter, type TextScan } from './text-scan.ts';
 
@@ -62,6 +63,8 @@ const MAX_OPTION_CHARS = 8_000;
 /** `--password`, `--db-password`, `-Password`: the name as it ends, with what may stand between it and its value. */
 const NAMED_OPTION_RE = /(?:key|pass|pwd|secret|token|cookie|credential)[\w-]{0,40}(?=[ \t]+[^\s-]|[ \t]*\\\r?\n|\\?["'][ \t\r\n]*,)/gi;
 const MAX_NAME_CHARS = 64;
+/** No path is longer. */
+const MAX_PATH_CHARS = 4_096;
 
 /** In a description of a program this stands for the value: `--password string`, `--token TOKEN`. */
 const STANDS_FOR_VALUE_RE = /^(?:string|strings|str|text|value|word|name|path|file|filename|stdin|type|option|options|flag|flags|argument|parameter|switch|instead|[A-Z][A-Z_]*(?:PASSWORD|TOKEN|KEY|SECRET)|PASS|PASSWORD|TOKEN|SECRET|KEY|VALUE|STRING)$/;
@@ -70,7 +73,6 @@ const BLANK_RE = /(?:[ \t]|\\\r?\n|\\\\\\n)*/y;
 const PLAIN_END_RE = /[\s"'\\]/g;
 const COMMAND_END_RE = /[|;]|&(?=[&\s]|$)/y;
 const LIST_STEP_RE = /[ \t\r\n]*,[ \t\r\n]*/y;
-
 function matchEnd(re: RegExp, text: string, at: number): number {
   re.lastIndex = at;
   return re.test(text) ? re.lastIndex : -1;
@@ -82,6 +84,8 @@ interface Word {
   readonly end: number;
   /** Several blanks stood in front of it, as in the columns of a description. */
   readonly isApart: boolean;
+  /** It is an entry of a list, which no shell reads. */
+  readonly isListed?: boolean;
 }
 
 /**
@@ -96,7 +100,8 @@ class ReadBefore {
   /** The last part that was hidden. */
   hidden = { start: -1, end: -1 };
 
-  constructor(readonly scan: TextScan) {}
+  /** With `code`, what a shell runs inside of a password stays. */
+  constructor(readonly scan: TextScan, readonly code: ShellCode | undefined) {}
 
   /** The first place from `from` on where `what` stands and `isRight`, or the end of the text. */
   next(what: string, from: number, kind: string, isRight: (at: number) => boolean): number {
@@ -145,15 +150,24 @@ class ReadBefore {
 /** Reads the words of a command one after the other. */
 class CommandWords {
   /** The quotes the command itself stands in; one of them ends it. */
-  private readonly around: readonly string[];
+  private around: readonly string[];
+  /** The quote around nothing but the program: `"/opt/my tools/mysql" -psecret`. */
+  private readonly aroundProgram: string | undefined;
   private readonly text: string;
   private at: number;
   private isOver = false;
 
   constructor(private readonly before: ReadBefore, start: number, from: number) {
-    this.text = before.scan.text;
+    const { text } = before.scan;
+    this.text = text;
     this.at = from;
-    this.around = ['"', "'", '\\"'].filter((quote) => before.scan.isInQuotes(quote, start));
+    this.around = ['\\"', '"', "'"].filter((quote) => before.scan.isInQuotes(quote, start));
+    this.aroundProgram = this.around.find((quote) => {
+      if (!/["'\\/]/.test(text[start - 1] ?? '')) return false;
+      const nearby = text.slice(Math.max(0, start - MAX_PATH_CHARS), start);
+      const at = nearby.lastIndexOf(quote);
+      return at !== -1 && /^(?:[^"'\n]*[\\/])?$/.test(nearby.slice(at + quote.length));
+    });
   }
 
   /** Whether an earlier command of this kind was read from here on. */
@@ -162,7 +176,11 @@ class CommandWords {
   }
 
   private endsAround(at: number): string | undefined {
-    return this.around.find((quote) => this.text.startsWith(quote, at));
+    return this.opensInQuotes(at) ? undefined : this.around.find((quote) => this.text.startsWith(quote, at));
+  }
+
+  private opensInQuotes(at: number): boolean {
+    return this.text.startsWith(QUOTE_IN_QUOTES, at) && this.around.includes("'");
   }
 
   /** In quotes, as in JSON, the end of a line is written `\n`. */
@@ -191,12 +209,18 @@ class CommandWords {
   /** `"curl","-u","name:secret"` */
   private nextInList(quote: string): Word | undefined {
     const { text } = this;
-    const step = matchEnd(LIST_STEP_RE, text, this.at + quote.length);
-    if (step === -1 || !text.startsWith(quote, step)) return this.finish();
+    const behind = this.at + quote.length;
+    const step = matchEnd(LIST_STEP_RE, text, behind);
+    if (step === -1 || !text.startsWith(quote, step)) {
+      if (quote !== this.aroundProgram || !this.around.includes(quote) || !/[ \t]/.test(text[behind] ?? '')) return this.finish();
+      this.around = this.around.filter((one) => one !== quote);
+      this.at = behind;
+      return this.next();
+    }
     const start = step + quote.length;
     const end = this.closing(quote, start);
     this.at = end;
-    return { start, end, isApart: false };
+    return { start, end, isApart: false, isListed: true };
   }
 
   private readWord(isApart: boolean): Word {
@@ -218,6 +242,13 @@ class CommandWords {
       passed.push(i);
       const ch = text[i]!;
       if (ch === ' ' || ch === '\t' || this.endsLine(i) || this.endsAround(i) !== undefined) break;
+      if (ch === "'" && this.opensInQuotes(i)) {
+        const start = i + QUOTE_IN_QUOTES.length;
+        const close = this.before.next(QUOTE_IN_QUOTES, start, 'closing', () => true);
+        if (i === from) wholeQuote = { start, end: close, isApart };
+        i = Math.min(text.length, close + QUOTE_IN_QUOTES.length);
+        continue;
+      }
       if (ch === '\\') {
         const next = text[i + 1];
         if (next === '"' || next === "'") {
@@ -240,7 +271,7 @@ class CommandWords {
     }
     this.at = Math.min(i, text.length);
     for (const place of passed) ends.set(place, this.at);
-    if (wholeQuote !== undefined && this.at <= wholeQuote.end + 2) return wholeQuote;
+    if (wholeQuote !== undefined && this.at <= wholeQuote.end + (text.startsWith(QUOTE_IN_QUOTES, wholeQuote.end) ? QUOTE_IN_QUOTES.length : 2)) return wholeQuote;
     const tail = this.before.tailOf(this.at);
     const end = Math.max(tail.start, Math.min(from + 1, this.at));
     if (tail.over >= end) this.isOver = true;
@@ -260,12 +291,14 @@ class CommandWords {
   }
 }
 
-function hide(before: ReadBefore, start: number, end: number, outSpans: RedactionSpan[]): void {
-  if (start >= before.hidden.start && end <= before.hidden.end) return;
+/** Hides the password that begins at `start` in `word`. */
+function hide(before: ReadBefore, start: number, word: Word, outSpans: RedactionSpan[]): void {
+  if (start >= before.hidden.start && word.end <= before.hidden.end) return;
+  const end = before.code === undefined || word.isListed ? word.end : before.code.endOfWord(start, word.end);
   const content = before.scan.text.slice(start, end);
   if (/^["']?\[REDACTED/.test(content) || /^[-"'\\]*$/.test(content) || isEmptyContent(withoutQuotes(content))) return;
   outSpans.push({ start, end, replacement: '[REDACTED]', priority: 60 });
-  before.hidden = { start, end };
+  before.hidden = { start, end: word.end };
 }
 
 function withoutQuotes(content: string): string {
@@ -304,12 +337,12 @@ function readCommand(before: ReadBefore, all: readonly PasswordOptions[], start:
         const value = isLast ? 'next' : valueOf(written, option);
         if (value === undefined || (value === 'next' && attached.includes(option))) continue;
         if (value === 'next') following ??= words.next();
-        const held = value === 'next' ? following : { start: word.start + value, end: word.end };
+        const held = value === 'next' ? following : { ...word, start: word.start + value };
         if (held === undefined) continue;
-        if (!login.includes(option)) hide(before, held.start, held.end, outSpans);
+        if (!login.includes(option)) hide(before, held.start, held, outSpans);
         else {
           const at = before.next(between, held.start, 'between', () => true);
-          if (at + between.length <= held.end) hide(before, at + between.length, held.end, outSpans);
+          if (at + between.length <= held.end) hide(before, at + between.length, held, outSpans);
         }
       }
     }
@@ -369,12 +402,13 @@ function collectNamedOptionSpans(before: ReadBefore, outSpans: RedactionSpan[]):
     }
     const site = { text, scan, name, nameStart: start + dashes, delimiter: '=', tight: true } as const;
     if (!isQuoted && isReference(site, word.start, word.end)) continue;
-    if (isSecretContent(strength, name, content)) hide(before, word.start, word.end, outSpans);
+    if (isSecretContent(strength, name, content)) hide(before, word.start, word, outSpans);
   }
 }
 
-export function collectCommandSpans(scan: TextScan, outSpans: RedactionSpan[]): void {
-  const before = new ReadBefore(scan);
+/** With `code`, a password ends where something begins that a shell runs. */
+export function collectCommandSpans(scan: TextScan, outSpans: RedactionSpan[], code?: ShellCode): void {
+  const before = new ReadBefore(scan, code);
   collectProgramSpans(before, outSpans);
   collectNamedOptionSpans(before, outSpans);
 }

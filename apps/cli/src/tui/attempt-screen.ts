@@ -4,6 +4,7 @@ import {
   comparableText,
   comparedLine,
   computeLineDiff,
+  judgedWork,
   judgeLine,
   nameOfProgram,
   takeAttempt,
@@ -76,7 +77,7 @@ export interface AttemptSteps {
 
 export class AttemptScreen extends PagesScreen<AttemptPage> {
   readonly name = 'Work Contract';
-  private verdict: JudgeVerdict | undefined;
+  private verdict: (JudgeVerdict & { readonly work: string }) | undefined;
   private isJudging = false;
   private isTaking = false;
   private compared: { readonly texts: readonly [string, string]; readonly lines: readonly string[] } | undefined;
@@ -119,7 +120,7 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     const used = this.from.used.get(sessionId ?? '')?.text;
     const { files, untracked } = changesOf(attempt);
     const count = files.length + untracked.length;
-    const { verdict } = this;
+    const verdict = this.verdict?.work === this.workOf(attempt) ? this.verdict : undefined;
     const written = textOf(attempt);
     return {
       title: label,
@@ -228,12 +229,22 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     };
   }
 
-  private judge({ id, label }: ContractAttemptState): void {
+  private workOf(attempt: ContractAttemptState): string {
+    return judgedWork(attempt, this.from.contract?.structuredCriteria);
+  }
+
+  private judge(attempt: ContractAttemptState): void {
     if (this.isJudging) return;
     this.isJudging = true;
+    const { id, label } = attempt;
+    const work = this.workOf(attempt);
     void this.client.call<JudgeVerdict>('contracts.judgeDeliverable', { contractId: this.from.contractId, attemptId: id }).then((verdict) => {
       this.isJudging = false;
-      this.verdict = verdict;
+      if (verdict.modelFailed) {
+        this.tell(judgeLine(label, verdict), failedNotice);
+        return;
+      }
+      this.verdict = { ...verdict, work };
       // On the page of the attempt it stands by itself.
       if (this.isOver() || this.page.at !== 'attempt') this.tell(judgeLine(label, verdict));
       else this.say(undefined);

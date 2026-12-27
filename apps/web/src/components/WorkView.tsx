@@ -713,6 +713,7 @@ export function WorkView(props: {
                     client={client}
                     contractId={selectedContractId}
                     status={selectedContract?.status}
+                    criteria={selectedContract?.structuredCriteria}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);

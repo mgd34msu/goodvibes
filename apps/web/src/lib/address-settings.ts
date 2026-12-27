@@ -13,6 +13,7 @@ import {
  */
 const CARRIED_KEYS = [
   'gv_theme',
+  'gv_theme_before_neon',
   'gv_density',
   'gv_reduced_motion',
   'gv_pinned_sessions',

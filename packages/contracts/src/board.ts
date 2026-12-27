@@ -68,19 +68,39 @@ export function cardTakenLine({ hasActiveLease, leaseOwner, leaseExpiresAt }: Bo
 /** What to know when a card got another text, for example from an agent, while the user is rewording it. */
 export const REWORDED_MEANWHILE = 'The card was reworded while you were writing. When you save, your text takes the place of that.';
 
-/** Why a card is held back, by what the check of its text gave. */
+/** What to know before putting an item on the board. */
+export const INCOMING_IS_CHECKED =
+  'Its text is checked first. When it looks like instructions to an agent, or like something private, no agent gets the card until you move it.';
+
+/** Why a card is held back, by the mark in what the check of its text gave. */
+const HELD_BACK_FOR = [
+  ['prompt-injection', 'its text looks like instructions to an agent'],
+  ['protected-input', 'its text seems to hold a password, a key or something else private'],
+  [':invalid-', 'it has something that is not valid'],
+] as const;
+
+/** The parts of an item that can be named as the place where the check stopped. */
+const ITEM_PARTS: Readonly<Record<string, string>> = {
+  repo: 'the repository', number: 'the number', url: 'the address', title: 'the title', author: 'the author', body: 'the text', label: 'a label', comment: 'a comment',
+};
+
+/** Why a card is held back, by what the check of its text gave: `title:prompt-injection:role-delimiter; comment[0].body:…`. */
 export function heldBackLine(reason: string | null): string {
-  const found = reason ?? '';
-  const why = found.includes('prompt-injection') ? 'its text looks like instructions to an agent'
-    : found.includes('protected-input') ? 'its text seems to hold a password, a key or something else private'
-      : found.includes(':invalid-') ? 'its repository, number or address is not a valid one'
-        : 'its text could not be checked';
-  return `It is held back: ${why}.`;
+  const found = (reason ?? '').split('; ');
+  for (const [mark, why] of HELD_BACK_FOR) {
+    const marked = found.filter((one) => one.includes(mark));
+    if (marked.length === 0) continue;
+    const parts = new Set(marked.flatMap((one) => ITEM_PARTS[one.split(/[:[]/, 1)[0] ?? ''] ?? []));
+    return `It is held back: ${why}${parts.size > 0 ? ` (${[...parts].join(', ')})` : ''}.`;
+  }
+  return 'It is held back: its text could not be checked.';
 }
 
-/** What became of an item that was put on the board. */
-export function incomingCardLine({ quarantined, quarantineReason, status }: BoardCard): string {
-  return quarantined ? `It is on the board. ${heldBackLine(quarantineReason)}` : `It is on the board under "${BOARD_COLUMN_NAMES[status]}".`;
+/** What became of an item that was put on the board. `notChecked`: why the decision model that is set did not check its text. */
+export function incomingCardLine({ quarantined, quarantineReason, status }: BoardCard, notChecked?: string): string {
+  if (quarantined) return `It is on the board. ${heldBackLine(quarantineReason)}`;
+  const where = `It is on the board under "${BOARD_COLUMN_NAMES[status]}"`;
+  return notChecked === undefined ? `${where}.` : `${where}, but the decision model did not check its text. ${notChecked}`;
 }
 
 /** A skill that GoodVibes wrote down from a conversation. It is used only after the user took it. */

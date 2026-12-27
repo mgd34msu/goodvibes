@@ -53,17 +53,27 @@ export const comparedLine = (left: string, right: string, isSame: boolean): stri
 export interface JudgeVerdict {
   readonly evaluatedBy: string;
   readonly satisfied: boolean;
+  /** `escalate`: the decision model is not sure, or with these stakes only the user decides. */
+  readonly checkResult?: 'pass' | 'fail' | 'escalate' | undefined;
+  /** Why there is no verdict, and what to do. */
   readonly reason?: string | undefined;
+  /** A decision model is set and gave no answer. */
+  readonly modelFailed?: boolean | undefined;
   /** How many characters of a very long answer the decision model did not get. */
   readonly leftOut?: number | undefined;
 }
 
 /** What the Judge says about an attempt. */
-export function judgeLine(label: string, { evaluatedBy, satisfied, reason, leftOut }: JudgeVerdict): string {
+export function judgeLine(label: string, { evaluatedBy, satisfied, checkResult, reason, leftOut }: JudgeVerdict): string {
   if (evaluatedBy !== 'system-one') return reason ?? 'No decision model is set up, so look at this one yourself.';
   const left = leftOut === undefined ? '' : ` The answer is too long for the decision model: it read the beginning and the end, without ${leftOut.toLocaleString()} characters between them.`;
-  return `${label} ${satisfied ? 'does what the contract asks' : 'needs a look from you'}.${left}`;
+  return `${label} ${satisfied ? 'does what the contract asks' : checkResult === 'fail' ? 'does not do what the contract asks' : 'needs a look from you'}.${left}`;
 }
+
+/** What a verdict is about: how the attempt ended, and the criteria. Once one of them is another, the verdict no longer counts. */
+export const judgedWork = (
+  { answer, summary, failureReason }: Pick<ContractAttemptState, 'answer' | 'summary' | 'failureReason'>, criteria: readonly ContractCriterion[] = [],
+): string => JSON.stringify([answer, summary, failureReason, criteria.map(({ text }) => text)]);
 
 /** Why an attempt can't be taken, or can't any more. Undefined when it can. `status` is that of the contract. */
 export function whyNotTaken(

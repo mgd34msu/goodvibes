@@ -117,13 +117,13 @@ const OVERLAP_CHARS = 1_000;
 /**
  * A text in pieces that can be captured one by one, so that all of a long one is looked at. Each piece begins a little
  * before the end of the one before it, and none cuts a word in two where that can be avoided, so that nothing which
- * must not be seen is missed or shown by half.
+ * must not be seen is missed or shown by half. `chars` has to be more than twice the overlap.
  */
-export function piecesToScreen(text: string): readonly string[] {
+export function piecesToScreen(text: string, chars = PIECE_CHARS): readonly string[] {
   const pieces: string[] = [];
   let start = 0;
-  while (text.length - start > PIECE_CHARS) {
-    const end = behindSpace(text, start + PIECE_CHARS);
+  while (text.length - start > chars) {
+    const end = behindSpace(text, start + chars);
     pieces.push(text.slice(start, end));
     start = behindSpace(text, end - OVERLAP_CHARS);
   }

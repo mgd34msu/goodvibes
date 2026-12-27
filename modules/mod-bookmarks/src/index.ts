@@ -10,8 +10,12 @@ import {
   type GoodVibesModule,
   holdsEveryTerm,
   MOD_BOOKMARKS_DDL,
+  shortTitle,
+  textPiece,
 } from '@goodvibes/contracts';
 import { dropLinkTracking } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
+import { placeInEntry } from '@goodvibes/tools-core';
 
 export interface BookmarkStoreOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -28,14 +32,14 @@ export interface BookmarkRecord {
   readonly createdAt: number;
 }
 
-const MAX_BOOKMARK_QUERY_CHARS = 2_000;
-const MAX_BOOKMARK_SEARCH_TERMS = 24;
-const MAX_BOOKMARK_URL_CHARS = 4_096;
-const MAX_BOOKMARK_TITLE_CHARS = 512;
-const MAX_BOOKMARK_NOTES_CHARS = 16_384;
-const MAX_BOOKMARK_TAGS = 32;
-const MAX_BOOKMARK_TAG_CHARS = 64;
 const MAX_BOOKMARK_LIST_ROWS = 1_000;
+/** So many are read and compared at once by a search. */
+const COMPARED_AT_ONCE = 100;
+/** So many the agent gets in one answer, as long as they fit into it. */
+const AGENT_LIST_ROWS = 20;
+const AGENT_ANSWER_CHARS = 12_000;
+/** So much of each note stands in such an answer. */
+const AGENT_NOTE_CHARS = 1_000;
 
 interface BookmarkRow {
   readonly id: string;
@@ -49,12 +53,10 @@ interface BookmarkRow {
 /** The link as it was saved, without the tracking parts: the bookmark has to open the same page again. */
 function linkToKeep(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.length > MAX_BOOKMARK_URL_CHARS) {
-    throw new Error(`Bookmark URL exceeds maximum length (${MAX_BOOKMARK_URL_CHARS} chars)`);
-  }
-  const { protocol } = new URL(trimmed);
+  if (!trimmed) throw new Error('The address of the page is missing.');
+  const protocol = URL.canParse(trimmed) ? new URL(trimmed).protocol : '';
   if (protocol !== 'http:' && protocol !== 'https:') {
-    throw new Error(`Bookmark URL must use http:// or https:// (got ${protocol})`);
+    throw new Error(`"${shortTitle(trimmed, 200)}" is not the address of a web page. Write it whole, such as https://example.com/page.`);
   }
   // A pasted link can be broken over lines; browsers join it again, and so does URL
   return dropLinkTracking(trimmed.replace(/[\t\r\n]+/g, ''));
@@ -70,8 +72,16 @@ function parseTagsJson(raw: string): string[] {
   }
 }
 
-function holdsTerms(bookmark: BookmarkRecord, terms: readonly string[]): boolean {
-  return holdsEveryTerm(foldSearchText([bookmark.title, bookmark.url, bookmark.notes ?? '', ...bookmark.tags].join('\n')), terms);
+/** The words of a search. When a link in it has tracking parts, once more without them, as a bookmark keeps it. */
+function searchedTerms(query: string): readonly (readonly string[])[] {
+  const words = query.split(/\s+/);
+  const asKept = words.map((word) => (/^https?:\/\//i.test(word) ? dropLinkTracking(word) : word));
+  return [...new Set([words.join(' '), asKept.join(' ')])].map((text) => foldedSearchTerms(text, Infinity));
+}
+
+function isFoundBy(bookmark: BookmarkRecord, searches: readonly (readonly string[])[]): boolean {
+  const text = foldSearchText([bookmark.title, bookmark.url, bookmark.notes ?? '', ...bookmark.tags].join('\n'));
+  return searches.some((terms) => holdsEveryTerm(text, terms));
 }
 
 export class BookmarkStore {
@@ -122,28 +132,9 @@ export class BookmarkStore {
     const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = linkToKeep(input.url);
     const title = input.title.trim();
-    if (!title) throw new Error('Bookmark title cannot be empty');
-    if (title.length > MAX_BOOKMARK_TITLE_CHARS) {
-      throw new Error(`Bookmark title exceeds maximum length (${MAX_BOOKMARK_TITLE_CHARS} chars)`);
-    }
-    if (input.notes !== undefined && input.notes.length > MAX_BOOKMARK_NOTES_CHARS) {
-      throw new Error(`Bookmark notes exceed maximum length (${MAX_BOOKMARK_NOTES_CHARS} chars)`);
-    }
+    if (!title) throw new Error('The bookmark needs a title.');
     const notes = input.notes?.trim();
-    if (input.tags !== undefined && input.tags.length > MAX_BOOKMARK_TAGS) {
-      throw new Error(`Bookmark tags exceed maximum count (${MAX_BOOKMARK_TAGS})`);
-    }
-    const tags = [...new Set(
-      (input.tags ?? [])
-        .map((t) => {
-          const trimmedTag = t.trim();
-          if (trimmedTag.length > MAX_BOOKMARK_TAG_CHARS) {
-            throw new Error(`Bookmark tag exceeds maximum length (${MAX_BOOKMARK_TAG_CHARS} chars)`);
-          }
-          return trimmedTag.toLowerCase();
-        })
-        .filter(Boolean),
-    )];
+    const tags = [...new Set((input.tags ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean))];
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_bookmarks (id, url, title, notes, tags_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -152,39 +143,56 @@ export class BookmarkStore {
     return { id, url, title, ...(notes !== undefined ? { notes } : {}), tags, createdAt };
   }
 
-  list(limit = 100): BookmarkRecord[] {
-    return this.page('', limit).bookmarks;
+  /** The last saved first. */
+  list(limit = 100, offset = 0): BookmarkRecord[] {
+    // Sorted without the notes, which can be long
+    return this.db.query<BookmarkRow, [number, number]>(
+      `SELECT * FROM mod_bookmarks
+       WHERE rowid IN (SELECT rowid FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?)
+       ORDER BY created_at DESC, rowid DESC`,
+    ).all(limit, offset).map(rowToBookmark);
   }
 
-  search(query: string, limit = 50): BookmarkRecord[] {
-    return this.page(query, limit).bookmarks;
+  get(id: string): BookmarkRecord | undefined {
+    return this.withIds([id])[0];
   }
 
-  /** The bookmarks that hold every word of the query, the last saved first. */
-  private matches(terms: readonly string[]): BookmarkRecord[] {
-    // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
-    return this.db.query<BookmarkRow, []>('SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all()
-      .map(rowToBookmark)
-      .filter((bookmark) => holdsTerms(bookmark, terms));
+  /** Those that are there, the last saved first. */
+  private withIds(ids: readonly string[]): BookmarkRecord[] {
+    return this.db.query<BookmarkRow, [string]>(
+      'SELECT * FROM mod_bookmarks WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, rowid DESC',
+    ).all(JSON.stringify(ids)).map(rowToBookmark);
   }
 
-  /** One page of the bookmarks for the person's own screens, with whole links, and how many there are in all. */
-  page(query: string, limit: number, offset = 0): { bookmarks: BookmarkRecord[]; total: number } {
-    const rowCount = Math.max(1, Math.min(MAX_BOOKMARK_LIST_ROWS, Math.floor(Number.isFinite(limit) ? limit : 100)));
-    const terms = searchTerms(query);
-    let bookmarks: BookmarkRecord[];
-    let total: number;
-    if (terms.length === 0) {
-      total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_bookmarks').get()?.c ?? 0;
-      bookmarks = this.db.query<BookmarkRow, [number, number]>(
-        'SELECT * FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?',
-      ).all(rowCount, offset).map(rowToBookmark);
-    } else {
-      const found = this.matches(terms);
-      total = found.length;
-      bookmarks = found.slice(offset, offset + rowCount);
+  /** The IDs of the bookmarks that hold every word of one of the searches, the last saved first. Everything else goes on in between. */
+  private async idsFoundBy(searches: readonly (readonly string[])[], signal: AbortSignal | undefined): Promise<readonly string[]> {
+    const all = this.db.query<{ id: string }, []>('SELECT id FROM mod_bookmarks ORDER BY created_at DESC, rowid DESC').all().map(({ id }) => id);
+    const found: string[] = [];
+    const pace = new Pace();
+    for (let from = 0; from < all.length; from += COMPARED_AT_ONCE) {
+      if (pace.isDue()) await pace.rest();
+      signal?.throwIfAborted();
+      // Compared here and not in SQL: SQLite's LOWER knows only the letters A to Z
+      for (const bookmark of this.withIds(all.slice(from, from + COMPARED_AT_ONCE))) {
+        if (isFoundBy(bookmark, searches)) found.push(bookmark.id);
+      }
     }
-    return { bookmarks, total };
+    return found;
+  }
+
+  /** One page of the bookmarks that hold every word of the query, or of all when it has none, and how many there are on all pages. */
+  async page(
+    query: string,
+    limit: number,
+    offset = 0,
+    signal?: AbortSignal,
+  ): Promise<{ readonly bookmarks: readonly BookmarkRecord[]; readonly total: number }> {
+    if (!query.trim()) {
+      const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_bookmarks').get()?.c ?? 0;
+      return { bookmarks: this.list(limit, offset), total };
+    }
+    const found = await this.idsFoundBy(searchedTerms(query), signal);
+    return { bookmarks: this.withIds(found.slice(offset, offset + limit)), total: found.length };
   }
 
   delete(id: string, sessionId?: string): boolean {
@@ -195,10 +203,6 @@ export class BookmarkStore {
   }
 }
 
-function searchTerms(query: string): readonly string[] {
-  return foldedSearchTerms(query.slice(0, MAX_BOOKMARK_QUERY_CHARS), MAX_BOOKMARK_SEARCH_TERMS);
-}
-
 function rowToBookmark(row: BookmarkRow): BookmarkRecord {
   return {
     id: row.id,
@@ -207,6 +211,48 @@ function rowToBookmark(row: BookmarkRow): BookmarkRecord {
     ...(row.notes !== null ? { notes: row.notes } : {}),
     tags: parseTagsJson(row.tags_json),
     createdAt: row.created_at,
+  };
+}
+
+/** A bookmark as the agent reads it, and where its note begins in that. */
+function forAgent({ id, title, url, tags, notes }: BookmarkRecord): { readonly text: string; readonly noteAt: number } {
+  const head = `[${id}] ${title}: ${url}${tags.length > 0 ? `\nTags: ${tags.join(', ')}` : ''}${notes ? '\nNote: ' : ''}`;
+  return { text: `${head}${notes ?? ''}`, noteAt: head.length };
+}
+
+/** The same among others: of a long note the part that fits the search. */
+function inAgentList(bookmark: BookmarkRecord, query: string): string {
+  const { text, noteAt } = forAgent(bookmark);
+  const goOn = (next: number): string => `The rest: id ${bookmark.id}, offset ${next}.`;
+  if (noteAt > AGENT_ANSWER_CHARS - AGENT_NOTE_CHARS) return textPiece(text, 0, AGENT_ANSWER_CHARS, goOn);
+  const note = text.slice(noteAt);
+  if (note.length <= AGENT_NOTE_CHARS) return text;
+  return `${text.slice(0, noteAt)}${textPiece(text, noteAt + placeInEntry(note, query, AGENT_NOTE_CHARS), AGENT_NOTE_CHARS, goOn)}`;
+}
+
+function agentList(
+  { bookmarks, total }: { readonly bookmarks: readonly BookmarkRecord[]; readonly total: number },
+  query: string,
+  offset: number,
+): { readonly output: string; readonly detail: string } {
+  if (bookmarks.length === 0) {
+    const none = query.trim() ? 'No bookmark holds all these words.' : 'There are no bookmarks.';
+    return { output: total > 0 ? `No more bookmarks, there are ${total}.` : none, detail: '0 bookmarks' };
+  }
+  const lines: string[] = [];
+  let room = AGENT_ANSWER_CHARS;
+  for (const bookmark of bookmarks) {
+    const line = `- ${inAgentList(bookmark, query)}`;
+    // It comes now, or with the next call
+    if (lines.length > 0 && line.length > room) break;
+    lines.push(line);
+    room -= line.length;
+  }
+  const next = offset + lines.length;
+  const place = `Bookmarks ${offset + 1}-${next} of ${total}, the last saved first.`;
+  return {
+    output: [next < total ? `${place} The next ones: offset ${next}.` : place, ...lines].join('\n'),
+    detail: lines.length < total ? `${offset + 1}-${next} of ${total} bookmarks` : total === 1 ? '1 bookmark' : `${total} bookmarks`,
   };
 }
 
@@ -250,10 +296,10 @@ export function createBookmarksModule(
         riskClass: 'admin',
         description: 'Save a bookmark',
         inputSchema: z.object({
-          url: z.string().min(1).max(MAX_BOOKMARK_URL_CHARS),
-          title: z.string().trim().min(1).max(MAX_BOOKMARK_TITLE_CHARS),
-          notes: z.string().max(MAX_BOOKMARK_NOTES_CHARS).optional(),
-          tags: z.array(z.string().max(MAX_BOOKMARK_TAG_CHARS)).max(MAX_BOOKMARK_TAGS).optional(),
+          url: z.string(),
+          title: z.string(),
+          notes: z.string().optional(),
+          tags: z.array(z.string()).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
@@ -280,14 +326,14 @@ export function createBookmarksModule(
         riskClass: 'admin',
         description: 'Search bookmarks',
         inputSchema: z.object({
-          query: z.string().max(MAX_BOOKMARK_QUERY_CHARS),
+          query: z.string(),
           limit: z.number().int().positive().max(MAX_BOOKMARK_LIST_ROWS).optional(),
           offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           chats.ofCall(p.sessionId);
-          return assertActive().page(p.query, p.limit ?? 50, p.offset);
+          return assertActive().page(p.query, p.limit ?? 50, p.offset, call?.signal);
         },
       });
       ctx.registerRpc({
@@ -308,10 +354,10 @@ export function createBookmarksModule(
         description: 'Save a research or reference bookmark URL.',
         riskClass: 'write',
         inputSchema: z.object({
-          url: z.string().min(1).max(MAX_BOOKMARK_URL_CHARS),
-          title: z.string().trim().min(1).max(MAX_BOOKMARK_TITLE_CHARS),
-          notes: z.string().max(MAX_BOOKMARK_NOTES_CHARS).optional(),
-          tags: z.array(z.string().max(MAX_BOOKMARK_TAG_CHARS)).max(MAX_BOOKMARK_TAGS).optional(),
+          url: z.string(),
+          title: z.string(),
+          notes: z.string().optional(),
+          tags: z.array(z.string()).optional(),
         }),
         activityLabel: (i) => firstChars(`Saving bookmark: ${(i as { title?: string }).title ?? ''}`, 120),
         execute: async (i, toolCtx) => {
@@ -325,16 +371,31 @@ export function createBookmarksModule(
       });
       ctx.registerTool?.({
         name: 'bookmarks_search',
-        description: 'Search saved bookmarks by keyword or tag.',
+        description: 'Search saved bookmarks by words from their titles, links, tags and notes, or list all without a query, the last saved first. '
+          + 'The answer says how many there are; offset goes on after those already seen. Of a long note comes the part that fits the query: id reads a bookmark whole.',
         riskClass: 'read',
-        inputSchema: z.object({ query: z.string().max(MAX_BOOKMARK_QUERY_CHARS) }),
-        activityLabel: (i) => firstChars(`Searching bookmarks: ${(i as { query?: string }).query ?? ''}`, 120),
+        inputSchema: z.object({
+          query: z.string().optional(),
+          offset: z.number().int().nonnegative().optional(),
+          id: z.string().optional().describe('Read this bookmark instead of searching; offset then counts its characters'),
+        }),
+        activityLabel: (i) => {
+          const { query, id } = i as { query?: string; id?: string };
+          if (id?.trim()) return 'Reading a bookmark';
+          return query?.trim() ? firstChars(`Searching bookmarks: ${query}`, 120) : 'Listing bookmarks';
+        },
         execute: async (i, toolCtx) => {
           const st = assertActive();
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
-          const found = st.search((i as { query: string }).query, 20);
-          return { output: found.map((b) => `- ${b.title}: ${b.url}`).join('\n') || '(no bookmarks)', detail: `${found.length} bookmarks` };
+          const { query = '', offset = 0, id } = i as { query?: string; offset?: number; id?: string };
+          const wanted = id?.trim();
+          if (wanted) {
+            const bookmark = st.get(wanted);
+            if (!bookmark) return { output: `There is no bookmark with the id ${wanted}.`, isError: true };
+            return { output: textPiece(forAgent(bookmark).text, offset, AGENT_ANSWER_CHARS), detail: shortTitle(bookmark.title, 120) };
+          }
+          return agentList(await st.page(query, AGENT_LIST_ROWS, offset, toolCtx?.signal), query, offset);
         },
       });
     },

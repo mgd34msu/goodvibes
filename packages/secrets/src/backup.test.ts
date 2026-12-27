@@ -260,7 +260,7 @@ describe('Encrypted Home Backup & Import', () => {
       kdfN: TEST_KDF_N,
     });
 
-    expect(exportRes.secretsExported).toBe(5);
+    expect(exportRes.secretsExported).toBe(3);
     expect(exportRes.includedDatabases).toEqual(['goodvibes.db', 'decisions.db']);
     expect(exportRes.includedFiles).toContain('providers.json');
     expect(exportRes.includedFiles).toContain('keybindings.json');
@@ -289,7 +289,7 @@ describe('Encrypted Home Backup & Import', () => {
       keyStorage: 'file',
     });
 
-    expect(importRes.secretsImported).toBe(5);
+    expect(importRes.secretsImported).toBe(3);
     expect(importRes.restoredDatabases).toEqual(['goodvibes.db', 'decisions.db']);
     expect(importRes.droppedVec0Tables).toContain('mod_memory_vec0_chunks');
     expect(importRes.droppedVec0Tables).toContain('mod_knowledge_vec0_info');

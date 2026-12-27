@@ -25,11 +25,10 @@ import {
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { endCommand, endLeftGroup } from './ending-commands.ts';
-import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
-import { FIRST_FREE_NUMBER } from './git-relay.ts';
+import { FIRST_FREE_NUMBER, quote } from './git-relay.ts';
 import type { GitPush } from './git-reports.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';

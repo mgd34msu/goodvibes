@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
+  askerAt,
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
@@ -196,18 +197,27 @@ export class GitLabForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
+  private signIn(): ReturnType<typeof signInFor> {
+    return signInFor('GITLAB_TOKEN', {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    });
+  }
+
+  asker(): string {
+    const { token, address } = this.signIn();
+    return askerAt(address, token);
+  }
+
   /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
-    const { token, address } = signInFor('GITLAB_TOKEN', {
-      env: this.env,
-      saved: this.options?.vaultSecretResolver,
-      isSaved: this.options?.hasVaultKey,
-      savedFor: this.options?.savedFor,
-    });
+    const { token, address } = this.signIn();
     try {
       const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {

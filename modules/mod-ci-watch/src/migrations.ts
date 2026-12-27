@@ -67,6 +67,20 @@ const MOD_CI_WATCH_V6_DDL = `
   UPDATE mod_ci_watch_targets SET was_there = 1 WHERE last_status != 'pending';
 `;
 
+/** What the forge has shown of a branch that failed or has no checks, and since when it is the same; and the forges that answer again only later. */
+const MOD_CI_WATCH_V7_DDL = `
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN quiet_since INTEGER;
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN quiet_seen TEXT;
+  CREATE TABLE mod_ci_watch_pauses (
+    asker TEXT PRIMARY KEY,
+    why TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    until INTEGER NOT NULL,
+    own_ms INTEGER,
+    is_for_token INTEGER NOT NULL
+  );
+`;
+
 const CI_WATCH_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
@@ -135,6 +149,14 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CI_WATCH_V6_DDL,
     up(db: Database): void {
       db.exec(MOD_CI_WATCH_V6_DDL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_ci_watch_v7_asks_less_often',
+    checksumSource: MOD_CI_WATCH_V7_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_CI_WATCH_V7_DDL);
     },
   },
 ];

@@ -53,7 +53,7 @@ export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile, piecesOfBody } from './public-file.ts';
 export { lookUpName } from './name-lookup.ts';
-export { reasonGiven, serviceRefusal } from './service-refusal.ts';
+export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endSignals, endWithout } from './program-end.ts';
@@ -215,7 +215,7 @@ export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
-export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
+export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, isTrustedFolder, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
@@ -227,7 +227,8 @@ export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { gitIgnoreFolder, gitSettings, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';

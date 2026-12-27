@@ -176,6 +176,24 @@ export class ServiceRefusedError extends RefusedError {
   }
 }
 
+export const inMinutes = (waitMs: number): string => {
+  const minutes = Math.max(1, Math.ceil(waitMs / 60_000));
+  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+};
+
+export const askedTooOften = (service: string): string => `${service} was asked too often`;
+
+/** A service answers again only later. */
+export class AskedTooOftenError extends RefusedError {
+  /**
+   * `why` has no full stop. `waitMs` is how long the service said to wait, if it did. With `isForToken` it would answer
+   * more often if there were a token.
+   */
+  constructor(readonly why: string, readonly waitMs: number | undefined, readonly isForToken = false) {
+    super(isForToken ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED', `${why}. ${waitMs === undefined ? 'Try again later.' : `It answers again in ${inMinutes(waitMs)}.`}`);
+  }
+}
+
 /** A branch that is asked for is only on this computer so far, or no longer there. */
 export class BranchNotThereError extends RefusedError {
   constructor(readonly service: string, readonly branch: string, wasThere = false) {

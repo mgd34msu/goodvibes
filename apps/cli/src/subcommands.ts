@@ -13,7 +13,7 @@ import {
   type GoodVibesClient,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import type { WatchedCheck } from '@goodvibes/client-runtime/check-words';
+import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -1734,10 +1734,11 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
     }
-    const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }> }>(
-      client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false },
+    const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }>; readonly pauses?: readonly AskingPause[] }>(
+      client, 'mod-ci-watch', 'ci.watch.list', { isOpened: true }, { autoEnable: false },
     );
-    show({ ...listed, targets: await withProjectNames(client, listed.targets) }, ({ targets }) => watchedChecksLines(targets));
+    show({ ...listed, targets: await withProjectNames(client, listed.targets) }, ({ targets, pauses = [] }) =>
+      pauses.map((pause) => `${sanitizeDisplayText(askingPauseText(pause))}\n`).join('') + watchedChecksLines(targets));
     return 0;
   }
 

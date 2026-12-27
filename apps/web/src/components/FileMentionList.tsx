@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { mentionOf, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
 import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { ListEnd } from './ListEnd.tsx';
 
@@ -36,7 +37,7 @@ export function FileMentionList({ client, folder, begun, keys, onPick, onSend }:
   /** Enter turned out to be for the message. */
   readonly onSend: () => void;
 }) {
-  const query = begun.replace(/^"/, '');
+  const query = typedName(begun);
   const [found, setFound] = useState<Found>();
   const [trouble, setTrouble] = useState<string>();
   /** The path that is chosen, once the person has moved to it. */
@@ -158,7 +159,7 @@ export function FileMentionList({ client, folder, begun, keys, onPick, onSend }:
           className={`gv-slash-item gv-mention-item ${i === index ? 'active' : ''}`}
           onClick={() => onPick(path)}
         >
-          <code>@{path}</code>
+          <code>@{listedAs(path)}</code>
         </button>
       ))}
       <ListEnd shown={files.length} hasMore={isCurrent && next !== undefined} onMore={more} />

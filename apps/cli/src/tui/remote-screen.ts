@@ -40,7 +40,9 @@ import {
   removePasskey,
   replaceAccessKey,
   sinceDay,
+  withAccessKey,
   type AccessKey,
+  type MadeAccessKey,
   type Passkey,
 } from '@goodvibes/client-runtime/own-keys';
 import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
@@ -52,8 +54,8 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
   | { readonly at: 'start' | 'pair' | 'passkeys' | 'keys' }
-  /** `gone` stands there once the code or key is no longer shown. */
-  | { readonly at: 'made'; readonly title: string; readonly gone: string }
+  /** `gone` stands there once the code or key is no longer shown. `key` is the one that is shown, when it is a key. */
+  | { readonly at: 'made'; readonly title: string; readonly gone: string; readonly key?: AccessKey | undefined }
   | { readonly at: 'device' | 'remove'; readonly device: PairedDevice }
   | { readonly at: 'takeBack'; readonly lent: LentDevice }
   | { readonly at: 'endCode'; readonly code: RelayCode }
@@ -73,6 +75,9 @@ interface Made {
 const RELAY_READ_MS = { connected: 5_000, connecting: 2_000 } as const;
 
 const since = ({ createdAt }: PairedDevice): string => (createdAt === undefined ? '' : `Since ${new Date(createdAt).toLocaleDateString([], { dateStyle: 'medium' })}. `);
+
+/** The page of a key that was ended or replaced meanwhile, also in another window. */
+const ended = (title: string): View => ({ title, lines: [{ text: ACCESS_KEY_WORDS.ended, isWarning: true }], rows: [] });
 
 class RemoteScreen extends PagesScreen<Page> {
   readonly name = 'Remote Access';
@@ -130,6 +135,7 @@ class RemoteScreen extends PagesScreen<Page> {
 
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined || kind === 'devices') this.loadAll();
+    else if (kind === 'accessKeys') void this.loadKeys();
   }
 
   private async read<T>(
@@ -157,6 +163,9 @@ class RemoteScreen extends PagesScreen<Page> {
       this.areKeysElsewhere = isRefused(err, 'FORBIDDEN');
       this.keysProblem = this.areKeysElsewhere ? undefined : problem;
       this.keys = answer ?? this.keys;
+      // That it was made or copied is nothing to say any more about a key that no longer works
+      const { page } = this;
+      if ('key' in page && page.key && this.isEnded(page.key)) this.screen.statusNotice = undefined;
     });
   }
 
@@ -216,11 +225,15 @@ class RemoteScreen extends PagesScreen<Page> {
     if (!this.isOver() && pages > 0 && pages < path.length) this.back(pages);
   }
 
+  private isEnded(key: AccessKey): boolean {
+    return this.keys !== undefined && !this.keys.some(({ id }) => id === key.id);
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'start': return this.startView();
       case 'pair': return this.pairView();
-      case 'made': return this.madeView(page.title, page.gone);
+      case 'made': return page.key && this.isEnded(page.key) ? ended(page.title) : this.madeView(page.title, page.gone);
       case 'device': return this.deviceView(page.device);
       case 'remove': return askFirst({
         title: `Remove "${page.device.name}"?`,
@@ -269,25 +282,25 @@ class RemoteScreen extends PagesScreen<Page> {
       });
       case 'keys': return this.keysView();
       case 'key': return this.keyView(page.key);
-      case 'newKey': return askFirst({
+      case 'newKey': return this.isEnded(page.key) ? ended(page.key.surface) : askFirst({
         title: `Make a new key for ${page.key.surface}?`,
         about: aboutEndingAccessKey(page.key, true),
         label: 'Make it',
         back: () => this.back(),
         act: () => this.change('Making it', async () => {
-          const { key, said } = await replaceAccessKey(this.call, page.key);
+          const { made, said } = await replaceAccessKey(this.call, page.key);
           this.toList('keys');
-          this.showKey(key, page.key.surface);
+          this.showKey(made, page.key);
           return said;
         }),
       });
-      case 'endKey': return askFirst({
+      case 'endKey': return this.isEnded(page.key) ? ended(page.key.surface) : askFirst({
         title: `End the key for ${page.key.surface}?`,
         about: aboutEndingAccessKey(page.key, false),
         label: 'End it',
         back: () => this.back(),
         act: () => this.change('Ending it', async () => {
-          const said = await endAccessKey(this.call, page.key);
+          const { said } = await endAccessKey(this.call, page.key);
           this.toList('keys');
           return said;
         }),
@@ -331,8 +344,8 @@ class RemoteScreen extends PagesScreen<Page> {
               if (!isFor) return;
               this.screen.editor = undefined;
               this.change('Making it', async () => {
-                const { key, said } = await makeAccessKey(this.call, isFor);
-                this.showKey(key, isFor);
+                const { made, said } = await makeAccessKey(this.call, isFor);
+                this.showKey(made);
                 return said;
               });
             },
@@ -343,7 +356,7 @@ class RemoteScreen extends PagesScreen<Page> {
   }
 
   private keyView(key: AccessKey): View {
-    if (this.keys && !this.keys.some(({ id }) => id === key.id)) return { title: key.surface, lines: [{ text: 'This key no longer works.', isWarning: true }], rows: [] };
+    if (this.isEnded(key)) return ended(key.surface);
     return {
       title: `Key for ${key.surface}`,
       lines: [{ text: `Made ${new Date(key.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.` }],
@@ -354,8 +367,14 @@ class RemoteScreen extends PagesScreen<Page> {
     };
   }
 
-  private showKey(text: string, isFor: string): void {
-    this.showMade({ text, about: ACCESS_KEY_WORDS.shownOnce, what: 'the key' }, `Key for ${isFor}`, 'The key is no longer shown. If you have not copied it, make a new one.');
+  private showKey({ key, text }: MadeAccessKey, replaced?: AccessKey): void {
+    this.keepingRows(() => { this.keys = this.keys && withAccessKey(this.keys, key, replaced); });
+    this.showMade(
+      { text, about: ACCESS_KEY_WORDS.shownOnce, what: 'the key' },
+      `Key for ${key.surface}`,
+      'The key is no longer shown. If you have not copied it, make a new one.',
+      key,
+    );
   }
 
   private readonly nameOf = ({ deviceId, name }: RelayCode): string => this.devices?.find(({ id }) => id === deviceId)?.name ?? name;
@@ -455,12 +474,12 @@ class RemoteScreen extends PagesScreen<Page> {
     });
   }
 
-  private showMade(made: Made, title = 'Code', gone = 'The code no longer works. Go back and make a new one.'): void {
+  private showMade(made: Made, title = 'Code', gone = 'The code no longer works. Go back and make a new one.', key?: AccessKey): void {
     clearTimeout(this.madeTimer);
     this.made = made;
     this.madeTimer = setTimeout(() => this.keepingRows(() => { this.made = undefined; }), CODE_SHOWN_MS);
     unrefTimer(this.madeTimer);
-    if (!this.isOver() && this.page.at !== 'made') this.open({ at: 'made', title, gone });
+    if (!this.isOver() && this.page.at !== 'made') this.open({ at: 'made', title, gone, key });
   }
 
   private pairView(): View {

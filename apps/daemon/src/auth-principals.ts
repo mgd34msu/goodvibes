@@ -19,6 +19,7 @@ import {
   type RpcMethodRegistration,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
 import {
   computeFleetAggregateUsage,
   type FleetCoordinator,
@@ -1109,10 +1110,12 @@ export function reclampAllSessionCeilingsForLiveGlobal(
   return changed;
 }
 
+/** With `stop` the waiting for those before it ends at once, and `fn` is not begun any more. Those after it still wait for them. */
 export function withKeyedLock<T>(
   locks: Map<string, Promise<void>>,
   key: string,
   fn: () => Promise<T>,
+  stop?: AbortSignal,
 ): Promise<T> {
   const prev = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -1121,12 +1124,15 @@ export function withKeyedLock<T>(
   });
   const tail = prev.then(() => current);
   locks.set(key, tail);
-  return prev.then(fn).finally(() => {
-    release();
+  void tail.then(() => {
     if (locks.get(key) === tail) {
       locks.delete(key);
     }
   });
+  return orAborted(prev, stop).then(() => {
+    stop?.throwIfAborted();
+    return fn();
+  }).finally(release);
 }
 
 export function makeRoomForSessionEntry<V extends { readonly expiresAt: number; readonly principalKey: string }>(

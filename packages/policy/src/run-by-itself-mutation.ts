@@ -47,6 +47,7 @@ import {
 } from './shell-ast/index.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import type { PolicyRequest } from './policy-types.ts';
+import { inputWithPaths } from './tool-input.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
@@ -176,7 +177,7 @@ export function detectRunByItselfMutation(
   ]);
   const searchPath = parseSearchPath(process.env['PATH']);
   const own = ownFolders(stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir, req.sessionId)).flat();
-  const rawExtracted = extractRawInputPaths(req.rawInput);
+  const rawExtracted = extractRawInputPaths(inputWithPaths(req));
   const workingDirSet = new Set(rawExtracted.workingDirs);
   const nonWorkingDirRawPaths = rawExtracted.paths.filter((p) => !workingDirSet.has(p));
 

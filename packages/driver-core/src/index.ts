@@ -168,7 +168,7 @@ export {
   type ProgramAccount,
 } from './provider-service.ts';
 export { ProgramSignIns, type SignInRequest, type SignInSource } from './program-sign-ins.ts';
-export { SharedQuestion } from './shared-question.ts';
+export { SharedQuestion, SharedQuestions } from './shared-question.ts';
 export { orAborted, SignInFlows, type SignInRun, type SignInStage } from './sign-in-flow.ts';
 export { checkedReturnAddress, deliverReturn, signInReturnOf, type SignInReturn } from './sign-in-return.ts';
 export { askLocalPort, type LocalRequest } from './local-port.ts';

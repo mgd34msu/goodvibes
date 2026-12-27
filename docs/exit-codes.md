@@ -9,6 +9,6 @@ Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exi
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
 | `3` | Unsettled turn (daemon disconnected before final settlement), a connection lost while waiting for the end of something, a device removed while watching (`ps --watch` only says that a connection is lost, and goes on when it is back), `--max-budget-usd` spend budget exceeded, or `goodvibes service status` when GoodVibes is not running |
 | `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |
-| `130` | Turn or process cancelled by `SIGINT` / `SIGTERM` or explicit cancellation |
+| `130` | Turn or process cancelled by `SIGINT` / `SIGTERM` or explicit cancellation. For `goodvibes run` also: its waiting message or its chat was deleted, the chat was moved to another computer, or an agent of the chat was stopped or deleted. `error` says which |
 
 When `--json` or `--output json` / `--output stream-json` is passed, usage and runtime failures emit a structured JSON object (`{ "schemaVersion": 1, "ok": false, "stopReason": "...", "error": "..." }`) alongside the corresponding exit code.

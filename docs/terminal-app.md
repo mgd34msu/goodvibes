@@ -132,7 +132,7 @@ The other keys inside a screen stay as they are.
 | `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
-| `Ctrl+D` (empty message box) | Leave GoodVibes |
+| `Ctrl+C` or `Ctrl+D` (empty message box) | Leave GoodVibes. What you copied last still goes on the clipboard. When that takes a moment, a line says so, and `Ctrl+C` stops it: the clipboard then keeps what it had |
 
 ### Two Keys, One After the Other (`Ctrl+G`)
 

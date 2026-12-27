@@ -58,6 +58,7 @@ import {
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
+import type { Closing } from '../closing.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
@@ -219,6 +220,8 @@ export interface InlineReplSessionInput {
   readonly typedLines?: TypedLines | undefined;
   /** Told what the window can do as long as nobody uses it. */
   readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
+  /** Begins when the chat is closed. */
+  readonly closing: Closing;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -243,6 +246,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     commands,
     slashMap,
     persistedHistory,
+    closing,
   } = input;
   /** Whether what was written last has ended its line. */
   let isAtLineStart = true;
@@ -2095,7 +2099,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const st = activeClient.getState();
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
-      if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
+      // A reply goes on when its chat is closed
+      if (!closing.hasBegun && (cur?.status === 'running' || cur?.status === 'waiting_approval' || cur?.activeTurnId)) {
         void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
           writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
           safePrompt();
@@ -2258,6 +2263,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       stopFollowingCommits();
       stopNotingFailedModules();
       process.stdin.off('keypress', onKeypress);
+      closing.begin();
       rl.off('SIGINT', onSigint);
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
@@ -2382,7 +2388,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineAsked?.take(undefined);
       // The hidden field of `--accessible` reads by itself.
       if (typedSecret) runningCommand?.abort();
-      if (isTyped) leave();
+      if (isTyped) {
+        leave();
+        closing.begin();
+        void closing.stopped.then(finishLoop);
+      }
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

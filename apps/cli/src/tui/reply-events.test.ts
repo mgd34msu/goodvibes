@@ -206,7 +206,8 @@ describe('Replies drawn from their messages', () => {
       await settled();
       setSystemTime();
       expect(rows().filter((r) => r.includes('Question'))).toHaveLength(3);
-      s.emit(4, 'main', { type: 'queue.deleted', sessionId: 'main', itemId: 'dropped' });
+      // It waits: from now on it stands among what is waiting to be sent, and not in the chat.
+      s.emit(4, 'main', { type: 'queue.enqueued', item: { id: 'dropped', sessionId: 'main', content: 'Question never sent', position: 0, createdAt: 4 } });
       expect(rows().filter((r) => r.includes('Question'))).toHaveLength(2);
       answer(5, 'u1', 'Answer one');
       arrive(6, 'u2', 'Question two');

@@ -4,9 +4,11 @@ import {
   answeringAddress,
   answerInvitation,
   answerOf,
+  CALENDAR_FILE,
   CALENDAR_PROVIDERS,
   calendarAccountAgain,
   calendarAccountProblem,
+  CalendarFiles,
   calendarSyncText,
   changeEvent,
   connectCalendar,
@@ -19,16 +21,20 @@ import {
   eventDraft,
   eventRepeats,
   eventWhen,
-  exportIcs,
   importIcs,
   invitedLines,
   loadCalendarEvents,
   loadCalendars,
   localDateTimeInput,
+  notInFileText,
+  notReadText,
+  oneCalendarText,
+  REMOVING_CALENDAR,
   repeatProblem,
   syncCalendar,
   syncedText,
   syncFeed,
+  turnCalendar,
   whyNotDone,
   whyNotLoaded,
   withStart,
@@ -36,14 +42,17 @@ import {
   type CalendarAccountDraft,
   type CalendarEvent,
   type CalendarFeed,
+  type CalendarNotRead,
   type Calendars,
   type CalendarSyncState,
   type CalendarWithoutAccount,
   type EventDraft,
+  type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { momentOfText } from '@goodvibes/contracts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
-import { failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -56,7 +65,7 @@ type Page =
   | { readonly at: 'event' | 'delete'; readonly event: CalendarEvent }
   /** Without an event a new one. */
   | { readonly at: 'form'; readonly event?: CalendarEvent | undefined }
-  | { readonly at: 'account'; readonly account: CalendarAccount }
+  | { readonly at: 'account' | 'remove'; readonly account: CalendarAccount }
   /** With an account it is signed in to again. */
   | { readonly at: 'account-form'; readonly again?: CalendarAccount | undefined }
   | { readonly at: 'settings'; readonly calendar: CalendarWithoutAccount }
@@ -71,6 +80,9 @@ interface Month {
   readonly events?: readonly CalendarEvent[] | undefined;
   readonly days: readonly Row[];
   readonly hasEventToday?: boolean | undefined;
+  /** Connected calendars are still asked for more of it. */
+  readonly isPartial?: boolean | undefined;
+  readonly notRead?: readonly CalendarNotRead[] | undefined;
   readonly problem?: string | undefined;
 }
 
@@ -111,6 +123,23 @@ const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, 
 
 const accountStart = (again: CalendarAccount | undefined): CalendarAccountDraft => (again ? calendarAccountAgain(again) : EMPTY_CALENDAR_ACCOUNT);
 
+/** All events of the calendar as a file. That goes on when the calendar is closed. */
+interface Saving {
+  readonly files: CalendarFiles<GoodVibesClient>;
+  /** The calendar that was opened last. */
+  screen?: CalendarScreen | undefined;
+}
+
+const savingBy = new WeakMap<TuiSessionState, Saving>();
+
+function savingIn(tui: TuiSessionState): Saving {
+  const known = savingBy.get(tui);
+  if (known) return known;
+  const now: Saving = { files: new CalendarFiles(() => now.screen?.redraw()) };
+  savingBy.set(tui, now);
+  return now;
+}
+
 class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
@@ -124,11 +153,15 @@ class CalendarScreen extends PagesScreen<Page> {
   private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
   private feed = NEW_FEED;
 
+  private readonly saving: Saving;
+
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'month' });
+    this.saving = savingIn(tui);
   }
 
   begin(): void {
+    this.saving.screen = this;
     this.show();
     this.loadAll();
   }
@@ -143,24 +176,26 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   protected leave(): void {
+    this.saving.files.seen(this.client);
     this.actions.closeModal(null);
   }
 
-  /** Reads the month that is shown. */
-  private async load(): Promise<void> {
+  /** Reads the month that is shown: what is here, and then what connected calendars have besides. Nothing waits for that. */
+  private async load(isWhole = false): Promise<void> {
     const { first } = this.month;
     const isShown = (): boolean => !this.isOver() && this.month.first === first;
     try {
-      const events = await withModule(this.tui, MODULE, () => (
-        loadCalendarEvents(this.client, first.toISOString(), new Date(monthAt(first, 1).getTime() - 1).toISOString())
+      const { events, isPartial, notRead } = await withModule(this.tui, MODULE, () => (
+        loadCalendarEvents(this.client, first.toISOString(), new Date(monthAt(first, 1).getTime() - 1).toISOString(), isWhole)
       ));
       if (!isShown()) return;
       const isFirstLook = this.month.events === undefined;
-      this.keepingRows(() => { this.month = this.monthOf(first, events); });
+      this.keepingRows(() => { this.month = { ...this.monthOf(first, events), isPartial, notRead: isPartial ? this.month.notRead : notRead }; });
       if (isFirstLook) this.toNextEvent();
+      if (isPartial) void this.load(true);
     } catch (err) {
       const problem = whyNotLoaded(err);
-      if (isShown()) this.keepingRows(() => { this.month = { ...this.month, problem }; });
+      if (isShown()) this.keepingRows(() => { this.month = { ...this.month, isPartial: false, problem }; });
     }
   }
 
@@ -281,8 +316,27 @@ class CalendarScreen extends PagesScreen<Page> {
     this.change('Importing', async () => syncedText('the file', await importIcs(this.client, (await readTypedFile(path)).trim(), undefined)));
   }
 
+  redraw(): void {
+    if (!this.isOver()) this.keepingRows(() => {});
+  }
+
+  /** Says what came of the file, in the calendar that is open now or where everything else is said. */
+  private tell(said: string, mark: (text: string) => string = (text) => text, whenClosed = said): void {
+    const { screen } = this.saving;
+    if (screen && !screen.isOver()) screen.say(mark(screen.page.at === 'month' ? said : whenClosed));
+    else if (!this.tui.closed) sayBelowChat(this.tui, this.renderNow, whenClosed, SAID_ELSEWHERE_MS);
+  }
+
   private saveAll(): void {
-    this.work('Saving', async () => `Saved as ${collapseHome(await saveToDownloads('goodvibes-calendar.ics', Buffer.from(await exportIcs(this.client))))}`);
+    void this.saving.files.save(this.client, {
+      onStopped: () => this.tell(CALENDAR_FILE.notSaved),
+      onFailed: (err) => this.tell(err instanceof Error ? err.message : String(err), markFor(err)),
+      take: async (ics, notRead) => {
+        const saved = `Saved as ${collapseHome(await saveToDownloads(CALENDAR_FILE.name, Buffer.from(ics)))}`;
+        this.tell(saved, doneNotice, notRead.length > 0 ? `${saved}. ${notInFileText(notRead)}` : saved);
+        return true;
+      },
+    });
   }
 
   protected override isFilledIn(page: Page): boolean {
@@ -302,6 +356,7 @@ class CalendarScreen extends PagesScreen<Page> {
       case 'kind': return this.kindView();
       case 'new-feed': return this.newFeedView();
       case 'account': return this.accountView(this.calendars?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
+      case 'remove': return this.removeView(page.account);
       case 'settings': return this.settingsView(this.calendars?.withoutAccount.find(({ provider }) => provider === page.calendar.provider) ?? page.calendar);
       case 'feed': return this.feedView(this.calendars?.feeds.find(({ id }) => id === page.feed.id) ?? page.feed);
       case 'unfollow': return this.unfollowView(page.feed);
@@ -314,15 +369,20 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   private monthView(): View {
-    const { first, events, days, hasEventToday, problem } = this.month;
+    const { first, events, days, hasEventToday, isPartial = events === undefined, notRead = [], problem } = this.month;
     const isThisMonth = first.getTime() === thisMonth().getTime();
-    const count = events ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : problem === undefined ? ' · Loading…' : '';
+    const areAllHere = !isPartial && notRead.length === 0;
+    const file = this.saving.files.of(this.client);
+    const count = events && (events.length > 0 || areAllHere) ? ` · ${events.length} event${events.length === 1 ? '' : 's'}` : '';
     return {
       title: '',
       lines: [
-        { text: `${MONTH.format(first)}${count}` },
-        ...(events && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
+        { text: `${MONTH.format(first)}${count}${isPartial && problem === undefined ? ' · Loading…' : ''}` },
+        ...(events && areAllHere && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
+        ...notRead.map((missing) => ({ text: notReadText(missing), isWarning: true })),
         ...(problem === undefined ? [] : [{ text: whyNotDone('The events could not be loaded', problem), isWarning: true }]),
+        ...(file?.isReading ? [{ text: CALENDAR_FILE.isRead }] : []),
+        ...(file && file.notRead.length > 0 ? [{ text: notInFileText(file.notRead), isWarning: true }] : []),
       ],
       rows: [
         { id: 'new', label: 'New event', run: () => this.openForm() },
@@ -336,7 +396,9 @@ class CalendarScreen extends PagesScreen<Page> {
           label: 'Import a calendar file',
           run: () => this.edit({ label: 'Path of the .ics file', enter: 'import', before: '', save: (_, path) => this.importFile(path) }),
         },
-        { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
+        file?.isReading
+          ? { id: 'stop-export', label: CALENDAR_FILE.stop, decides: true, run: file.stop }
+          : { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
       ],
     };
   }
@@ -460,7 +522,7 @@ class CalendarScreen extends PagesScreen<Page> {
               },
             }]
           : []),
-        { id: 'save', label: event ? 'Save' : 'Add it', run: () => this.save(event) },
+        { id: 'save', label: event ? 'Save' : 'Add it', decides: true, run: () => this.save(event) },
       ],
       ...(draft.notes.trim() ? { written: { text: draft.notes } } : {}),
     };
@@ -515,16 +577,27 @@ class CalendarScreen extends PagesScreen<Page> {
             this.open({ at: 'account-form', again: account });
           },
         },
+        { id: 'remove', label: 'Remove it…', isDanger: true, run: () => this.open({ at: 'remove', account }) },
+        ...this.calendarRows(account),
+      ],
+    };
+  }
+
+  private removeView({ id, label }: CalendarAccount): View {
+    return {
+      title: `Remove "${label}"?`,
+      lines: [{ text: REMOVING_CALENDAR }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         {
-          id: 'disconnect',
-          label: 'Disconnect',
-          detail: 'its events go from your calendar here',
+          id: 'remove',
+          label: 'Remove',
           isDanger: true,
           decides: true,
-          run: () => this.change('Disconnecting', async () => {
-            await this.call('calendar.accounts.remove', { id: account.id });
-            if (this.page.at === 'account') this.back();
-            return `Disconnected ${account.label}`;
+          run: () => this.change('Removing its events', async () => {
+            await this.call('calendar.accounts.remove', { id });
+            if (this.page.at === 'remove') this.back(2);
+            return `Removed ${label}`;
           }),
         },
       ],
@@ -535,8 +608,27 @@ class CalendarScreen extends PagesScreen<Page> {
     return {
       title: CALENDAR_PROVIDERS[calendar.provider],
       lines: [{ text: 'It is set up in the settings of the service.' }, standingLine(calendar)],
-      rows: [{ id: 'sync', label: 'Sync now', run: () => this.sync(calendar) }],
+      rows: [{ id: 'sync', label: 'Sync now', run: () => this.sync(calendar) }, ...this.calendarRows(calendar)],
     };
+  }
+
+  /** The calendars of an account, each switched on or off by its row. */
+  private calendarRows(account: CalendarAccount | CalendarWithoutAccount): Row[] {
+    return headed('Its calendars', account.calendars.map((calendar) => {
+      const { id, address, name, isOn, problem } = calendar;
+      const text = oneCalendarText(calendar, account);
+      return {
+        id: `calendar:${id}\0${address}`,
+        label: name,
+        right: isOn ? 'on' : 'off',
+        ...(text === undefined ? {} : { detail: text, isDanger: problem !== undefined }),
+        decides: true,
+        run: () => this.change(isOn ? 'Removing its events here' : 'Switching it on', async () => {
+          await turnCalendar(this.client, account, calendar, !isOn);
+          return isOn ? `The events of ${name} are not here any more.` : `${name} is switched on.`;
+        }),
+      };
+    }));
   }
 
   private feedView(feed: CalendarFeed): View {
@@ -610,7 +702,7 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(isCalDav
           ? [this.field({ id: 'password', label: 'Password', value: account.password, isSecret: true }, (password) => this.fillAccount({ password }))]
           : tokenRows(this, account.provider, account.tokens, (tokens) => this.fillAccount({ tokens }))),
-        { id: 'connect', label: again ? 'Sign in' : 'Connect', run: () => this.connect(again) },
+        { id: 'connect', label: again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
       ],
     };
   }

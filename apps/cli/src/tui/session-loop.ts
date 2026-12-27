@@ -37,6 +37,8 @@ import {
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
+  type ProviderAccess,
+  type ProviderSetting,
   firstChars,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -55,7 +57,6 @@ import {
 } from '../commands.ts';
 import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
 import {
-  formatPluginPromptLines,
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
   pluginPromptAgain,
@@ -85,7 +86,7 @@ import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
 import {
-  draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
+  draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
@@ -94,6 +95,7 @@ import { followList } from './follow-list.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
+import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
 import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
@@ -151,6 +153,7 @@ import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { openSshScreen } from './ssh-screen.ts';
 import { noteDriverStatuses, showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
+import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
@@ -194,12 +197,14 @@ import {
   modelListsOf,
   noteAsked,
   openQuestionCard,
+  pluginQuestions,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
   redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
+  showPluginQuestion,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -217,14 +222,17 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
+import { openFleetScreen } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { openMeasurementScreen } from './measurement-screen.ts';
+import { openOutboxScreen } from './outbox-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
+import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
@@ -332,7 +340,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     void Promise.all([read('display.showThinking'), read('display.showUsage')]).then(([thinking, usage]) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      setReplyDetails(tui, deps.verbose || (thinking ?? tui.showThinking), !deps.quiet && (usage ?? tui.showUsage));
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinking ?? tui.showThinking, deps.quiet ? tui.showUsage : usage ?? tui.showUsage);
       renderNow();
     });
   };
@@ -794,6 +802,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           altApiKeyEnv?: string;
           configured: boolean;
           hold?: KeyHold;
+          settings?: readonly ProviderSetting[];
+          access?: ProviderAccess;
           localOnly?: boolean;
           isConnection?: boolean;
           defaultModels?: readonly string[];
@@ -837,6 +847,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ...(p.altApiKeyEnv ? { altApiKeyEnv: p.altApiKeyEnv } : {}),
         configured: p.configured,
         hold: p.hold,
+        settings: p.settings,
+        access: p.access,
         ...(p.localOnly ? { localOnly: true } : {}),
         ...(subKind ? { subscriptionProvider: subKind } : {}),
         defaultModels,
@@ -1070,6 +1082,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'chat-handover',
     'tailscale',
     'measurements',
+    'outbox',
     'speech',
     'work',
     'mail',
@@ -1283,6 +1296,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
+    if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
+    if (kind === 'queue') { openQueueScreen(tui, actions); return; }
+    if (kind === 'fleet') { openFleetScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
@@ -1370,7 +1386,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const usageOn = showUsageRes?.value !== undefined && showUsageRes?.value !== null
         ? Boolean(showUsageRes.value)
         : tui.showUsage;
-      setReplyDetails(tui, thinkingOn, usageOn);
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinkingOn, deps.quiet ? tui.showUsage : usageOn);
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'none';
@@ -1584,7 +1600,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:dates',
           category: 'Workspace',
-          label: 'Dates, Plans & Gifts',
+          label: DATES_ENTRY,
           description: 'Birthdays and other dates GoodVibes reminds you of, the gifts there were for them, and your plans.',
           kind: 'action',
           value: 'Open',
@@ -1889,6 +1905,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             return;
           }
           if (!matched.localOnly) {
+            if (openProviderForm(tui, actions, nextProvModal, matched)) return;
             nextProvModal.mode = 'set-key';
             nextProvModal.setKeyTarget = {
               id: matched.id,
@@ -2308,9 +2325,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (tui.replyId !== null) tui.shownMessages.delete(tui.replyId);
       resetMidStreamBuffers(tui);
       tui.compositor.scrollToBottom();
-      if (tui.pendingPluginPrompts.length > 0) {
-        appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-      }
+      showPluginQuestion(tui);
       renderNow();
     },
     openPalette: async () => {
@@ -2332,7 +2347,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     getApprovalShownAt: (approvalId: string): number =>
       tui.shownApprovalId === approvalId ? tui.shownApprovalAt : 0,
     getVisibleApprovalId: (): string | undefined =>
-      tui.pendingPluginPrompts.length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
+      pluginQuestions(tui).length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
     refreshTools: async (): Promise<void> => {
       const hostGen = tui.hostGen;
       const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
@@ -2360,6 +2375,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modalResolve = null;
       pendingModalResolver?.(null);
       tui.programAccounts.clear();
+      tui.dateReminders.clear();
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -2368,11 +2384,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.approvalPasteGuard.suspended = false;
       tui.approvalPasteGuard.hintShown = false;
       tui.pendingYoloConfirmUntil = 0;
-      // Clear host-scoped prompts, plugin slash completions, status/widgets, overrides, and live streaming state.
-      tui.pendingPluginPrompts.length = 0;
+      // Clear host-scoped prompts, plugin slash completions, overrides, and live streaming state.
+      tui.shownPluginQuestion = undefined;
+      tui.isPluginAnswerOnTheWay = false;
       tui.pluginCommands = [];
-      tui.pluginStatusItems.clear();
-      tui.pluginWidgets.clear();
       tui.activeModeOverride = undefined;
       tui.explicitAutonomyOverride = undefined;
       tui.workTreeFocus.leaveFocus();
@@ -2439,13 +2454,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ...screenHooks,
       out: (s) => write(s, false),
       errOut: (s) => write(s, true),
-      messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      messageHooks: messageHooksFor(line),
+      sayingItself: async (change) => {
+        tui.sayingItself += 1;
+        try {
+          return await change();
+        } finally {
+          tui.sayingItself -= 1;
+        }
+      },
       holdMessage: (message) => {
         const draft = draftOfSent(message);
         // What is entered behind this line goes out after the message.
         const waiting = tui.entered.findIndex(({ isQueued }) => !isQueued);
         followMessage(line, draft, waiting < 0 ? tui.entered.length : waiting);
-        return { hooks: messageHooksFor(line, draft), letGo: () => endLine(line) };
+        return messageHooksFor(line, draft);
       },
       commandView: commandViewFor(line, hasBegun),
       getSessionId: () => line.sessionId,
@@ -2517,7 +2540,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette', 'queue', 'fleet',
     ]);
     const { rights } = tui.client.getState();
     const items: PickerItem[] = [
@@ -2542,7 +2565,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
-      { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
@@ -2560,7 +2583,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
-      { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+      { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
+      { id: '__modal:queue', label: 'Waiting to Be Sent (/queue)', category: 'Screen', detail: 'The messages of this chat that go out when the reply has ended: change or remove them' },
+      { id: '__modal:outbox', label: 'Cut Off or Not Delivered', category: 'Screen', detail: 'Replies, messages and notifications that a restart cut off or that failed at every try' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
       ...tui.commands
@@ -2597,6 +2622,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
+    if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
@@ -2690,11 +2716,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (picked.id === '__modal:effort') { await pickEffort(); return; }
-    if (picked.id === '__modal:fleet') {
-      tui.fleetPaneOpen = !tui.fleetPaneOpen;
-      renderNow();
-      return;
-    }
+    if (picked.id === '__modal:fleet') { await openWorkspaceModal('fleet'); return; }
+    if (picked.id === '__modal:queue') { await openWorkspaceModal('queue'); return; }
     if (picked.id.startsWith('cmd:')) {
       const cmdName = picked.id.slice(4);
       if (PARAMETERIZED_SLASH_COMMANDS.has(cmdName)) {
@@ -2716,13 +2739,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
-      title: 'What You Wrote Before (Ctrl+R)',
+      title: 'What You Wrote Before',
       ...promptsToPick(prompts),
       placeholder: 'Search what you wrote',
     });
     const prompt = picked && prompts[Number(picked.id)];
     if (prompt) {
       tui.composer.setEarlier(prompt);
+      if (tui.composer.namesLostFiles()) setTransientStatus(FILES_NOT_KEPT);
       renderNow();
     }
   };
@@ -2775,7 +2799,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       edited = openExternalEditor(tui.composer.getExpandedText());
     });
     if (edited.ok) {
-      tui.composer.setEarlier(edited.text);
+      tui.composer.setChanged(edited.text);
       setTransientStatus('Your text is back from the editor');
     } else if (edited.error) {
       setTransientStatus(edited.error);
@@ -2819,6 +2843,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return tui.files.soFar();
       },
       onSent: () => noteEntered(tui, line, undefined),
+      onWaiting: () => {
+        // What stands above the box shows that it waits.
+        if (tui.closed || tui.client.getState().connection === 'connected' || tui.entered.some((message) => message.line === line)) return;
+        showNote(tui, 'There is no connection. The message goes out once it is back.', false, undefined, line.sessionId);
+        renderNow();
+      },
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
@@ -2900,10 +2930,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
-    const activePrompt = tui.pendingPluginPrompts[0];
+    const activePrompt = pluginQuestions(tui)[0];
     if (activePrompt && isBesidePluginPrompt(activePrompt, rawText)) {
       submitToChat(rawText, images, draft);
-      if (tui.pendingPluginPrompts[0] !== activePrompt) return;
+      if (pluginQuestions(tui)[0]?.promptId !== activePrompt.promptId) return;
       appendTextToTranscript(tui, pluginPromptAgain(activePrompt));
       renderNow();
       return;
@@ -2917,38 +2947,33 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         renderNow();
         return;
       }
-      tui.pendingPluginPrompts.shift();
+      const { promptId, pluginId } = activePrompt;
+      tui.isPluginAnswerOnTheWay = true;
       tui.onePress.spend();
       const hostGen = tui.hostGen;
-      const switchGen = tui.sessionSwitchGen;
+      const isLeft = (): boolean => tui.closed || tui.hostGen !== hostGen;
+      let hasFailed = false;
       void tui.client
-        .call('plugins.respondPrompt', {
-          promptId: activePrompt.promptId,
+        .call<{ readonly resolved: boolean }>('plugins.respondPrompt', {
+          promptId,
           ...(parsedAnswer.cancelled ? { cancelled: true } : { value: parsedAnswer.value, cancelled: false }),
         })
-        .then(() => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          showNote(
-            tui,
-            parsedAnswer.cancelled
-              ? `The plugin ${activePrompt.pluginId} got no answer`
-              : `The plugin ${activePrompt.pluginId} has your answer`,
-          );
-          if (tui.pendingPluginPrompts.length > 0) {
-            appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-          }
-          renderNow();
+        .then(({ resolved }) => {
+          if (isLeft()) return;
+          tui.shownPluginQuestion = resolved ? undefined : activePrompt;
+          if (resolved) showNote(tui, parsedAnswer.cancelled ? `The plugin ${pluginId} got no answer` : `The plugin ${pluginId} has your answer`);
         })
         .catch((err) => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-          showNote(
-            tui,
-            stripAllAnsi(whyNotDone(`Your answer to the plugin ${activePrompt.pluginId} didn't arrive`, err)),
-            true,
-          );
-          if (tui.pendingPluginPrompts.length > 0) {
-            appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
-          }
+          if (isLeft()) return;
+          hasFailed = true;
+          showNote(tui, stripAllAnsi(whyNotDone(`Your answer to the plugin ${pluginId} didn't arrive`, err)), true);
+        })
+        .finally(() => {
+          if (isLeft()) return;
+          tui.isPluginAnswerOnTheWay = false;
+          noteAsked(tui);
+          // The question is still there, and so is what was typed.
+          if (hasFailed && tui.composer.isEmpty() && pluginQuestions(tui)[0]?.promptId === promptId) tui.composer.setEarlier(rawText);
           renderNow();
         });
       renderNow();
@@ -2986,7 +3011,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
-    const isSent = isMessage || command === 'steer';
+    // With no text of its own `/retry` has nothing that would have to be kept.
+    const isSent = isMessage || command === 'steer' || /^\/retry\s/i.test(trimmed);
     const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
@@ -3162,11 +3188,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
-    if (st.approvals !== prevState.approvals) noteAsked(tui);
+    if (st.approvals !== prevState.approvals || st.pluginScreen !== prevState.pluginScreen) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
+    if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
     followSessions(tui, st, prevState);
@@ -3226,6 +3253,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
     // What came from the service last must stand on the screen before a key or a click counts for it.
     if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    else if (events.length > 0) tui.dateReminders.seen(tui.client);
     tui.rowsOnScreen.byPerson(() => {
       frameScheduler.batch(() => {
         for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
@@ -3439,6 +3467,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     refreshGitDirty();
     followCommits();
     void refreshPluginCommands();
+    tui.dateReminders.read(tui.client, renderNow);
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors
@@ -3504,6 +3533,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     } else if (prompt) {
       sendInitialPrompt(prompt);
     }
+    if (deps.initialScreen) {
+      void openWorkspaceModal(deps.initialScreen).catch((err: unknown) => setTransientStatus(whyNotDone('It could not be opened', err)));
+    }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
     deps.onOpen?.({
       isUsed: () => tui.isUsed || tui.closed,
@@ -3528,7 +3560,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
         void screenHooks.refreshTools();
       }),
-      howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
+      howToChoose: 'Choose it under Hosts in the menu.',
     });
   }).finally(async () => {
     tui.closed = true;
@@ -3551,10 +3583,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.spinnerInterval) { clearInterval(tui.spinnerInterval); tui.spinnerInterval = null; }
     clearInterval(waitingInterval);
     if (tui.statusClearTimer) { clearTimeout(tui.statusClearTimer); tui.statusClearTimer = null; }
-    while (tui.pendingPluginPrompts.length > 0) {
-      const unanswered = tui.pendingPluginPrompts.shift()!;
-      void tui.client.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
-    }
     stopFollowingCommits();
     unsubEvents();
     unsubState();

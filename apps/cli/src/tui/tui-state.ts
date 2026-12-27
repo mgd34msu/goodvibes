@@ -39,6 +39,7 @@ import {
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
+  type PluginQuestion,
   type ProgramServerRef,
   type HooksThatCannotRun,
   type RunningHook,
@@ -62,14 +63,14 @@ import type {
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
-import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
+import { formatPluginPromptLines, pluginQuestionOver, type QuestionProgress } from '../plugin-ui-events.ts';
 import type { EarlierPrompt } from '../prompt-history.ts';
 import {
   arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks, type UnansweredMessage,
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { withItNotice } from '../tui-helpers.ts';
-import type { HeldMessage, TakenBackMessage } from '../taken-back.ts';
+import type { TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
@@ -87,7 +88,9 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import { DateReminders } from './date-reminders.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './far-replies.ts';
@@ -198,11 +201,15 @@ export type ActiveWorkspaceModal =
       readonly kind: 'changes';
       scope: ChangesViewScope;
       files: ChangedFileEntry[];
+      /** The files marked as reviewed in the scopes that were left. */
+      reviewedIn?: Partial<Record<ChangesViewScope, readonly ChangedFileEntry[]>> | undefined;
       recentCommits: string[];
       selectedIndex: number;
       diffScrollOffset: number;
       commentMode: boolean;
+      /** What was typed about the file at `commentPath`. It is still there after Esc, as the commit message is. */
       commentDraft: string;
+      commentPath?: string | undefined;
       commitMode: boolean;
       commitDraft: string;
       /** The hooks of this repository, and whether they run. */
@@ -211,7 +218,6 @@ export type ActiveWorkspaceModal =
       commitRun?: CommitRun | undefined;
       /** What the hooks or Git printed about the last commit, until another file is looked at. */
       commitReport?: readonly string[] | undefined;
-      comments: Array<{ readonly path: string; readonly comment: string }>;
       isLoading?: boolean | undefined;
       /** Why the changes could not be read. */
       problem?: string | undefined;
@@ -374,6 +380,8 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'sessions';
       sessions: SessionModalEntry[];
+      /** The archived ones are shown instead of the others. */
+      isArchive?: boolean | undefined;
       query: string;
       selectedIndex: number;
       /** The chats whose messages hold the words of the search. */
@@ -501,8 +509,10 @@ export type TranscriptBlock =
     /** The message, once the session has it. */
     readonly messageId?: string | undefined;
     readonly text: string;
-    /** Which files and outputs of commands it came with. */
+    /** Which texts of files and outputs of commands it came with. */
     readonly withIt: string;
+    /** The message, when it has files to open or save. */
+    readonly withFiles?: MessageRecord | undefined;
     readonly sent?: SentPrompt | undefined;
     renderedCount: number;
     /** The rows of the text, and what they were made for. */
@@ -567,6 +577,7 @@ export interface FullScreenTuiDeps {
   readonly cliVersion: string;
   readonly initialSession: SessionRecord;
   readonly initialAgentPaneOpen: boolean;
+  readonly initialScreen?: WorkspaceModalKind | undefined;
   readonly initialThemeId: string;
   readonly initialModeOverride: PermissionMode | undefined;
   readonly initialAutonomyLevel?: AutonomyLevel | undefined;
@@ -590,8 +601,10 @@ export interface FullScreenTuiDeps {
       /** The line goes out as a message, and then again with the id the message got. */
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly messageHooks: MessageHooks;
-      /** Keeps a message that is taken out of the chat of this line, to be sent again, until it has arrived. */
-      readonly holdMessage: (message: TakenBackMessage) => HeldMessage;
+      /** Keeps a message that was taken out of the chat of this line, to be sent again, until it has arrived. */
+      readonly holdMessage: (message: TakenBackMessage) => MessageHooks;
+      /** Runs what changes which messages the chat shows, when the line says so itself. */
+      readonly sayingItself: <T>(change: () => Promise<T>) => Promise<T>;
       readonly commandView: CommandView;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
@@ -835,17 +848,22 @@ export interface TuiSessionState extends KeptChats {
   asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
   /** The window that was drawn last, or its title. */
   shownWindow: ActiveWorkspaceModal | string | null;
-  readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
+  /** The question of a plugin that stands in the transcript to be answered. */
+  shownPluginQuestion: PluginQuestion | undefined;
+  isPluginAnswerOnTheWay: boolean;
+  /** What is in the message box was begun as the answer to a question that is over. */
+  isAnswerLeft: boolean;
   /** Answers typed so far to a card with several questions. */
   readonly questionProgress: QuestionProgress;
   /** The reply whose suggestion for the next message the user has put aside. */
   dismissedSuggestion: string | undefined;
   /** The failed reply that is being tried again, until that has begun. */
   retriedReply: string | undefined;
-  readonly pluginStatusItems: Map<string, string>;
-  readonly pluginWidgets: Map<string, string>;
+  /** So many lines are changing which messages the chat shows, and say it themselves. */
+  sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
+  readonly dateReminders: DateReminders;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
 }
@@ -1157,13 +1175,15 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pendingApprovalScopeConfirm: null,
     asked: undefined,
     shownWindow: null,
-    pendingPluginPrompts: [],
+    shownPluginQuestion: undefined,
+    isPluginAnswerOnTheWay: false,
+    isAnswerLeft: false,
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
     retriedReply: undefined,
-    pluginStatusItems: new Map(),
-    pluginWidgets: new Map(),
+    sayingItself: 0,
     usage: new UsageHistories(),
+    dateReminders: new DateReminders(),
     conversationTotals: { askedFor: undefined, known: new Map() },
   };
 
@@ -1204,9 +1224,20 @@ export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined
   return shown?.questions?.length ? shown : undefined;
 }
 
+/** The questions of plugins, of which the first is answered now. None while an answer is on its way: the next one stands here after it. */
+export function pluginQuestions(s: TuiSessionState): readonly PluginQuestion[] {
+  return s.isPluginAnswerOnTheWay ? [] : s.client.getState().pluginScreen?.questions ?? [];
+}
+
+/** Puts the question of a plugin that is answered next at the end of the transcript. */
+export function showPluginQuestion(s: TuiSessionState): void {
+  s.shownPluginQuestion = pluginQuestions(s)[0];
+  if (s.shownPluginQuestion) appendTextToTranscript(s, formatPluginPromptLines(s.shownPluginQuestion));
+}
+
 /** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
 export function isAnswering(s: TuiSessionState): boolean {
-  return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
+  return pluginQuestions(s).length > 0 || openQuestionCard(s) !== undefined;
 }
 
 /** To be called when another window may have come up. */
@@ -1220,7 +1251,14 @@ export function noteWindow(s: TuiSessionState): void {
 /** To be called when a question may have come up or gone. */
 export function noteAsked(s: TuiSessionState): void {
   const isCovered = s.modal !== null || s.activeWorkspaceModal !== null || s.search.active;
-  const id = s.pendingPluginPrompts[0]?.promptId ?? openQuestionCard(s)?.id;
+  const shown = s.shownPluginQuestion;
+  if (!s.isPluginAnswerOnTheWay && shown?.promptId !== pluginQuestions(s)[0]?.promptId) {
+    if (shown) appendTextToTranscript(s, pluginQuestionOver(shown));
+    if (shown && s.asked?.id === shown.promptId && !s.asked.wasWriting) s.isAnswerLeft = true;
+    showPluginQuestion(s);
+  }
+  if (s.composer.isEmpty()) s.isAnswerLeft = false;
+  const id = pluginQuestions(s)[0]?.promptId ?? openQuestionCard(s)?.id;
   if (id !== s.asked?.id) s.asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: !s.composer.isEmpty() };
   if (!s.asked) return;
   if (isCovered) s.asked.at = Infinity;
@@ -1779,7 +1817,7 @@ function streamReply(s: TuiSessionState, id: string, text: string): void {
   putBlock(s, { kind: 'lines', lines, renderedCount: lines.length, replyId: id }, undefined, s.transcriptBlocks.findLastIndex(isReplyBlock(id)));
 }
 
-/** Show a reply as it is now: text on its own as it is written, and everything else as a tree. */
+/** Show a reply as it is now: text on its own as it is written, and everything else, such as files it has, as a tree. */
 function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree = createTurnTree(m.id)): void {
   const wasShown = s.shownMessages.has(m.id);
   const isIts = isReplyBlock(m.id);
@@ -1794,7 +1832,7 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   const parts = partsOf(m);
   if (isGone || shown?.kind === 'tree') {
     // There is only its end, or it is drawn from the message.
-  } else if (parts.some((p) => p.kind !== 'text')) {
+  } else if (parts.some((p) => p.kind !== 'text') || m.attachments?.length) {
     if (s.streamedReplyId === m.id) stopStream(s);
     putBlock(s, { kind: 'tree', tree, renderedCount: 0 }, shown && isIts);
   } else if (shown?.kind === 'markdown' && shown.long) {
@@ -1835,7 +1873,10 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
     && (b.sent.messageId === undefined ? b.sent.content !== undefined && sentParts(b.sent.content).text === text : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
   const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
-  putBlock(s, { kind: 'card', messageId: m.id, text, withIt: withItNotice(sent), renderedCount: 0, ...(drawn ? { drawn } : {}) });
+  putBlock(s, {
+    kind: 'card', messageId: m.id, text, withIt: withItNotice(sent), renderedCount: 0,
+    ...(m.attachments?.length ? { withFiles: m } : {}), ...(drawn ? { drawn } : {}),
+  });
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */
@@ -1857,8 +1898,9 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   sent.messageId = messageId;
   const card = s.transcriptBlocks.find((b): b is CardBlock => b.kind === 'card' && b.sent === sent);
   if (!card) return;
-  if (messageId !== undefined && s.shownMessages.has(messageId)) {
-    // It came back worded differently before its id was known here.
+  const waiting = s.client.getState().queuedBySession[s.activeSessionId] ?? [];
+  if (messageId !== undefined && (s.shownMessages.has(messageId) || waiting.some(({ id }) => id === messageId))) {
+    // It came back worded differently before its id was known here, or waits for the reply to end and stands with the others that do.
     putBlock(s, undefined, (b) => b === card);
     return;
   }
@@ -1866,7 +1908,7 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   if (withIt !== card.withIt) putBlock(s, { ...card, withIt }, (b) => b === card);
 }
 
-/** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
+/** A message that was not sent, or waits for its turn, is no longer shown in the chat. */
 export function dropSentPrompt(s: TuiSessionState, sent: SentPrompt | string): void {
   const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent && (b.sent === sent || b.sent.messageId === sent));
   if (card) putBlock(s, undefined, (b) => b === card);
@@ -2051,7 +2093,7 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const hiding: HidingGroup[] = [];
   const failedReply = replyToMendNow(s);
   const canSelect = (row: TranscriptRow): row is Line =>
-    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way) !== undefined;
+    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
   if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
@@ -2081,8 +2123,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
     group.select(selected, selectedLook);
   };
   const pushSelectable = (line: Line): void => {
-    const { opens, folds, offers } = line[0]!;
-    const source = (opens ?? folds)?.id ?? `${offers?.replyId}:${offers?.way}`;
+    const { opens, folds, offers, file } = line[0]!;
+    const source = (opens ?? folds)?.id ?? (file ? `${file.messageId}:${file.fileId}` : `${offers?.replyId}:${offers?.way}`);
     const nth = (timesSeen.get(source) ?? 0) + 1;
     timesSeen.set(source, nth);
     const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
@@ -2318,7 +2360,12 @@ function cardRows(s: TuiSessionState, block: CardBlock): readonly TranscriptRow[
   const { cols } = s.getSize();
   const look = `${cols} ${themeKeyOf(s, theme)}`;
   if (block.drawn?.look !== look) block.drawn = { look, rows: userMessageRows(block.text, cols, theme, s.deps.noColor, 'message') };
-  return block.withIt ? [...block.drawn.rows, ...pushRenderedLines(s, block.withIt)] : block.drawn.rows;
+  const card = block.drawn.rows;
+  const files = block.withFiles ? messageFileRows(block.withFiles, theme, s.deps.noColor, cols) : [];
+  const gap = files.length > 0 && card.at(-1) === '' ? [''] : [];
+  return files.length > 0 || block.withIt
+    ? [...card.slice(0, card.length - gap.length), ...files, ...gap, ...(block.withIt ? pushRenderedLines(s, block.withIt) : [])]
+    : card;
 }
 
 /** The rows a block takes in `transcriptLines`. */
@@ -2485,7 +2532,5 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
     showNotes(m.id);
   }
   showRunningCommand(s);
-  if (s.pendingPluginPrompts.length > 0) {
-    appendTextToTranscript(s, formatPluginPromptLines(s.pendingPluginPrompts[0]!));
-  }
+  showPluginQuestion(s);
 }

@@ -123,8 +123,8 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Something Waits for Your Answer',
     actions: [
       { id: 'approval.once', label: 'Approve once', defaultBindings: ['y'] },
-      { id: 'approval.session', label: 'Approve for session', defaultBindings: ['a'] },
-      { id: 'approval.workspace', label: 'Approve for workspace', defaultBindings: ['w'] },
+      { id: 'approval.session', label: 'Approve for this chat', defaultBindings: ['a'] },
+      { id: 'approval.workspace', label: 'Approve for this project', defaultBindings: ['w'] },
       { id: 'approval.always', label: 'Approve always', defaultBindings: ['shift+a'] },
       { id: 'approval.deny', label: 'Deny action', defaultBindings: ['n'] },
       { id: 'approval.detail', label: 'Inspect approval details', defaultBindings: ['d', 'alt+d'] },
@@ -135,11 +135,14 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     id: 'modal.sessions',
     title: 'Chats',
     actions: [
-      { id: 'sessions.switch', label: 'Switch to session', defaultBindings: ['enter'] },
-      { id: 'sessions.new', label: 'Create new session', defaultBindings: ['ctrl+n'] },
+      { id: 'sessions.switch', label: 'Open the selected chat', defaultBindings: ['enter'] },
+      { id: 'sessions.pin', label: 'Pin the chat, or take that back', defaultBindings: ['ctrl+p'] },
+      { id: 'sessions.archive', label: 'Archive the chat, or take that back', defaultBindings: ['ctrl+a'] },
+      { id: 'sessions.archived', label: 'Archived chats and back', defaultBindings: ['tab'] },
+      { id: 'sessions.new', label: 'Begin a new chat', defaultBindings: ['ctrl+n'] },
       { id: 'sessions.import', label: 'Import conversations', defaultBindings: ['ctrl+o'] },
       { id: 'sessions.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
-      { id: 'sessions.close', label: 'Close Sessions', defaultBindings: ['escape'] },
+      { id: 'sessions.close', label: 'Close Chats', defaultBindings: ['escape'] },
     ],
   },
   {
@@ -261,7 +264,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
   },
   {
     id: 'modal.pages',
-    title: 'Schedule',
+    title: 'Windows With Several Pages',
     actions: [
       { id: 'pages.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
       { id: 'pages.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
@@ -391,6 +394,35 @@ function formatActionFirst(kb: KeybindingsManager, actionId: string, fallback: s
 /** The key of an action as it is set now. */
 export const keyOfAction = (kb: KeybindingsManager, actionId: string, fallback: string): string =>
   formatActionFirst(kb, actionId, fallback, getLeaderPrefixLabel(kb));
+
+/** The keys that the main screen names. One that was taken from its action is empty. */
+export interface MainKeys {
+  readonly menu: string;
+  readonly autonomy: string;
+  readonly fleet: string;
+}
+
+export const mainKeys = (kb: KeybindingsManager): MainKeys => ({
+  menu: keyOfAction(kb, 'palette.open', ''),
+  autonomy: keyOfAction(kb, 'mode.cycle', ''),
+  fleet: keyOfAction(kb, 'fleet.toggle', ''),
+});
+
+const AFTER_LEADER = [
+  ['editor.open', 'your editor'],
+  ['modal.models', 'models'],
+  ['modal.diff', 'changes'],
+  ['modal.context', 'what the model reads'],
+  ['modal.bookmarks', 'bookmarks'],
+  ['modal.mcp', 'MCP servers'],
+  ['modal.setup', 'setup'],
+] as const;
+
+/** What can follow the first key of two. */
+export const afterLeader = (kb: KeybindingsManager): string => AFTER_LEADER.flatMap(([id, name]) => {
+  const pressed = kb.getBindings(id).find((raw) => parseKeyText(raw)?.leader);
+  return pressed === undefined ? [] : [`${formatLeaderDisplay(pressed, '').trim()}: ${name}`];
+}).join(' · ');
 
 function extractLeaderSuffix(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
   const raw = kb.getBindings(actionId)[0];

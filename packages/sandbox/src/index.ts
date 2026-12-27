@@ -19,6 +19,7 @@ export {
   readBoundedJsonStrict,
   readBoundedTextStream,
   readBoundedTextStrict,
+  RedirectLoopError,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   TooLargeError,
@@ -45,6 +46,8 @@ export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
 } from './held-folder.ts';
+export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
+export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
@@ -137,6 +140,7 @@ export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export {
   assertLeadsWhereAdded,
+  canCommandsWriteTo,
   placesClosedToCommands,
   projectPlacesNow,
   takeProjectPlaces,
@@ -211,7 +215,7 @@ export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
-export { folderOfGitFolder, gitFoldersToShow, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
+export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
@@ -231,6 +235,7 @@ export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { pinnedHttp2Request } from './http2-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';
@@ -249,6 +254,8 @@ export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
+export { takeOver, UNIT_GROUPS, withoutService } from './own-scope.ts';
+export { hangUp } from './terminal-end.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile } from './open-file.ts';
 export {

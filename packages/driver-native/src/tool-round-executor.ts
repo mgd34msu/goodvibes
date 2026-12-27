@@ -403,6 +403,7 @@ export async function executeToolCallRound(
                   rawInput: (input && typeof input === 'object' && !Array.isArray(input))
                     ? (input as Record<string, unknown>)
                     : undefined,
+                  ownsItsInput: tool.ownsItsInput,
                   signal,
                 };
                 // Serialize approval prompts across parallel write waves so interactive prompts never overlap

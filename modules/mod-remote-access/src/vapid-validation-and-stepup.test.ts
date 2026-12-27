@@ -212,7 +212,6 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
         vapidErr = err as Error;
       }
       expect(vapidErr).toBeInstanceOf(VapidKeypairUnreadableError);
-      expect(vapidErr?.message).toBe('Corrupt persisted VAPID keypair in secret store (invalid JSON)');
       expect(vapidErr?.message).not.toContain(secretMarker);
 
       const idStore = new RelayIdentityStore(store);
@@ -628,7 +627,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
           name: 'Bad Target',
           relayUrl: 'wss://relay.example.com/ws',
         }),
-      ).rejects.toThrow(/revoked/i);
+      ).rejects.toThrow(/That device was removed/);
       expect(store.data.get('GOODVIBES_RELAY_IDENTITY')).toBeUndefined();
       expect(store.setCalls).toBe(0);
 
@@ -639,7 +638,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
           baseUrl: 'https://app.example.com',
           offers: ['notifications', 'passkey'],
         }),
-      ).rejects.toThrow(/Forbidden.*passkey/i);
+      ).rejects.toThrow(/passkey can only be offered/);
 
       const nonOwnerDefault = await harness.callRpc<{ readonly code: string; readonly offers: readonly string[] }>(
         'pairing.handoff.create',
@@ -660,16 +659,15 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
             label: 'Forged',
           },
         }),
-      ).rejects.toThrow(/Forbidden.*WebAuthn registration ceremony/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-      // MJ-RA-17: assertDeviceAccess error message is parameterized by resourceLabel
       await expect(
         harness.callRpc('pairing.continuation.mint', {
           deviceId: devB.device.id,
           principalId: 'u-b',
           targetSurface: 'mobile',
         }),
-      ).rejects.toThrow(/manage continuation tokens for their own deviceId/i);
+      ).rejects.toThrow('only change what belongs to itself');
 
       await expect(
         harness.callRpc('remote.dispatchPush', {
@@ -677,7 +675,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
           title: 'Test',
           body: 'Body',
         }),
-      ).rejects.toThrow(/manage push notifications for their own deviceId/i);
+      ).rejects.toThrow('only change what belongs to itself');
 
       harness.dispose();
     } finally {

@@ -73,7 +73,7 @@ import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpe
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
-import { openCodeToolOutput } from './tool-display.ts';
+import { filesGiven, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './own-messages.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
@@ -1089,6 +1089,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (/^(?:completed|done|error|failed)$/.test(st)) turnState?.finishedCalls.add(callId);
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
+              const result = filesGiven(toolName, stateRec?.['attachments']);
+              if (result) safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, result }); });
               safeInvokeCallback(() => {
                 callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
@@ -1226,12 +1228,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (isPropPerm && propsRec) {
             if ('patterns' in propsRec && propsRec['patterns'] !== undefined) {
               if (!Array.isArray(propsRec['patterns'])) {
-                patternUnverifiableReason = `Malformed non-array "patterns" in ${permToolName} permission payload`;
+                patternUnverifiableReason = `what ${permToolName} is asked for ("patterns") is no list.`;
               } else {
                 for (let pi = 0; pi < propsRec['patterns'].length; pi += 1) {
                   const entry = propsRec['patterns'][pi];
                   if (typeof entry !== 'string' || !entry.trim()) {
-                    patternUnverifiableReason = `Malformed or empty "patterns[${pi}]" (${entry === null ? 'null' : typeof entry}) in ${permToolName} permission payload`;
+                    patternUnverifiableReason = `a part of what ${permToolName} is asked for ("patterns[${pi}]") is empty or no text.`;
                     break;
                   }
                 }
@@ -1239,7 +1241,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
             if (!patternUnverifiableReason && 'pattern' in propsRec && propsRec['pattern'] !== undefined) {
               if (typeof propsRec['pattern'] !== 'string' || !propsRec['pattern'].trim()) {
-                patternUnverifiableReason = `Malformed or empty "pattern" (${propsRec['pattern'] === null ? 'null' : typeof propsRec['pattern']}) in ${permToolName} permission payload`;
+                patternUnverifiableReason = `what ${permToolName} is asked for ("pattern") is empty or no text.`;
               }
             }
           }

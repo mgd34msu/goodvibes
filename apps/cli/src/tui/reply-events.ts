@@ -3,6 +3,8 @@ import {
   addCosts,
   describeToolOutput,
   diffOutput,
+  filesOfCall,
+  fileSizeText,
   holdsOnlyStarted,
   isSameServer,
   partsOf,
@@ -196,6 +198,28 @@ function serverBead(tool: ToolActivitySummary, server: ProgramServerRef, lane: s
   };
 }
 
+/** One row for each file a tool call brought, by how the ids of the call's files begin. */
+function filesByCall({ id: messageId, sessionId, attachments = [] }: MessageRecord, lane: string, cache: EventCache): Map<string, readonly Bead[]> {
+  const files = new Map<string, readonly Bead[]>();
+  for (const { id: fileId, name, mimeType, sizeBytes } of attachments) {
+    const id = `file:${messageId}:${fileId}`;
+    const row = cache.text(id, lane, `${name}\0${mimeType}\0${sizeBytes}`, (): Bead => ({
+      kind: 'bead',
+      id,
+      lane,
+      tool: mimeType.startsWith('image/') ? 'Picture' : 'File',
+      arg: name,
+      status: 'ok',
+      unmarked: true,
+      result: [{ text: fileSizeText(sizeBytes), tone: 'plain' }],
+      file: { sessionId, messageId, fileId, name, mimeType, sizeBytes },
+    }));
+    const call = fileId.replace(/\d+$/, '');
+    files.set(call, [...files.get(call) ?? [], row]);
+  }
+  return files;
+}
+
 /** What a lane and everything started from it adds up to. */
 interface Sum {
   tools: number;
@@ -273,6 +297,13 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const hidden = startingCalls(message);
     const tools = new Map((message.tools ?? []).map((t) => [t.callId, t]));
     const from = message.turnId ? { sessionId: message.sessionId, turnId: message.turnId } : undefined;
+    const files = filesByCall(message, lane, cache);
+    const writeFiles = (call: string): void => {
+      out.push(...files.get(call) ?? []);
+      files.delete(call);
+    };
+    /** Files of calls that aren't shown. */
+    const writeOtherFiles = (): void => { for (const call of [...files.keys()]) writeFiles(call); };
     const agentTitle = (idStart: string): string | undefined => {
       const agent = parts.find((p) => p.kind === 'agent' && p.sessionId.startsWith(idStart));
       return agent?.kind === 'agent' ? workOf(agent.sessionId)?.title : undefined;
@@ -303,6 +334,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         joinBranches();
         const id = `prose:${message.id}:${part.at}`;
         const isAnswer = lane === SPINE && isOver && i === parts.length - 1;
+        if (isAnswer) writeOtherFiles();
         out.push(cache.text(id, `${lane}:${isAnswer}`, markdown, () => (isAnswer
           ? { kind: 'answer', id, label: '', markdown }
           : { kind: 'row', id, lane, label: '', markdown })));
@@ -340,6 +372,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
           // A call still running in a turn that has ended never gets a result.
           toolBead(isOver && tool.status === 'running' ? { ...tool, status: 'cancelled' } : tool, lane, from, title));
         out.push(bead);
+        writeFiles(filesOfCall(tool.callId));
         if (tool.status !== 'done') return;
         const { added = 0, removed = 0, path, kind } = tool.output ?? {};
         if (kind !== 'diff' || added + removed === 0) return;
@@ -367,6 +400,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       }
     });
     joinBranches();
+    writeOtherFiles();
     return sum;
   };
 

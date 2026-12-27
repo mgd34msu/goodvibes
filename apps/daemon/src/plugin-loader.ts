@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
@@ -18,11 +17,9 @@ import {
   BARE_BEDROCK_MODEL_ID_RE,
   clampPluginToolRiskClass,
   containsSecretReference,
-  DEFAULT_UI_PROMPT_TIMEOUT_MS,
   getActivePluginWorkspaceRoot,
   isPluginEventSubscriptionAllowed,
   isPluginHookStage,
-  MAX_UI_PROMPT_WAIT_MS,
   normalizePluginCommandName,
   normalizePluginWorkspaceRoot,
   panelNamed,
@@ -58,15 +55,14 @@ import {
   type PluginRuntimeProviderRegistration,
   type PluginRuntimeStatus,
   type PluginRuntimeToolRegistration,
-  type PluginRuntimeUiNotification,
-  type PluginRuntimeUiPromptRequest,
   type PluginRuntimeVirtualModelRegistration,
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { pluginStateSentence, unrefTimer } from '@goodvibes/contracts';
+import { MAX_PLUGIN_TEXTS, notAllowed, pluginStateSentence, type PluginScreenEvent } from '@goodvibes/contracts';
 import { PanelTables } from './panel-tables.ts';
 import { PluginLogs } from './plugin-logs.ts';
+import { PluginScreenKeeper } from './plugin-screen.ts';
 
 export interface DaemonPluginCommand {
   readonly pluginId: string;
@@ -187,20 +183,6 @@ function extractModelNamespacePrefix(raw: string): string | undefined {
   return undefined;
 }
 
-function normalizePromptTargetPluginId(pluginId: string | undefined): string | undefined {
-  if (pluginId === undefined) return undefined;
-  const colonIdx = pluginId.indexOf(':');
-  if (colonIdx > 0) {
-    const prefix = pluginId.slice(0, colonIdx);
-    const rest = pluginId.slice(colonIdx + 1);
-    if (prefix === 'plugin' && rest.length > 0) return rest;
-    if ((prefix === 'skill' || prefix === 'hook-pack' || prefix === 'policy-pack') && rest.length > 0) {
-      return '';
-    }
-  }
-  return pluginId;
-}
-
 export interface DaemonPluginSurfacesSnapshot {
   readonly activeVmCount: number;
   readonly providers: readonly { readonly pluginId: string; readonly name: string; readonly baseURL: string; readonly modelCount: number }[];
@@ -216,15 +198,10 @@ export interface DaemonPluginSurfacesSnapshot {
     readonly hasActions: boolean;
   }[];
   readonly events: readonly { readonly pluginId: string; readonly eventName: string }[];
-  readonly uiNotifications: readonly PluginRuntimeUiNotification[];
   readonly skillBundles: readonly { readonly id: string; readonly trustTier: string; readonly skillCount: number }[];
   readonly hookPackBundles: readonly { readonly id: string; readonly trustTier: string; readonly hookCount: number }[];
   readonly policyPackBundles: readonly { readonly id: string; readonly trustTier: string; readonly ruleCount: number }[];
 }
-
-export type DaemonPluginUiPromptEvent = PluginRuntimeUiPromptRequest & {
-  readonly promptId: string;
-};
 
 const BLOCKED_MODULE_HTTP_ROUTE_HEADERS: ReadonlySet<string> = new Set([
   'cookie',
@@ -322,14 +299,15 @@ export interface DaemonPluginHostOptions {
   readonly readSetting?: ((key: string) => unknown) | undefined;
   /** A plugin that was shown as being loaded has come up or has been turned away. */
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
+  /** One that is being loaded waits for an answer of the user, or doesn't any more. */
+  readonly onPluginWaits?: ((pluginId: string) => void) | undefined;
   /** A plugin that ran doesn't run any more: it was unloaded, blocked or removed. */
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
-  readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
-  readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
-  readonly uiPromptTimeoutMs?: number | undefined;
+  /** A plugin asks something, shows something, or doesn't any more. */
+  readonly onScreenChange?: ((event: PluginScreenEvent) => void) | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
   /** Where plugins keep their values (`api.storage`). */
   readonly storage?: PluginValueStore | undefined;
@@ -351,10 +329,6 @@ const PACK_RULE_ACTIONS: ReadonlyMap<string, PolicyPackRule['action']> = new Map
   ['warn', 'warn'],
   ['allow', 'allow'],
 ]);
-
-const MAX_RETAINED_UI_NOTIFICATIONS = 100;
-const MAX_PENDING_UI_PROMPTS_PER_PLUGIN = 4;
-const MAX_PENDING_UI_PROMPTS_GLOBAL = 32;
 
 const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
@@ -440,9 +414,6 @@ export class DaemonPluginHost {
   private readonly getPolicyGate?: (() => PolicyGate | null) | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
-  private readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
-  private readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
-  private readonly uiPromptTimeoutMs: number;
   private readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
 
   private readonly toolOwners = new Map<string, { readonly pluginId: string; readonly def: CoreToolDefinition }>();
@@ -461,13 +432,7 @@ export class DaemonPluginHost {
   private readonly styleSheets = new Map<string, string>();
   readonly panelTables = new PanelTables();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
-  private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
-  private readonly pendingUiPrompts = new Map<string, {
-    readonly request: DaemonPluginUiPromptEvent;
-    readonly resolve: (value: string | boolean | undefined) => void;
-    readonly reject: (err: Error) => void;
-    readonly timer: ReturnType<typeof setTimeout>;
-  }>();
+  readonly screen: PluginScreenKeeper;
   private readonly activatedSkillBundles = new Map<string, ActivatedSkillBundle>();
   private readonly skillBundleSkillIds = new Map<string, string[]>();
   private readonly pendingDeletedSkillIds = new Set<string>();
@@ -498,9 +463,9 @@ export class DaemonPluginHost {
     this.secretResolver = options.secretResolver;
     this.secretValuesProvider = options.secretValuesProvider;
     this.logs = new PluginLogs(options.dataDir, options.onNewLogLine);
-    this.onUiNotify = options.onUiNotify;
-    this.onUiPrompt = options.onUiPrompt;
-    this.uiPromptTimeoutMs = Math.max(100, Math.min(300_000, Math.floor(options.uiPromptTimeoutMs ?? DEFAULT_UI_PROMPT_TIMEOUT_MS)));
+    this.screen = new PluginScreenKeeper((event) => {
+      if (!this.disposed) options.onScreenChange?.(event);
+    });
     this.onPluginEvent = options.onPluginEvent;
     this.skillBundleStatePath = join(options.dataDir, 'plugin-skill-bundles.json');
     this.loadPersistedSkillBundleState();
@@ -573,23 +538,6 @@ export class DaemonPluginHost {
       return opt || Boolean(this.getPolicyGate?.()?.requiresOsContainment());
     }
     return Boolean(this.getPolicyGate?.()?.requiresOsContainment());
-  }
-
-  private cancelPendingPromptsForPlugin(pluginId?: string, reason?: string): void {
-    const targetPluginId = normalizePromptTargetPluginId(pluginId);
-    for (const [promptId, pending] of [...this.pendingUiPrompts.entries()]) {
-      if (targetPluginId !== undefined && pending.request.pluginId !== targetPluginId) continue;
-      clearTimeout(pending.timer);
-      this.pendingUiPrompts.delete(promptId);
-      const errMsg = reason
-        ? `Plugin "${pending.request.pluginId}" UI prompt cancelled: ${reason}`
-        : `Plugin "${pending.request.pluginId}" was stopped before its question was answered.`;
-      try {
-        pending.reject(new Error(errMsg));
-      } catch {
-        // ignore
-      }
-    }
   }
 
   private getOperatorCustomProviderIds(): ReadonlySet<string> {
@@ -774,7 +722,6 @@ export class DaemonPluginHost {
       ...(options.devHotReload !== undefined ? { watchDevPlugins: options.devHotReload } : {}),
       ...(options.devHotReloadDebounceMs !== undefined ? { devHotReloadDebounceMs: options.devHotReloadDebounceMs } : {}),
       ...(options.runtimeVersion !== undefined ? { runtimeVersion: options.runtimeVersion } : {}),
-      uiPromptWaitTimeoutMs: Math.min(305_000, Math.max(MAX_UI_PROMPT_WAIT_MS, this.uiPromptTimeoutMs + 5_000)),
       callbacks: {
         registerTool: (tool) => this.handleRegisterTool(tool),
         unregisterTool: (name, pluginId) => this.handleUnregisterTool(name, pluginId),
@@ -935,19 +882,20 @@ export class DaemonPluginHost {
           }
         },
         uiNotify: (notification) => {
-          this.uiNotifications.push(notification);
-          while (this.uiNotifications.length > MAX_RETAINED_UI_NOTIFICATIONS) {
-            this.uiNotifications.shift();
-          }
-          try {
-            this.onUiNotify?.(notification);
-          } catch {
-            // Never let UI notification observer break plugin execution
-          }
+          if (this.screen.show(notification)) return;
+          this.recordLog(
+            notification.pluginId,
+            'warn',
+            `It shows ${MAX_PLUGIN_TEXTS} ${notification.kind === 'status' ? 'lines' : 'widgets'} already, and more can't be shown: "${notification.key}" isn't.`,
+          );
         },
-        uiPrompt: (request) => this.handleUiPrompt(request),
-        onPluginUnloaded: (pluginId, reason) => {
-          this.cancelPendingPromptsForPlugin(pluginId, reason);
+        uiPrompt: (request, over) => this.screen.ask(request, over),
+        onPluginUnloaded: (pluginId) => {
+          this.screen.clear(pluginId);
+          this.noteSettled();
+        },
+        onPluginWaits: (pluginId) => {
+          options.onPluginWaits?.(pluginId);
           this.noteSettled();
         },
         onPluginEnded: options.onPluginEnded,
@@ -1013,98 +961,6 @@ export class DaemonPluginHost {
     await this.hostOptions.storage?.clear(pluginId);
   }
 
-  private handleUiPrompt(request: PluginRuntimeUiPromptRequest): Promise<string | boolean | undefined> {
-    if (this.disposed) {
-      return Promise.reject(new Error('DaemonPluginHost has been disposed.'));
-    }
-    if (this.pendingUiPrompts.size >= MAX_PENDING_UI_PROMPTS_GLOBAL) {
-      this.recordLog(
-        request.pluginId,
-        'warn',
-        `Rejected UI prompt: global pending UI prompt limit (${MAX_PENDING_UI_PROMPTS_GLOBAL}) reached.`,
-      );
-      return Promise.reject(
-        new Error(`Global pending plugin UI prompt limit (${MAX_PENDING_UI_PROMPTS_GLOBAL}) exceeded.`),
-      );
-    }
-    let pluginPendingCount = 0;
-    for (const pending of this.pendingUiPrompts.values()) {
-      if (pending.request.pluginId === request.pluginId) {
-        pluginPendingCount += 1;
-      }
-    }
-    if (pluginPendingCount >= MAX_PENDING_UI_PROMPTS_PER_PLUGIN) {
-      this.recordLog(
-        request.pluginId,
-        'warn',
-        `Rejected UI prompt: per-plugin pending UI prompt limit (${MAX_PENDING_UI_PROMPTS_PER_PLUGIN}) reached.`,
-      );
-      return Promise.reject(
-        new Error(
-          `Plugin "${request.pluginId}" exceeded concurrent pending UI prompt limit (${MAX_PENDING_UI_PROMPTS_PER_PLUGIN}).`,
-        ),
-      );
-    }
-    const promptId = `pprompt_${randomUUID().slice(0, 12)}`;
-    const event: DaemonPluginUiPromptEvent =
-      request.kind === 'select'
-        ? {
-            promptId,
-            pluginId: request.pluginId,
-            kind: 'select',
-            prompt: request.prompt,
-            choices: request.choices,
-          }
-        : {
-            promptId,
-            pluginId: request.pluginId,
-            kind: request.kind,
-            prompt: request.prompt,
-          };
-    return new Promise<string | boolean | undefined>((resolvePrompt, rejectPrompt) => {
-      const timer = setTimeout(() => {
-        this.pendingUiPrompts.delete(promptId);
-        resolvePrompt(undefined);
-      }, this.uiPromptTimeoutMs);
-      unrefTimer(timer);
-      this.pendingUiPrompts.set(promptId, {
-        request: event,
-        resolve: resolvePrompt,
-        reject: rejectPrompt,
-        timer,
-      });
-      try {
-        this.onUiPrompt?.(event);
-      } catch {
-        // Ignore observer errors; prompt can still be answered via plugins.respondPrompt
-      }
-    });
-  }
-
-  /** Answer an interactive `api.ui.select/confirm/input` prompt from a plugin. */
-  respondPrompt(promptId: string, value: string | boolean | undefined, cancelled?: boolean): boolean {
-    const pending = this.pendingUiPrompts.get(promptId);
-    if (!pending) return false;
-    clearTimeout(pending.timer);
-    this.pendingUiPrompts.delete(promptId);
-    if (cancelled === true) {
-      pending.resolve(undefined);
-      return true;
-    }
-    if (pending.request.kind === 'confirm') {
-      pending.resolve(typeof value === 'boolean' ? value : undefined);
-    } else if (pending.request.kind === 'select') {
-      const choice = typeof value === 'string' && pending.request.choices.includes(value) ? value : undefined;
-      pending.resolve(choice);
-    } else {
-      pending.resolve(typeof value === 'string' ? value : undefined);
-    }
-    return true;
-  }
-
-  listPendingPrompts(): readonly DaemonPluginUiPromptEvent[] {
-    return [...this.pendingUiPrompts.values()].map((p) => p.request);
-  }
 
   private registerSkillBundleIntoRegistry(
     bundle: ActivatedSkillBundle,
@@ -1399,6 +1255,7 @@ export class DaemonPluginHost {
       description,
       inputSchema: tool.zodSchema,
       rawJsonSchema,
+      ownsItsInput: true,
       describeActivity: () => ({
         label: `Plugin ${tool.pluginId}: ${tool.name}`,
       }),
@@ -1621,7 +1478,6 @@ export class DaemonPluginHost {
       if (this.disposed) {
         throw new Error('DaemonPluginHost has been disposed.');
       }
-      this.cancelPendingPromptsForPlugin(only);
       const statuses = await this.host.reload([], only, wanted);
       this.reconcileStaleSkillBundles();
       this.logWhatDoesNotRun(statuses);
@@ -1642,7 +1498,6 @@ export class DaemonPluginHost {
    */
   async unload(pluginId?: string): Promise<{ readonly unloaded: readonly string[]; readonly statuses: readonly PluginRuntimeStatus[] }> {
     if (this.disposed) return { unloaded: [], statuses: [] };
-    this.cancelPendingPromptsForPlugin(pluginId);
     const unloaded = await this.host.unload(pluginId);
     return {
       unloaded: pluginId === undefined ? unloaded : unloaded.length > 0 ? [pluginId] : [],
@@ -2119,9 +1974,7 @@ export class DaemonPluginHost {
       allowedTransports.length === 0
       || (!allowedTransports.includes(effectiveTransport) && !allowedTransports.includes('any'))
     ) {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" does not allow transport "${effectiveTransport}" (allowed: ${allowedTransports.join(', ') || 'none'}).`,
-      );
+      throw notAllowed(`The plugin offers "${found.method}" for another kind of connection (${allowedTransports.join(', ') || 'none'}).`);
     }
     const effectiveAccess = caller?.accessLevel ?? 'internal';
     const rawDeclaredAccess: unknown = found.access;
@@ -2163,14 +2016,10 @@ export class DaemonPluginHost {
       }
     };
     if (normalizedDeclaredAccess === 'internal' && effectiveAccess !== 'internal') {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" is restricted to internal daemon callers.`,
-      );
+      throw notAllowed(`The plugin keeps "${found.method}" to itself.`);
     }
     if (callerAccessRank(effectiveAccess) < requiredAccessRank(normalizedDeclaredAccess)) {
-      throw new Error(
-        `Forbidden: plugin gateway method "${found.method}" requires "${normalizedDeclaredAccess}" access (caller has "${effectiveAccess}").`,
-      );
+      throw notAllowed(`The plugin offers "${found.method}" only to a connection that may do everything.`);
     }
     const scopedWorkspaceRoot =
       this.resolveWorkspaceRootFromTrustedHint({
@@ -2502,7 +2351,6 @@ export class DaemonPluginHost {
       events: [...this.eventSubscriptions.values()].flatMap((set) =>
         [...set].map((s) => ({ pluginId: s.pluginId, eventName: s.eventName })),
       ),
-      uiNotifications: [...this.uiNotifications],
       skillBundles: [...this.activatedSkillBundles.values()].map((b) => ({
         id: b.id,
         trustTier: b.trustTier,
@@ -2604,7 +2452,6 @@ export class DaemonPluginHost {
   private end(): void {
     this.disposed = true;
     this.noteSettled();
-    this.cancelPendingPromptsForPlugin();
     for (const bundleId of [...this.activatedPolicyPackBundles.keys()]) {
       this.handleDeactivatePolicyPackBundle(bundleId);
     }

@@ -13,7 +13,8 @@ const temporaryPlace = (folder: string): [name: string, dataDir: string] => [joi
 const GIT_NOTE = 'git';
 
 let ownName: string | undefined;
-const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
+/** What the names of this process' own folders begin with, see `isProcessRunning`. */
+export const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
 
 /** The folders of the runs of Git there are now, and the ones that are being deleted. */
 const inUse = new Set<string>();

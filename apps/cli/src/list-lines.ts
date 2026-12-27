@@ -1,5 +1,6 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
 import { stateWords } from '@goodvibes/client-runtime';
+import { WATCHED_BRANCH_WORDS, watchedCheckWords, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
@@ -103,10 +104,37 @@ export interface ListedWorkflow extends InProject { readonly id: string; readonl
 export const workflowLines = (workflows: readonly ListedWorkflow[]): string =>
   linesOf(workflows, 'There are no workflows yet.', ({ id, name, project }) => [id, name, inProject(project)]);
 
-export interface ListedRun { readonly runId: string; readonly workflowId: string; readonly status: string }
+/** A step that waits for the person. */
+export interface AskedStep { readonly stepId: string; readonly prompt: string; readonly choices?: readonly string[] | undefined }
 
-export const workflowRunLines = (runs: readonly ListedRun[]): string =>
-  linesOf(runs, 'No workflow has run yet.', ({ runId, workflowId, status }) => [runId, workflowId, `[${stateWords(status)}]`]);
+const askedLine = ({ stepId, prompt, choices = [] }: AskedStep): string =>
+  `${clean(stepId)}: ${clean(prompt)}${choices.length > 0 ? ` (${choices.map(clean).join(' / ')})` : ''}`;
+
+export interface ListedRun {
+  readonly runId: string;
+  readonly workflowId: string;
+  readonly status: string;
+  readonly waitsOn?: string | undefined;
+  readonly pendingApprovals?: readonly AskedStep[] | undefined;
+}
+
+/** With what the steps ask that wait for the person. */
+export const workflowRunLines = (runs: readonly ListedRun[]): string => (runs.length === 0
+  ? linesOf(runs, 'No workflow has run yet.', () => [])
+  : runs.map((run) => {
+    const { runId, workflowId, status, waitsOn, pendingApprovals = [] } = run;
+    const state = status === 'running' && pendingApprovals.length > 0 ? stateWords('waiting_approval') : waitsOn ?? stateWords(status);
+    return `${linesOf([run], '', () => [runId, workflowId, `[${state}]`])}${pendingApprovals.map((step) => `    ${askedLine(step)}\n`).join('')}`;
+  }).join(''));
+
+/** Someone who waits for a run is told that it waits for them, and how to answer. */
+export const askedRunLines = (runId: string, step: AskedStep): string =>
+  `Waits for you: ${askedLine(step)}\nAnswer in an app or with \`goodvibes workflows approve ${clean(runId)} ${clean(step.stepId)}${step.choices?.length ? ' <choice>' : ''}\`.\n`;
+
+export const answeredStepLine = (stepId: string, isApproved: boolean): string => `${isApproved ? 'Approved' : 'Rejected'} the step ${clean(stepId)}.\n`;
+
+export const cancelledRunLine = (runId: string, isCancelled: boolean): string =>
+  (isCancelled ? `The run ${clean(runId)} is cancelled.\n` : `No run "${clean(runId)}" is going.\n`);
 
 /** `runs`: the command that shows how it goes. */
 export const startedRunLine = (runId: string, runs: string): string => `The workflow has started (${clean(runId)}). \`${runs}\` shows how it goes.\n`;
@@ -171,25 +199,21 @@ export interface WatchedChecks extends InProject {
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
-  readonly lastStatus: string;
+  readonly lastStatus: keyof typeof WATCHED_BRANCH_WORDS;
   readonly failingChecks?: readonly string[] | undefined;
   /** Why they could not be read the last time. */
   readonly lastError?: string | undefined;
 }
 
-const CHECKS: Readonly<Record<string, string>> = { pending: 'not finished', passing: 'passed', failing: 'failed' };
-
 export const watchedChecksLines = (watched: readonly WatchedChecks[]): string =>
   linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, failingChecks = [], lastError, project }) => [
     id,
-    `${owner}/${repo} ${ref}: ${CHECKS[lastStatus] ?? lastStatus}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`,
+    `${owner}/${repo} ${ref}: ${WATCHED_BRANCH_WORDS[lastStatus]}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`,
     inProject(project),
     lastError ? `The last look failed: ${lastError}` : '',
   ]);
 
-export interface ReadCheck { readonly name: string; readonly status: string; readonly conclusion?: string | null | undefined }
-
 /** The checks of one branch, below how they stand together. */
-export const checkLines = ({ target, checks }: { readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }): string =>
+export const checkLines = ({ target, checks }: { readonly target: WatchedChecks; readonly checks: readonly WatchedCheck[] }): string =>
   watchedChecksLines([{ ...target, failingChecks: [] }])
-  + linesOf(checks, 'There are no checks yet.', ({ name, status, conclusion }) => [`${name}: ${status === 'completed' ? conclusion ?? 'done' : 'not finished'}`]);
+  + linesOf(checks, 'There are no checks yet.', (check) => [`${check.name}: ${watchedCheckWords(check)}`]);

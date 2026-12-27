@@ -105,7 +105,7 @@ describe('pty', () => {
       await exited;
 
       // Buffer remains readable AFTER `pty.exited`!
-      expect(mgr.list().length).toBe(0);
+      expect(mgr.list()).toMatchObject([{ ptyId: pipeInfo.ptyId, number: 1, running: false, exitCode: 0 }]);
       const snap = mgr.readBufferSnapshot(pipeInfo.ptyId);
       expect(snap.buffer).toContain('FINAL_PIPE_LINE');
       expect(snap.totalChars).toBeGreaterThan(0);
@@ -117,7 +117,10 @@ describe('pty', () => {
         for (let i = 0; i < 4; i += 1) mgr.create(own, withFewerRights);
         expect(() => mgr.create(own, withFewerRights)).toThrow('4 terminals');
         for (let i = 0; i < 20; i += 1) mgr.create(own);
-        expect(mgr.list().length).toBe(24);
+        // Until it is closed, the one that has ended is there too.
+        expect(mgr.list().map(({ number }) => number)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+        await mgr.kill(pipeInfo.ptyId);
+        expect(mgr.create(own).number).toBe(1);
       } finally {
         await mgr.killAll();
       }
@@ -230,6 +233,8 @@ describe('pty', () => {
     };
 
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-pty-orphan-'));
+    // Not the user's own terminal, where some of it goes on.
+    const withFewerRights = { principalId: 'device:1', allowedWorkspaceRoots: [tmpDir] };
     const trapPidFile = join(tmpDir, 'trap-child.pid');
     let normalBgPid = 0;
     let trapBgPid = 0;
@@ -245,8 +250,8 @@ describe('pty', () => {
           resolveNormalExited();
         }
       });
-      const info1 = mgr1.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true });
-      mgr1.write(info1.ptyId, 'sleep 60 >/dev/null 2>&1 & echo "BG_PID:$!"; exit 0\n');
+      const info1 = mgr1.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true }, withFewerRights);
+      mgr1.write(info1.ptyId, 'sleep 60 >/dev/null 2>&1 & echo "BG_PID:$!"; exit 0\n', withFewerRights);
       await normalExited;
       const bgMatch = /BG_PID:(\d+)/.exec(normalBuf);
       expect(bgMatch?.[1]).toBeDefined();
@@ -265,13 +270,14 @@ describe('pty', () => {
           if (readyBuf.includes('TRAP_READY')) resolveReady();
         }
       });
-      const info2 = mgr2.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true });
+      const info2 = mgr2.create({ cwd: tmpDir, shell: '/bin/sh', forcePipe: true }, withFewerRights);
       mgr2.write(
         info2.ptyId,
         `trap 'sleep 60 >/dev/null 2>&1 & echo "$!" > "${trapPidFile}"; exit 0' TERM; echo TRAP_READY; sleep 60 >/dev/null 2>&1 & wait\n`,
+        withFewerRights,
       );
       await ready;
-      await mgr2.kill(info2.ptyId);
+      await mgr2.kill(info2.ptyId, withFewerRights);
       if (existsSync(trapPidFile)) {
         const rawPid = readFileSync(trapPidFile, 'utf8').trim();
         trapBgPid = Number.parseInt(rawPid, 10);
@@ -285,6 +291,47 @@ describe('pty', () => {
         }
       }
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("when the user closes their terminal, what runs in front ends, and what was started with nohup or disowned goes on", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-hangup-'));
+    let text = '';
+    let look = (): void => {};
+    const manager = new PtyManager((event) => {
+      if (event.type !== 'pty.output') return;
+      text += event.chunk;
+      look();
+    });
+    const numberOf = (name: string): Promise<number> => new Promise((resolve) => {
+      look = () => {
+        const found = new RegExp(`${name}=(\\d+);`).exec(text);
+        if (found) resolve(Number(found[1]));
+      };
+      look();
+    });
+    const started: number[] = [];
+    try {
+      const { ptyId } = manager.create({ cwd, shell: '/bin/bash' });
+      manager.write(ptyId, [
+        `nohup sh -c 'echo kept=$$";" >&3; exec sleep 600' 3>&1 >/dev/null 2>&1 &`,
+        'sleep 600 & disown; echo disowned=$!";"',
+        `sh -c 'trap "echo > ended; exit" HUP; echo front=$$";"; sleep 600'`,
+        '',
+      ].join('\n'));
+      const [kept, disowned, front] = [await numberOf('kept'), await numberOf('disowned'), await numberOf('front')];
+      started.push(kept, disowned);
+      expect(front).toBeGreaterThan(1);
+      await manager.kill(ptyId);
+      await manager.killAll();
+      expect(existsSync(join(cwd, 'ended'))).toBe(true);
+      expect(process.kill(kept, 0)).toBe(true);
+      expect(process.kill(disowned, 0)).toBe(true);
+    } finally {
+      for (const pid of started) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* It has ended. */ }
+      }
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 

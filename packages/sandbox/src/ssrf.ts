@@ -599,7 +599,7 @@ export class NoAnswerError extends Error {
 }
 
 /** An error of the connection in words. One without a code of its own, as when the request was stopped, stays as it is. */
-function inWords(err: unknown, address: URL, isLookup = false): unknown {
+export function inWords(err: unknown, address: URL, isLookup = false): unknown {
   const code = err instanceof Error && 'code' in err ? err.code : undefined;
   return typeof code === 'string' && !(err instanceof NoAnswerError) ? new NoAnswerError(address, code, err, isLookup) : err;
 }
@@ -845,6 +845,31 @@ export function wasConnectionLost(err: unknown): boolean {
 /** This computer has no way to an address, as to those of IPv6 in a network without it. */
 const NO_WAY_THERE: ReadonlySet<string> = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'FailedToOpenSocket']);
 
+/** Tries the addresses of a host in order, on to the next one while the error allows it. */
+export async function overAnyAddress<T>(
+  targetUrl: URL,
+  addresses: readonly string[],
+  signal: AbortSignal | undefined,
+  mayGoOn: (err: unknown) => boolean,
+  work: (address: string) => Promise<T>,
+): Promise<T> {
+  if (addresses.length === 0) {
+    throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
+  }
+  let lastErr: unknown;
+  for (const addr of addresses) {
+    if (signal?.aborted) throw abortReason(signal);
+    try {
+      return await work(addr);
+    } catch (err) {
+      // What came from an address that could be reached says more.
+      if (lastErr === undefined || !(err instanceof NoAnswerError && NO_WAY_THERE.has(err.code))) lastErr = err;
+      if (signal?.aborted || !mayGoOn(err)) throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
+}
+
 /**
  * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
  * nothing of it can have arrived; reading does so after any failure.
@@ -854,22 +879,8 @@ export async function pinnedHttpRequestAnyAddress(
   addresses: readonly string[],
   init?: PinnedRequestInit,
 ): Promise<Response> {
-  if (addresses.length === 0) {
-    throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
-  }
   const onlyReads = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
-  let lastErr: unknown;
-  for (const addr of addresses) {
-    if (init?.signal?.aborted) throw abortReason(init.signal);
-    try {
-      return await pinnedHttpRequest(targetUrl, addr, init);
-    } catch (err) {
-      // What came from an address that could be reached says more.
-      if (lastErr === undefined || !(err instanceof NoAnswerError && NO_WAY_THERE.has(err.code))) lastErr = err;
-      if (init?.signal?.aborted || !(onlyReads || wasNeverSent(err))) throw err;
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
+  return overAnyAddress(targetUrl, addresses, init?.signal, (err) => onlyReads || wasNeverSent(err), (addr) => pinnedHttpRequest(targetUrl, addr, init));
 }
 
 interface SafePublicOptions {
@@ -890,12 +901,24 @@ interface SafePublicOptions {
 /** As many as browsers follow. */
 const MOST_REDIRECTS = 20;
 
+/** Servers send from one address to the next without an end. */
+export class RedirectLoopError extends Error {}
+
+interface OpenedPublic {
+  /** Where the answer comes from in the end. */
+  readonly url: string;
+  /** Its body is not read yet. */
+  readonly response: Response;
+  /** The address to ask at from now on, when the server says that the one that was asked for has moved there for good. */
+  readonly movedTo?: string | undefined;
+}
+
 /**
  * Perform an SSRF-safe HTTP request with fail-closed DNS IP verification, IP-pinned sockets
  * (when using the real transport), manual redirect re-validation, cross-origin credential stripping
- * and redirect loop detection. The body is not read yet, and `url` is where it comes from in the end.
+ * and redirect loop detection.
  */
-export async function openSafePublic(rawUrl: string, options: SafePublicOptions): Promise<{ readonly url: string; readonly response: Response }> {
+export async function openSafePublic(rawUrl: string, options: SafePublicOptions): Promise<OpenedPublic> {
   const { signal } = options;
   const fetchFn = options.fetchImpl ?? fetch;
   const usePinnedRealSocket = fetchFn === fetch;
@@ -915,6 +938,8 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { ...(options.isPacked ? {} : { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` }), ...options.headers };
+  let movedTo: string | undefined;
+  let isForGood = true;
 
   for (let hop = 0; hop <= MOST_REDIRECTS; hop += 1) {
     const { url, addresses } = current;
@@ -941,8 +966,10 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
       const next = await resolveDest(new URL(location, url).toString());
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
-        throw new Error(`Redirect loop detected at ${nextKey}`);
+        throw new RedirectLoopError(`Redirect loop detected at ${nextKey}`);
       }
+      isForGood &&= resp.status === 301 || resp.status === 308;
+      if (isForGood) movedTo = nextKey;
       if (next.url.origin !== initialOrigin) {
         activeHeaders = stripSensitiveHeadersForCrossOrigin(activeHeaders);
       }
@@ -951,9 +978,9 @@ export async function openSafePublic(rawUrl: string, options: SafePublicOptions)
       continue;
     }
 
-    return { url: url.toString(), response: resp };
+    return { url: url.toString(), response: resp, movedTo };
   }
-  throw new Error(`Too many HTTP redirects (max ${MOST_REDIRECTS})`);
+  throw new RedirectLoopError(`Too many HTTP redirects (max ${MOST_REDIRECTS})`);
 }
 
 export type PinnedHttpsFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;

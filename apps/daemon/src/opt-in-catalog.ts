@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   isSwitchOn,
+  MAY_ONLY,
+  notAllowed,
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
@@ -46,7 +48,7 @@ import type {
   PowerManagerOptions,
   PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
-import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
@@ -578,6 +580,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
+  readonly noticeHooks?: NoticeHooks | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
@@ -647,8 +650,8 @@ export function createDefaultOptInCatalog(deps: {
   /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
-  readonly occasionsTickerIntervalMs?: number | undefined;
-  readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
+  readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
+  readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
   const listVaultKeys = (): readonly string[] => {
     try {
@@ -1440,10 +1443,9 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
         onChanged: deps.onOccasionsChanged,
-        ...(deps.onOccasionDue ? {
-          tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
-          onDue: deps.onOccasionDue,
-        } : {}),
+        onDue: deps.onOccasionDue,
+        onOutsideReminders: deps.onDateReminders,
+        whenStarted: deps.whenStarted,
       });
     }),
     entry('mod-channels', async () => {
@@ -1702,7 +1704,7 @@ export function createDefaultOptInCatalog(deps: {
             handler: async (p) => {
               const caller = deps.getCallerPrincipal?.();
               if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-                throw new Error('Forbidden: short-lived or continuation credentials cannot modify peer outbound credentials');
+                throw notAllowed(MAY_ONLY.shortTime);
               }
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
@@ -1833,6 +1835,9 @@ export function createDefaultOptInCatalog(deps: {
           onRelayIdentityRotated: deps.onRelayIdentityRotated,
           resolveWebAuthnPolicy: deps.resolveWebAuthnPolicy,
           isStepUpRequired: deps.isStepUpRequired,
+          isStillSo: deps.noticeHooks?.isStillSo,
+          onArrived: deps.noticeHooks?.onArrived,
+          onUndelivered: deps.noticeHooks?.onUndelivered,
         },
       );
       return {

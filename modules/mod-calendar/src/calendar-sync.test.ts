@@ -6,7 +6,6 @@ import {
   CalendarStore,
   createCalendarModule,
   deleteCaldavEvent,
-  discoverCaldavCalendars,
   expandRruleOccurrences,
   exportEventsToIcs,
   foldIcsLine,
@@ -25,6 +24,7 @@ import {
   type CaldavResource,
   type CalendarSecretStorePort,
 } from './index.ts';
+import { findCaldavCalendars } from './caldav-finding.ts';
 
 function memorySecrets(): CalendarSecretStorePort & { readonly map: Map<string, string> } {
   const map = new Map<string, string>();
@@ -123,8 +123,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       return new Response('ok', { status: 200 });
     }) as typeof fetch;
 
-    const cals = await discoverCaldavCalendars({ baseUrl: 'https://dav.acme.test/u/', username: 'u', password: 'p', fetchImpl: fakeFetch });
-    expect(cals).toEqual([{ href: '/cal/work/', displayName: 'Work' }]);
+    const cals = await findCaldavCalendars({ baseUrl: 'https://dav.acme.test/u/', username: 'u', password: 'p', fetchImpl: fakeFetch });
+    expect(cals).toEqual([{ url: 'https://dav.acme.test/cal/work/', name: 'Work', isAsked: false }]);
 
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
@@ -155,6 +155,35 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(sawPutIfMatch).toBe('"etag-1"');
     expect(putRes.etag).toBe('"etag-2"');
     db.close();
+  });
+
+  test('a CalDAV server can name another one for its calendars, and the password goes there only when both have the same owner', async () => {
+    const calendars = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"';
+    const find = async (address: string, home: string): Promise<{ readonly found: readonly string[] | string; readonly signedInAt: readonly string[] }> => {
+      const signedInAt = new Set<string>();
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        const { host, pathname } = new URL(url);
+        if (new Headers(init.headers).has('authorization')) signedInAt.add(host);
+        const says = pathname === '/home/'
+          ? '<d:displayname>Work</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'
+          : `<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>`;
+        return new Response(`<d:multistatus ${calendars}><d:response><d:href>${pathname === '/home/' ? '/home/work/' : pathname}</d:href><d:propstat><d:prop>${says}</d:prop></d:propstat></d:response></d:multistatus>`, { status: 207 });
+      }) as unknown as typeof fetch;
+      const found = await findCaldavCalendars({ baseUrl: address, username: 'me', password: 'pw', fetchImpl })
+        .then((all) => all.map(({ url }) => url), (err: Error) => err.message);
+      return { found, signedInAt: [...signedInAt] };
+    };
+    expect(await find('https://dav.acme.example/', 'https://p42.acme.example/home/'))
+      .toEqual({ found: ['https://p42.acme.example/home/work/'], signedInAt: ['dav.acme.example', 'p42.acme.example'] });
+    for (const [address, home] of [
+      ['https://dav.acme.example/', 'https://dav.evil.example/home/'],
+      ['https://dav.acme.example/', 'http://p42.acme.example/home/'],
+      ['https://acme.co.uk/', 'https://evil.co.uk/home/'],
+    ] as const) {
+      const { found, signedInAt } = await find(address, home);
+      expect(found).toContain(`sends to another address: ${home}`);
+      expect(signedInAt).toEqual([new URL(address).host]);
+    }
   });
 
   test('CalendarAccountRegistry OAuth refresh & ETag ICS subscriptions mask secrets and support HTTP 304', async () => {
@@ -250,7 +279,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         expect(body.attendees?.length).toBe(2); // Preserved other attendee!
         return Response.json({ ok: true });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events?') || url.includes('graph.microsoft.com/v1.0/me/calendarView?')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/calendar/events?') || url.includes('graph.microsoft.com/v1.0/me/calendar/calendarView?')) {
         return Response.json({
           value: [{
             id: 'msev1',
@@ -542,7 +571,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         if (method === 'PATCH') return Response.json({ ok: true });
         if (method === 'DELETE') return new Response(null, { status: 204 });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/calendars/work/events')) {
         return Response.json({
           value: [{
             id: 'ms_tz_1',
@@ -590,7 +619,12 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         return new Response('', { status: 204, headers: { etag: '"e2"' } });
       }
       if (method === 'PROPFIND') {
-        return new Response('<d:multistatus xmlns:d="DAV:"></d:multistatus>', { status: 207 });
+        return new Response(
+          `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+             <d:response><d:href>/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop></d:propstat></d:response>
+           </d:multistatus>`,
+          { status: 207 },
+        );
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
@@ -611,7 +645,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     expect(calls.some((c) => c.method === 'PATCH' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
     expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/calendars/team%40group.calendar.google.com/events/ev_team_1'))).toBe(true);
 
-    // MS Graph sends Prefer: outlook.timezone="UTC", converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
+    // MS Graph is asked for UTC and for notes as text, converts non-UTC IANA properly (10:00 EDT -> 14:00Z), and rejects NEEDS-ACTION
     store.accounts.registerAccount({
       id: 'ms-tz',
       label: 'MS TZ',
@@ -620,8 +654,8 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       credentials: { accessToken: 'ms-tok', expiresAt: Date.now() + 600_000 },
     });
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
-    const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/events'));
-    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
+    const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/calendars/work/events'));
+    expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC", outlook.body-content-type="text"');
     const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');
     expect(msEv?.endIso).toBe('2026-06-15T15:00:00.000Z');
@@ -778,7 +812,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(master?.attendees?.find((a) => a.email === 'jane@example.test')?.status).toBe('ACCEPTED');
 
       // exportIcs across the 4-day range MUST emit only ONE RRULE (raw master) + the RECURRENCE-ID override!
-      const exported = store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
+      const { ics: exported } = await store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
       const rruleCount = (exported.match(/^RRULE:/gm) ?? []).length;
       const veventCount = (exported.match(/^BEGIN:VEVENT$/gm) ?? []).length;
       expect(rruleCount).toBe(1);
@@ -908,7 +942,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     }
   });
 
-  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', () => {
+  test('registerAccount rejects unsafe caldavUrl and CalendarStore.upsert validates exdates, rdates, recurrenceId, and attendee emails', async () => {
     const db = new Database(':memory:');
     try {
       const secrets = memorySecrets();
@@ -1016,7 +1050,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(good.exdates).toEqual(['2026-09-08T08:00:00.000Z']);
       expect(good.rdates).toEqual(['2026-09-10T08:00:00.000Z']);
       expect(good.recurrenceId).toBe('2026-09-01T08:00:00.000Z');
-      const ics = store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
+      const { ics } = await store.exportIcs('2026-09-01T00:00:00Z', '2026-09-30T00:00:00Z', 'valid-cal');
       expect(ics).toContain('EXDATE:20260908T080000Z');
       expect(ics).toContain('RDATE:20260910T080000Z');
       expect(ics).toContain('RECURRENCE-ID:20260901T080000Z');
@@ -1293,7 +1327,7 @@ END:VCALENDAR</c:calendar-data>
     expect(parsedWeeks[0]?.endIso).toBe('2026-08-15T00:00:00.000Z');
   });
 
-  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', () => {
+  test('(Finding 7): RDATE-only recurring events (without RRULE) expand in expandRruleOccurrences(), range(), and exportIcs() with EXDATE & RECURRENCE-ID overrides', async () => {
     const db = new Database(':memory:');
     try {
       const store = new CalendarStore(db);
@@ -1333,7 +1367,7 @@ END:VCALENDAR</c:calendar-data>
       expect(marRange[0]?.title).toBe('Board Check-in (Rescheduled)');
 
       // 3. store.exportIcs() over March includes RDATE-only master AND its RECURRENCE-ID override
-      const ics = store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
+      const { ics } = await store.exportIcs('2026-03-01T00:00:00Z', '2026-03-31T23:59:59Z', 'work');
       expect(ics).toContain('UID:rdate-only-1');
       expect(ics).toContain('RDATE:20260315T100000Z,20260322T100000Z,20260420T100000Z');
       expect(ics).toContain('RECURRENCE-ID:20260315T100000Z');
@@ -2493,6 +2527,46 @@ END:VCALENDAR</c:calendar-data>
       expect(caughtMsg).toContain('https://feeds.example.test/[REDACTED]?[REDACTED]');
       expect(caughtMsg).not.toContain(pathSecret);
       expect(caughtMsg).not.toContain(querySecret);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a feed that has moved is read at its new address from then on, but the old one stays when no calendar is there or it may not be read', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const [old, next] = ['https://old.example.test/first-key/a.ics', 'https://new.example.test/second-key/a.ics'];
+    const web = new Map<string, () => Response>();
+    const sendsTo = (location: string, status = 301) => (): Response => new Response(null, { status, headers: { location } });
+    try {
+      const store = new CalendarStore(db, {
+        secretStore,
+        fetchImpl: (async (url: string) => web.get(url)?.() ?? new Response('', { status: 404 })) as unknown as typeof fetch,
+      });
+      const { id } = store.accounts.addSubscription({ label: 'Team', url: old });
+      const address = (): string | undefined => secrets.get(`calendar.subscription.${id}`);
+      const why = (): Promise<string> => store.syncSubscription(id).then(() => 'read', (err: Error) => err.message);
+
+      web.set(old, sendsTo('http://192.168.1.4/second-key/a.ics'));
+      expect(await why()).toContain('sends to another address');
+      expect(await why()).not.toContain('key');
+      web.set(old, sendsTo(next));
+      web.set(next, () => new Response('<html>Sign in</html>'));
+      expect(await why()).toContain('is not a calendar');
+      expect(address()).toBe(old);
+
+      const calendar = ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:a', 'SUMMARY:Standup', 'DTSTART:20270105T090000Z', 'DTEND:20270105T093000Z', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+      web.set(next, () => new Response(calendar));
+      web.set(old, sendsTo(next, 302));
+      expect([await why(), address()]).toEqual(['read', old]);
+      web.set(old, sendsTo(next));
+      expect([await why(), address()]).toEqual(['read', next]);
+      expect(store.accounts.listSubscriptions()[0]?.maskedUrl).toBe('https://new.example.test/[REDACTED]');
     } finally {
       db.close();
     }

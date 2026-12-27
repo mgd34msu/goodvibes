@@ -25,6 +25,7 @@ import type {
 import {
   eventWithFilesUpTo,
   getEventDomain,
+  MAY_ONLY,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
@@ -41,7 +42,7 @@ import {
 } from '@goodvibes/contracts';
 import { jsonOf } from '@goodvibes/contracts/long-json';
 import { CallBook, DONE_ALREADY } from './call-book.ts';
-import { ChangeNotice } from './change-notice.ts';
+import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
 import type { EventSink } from './event-sink.ts';
 import {
@@ -160,9 +161,6 @@ export interface ModuleRegistryBridges {
   readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   readonly onListChanged?: ((list: ChangingList) => void) | undefined;
 }
-
-/** The screens that show a list read it again no more often than this. A watched folder can change many times a second. */
-const LIST_TOLD_EVERY_MS = 1_000;
 
 type RouteSegment =
   | { readonly kind: 'static'; readonly value: string }
@@ -1060,6 +1058,8 @@ export interface WsConnectionAdapter {
   close?: ((why?: 'failed') => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
+  /** The client said that it keeps the texts it gets piece by piece (`texts=once`). It gets long pieces in parts. */
+  readonly keepsTexts?: boolean | undefined;
   readonly deviceId?: string | undefined;
   /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
   readonly sessionId?: string | undefined;
@@ -1141,10 +1141,14 @@ export class KernelWsHub {
   }
 
   /** Gives a client an event that it wants. */
-  private giveEvent(client: ClientSubState, envelope: EventEnvelope): void {
-    if (!this.wants(client, envelope)) return;
-    const sent = client.liveDeltas.inPlaceOf(envelope);
-    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(envelope);
+  /** False when only a part of it went out, and the event is to be given once more for the rest. */
+  private giveEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
+    if (!this.wants(client, envelope)) return true;
+    const { sent, isLast } = client.adapter.keepsTexts
+      ? client.liveDeltas.partInPlaceOf(envelope)
+      : { sent: client.liveDeltas.inPlaceOf(envelope), isLast: true };
+    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(isLast ? envelope : sent);
+    return isLast;
   }
 
   /**
@@ -1280,6 +1284,8 @@ export class KernelWsHub {
     readonly onMessage: (raw: string) => Promise<void>;
     /** Call it when `hasRoom` of the adapter is true again. */
     readonly onRoom: () => void;
+    /** Call it when the client is given a session as it is after the event `cursor`, to keep in place of what it has of it. */
+    readonly onLoads: (sessionId: string, cursor: number) => void;
     readonly onClose: () => void;
   } {
     const state: ClientSubState = {
@@ -1322,6 +1328,7 @@ export class KernelWsHub {
     return {
       onMessage,
       onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state, 'failed')); },
+      onLoads: (sessionId, cursor) => state.liveDeltas.loads(sessionId, cursor),
       onClose: () => this.forget(state),
     };
   }
@@ -1356,8 +1363,9 @@ export class KernelWsHub {
         this.sendFrame(client, { kind: 'pong', ts: frame.ts });
         break;
       case 'subscribe': {
-        if (client.adapter.authorize?.('shell.snapshot', 'read')) {
-          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: 'Insufficient scope for subscription' });
+        const readDenied = client.adapter.authorize?.('shell.snapshot', 'read');
+        if (readDenied) {
+          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: readDenied });
           return;
         }
         const normalizedDomains = frame.domains && frame.domains.length > 0
@@ -1370,11 +1378,7 @@ export class KernelWsHub {
         }
         const boundSessionId = client.adapter.sessionId?.trim() || undefined;
         if (boundSessionId && frame.sessionId !== undefined && frame.sessionId !== boundSessionId) {
-          this.sendFrame(client, {
-            kind: 'error',
-            code: 'FORBIDDEN',
-            message: 'Session-scoped connection cannot subscribe to another session',
-          });
+          this.sendFrame(client, { kind: 'error', code: 'FORBIDDEN', message: MAY_ONLY.oneChat });
           return;
         }
         if (frame.readReports) {

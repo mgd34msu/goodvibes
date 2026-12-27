@@ -436,7 +436,7 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
         const denied = await callRpc(daemon.url, readToken, adminCall.method, adminCall.params);
         expect(denied.ok).toBe(false);
         expect(denied.status).toBe(403);
-        expect(denied.message ?? '').toMatch(/lacks "admin" scope/i);
+        expect(denied.message ?? '').toMatch(/may only read the chats/);
       }
 
       // 4. Peer link CANNOT call plugins.listPanels, plugins.renderPanel, or plugins.invokeGatewayMethod
@@ -475,7 +475,7 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
         method: 'p2w8-demo:adminPing',
       });
       expect(writeGwAdmin.ok).toBe(false);
-      expect(writeGwAdmin.message ?? '').toMatch(/requires "operator" access/i);
+      expect(writeGwAdmin.message ?? '').toMatch(/only to a connection that may do everything/);
 
       const adminGwAdmin = await callRpc<{ readonly result?: { readonly pong?: string } }>(
         daemon.url,

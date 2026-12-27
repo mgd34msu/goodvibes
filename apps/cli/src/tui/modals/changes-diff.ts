@@ -17,6 +17,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  typedText,
   wrapLines,
   type InsetLine,
   type KitHint,
@@ -60,14 +61,15 @@ export interface ChangedFileEntry {
   readonly isUnknownToGit?: boolean | undefined;
 }
 
-export function buildSteerMessageFromReviewComments(
-  comments: ReadonlyArray<{ readonly path: string; readonly line?: number | undefined; readonly comment: string }>,
-): string {
-  if (comments.length === 0) return '';
-  return [
-    'Please address these diff review comments:',
-    ...comments.map((c, i) => `${i + 1}. ${c.path}${c.line ? `:${c.line}` : ''} — ${c.comment}`),
-  ].join('\n');
+const REVIEW = 'Please address these diff review comments:';
+
+/** Adds a comment on a file to what stands in the message. Comments that follow each other are one list. */
+export function withReviewComment(message: string, path: string, comment: string): string {
+  const before = message.trimEnd();
+  const lines = before.slice(before.lastIndexOf(REVIEW) + REVIEW.length).split('\n').slice(1);
+  const goesOn = before.includes(REVIEW) && lines.length > 0 && lines.every((line, i) => line.startsWith(`${i + 1}. `));
+  const start = goesOn ? `${before}\n` : `${before}${before ? '\n\n' : ''}${REVIEW}\n`;
+  return `${start}${goesOn ? lines.length + 1 : 1}. ${path} — ${comment}`;
 }
 
 /** Whether the stage key stages what is not staged yet, or takes back what is. */
@@ -152,16 +154,22 @@ function headOfFile(focused: ChangedFileEntry | undefined, notice: string | unde
 
 /** What is being typed, at the bottom of the window. */
 function draftRows(
-  input: { readonly commentDraft?: string | undefined; readonly commitDraft?: string | undefined; readonly commit?: CommitView | undefined },
+  input: {
+    readonly commentDraft?: string | undefined; readonly commitDraft?: string | undefined; readonly commit?: CommitView | undefined;
+    /** Where the cursor stands in what is typed. */
+    readonly cursor?: number | undefined;
+  },
   width: number,
 ): { text: string; isNote: boolean }[] {
-  const { commentDraft, commitDraft, commit } = input;
+  const { commentDraft, commitDraft, commit, cursor } = input;
+  const typed = (name: string, text: string): { text: string; isNote: boolean } =>
+    ({ text: `${name}: ${typedText(text, width - name.length - 2, cursor, '▏')}`, isNote: false });
   return [
-    ...(commentDraft !== undefined ? [{ text: `Comment: ${sanitizeModalInput(commentDraft)}▏`, isNote: false }] : []),
+    ...(commentDraft !== undefined ? [typed('Comment', commentDraft)] : []),
     ...(commitDraft !== undefined && commit?.hooksNote
       ? wrapLines(sanitizeModalInput(commit.hooksNote), width).slice(0, 3).map((text) => ({ text, isNote: true }))
       : []),
-    ...(commitDraft !== undefined ? [{ text: `Commit message: ${sanitizeModalInput(commitDraft)}▏`, isNote: false }] : []),
+    ...(commitDraft !== undefined ? [typed('Commit message', commitDraft)] : []),
   ];
 }
 
@@ -237,6 +245,7 @@ export function buildChangesModal(input: {
   readonly recentCommits?: readonly string[] | undefined;
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
+  readonly cursor?: number | undefined;
   readonly statusNotice?: string | undefined;
   readonly commit?: CommitView | undefined;
   /** Why the changes could not be read. */
@@ -419,7 +428,7 @@ export function buildBookmarksModal(input: {
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu (Ctrl+K) makes one of a reply.', muted: true }]
+    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
         right: new Date(b.createdAt).toLocaleDateString(),

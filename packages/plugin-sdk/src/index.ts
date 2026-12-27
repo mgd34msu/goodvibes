@@ -425,13 +425,32 @@ export interface PluginPanelSpec {
 
 export type PluginUiLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
+export interface PluginQuestionOptions {
+  /** How long to wait for the answer. Without it the question stays until it is answered or taken back. */
+  readonly timeoutMs?: number;
+  /** The name by which `withdraw` takes the question back. */
+  readonly key?: string;
+}
+
+/**
+ * Every connected app shows this, also one that is opened later. It goes when the plugin is stopped or loaded again. A
+ * plugin shows up to 64 lines and 64 widgets and asks up to 4 questions at a time; further questions wait for their turn.
+ */
 export interface PluginUiAPI {
+  /** Shows a message for a moment. */
   notify(message: string, level?: PluginUiLogLevel | string): void;
+  /** Sets the line of this name. An empty text takes it away. */
   setStatus(key: string, text: string): void;
+  /** Sets the widget of this name. An empty content takes it away. */
   setWidget(id: string, content: string): void;
-  select(prompt: string, choices: readonly string[]): Promise<string | undefined>;
-  confirm(prompt: string): Promise<boolean>;
-  input(prompt: string): Promise<string | undefined>;
+  /** Gives `undefined` when the question is over without an answer. */
+  select(prompt: string, choices: readonly string[], options?: PluginQuestionOptions): Promise<string | undefined>;
+  /** Gives `false` when the question is over without an answer. */
+  confirm(prompt: string, options?: PluginQuestionOptions): Promise<boolean>;
+  /** Gives `undefined` when the question is over without an answer. */
+  input(prompt: string, options?: PluginQuestionOptions): Promise<string | undefined>;
+  /** Takes back the questions that were asked with this `key`. */
+  withdraw(key: string): void;
 }
 
 // ---------------------------------------------------------------------------

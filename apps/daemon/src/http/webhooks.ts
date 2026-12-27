@@ -4,9 +4,7 @@ import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
 import {
-  isPeerPrincipal,
   isRelayedHttpRequest,
-  isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
   requestOriginStorage,
   requestPrincipalStorage,
@@ -25,12 +23,12 @@ import {
 } from '../plugin-loader.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
-  authorizeModuleHttpRouteDeviceScopes,
   BodyTooLargeError,
   createBoundedPerIpRateLimiter,
   MAX_RPC_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
   readBoundedRequestText,
+  refusalOfModuleRoute,
   tryAgainIn,
   type HttpRequestHelpers,
 } from './shared.ts';
@@ -417,6 +415,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         );
       }
     }
+    const refusedRoute = (principal: AuthPrincipal): Response | null => {
+      const refusal = refusalOfModuleRoute(principal, matchedModuleRoute);
+      return refusal && withCors(Response.json({ ok: false, ...refusal }, { status: 403 }));
+    };
     return (async () => {
       let routePrincipal: AuthPrincipal | undefined;
       let routeTransport: RequestTransportKind = 'remote-unpaired';
@@ -433,47 +435,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         }
         const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
         if (badRelayCode) return withCors(badRelayCode);
-        if (matchedModuleRoute.auth === 'owner' && routeAuthRes.principal.kind !== 'owner') {
-          return withCors(
-            Response.json(
-              { ok: false, code: 'FORBIDDEN', message: `Route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication` },
-              { status: 403 },
-            ),
-          );
-        }
-        if (isSessionScopedPrincipal(routeAuthRes.principal)) {
-          return withCors(
-            Response.json(
-              {
-                ok: false,
-                code: 'FORBIDDEN',
-                message: `Forbidden: continuation token scoped to session "${routeAuthRes.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-              },
-              { status: 403 },
-            ),
-          );
-        }
-        if (isPeerPrincipal(routeAuthRes.principal)) {
-          return withCors(
-            Response.json(
-              {
-                ok: false,
-                code: 'FORBIDDEN',
-                message: `Forbidden: peer link "${routeAuthRes.principal.kind === 'device' ? routeAuthRes.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-              },
-              { status: 403 },
-            ),
-          );
-        }
-        const scopeDenied = authorizeModuleHttpRouteDeviceScopes(routeAuthRes.principal, matchedModuleRoute);
-        if (scopeDenied) {
-          return withCors(
-            Response.json(
-              { ok: false, code: 'FORBIDDEN_SCOPE', message: scopeDenied },
-              { status: 403 },
-            ),
-          );
-        }
+        const refused = refusedRoute(routeAuthRes.principal);
+        if (refused) return refused;
         routePrincipal = routeAuthRes.principal;
         routeTransport = classifyRequestTransport(routeAuthRes);
         routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
@@ -507,47 +470,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         if (!auth.isSameAuthContinuity(routeAuthRes, postStepUpAuth)) {
           return withCors(new Response('Unauthorized', { status: 401 }));
         }
-        if (matchedModuleRoute.auth === 'owner' && postStepUpAuth.principal.kind !== 'owner') {
-          return withCors(
-            Response.json(
-              { ok: false, code: 'FORBIDDEN', message: `Route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication` },
-              { status: 403 },
-            ),
-          );
-        }
-        if (isSessionScopedPrincipal(postStepUpAuth.principal)) {
-          return withCors(
-            Response.json(
-              {
-                ok: false,
-                code: 'FORBIDDEN',
-                message: `Forbidden: continuation token scoped to session "${postStepUpAuth.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-              },
-              { status: 403 },
-            ),
-          );
-        }
-        if (isPeerPrincipal(postStepUpAuth.principal)) {
-          return withCors(
-            Response.json(
-              {
-                ok: false,
-                code: 'FORBIDDEN',
-                message: `Forbidden: peer link "${postStepUpAuth.principal.kind === 'device' ? postStepUpAuth.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-              },
-              { status: 403 },
-            ),
-          );
-        }
-        const postStepUpScopeDenied = authorizeModuleHttpRouteDeviceScopes(postStepUpAuth.principal, matchedModuleRoute);
-        if (postStepUpScopeDenied) {
-          return withCors(
-            Response.json(
-              { ok: false, code: 'FORBIDDEN_SCOPE', message: postStepUpScopeDenied },
-              { status: 403 },
-            ),
-          );
-        }
+        const refused = refusedRoute(postStepUpAuth.principal);
+        if (refused) return refused;
         const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
         routeAuthRes = postStepUpAuth;
@@ -594,47 +518,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           if (!auth.isSameAuthContinuity(routeAuthRes, postBodyAuth)) {
             return withCors(new Response('Unauthorized', { status: 401 }));
           }
-          if (matchedModuleRoute.auth === 'owner' && postBodyAuth.principal.kind !== 'owner') {
-            return withCors(
-              Response.json(
-                { ok: false, code: 'FORBIDDEN', message: `Route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication` },
-                { status: 403 },
-              ),
-            );
-          }
-          if (isSessionScopedPrincipal(postBodyAuth.principal)) {
-            return withCors(
-              Response.json(
-                {
-                  ok: false,
-                  code: 'FORBIDDEN',
-                  message: `Forbidden: continuation token scoped to session "${postBodyAuth.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-                },
-                { status: 403 },
-              ),
-            );
-          }
-          if (isPeerPrincipal(postBodyAuth.principal)) {
-            return withCors(
-              Response.json(
-                {
-                  ok: false,
-                  code: 'FORBIDDEN',
-                  message: `Forbidden: peer link "${postBodyAuth.principal.kind === 'device' ? postBodyAuth.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`,
-                },
-                { status: 403 },
-              ),
-            );
-          }
-          const postBodyScopeDenied = authorizeModuleHttpRouteDeviceScopes(postBodyAuth.principal, matchedModuleRoute);
-          if (postBodyScopeDenied) {
-            return withCors(
-              Response.json(
-                { ok: false, code: 'FORBIDDEN_SCOPE', message: postBodyScopeDenied },
-                { status: 403 },
-              ),
-            );
-          }
+          const refused = refusedRoute(postBodyAuth.principal);
+          if (refused) return refused;
           const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
           if (postBodyBadRelay) return withCors(postBodyBadRelay);
           routeAuthRes = postBodyAuth;

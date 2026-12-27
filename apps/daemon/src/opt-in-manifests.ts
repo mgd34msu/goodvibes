@@ -148,7 +148,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
       'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
-      'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
+      'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.setCalendar', 'calendar.accounts.remove',
       'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',
       'calendar.subscriptions.remove', 'calendar.delete',
     ],
@@ -215,7 +215,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Birthdays, anniversaries and other yearly dates, brought up some days before, with gifts and plans',
     capabilities: [
       'occasions.save', 'occasions.edit', 'occasions.classify', 'occasions.list', 'occasions.upcoming',
-      'occasions.sweepDue', 'occasions.ack', 'occasions.gifts.add', 'occasions.gifts.list',
+      'occasions.sweepDue', 'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.list',
       'occasions.plans.save', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
     ],
   },

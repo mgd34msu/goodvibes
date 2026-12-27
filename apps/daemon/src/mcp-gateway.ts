@@ -13,8 +13,9 @@ import {
   toolFailureText,
   type McpReadResourceResult,
   type McpResourceContentItem,
+  type ToolFile,
 } from '@goodvibes/tools-core';
-import { keepForProgram } from './attachment-files.ts';
+import { keepToolFile } from './arriving-files.ts';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -28,11 +29,12 @@ import {
   parseHostHeaderHostname,
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
+import { CallsOfTurn } from './calls-to-servers.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestText, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
-import { folderWithoutChat } from './mcp-pages.ts';
+import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
@@ -233,6 +235,8 @@ function callWithTool(running: readonly ToolActivitySummary[], tool: string): st
   return running.length === 1 && running[0]!.toolName === 'execute' ? running[0]!.callId : undefined;
 }
 
+const toolOfServer = (server: string, tool: string): string => `mcp:${server}:${tool}`;
+
 function readToolNameSuffix(registeredToolName: string, serverName: string): string {
   const colonPrefix = `mcp:${serverName}:`;
   if (registeredToolName.startsWith(colonPrefix)) {
@@ -250,9 +254,45 @@ export class McpUpstreamGateway {
   private readonly serverSecretEpochs = new Map<string, number>();
   private readonly activeSseStreams = new Map<string, GatewaySseStream>();
   private readonly calls = new GatewayCalls();
+  /** The calls of the replies that outside programs write now, by session. */
+  private readonly replies = new Map<string, CallsOfTurn>();
   private globalSecretEpoch = 0;
 
   constructor(private readonly daemon: DaemonContext) {}
+
+  /** A program begins a reply. Whoever hears what it shows of its calls passes that on to them, and closes them at the end. */
+  beginReply(sessionId: string, turnId: string): CallsOfTurn {
+    const calls = this.newCalls(sessionId, turnId);
+    this.replies.set(sessionId, calls);
+    return calls;
+  }
+
+  private newCalls(sessionId: string, turnId: string): CallsOfTurn {
+    const { dataDir, engine, mcpClients } = this.daemon;
+    const calls: CallsOfTurn = new CallsOfTurn({
+      toolNamed: (shownAs) => {
+        const tool = toolNamed(mcpClients, shownAs);
+        return tool && toolOfServer(tool.serverId, tool.name);
+      },
+      keepFile: (name, bytes) => keepToolFile(dataDir, sessionId, name, bytes),
+      addToReply: (files) => { engine.addFilesToReply(sessionId, turnId, files); },
+      onOver: () => { if (this.replies.get(sessionId) === calls) this.replies.delete(sessionId); },
+    });
+    return calls;
+  }
+
+  /** A program can go on after its reply. What a server brings then belongs to the reply with the call, or to the last one. */
+  private callsNow(sessionId: string, callId: string | undefined): CallsOfTurn | undefined {
+    const running = this.replies.get(sessionId);
+    if (running) return running;
+    const { sink } = this.daemon;
+    const turnId = (callId === undefined ? undefined : sink.turnOfCall(sessionId, callId))
+      ?? sink.lastMessage(sessionId, (message) => message.role === 'assistant' && message.turnId !== undefined)?.turnId;
+    if (turnId === undefined) return undefined;
+    const calls = this.newCalls(sessionId, turnId);
+    calls.close();
+    return calls;
+  }
 
   private compositeKey(sessionId: string, serverName: string): string {
     return `${sessionId}\u0000${serverName}`;
@@ -599,13 +639,17 @@ export class McpUpstreamGateway {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
       }
       const { activeTurnId } = sess;
-      let shownCallId = callIdOfProgram(params['_meta']);
+      const ownCallId = callIdOfProgram(params['_meta']);
+      const asked = this.callsNow(record.sessionId, ownCallId)
+        ?.ask(toolOfServer(record.serverName, readToolNameSuffix(tool.name, record.serverName)), argsObj, ownCallId);
+      let callWithProgress: string | undefined;
       const tellProgress = (said: string, since?: number): void => {
         onProgress?.(said, since);
         if (activeTurnId === null) return;
-        shownCallId ??= callWithTool(this.daemon.sink.runningCalls(record.sessionId, activeTurnId), requestedName);
-        if (shownCallId !== undefined) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, shownCallId, said, since);
+        callWithProgress ??= asked?.callId ?? callWithTool(this.daemon.sink.runningCalls(record.sessionId, activeTurnId), requestedName);
+        if (callWithProgress !== undefined) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, callWithProgress, said, since);
       };
+      let brought: readonly ToolFile[] = [];
       const res = await tool.execute(parsedArgs.data, {
         sessionId: record.sessionId,
         workspaceRoot,
@@ -617,11 +661,14 @@ export class McpUpstreamGateway {
         taintLedger: this.daemon.policy.taintLedger,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
         ...(isolateNetwork ? { isolateNetwork: true } : {}),
-      });
+      }).then((given) => {
+        brought = given.files ?? [];
+        return given;
+      }).finally(() => { asked?.end(brought); });
       return jsonRpcResult(id, {
         content: [
           { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
-          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file, signal)),
+          ...await mcpFiles(res, signal),
         ],
         isError: !res.ok,
       });
@@ -985,11 +1032,11 @@ export class McpUpstreamGateway {
         );
       }
       try {
-        assertPrincipalCanAccessSession(principal, targetSess, 'open MCP App for session');
+        assertPrincipalCanAccessSession(principal, targetSess);
       } catch (err) {
         return helpers.withCors(
           Response.json(
-            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : 'Forbidden' },
+            { ok: false, code: 'FORBIDDEN', message: err instanceof Error ? err.message : String(err) },
             { status: 403 },
           ),
         );

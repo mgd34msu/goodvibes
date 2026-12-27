@@ -14,6 +14,7 @@ import {
   type FoldedCode,
   type FullTable,
   type Line,
+  type MessageFile,
   type OfferedWay,
 } from './cell-grid.ts';
 import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
@@ -172,6 +173,8 @@ export type LaneEvent =
       readonly processId?: string | undefined;
       /** The MCP server that this row says needs a sign-in. */
       readonly server?: ProgramServerRef | undefined;
+      /** The file this row stands for. */
+      readonly file?: MessageFile | undefined;
     }
   | ({ readonly kind: 'spawn'; readonly parent: string; readonly lane: string } & LaneName)
   /** A lane drawn as one row of its parent. */
@@ -399,7 +402,7 @@ export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way' | 'file';
   readonly startRow: number;
   readonly endRow: number;
   /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
@@ -408,6 +411,7 @@ export interface PaintedWorkTreeBlock {
   readonly agentId?: string | undefined;
   readonly processId?: string | undefined;
   readonly server?: ProgramServerRef | undefined;
+  readonly file?: MessageFile | undefined;
   /** The turn or agent this row is part of; `←` on a closed row folds that. */
   readonly ownerId?: string | undefined;
   /** The calls a shared row stands for, and whether they are listed under it. */
@@ -856,7 +860,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         { text: arg ? `${name} ` : name, fg: nameColor, bold: isRunning },
         { text: arg, fg: tokens.text, bold: isFocused },
       ];
-      enter = processId || ev.server ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
+      enter = processId || ev.server || ev.file ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
       rawContent = arg ? `${name} ${arg}` : name;
     } else if (ev.kind !== 'merge' && ev.label) {
       left = [{ text: ev.label, fg: tokens.text }];
@@ -870,6 +874,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       left,
       result,
       enter,
+      isFile: ev.kind === 'bead' && ev.file !== undefined,
       ...(tools ? { tools: { text: String(tools), fg: tokens.textMuted } } : {}),
       ...(cost ? { cost: { text: cost, fg: tokens.textMuted } } : {}),
     };
@@ -908,6 +913,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         ...(agentId ? { agentId } : {}),
         ...(processId ? { processId } : {}),
         ...(ev.kind === 'bead' && ev.server ? { server: ev.server } : {}),
+        ...(ev.kind === 'bead' && ev.file ? { file: ev.file } : {}),
         ...(ownerId ? { ownerId } : {}),
         ...(ev.kind === 'bead' && ev.members ? { members: ev.members } : {}),
         ...(ev.kind === 'bead' && isExpanded && enter ? { open: true } : {}),
@@ -930,6 +936,7 @@ export interface WorkTreeKeyAction {
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
+  readonly openFile?: MessageFile | undefined;
   readonly openTable?: FullTable | undefined;
   readonly takeWay?: OfferedWay | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
@@ -1162,6 +1169,7 @@ export class WorkTreeFocusController {
       if (current.agentId) return { handled: true, openAgentId: current.agentId };
       if (current.processId) return { handled: true, openProcessId: current.processId };
       if (current.server) return { handled: true, openServer: current.server };
+      if (current.file) return { handled: true, openFile: current.file };
       if (current.kind === 'turn' || current.kind === 'lane') {
         const currentlyFolded = current.folded ?? this.folded.has(current.id);
         this.setFolded(current.id, !currentlyFolded);

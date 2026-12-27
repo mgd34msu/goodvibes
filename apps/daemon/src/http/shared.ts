@@ -12,9 +12,12 @@ import {
   isAllowedWsOrigin,
   isLoopbackAddress,
   isLoopbackHostName,
+  isPeerPrincipal,
+  isSessionScopedPrincipal,
   parseHostHeaderHostname,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
+  whyNot,
   type AuthPrincipal,
   type RequestTransportKind,
   type SessionScopeLookup,
@@ -125,46 +128,21 @@ export class UnreadPieces {
   }
 }
 
-/**
- * Verify that a paired device principal holds ALL declared `requiredScopes` (or `'admin'`)
- * before dispatching a module HTTP route with `auth: 'device'`.
- * Returns a denial message string when forbidden, or `null` when permitted.
- */
-export function authorizeModuleHttpRouteDeviceScopes(
+/** Why this one may not use a route of a module, or null. A device needs all rights the route names, or full ones. */
+export function refusalOfModuleRoute(
   principal: AuthPrincipal,
-  route: {
-    readonly method: string;
-    readonly path: string;
-    readonly auth: 'public' | 'owner' | 'device';
-    readonly requiredScopes: readonly string[];
-  },
-): string | null {
-  if (route.auth !== 'device') {
-    return null;
+  route: { readonly auth: 'public' | 'owner' | 'device'; readonly requiredScopes: readonly string[] },
+): { readonly code: 'FORBIDDEN' | 'FORBIDDEN_SCOPE'; readonly message: string } | null {
+  if (route.auth === 'public') return null;
+  if ((route.auth === 'owner' && principal.kind !== 'owner') || isSessionScopedPrincipal(principal) || isPeerPrincipal(principal)) {
+    return { code: 'FORBIDDEN', message: whyNot(principal) };
   }
-  if (principal.kind === 'owner') {
-    return null;
-  }
-  if (principal.kind === 'guest') {
-    return `Forbidden: guest share "${principal.shareId}" cannot access module HTTP route ${route.method} ${route.path}`;
-  }
-  if (principal.kind === 'user') {
-    if (principal.role === 'admin' && principal.workspaceIds === undefined) return null;
-    return `Forbidden: user "${principal.userId}" (role="${principal.role}") cannot access device module HTTP route ${route.method} ${route.path}`;
-  }
-  const required = route.requiredScopes;
-  if (required.length === 0) {
-    return `Forbidden: device-authenticated route ${route.method} ${route.path} declares no required scopes`;
-  }
-  const held = new Set(principal.scopes);
-  if (held.has('admin')) {
-    return null;
-  }
-  const missing = required.filter((scope) => !held.has(scope));
-  if (missing.length > 0) {
-    return `Forbidden: paired device "${principal.deviceId}" lacks required scope(s) [${missing.join(', ')}] for module HTTP route ${route.method} ${route.path}`;
-  }
-  return null;
+  const needed = route.requiredScopes;
+  const mayUse = principal.kind === 'owner'
+    || (principal.kind === 'user' && principal.role === 'admin' && principal.workspaceIds === undefined)
+    || (principal.kind === 'device' && needed.length > 0
+      && (principal.scopes.includes('admin') || needed.every((scope) => principal.scopes.includes(scope))));
+  return mayUse ? null : { code: 'FORBIDDEN_SCOPE', message: whyNot(principal) };
 }
 
 export type StepUpScope = 'off' | 'relay' | 'all-remote';

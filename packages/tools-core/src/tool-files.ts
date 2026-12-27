@@ -1,20 +1,19 @@
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { filesOfCall, type AttachmentRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { drawPdf, readPdf } from '@goodvibes/documents/pdf';
 import { encodedPictures, pictureTypeOf, type EncodedPicture } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
 import { choosePages, pagesBefore, pagesOfWhole, pagesToDraw, partsOfPages, readWithTool, tokensOfPage, type PagesOfFile } from './pdf-pages.ts';
 
-const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
-
-/** What a call brought, as attachments of the reply it belongs to. */
-export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined): AttachmentRecord[] {
-  return (files ?? []).map(({ name, mimeType, dataBase64 }, at) => ({
-    id: `${idPrefix(callId)}${at + 1}`,
-    name,
-    mimeType,
-    sizeBytes: Buffer.byteLength(dataBase64, 'base64'),
-    dataBase64,
+/** What a call brought, as attachments of the reply it belongs to. `before` is how many it has there already. */
+export function toolAttachments(callId: string, files: readonly ToolFile[] | undefined, before = 0): AttachmentRecord[] {
+  return (files ?? []).map((file, at) => ({
+    id: `${filesOfCall(callId)}${before + at + 1}`,
+    name: file.name,
+    mimeType: file.mimeType,
+    ...(file.dataBase64 === undefined
+      ? { sizeBytes: file.sizeBytes, storedAs: file.storedAs }
+      : { sizeBytes: Buffer.byteLength(file.dataBase64, 'base64'), dataBase64: file.dataBase64 }),
   }));
 }
 
@@ -30,7 +29,7 @@ export function withFileIds(images: readonly ReadImage[] | undefined, attachment
 /** The pictures and PDFs among the attachments of a reply that one of its calls brought. */
 export function imagesOfCall(callId: string, attachments: readonly AttachmentRecord[] | undefined): ReadImage[] {
   return (attachments ?? []).flatMap(({ id, name, mimeType, dataBase64 }) => (
-    dataBase64 && id.startsWith(idPrefix(callId)) && (mimeType === 'application/pdf' || pictureTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')))
+    dataBase64 && id.startsWith(filesOfCall(callId)) && (mimeType === 'application/pdf' || pictureTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')))
       ? [{ mimeType, dataBase64, path: name, fileId: id }]
       : []));
 }
@@ -61,15 +60,8 @@ async function mcpPages(file: ReadImage, howToRead: PagesOfFile['howToRead'], si
     part.type === 'text' ? [{ type: 'text', text: part.text }] : part.type === 'picture' ? [mcpPicture(part)] : []));
 }
 
-/**
- * The pictures and PDFs of a result as another program gets them. `keep` puts one that no file on disk holds where the
- * program can open it, and gives the path.
- */
-export async function mcpFiles(
-  { images, files }: Pick<ToolRunOutput, 'images' | 'files'>,
-  signal?: AbortSignal,
-  keep?: (file: ToolFile) => Promise<string | undefined>,
-): Promise<McpContent[]> {
+/** The pictures and PDFs of a result as another program gets them. */
+export async function mcpFiles({ images, files }: Pick<ToolRunOutput, 'images' | 'files'>, signal?: AbortSignal): Promise<McpContent[]> {
   return (await Promise.all((images ?? []).map(async (image) => {
     const { mimeType, dataBase64, path } = image;
     const isPdf = mimeType === 'application/pdf';
@@ -83,7 +75,7 @@ export async function mcpFiles(
         ];
       }
       const brought = files?.find((file) => file.dataBase64 === dataBase64);
-      const keptAt = brought ? await keep?.(brought) : undefined;
+      const keptAt = brought?.path;
       const howToRead = keptAt !== undefined ? () => `The whole file is at "${keptAt}".` : brought || path === undefined ? undefined : readWithTool(path);
       return await mcpPages(image, howToRead, signal);
     } catch (err) {

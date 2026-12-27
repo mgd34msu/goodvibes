@@ -198,6 +198,10 @@ const tokenFor = (lines: number, id: number): string => `[Pasted ${lines} lines 
 /** Such tokens, and those of files. */
 const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image|File) #\d+\]/g;
 const FILE_TOKENS = /\[(?:Image|File) #\d+\]/g;
+/** Said when an earlier message that had some is taken up again. */
+export const FILES_NOT_KEPT = 'The pictures and files of an earlier message are not kept with it. Add them again to send them';
+/** A last paragraph of nothing else. */
+const LAST_FILES = /\n\n(?:\[(?:Image|File) #\d+\]\s*)+$/;
 /** No token is as long as this. */
 const PASTE_TOKEN_REACH = 64;
 /** An empty line stands between messages that are put together. */
@@ -513,7 +517,8 @@ export class ComposerBuffer {
   private take(earlier: EarlierPrompt): void {
     const text = typeof earlier === 'string' || earlier.isLongerThan(MAX_SHOWN_CHARS) ? earlier : earlier.read();
     if (typeof text === 'string' && text.length <= MAX_SHOWN_CHARS) {
-      this.text = cleanText(text);
+      // A picture of that message isn't the one that has the same number here.
+      this.text = withTokens(cleanText(text), (token) => (this.pasteBlocks.get(token)?.image ? token.replace(/\d+/, () => String(this.nextPasteId++)) : undefined));
     } else {
       const kept = [...this.pasteBlocks.values()].find((block) => block.earlier ? block.earlier === text : block.content === text);
       this.text = kept?.token ?? this.fold(text);
@@ -527,6 +532,28 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.take(earlier);
     this.historyIdx = -1;
+  }
+
+  /** Whether the text names pictures or files that it doesn't have: only the text of an earlier message is kept. */
+  namesLostFiles(): boolean {
+    return (this.text.match(FILE_TOKENS) ?? []).some((token) => !this.pasteBlocks.has(token));
+  }
+
+  /** The text of this message as it was changed somewhere else, with its pictures and files. */
+  setChanged(changed: string, now = Date.now()): void {
+    this.killRing.clearYankState();
+    this.pushUndo(now, false);
+    this.historyIdx = -1;
+    const text = cleanText(changed);
+    if (text.length <= MAX_SHOWN_CHARS) {
+      this.text = text;
+    } else {
+      // Those a token hides would not go along, so they stand below it.
+      const below = LAST_FILES.exec(text);
+      const files = [...new Set(text.match(FILE_TOKENS))].filter((token) => this.pasteBlocks.get(token)?.image);
+      this.text = [this.fold(below ? text.slice(0, below.index) : text), files.join(' ')].filter(Boolean).join(BETWEEN_DRAFTS);
+    }
+    this.cursor = this.text.length;
   }
 
   /**
@@ -810,7 +837,7 @@ export function openExternalEditor(
   const rawEditor = (env['VISUAL'] || env['EDITOR'] || 'vi').trim();
   const argv = splitCommandLine(rawEditor);
   if (argv.length === 0 || !argv[0]) {
-    return { ok: false, text: initialText, error: 'No $VISUAL or $EDITOR configured' };
+    return { ok: false, text: initialText, error: 'No editor is set. VISUAL or EDITOR says which one opens.' };
   }
   let tmpDir: string | undefined;
   try {
@@ -821,7 +848,7 @@ export function openExternalEditor(
     try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
     const exitCode = runInteractiveTtyCommand([...argv, tmpPath], { env });
     if (exitCode !== 0) {
-      return { ok: false, text: initialText, error: `Editor "${argv[0]}" exited with code ${exitCode}` };
+      return { ok: false, text: initialText, error: `"${argv[0]}" ended with an error (${exitCode}). Your text is as it was before.` };
     }
     const edited = readFileSync(tmpPath, 'utf8').replace(/\r\n?/g, '\n');
     return { ok: true, text: edited };

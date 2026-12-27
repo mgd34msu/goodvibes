@@ -833,7 +833,6 @@ describe('queue grace and accessible ps', () => {
       ctrl!.feedInput('/agent');
       ctrl!.feedInput('\r');
       await agentDone;
-      ctrl!.feedInput('\x0b');
       ctrl!.feedInput('/fleet');
       ctrl!.feedInput('\r');
       await fleetDone;

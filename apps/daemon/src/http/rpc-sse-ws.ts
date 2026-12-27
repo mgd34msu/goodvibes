@@ -49,6 +49,7 @@ import {
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   validateWorkspaceInUse,
+  whyNot,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -475,6 +476,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         sandboxed: await hasOsContainment(),
         temporaryFolders: req.temporaryFolders,
         rawInput: argsRec,
+        ownsItsInput: tools.get(req.toolName)?.ownsItsInput,
         ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: mcpTaintSpec.stripQuotedFields } : {}),
@@ -562,6 +564,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         ...(compactWire ? { compactWire: true } : {}),
         loadsFilesLater: url.searchParams.get('files') === 'later',
         wantsTextsOnce: url.searchParams.get('texts') === 'once',
+        stream: url.searchParams.get('stream') ?? undefined,
         ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
         boundPort: httpCtx.boundPort,
       };
@@ -611,7 +614,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       if (principal.sessionId && requestedSessionFilter && requestedSessionFilter !== principal.sessionId) {
         return withCors(
           Response.json(
-            { ok: false, code: 'FORBIDDEN', message: `Continuation token is scoped to session "${principal.sessionId}"` },
+            { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
             { status: 403 },
           ),
         );
@@ -644,7 +647,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
             return withCors(
               Response.json(
-                { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
+                { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
                 { status: 403 },
               ),
             );
@@ -656,7 +659,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           if (RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d)) {
             return withCors(
               Response.json(
-                { ok: false, code: 'FORBIDDEN', message: `Device lacks admin scope to subscribe to restricted event domain "${d}"` },
+                { ok: false, code: 'FORBIDDEN', message: whyNot(principal) },
                 { status: 403 },
               ),
             );
@@ -745,14 +748,22 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
           /** For apps since 4.5.0. Other readers may leave out the pieces without an id. */
           const pieces = url.searchParams.has('files') ? new ClientLiveDeltaTracker() : undefined;
-          const sendEvent = (whole: EventEnvelope): void => {
+          /** False when only a part of it went out, and the event is to be given once more for the rest. */
+          const giveEvent = (whole: EventEnvelope): boolean => {
+            if (sessionFilter && whole.sessionId && whole.sessionId !== sessionFilter) return true;
+            if (domainFilter && !domainFilter.has(getEventDomain(whole.event))) return true;
+            const { sent, isLast } = pieces && textsOnce
+              ? pieces.partInPlaceOf(whole)
+              : { sent: pieces ? pieces.inPlaceOf(whole, true) : whole, isLast: true };
+            if (sent) {
+              sendEvent(sent);
+              pieces?.given(isLast ? whole : sent);
+            }
+            return isLast;
+          };
+          const sendEvent = (env: EventEnvelope): void => {
             const liveSsePrincipal = revalidateSsePrincipal();
             if (!liveSsePrincipal) return;
-            if (sessionFilter && whole.sessionId && whole.sessionId !== sessionFilter) return;
-            if (domainFilter && !domainFilter.has(getEventDomain(whole.event))) return;
-            const env = pieces ? pieces.inPlaceOf(whole, true) : whole;
-            if (!env) return;
-            pieces?.given(whole);
             const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
               env,
               liveSsePrincipal,
@@ -814,7 +825,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const feed = new EventFeed(sink, {
             sessionId: sessionFilter,
             hasRoom,
-            give: sendEvent,
+            give: giveEvent,
             giveState: async (after) => {
               const rawSnap = await sink.getShellSnapshotAsync();
               const snap = await snapshotForConnection(rawSnap, () => (live.daemonStopped || sink.isClosed() ? null : revalidateSsePrincipal()));
@@ -832,6 +843,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           }, sinceSeq);
           let unsubDurable = (): void => {};
           let unsubLive = (): void => {};
+          let forgetStream = (): void => {};
           let keepAlive: ReturnType<typeof setInterval> | null = null;
           const onAbort = (): void => { clientHandle.close(); };
 
@@ -841,6 +853,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             auth.activeSseClients.delete(clientHandle);
             unsubDurable();
             unsubLive();
+            forgetStream();
             feed.end();
             portions.end();
             longEvents.length = 0;
@@ -877,8 +890,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
+          const shown = daemon.pluginHost.screen.noteFor(principal, clockNow());
+          if (shown) clientHandle.sendCustomEvent?.(shown);
           unsubDurable = sink.subscribe((env) => feed.stored(env));
           unsubLive = sink.subscribeLiveDelta((env) => feed.live(env));
+          const streamName = url.searchParams.get('stream');
+          if (textsOnce && pieces && streamName) {
+            forgetStream = auth.eventStreams.add(principal, streamName, (detail) => {
+              pieces.loads(detail.session.id, detail.cursor);
+              textsOnce.loads(detail);
+            });
+          }
           const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());
           readOn = () => {
             if (closed) return;
@@ -955,7 +977,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     }
     const principal = authRes.principal;
     if (principal.kind !== 'owner') {
-      return withCors(new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 }));
+      return withCors(new Response(whyNot(principal), { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);

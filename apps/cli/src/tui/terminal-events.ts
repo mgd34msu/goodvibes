@@ -7,17 +7,19 @@ import {
 } from '@goodvibes/contracts';
 import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
-import { keepChoice } from '../limited-rights.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
+  typeInPanel,
 } from './modal-keys/plugins-panels.ts';
+import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
+import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -52,13 +54,15 @@ import {
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { shownContextUse } from './context-use.ts';
-import { firstRow, listRows, searchMessages } from './found-chats.ts';
+import { firstRow, listRows, searchMessages, showArchive } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
+import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
-import { openChat } from './open-chat.ts';
+import { openFleetScreen } from './fleet-screen.ts';
+import { openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -82,6 +86,7 @@ import {
   isTurnRunning,
   offeredNextMessage,
   persistSessionFolds,
+  pluginQuestions,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   rowToSelect,
@@ -98,6 +103,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
+import { openMessageFile, saveMessageFile } from './message-files.ts';
 import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
@@ -164,23 +170,6 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
   };
 }
 
-/** Go to the session of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
-async function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): Promise<void> {
-  const titleOf = (id: string | undefined): string | undefined => tui.client.getState().sessions.find((x) => x.id === id)?.title;
-  const outcome = await openChat(tui, actions, { id: sessionId, title: titleOf(sessionId) });
-  if (outcome === 'past') return;
-  if (outcome === 'failed') {
-    // There is nothing to go back to any more.
-    if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
-    return;
-  }
-  tui.openedFrom.push(...openedFrom);
-  const back = openedFrom.at(-1);
-  const { title } = getActiveSession(tui);
-  const backTitle = titleOf(back);
-  actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
-}
-
 /** Do what a row under the failed reply says. */
 function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
@@ -236,6 +225,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
       if (!res.bookmarked) return;
       withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', key); }));
     });
+  } else if (action.saveBlock?.file) {
+    saveMessageFile(tui, actions, action.saveBlock.file);
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
     withBlockText(tui, blk, (text) => onDisk('It', () => {
@@ -250,7 +241,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
     });
   } else if (action.openAgentId) {
-    void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
+    void openChatOfAgent(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {
@@ -259,6 +250,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
     openProgramServer(tui, actions, action.openServer);
+  } else if (action.openFile) {
+    openMessageFile(tui, actions, action.openFile);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;
@@ -497,15 +490,15 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 actions.closeModal(null);
-                actions.setThemeId(target.id);
-                void keepChoice(tui.client, 'display.theme', target.id).catch(() => {});
-                actions.setTransientStatus(`Theme: ${target.name}`);
+                chooseTheme(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.setThemeId(target.id);
                 actions.renderNow();
               }
             }
+          } else if ((hit.id === 'tab:chats' || hit.id === 'tab:archived') && tui.activeWorkspaceModal?.kind === 'sessions') {
+            showArchive(tui, actions, tui.activeWorkspaceModal, hit.id === 'tab:archived');
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
             const target = Number.isFinite(idx) ? listRows(tui.activeWorkspaceModal)[idx] : undefined;
@@ -780,8 +773,18 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         clickSecretPrompt(tui, actions, hit.id.slice('secret:'.length));
         return;
       }
+      if (hit?.id === 'waiting') {
+        void actions.openWorkspaceModal('queue').catch((err) => {
+          if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
+        });
+        return;
+      }
+      if (hit?.id.startsWith('agent:')) {
+        openFleetScreen(tui, actions, hit.id.slice('agent:'.length) || undefined);
+        return;
+      }
       if (hit?.id.startsWith('approval:')) {
-        if (tui.pendingPluginPrompts.length > 0) return;
+        if (pluginQuestions(tui).length > 0) return;
         const rest = hit.id.slice('approval:'.length);
         const sep = rest.indexOf(':');
         const key = sep >= 0 ? rest.slice(0, sep) : rest;
@@ -951,12 +954,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const secretPaste = (): string => stripAllAnsi(pastedSecret(ev.text));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
+      const paste = typedInLine(wm, singleLinePaste);
       if (wm.kind === 'changes') {
         if (wm.commentMode) {
-          wm.commentDraft += singleLinePaste;
+          wm.commentDraft = paste(wm.commentDraft);
           actions.renderNow();
         } else if (wm.commitMode) {
-          wm.commitDraft += singleLinePaste;
+          wm.commitDraft = paste(wm.commitDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'bookmarks') {
@@ -966,11 +970,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
           const field = mcpFormFields(wm.form)[wm.formField];
-          const pasted = typeof field === 'number' && isMcpSecret(wm.form, field) ? secretPaste() : singleLinePaste;
-          wm.form = changeMcpField(wm.form, field, (typed) => typed + pasted);
+          wm.form = changeMcpField(wm.form, field, typeof field === 'number' && isMcpSecret(wm.form, field) ? typedInLine(wm, secretPaste()) : paste);
           actions.renderNow();
         } else if (wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
           actions.renderNow();
         } else if (!wm.confirmRemoveId) {
           wm.query += singleLinePaste;
@@ -983,9 +986,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         actions.renderNow();
       } else if (wm.kind === 'providers') {
         if (wm.mode === 'set-key') {
-          wm.keyDraft += singleLinePaste;
+          wm.keyDraft = paste(wm.keyDraft);
         } else if (wm.mode === 'oauth-pending' || wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
         } else if (wm.mode === 'browse') {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;
@@ -999,18 +1002,25 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         typeInChannel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'hosts') {
         typeInHosts(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'plugins') {
+        if (wm.confirmAction) return;
+        wm.query += singleLinePaste;
+        wm.selectedIndex = 0;
+        actions.renderNow();
+      } else if (wm.kind === 'panels') {
+        typeInPanel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'pages') {
         wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {
         typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'permissions') {
         if (wm.addingNeverRun) {
-          wm.neverRunDraft += singleLinePaste;
+          wm.neverRunDraft = paste(wm.neverRunDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'inspector') {
@@ -1032,14 +1042,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         }
         actions.renderNow();
       } else if (wm.kind === 'setup') {
-        const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
-        const fields = wm.fieldsByTopic[topic] ?? [];
-        const f = fields[wm.selectedIndex];
-        if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-          wm.pendingYoloConfirm = false;
-          fields[wm.selectedIndex] = { ...f, value: f.value + singleLinePaste, dirty: true, validationError: undefined };
-          actions.renderNow();
-        }
+        typeInSetup(actions, wm, paste);
       }
       return;
     }
@@ -1276,7 +1279,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (tui.keybindings.isLeaderPending()) {
       tui.keybindings.cancelLeader();
-      actions.setTransientStatus('Left Ctrl+G');
+      actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}`);
       return;
     }
     if (tui.workTreeFocus.isFocused()) {
@@ -1304,7 +1307,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const startedFrom = tui.openedFrom.at(-1);
     if (startedFrom !== undefined) {
       // An agent works on when its session is left; Ctrl+C is what stops it.
-      void showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
+      void openChatOfAgent(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
     } else if (isTurnRunning(tui) || shownBackgroundWork(tui) !== undefined) {
       stopActiveSession(tui, actions.setTransientStatus);
     } else if (tui.fleetPaneOpen) {
@@ -1324,12 +1327,12 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     tui.pendingYoloConfirmUntil = 0;
   }
   if (resolvedAction === 'leader') {
-    actions.setTransientStatus('Now press e: your editor · m: models · d: changes · c: what the model reads · b: bookmarks · p: MCP servers · s: setup');
+    actions.setTransientStatus(`Now press ${afterLeader(tui.keybindings)}`);
     return;
   }
   // If leader chord was active and the follow-up key was unbound, consume/cancel instead of leaking into composer!
   if (wasLeaderPending && resolvedAction === null) {
-    actions.setTransientStatus(`Nothing is on this key after Ctrl+G: ${ev.name}`);
+    actions.setTransientStatus(`Nothing is on this key after ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}: ${ev.name}`);
     return;
   }
   if (resolvedAction === 'palette.open') {
@@ -1383,7 +1386,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
+      actions.setTransientStatus(`Press ${keyOfAction(tui.keybindings, 'mode.cycle', 'Shift+Tab')} again within 5s to switch YOLO! on`, 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;
@@ -1460,7 +1463,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (
     approvalVisible
     && allowSingleKeyApproval
-    && tui.pendingPluginPrompts.length === 0
+    && pluginQuestions(tui).length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
@@ -1481,7 +1484,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (
     approvalReady
     && allowSingleKeyApproval
-    && tui.pendingPluginPrompts.length === 0
+    && pluginQuestions(tui).length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
@@ -1659,6 +1662,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       actions.renderNow();
       return;
     }
+    if (tui.isAnswerLeft && !isAnswering(tui)) {
+      tui.isAnswerLeft = false;
+      tui.onePress.spend(PRESS_AGAIN_MS);
+      actions.setTransientStatus('The question is over. Enter again sends this to the chat.');
+      actions.renderNow();
+      return;
+    }
     actions.submitComposer();
     return;
   }
@@ -1683,8 +1693,14 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'delete') { tui.composer.deleteForward(); actions.renderNow(); return; }
   if (ev.name === 'left') { tui.composer.moveLeft(); actions.renderNow(); return; }
   if (ev.name === 'right') { tui.composer.moveRight(); actions.renderNow(); return; }
-  if (ev.name === 'up') { tui.composer.moveUpOrHistory(); actions.renderNow(); return; }
-  if (ev.name === 'down') { tui.composer.moveDownOrHistory(); actions.renderNow(); return; }
+  if (ev.name === 'up' || ev.name === 'down') {
+    const before = tui.composer.getDisplayText();
+    if (ev.name === 'up') tui.composer.moveUpOrHistory();
+    else tui.composer.moveDownOrHistory();
+    if (tui.composer.getDisplayText() !== before && tui.composer.namesLostFiles()) actions.setTransientStatus(FILES_NOT_KEPT);
+    actions.renderNow();
+    return;
+  }
   if (ev.char && !ev.ctrl && !ev.alt) {
     tui.composer.insert(ev.char);
     actions.renderNow();
@@ -1725,7 +1741,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession(tui.retriedReply ? undefined : 'This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }
@@ -1733,7 +1749,7 @@ export function handleDaemonEvent(
   }
 
   if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
-    actions.resyncActiveSession(otherMessagesText(env.event.isShortened));
+    actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : otherMessagesText(env.event.isShortened));
   }
 
   if (env.event.type === 'session.deleted') {
@@ -1780,8 +1796,8 @@ export function handleDaemonEvent(
   }
   if (env.event.type === 'session.noted') {
     showKeptNote(tui, env.event.note);
-  } else if (env.event.type === 'queue.deleted') {
-    dropSentPrompt(tui, env.event.itemId);
+  } else if (env.event.type === 'queue.enqueued') {
+    dropSentPrompt(tui, env.event.item.id);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {

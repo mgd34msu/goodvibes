@@ -1,5 +1,6 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, shownMessage } from '@goodvibes/contracts';
+import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { hasCommand } from '../limited-rights.ts';
@@ -11,7 +12,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { archivedToShow, hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -45,6 +46,7 @@ import { buildMailModal } from './modals/mail.ts';
 import { buildPagesModal } from './modals/pages.ts';
 import { buildPluginLogPage, pluginLogKey } from './modals/plugin-log.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { mainKeys } from './modal-key-contexts.ts';
 import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
@@ -52,7 +54,10 @@ import { programServerOnScreen } from './program-sign-in.ts';
 import { purchasesOnScreen } from './purchase-screen.ts';
 import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
+import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
+import { typedHostText } from './modal-keys/hosts.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
+import { cursorIn, cursorKey } from './typed-line.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   blockStarts,
@@ -68,6 +73,7 @@ import {
   noteAsked,
   noteWindow,
   offeredNextMessage,
+  pluginQuestions,
   sessionFolder,
   shownBackgroundWork,
   shownElsewhere,
@@ -196,7 +202,7 @@ function computeWorkspaceModalCacheKey(
   rows: number,
   isLight: boolean,
 ): string {
-  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}`;
+  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}|${cursorKey(wm)}`;
   switch (wm.kind) {
     case 'context': {
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
@@ -262,13 +268,13 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${keyOf(wm.sessions)}|${wm.isArchive ? 1 : 0}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}:${p.reason ?? ''}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}:${b.reason ?? ''}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}:${p.reason ?? ''}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}:${b.reason ?? ''}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}|${keyOf(s.client.getState().pluginScreen ?? NOTHING_SHOWN)}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel ? keyOf(wm.renderedPanel) : 0}|${wm.statusNotice ?? ''}`;
     case 'hosts':
@@ -368,6 +374,7 @@ function buildWorkspaceModalLayerUncached(
       recentCommits: wm.recentCommits,
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
+      cursor: cursorIn(wm, wm.commentMode ? wm.commentDraft : wm.commitDraft),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       commit: commitViewOf(wm, s.client.getState().rights),
       problem: wm.problem,
@@ -404,6 +411,7 @@ function buildWorkspaceModalLayerUncached(
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
+      cursor: cursorIn(wm, wm.mode === 'form' ? mcpFieldTyped(wm.form, mcpFormFields(wm.form)[wm.formField]) : wm.codeDraft),
       isLight,
       tokens,
     });
@@ -442,6 +450,7 @@ function buildWorkspaceModalLayerUncached(
       keyDraft: wm.keyDraft,
       ...(wm.setKeyTarget ? { setKeyTarget: wm.setKeyTarget } : {}),
       codeDraft: wm.codeDraft,
+      cursor: cursorIn(wm, wm.mode === 'set-key' ? wm.keyDraft : wm.codeDraft),
       oauthInfo: wm.oauthInfo,
       programSignIn: wm.programSignIn,
       showsEmail: wm.showsEmail,
@@ -506,6 +515,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
+      cursor: cursorIn(wm, wm.codeDraft),
       statusNotice: wm.statusNotice,
       isLight,
       tokens,
@@ -525,6 +535,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       addingNeverRun: wm.addingNeverRun,
       neverRunDraft: wm.neverRunDraft,
+      cursor: cursorIn(wm, wm.neverRunDraft),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -622,6 +633,8 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       hasHandoverRow: hasHandoverRow(wm),
+      archivedCount: archivedToShow(wm),
+      isArchive: wm.isArchive,
       count: sessionsCount(wm),
       isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,
@@ -652,7 +665,8 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'plugins' && wm.log?.isOpen) {
-    const layer = buildPluginLogPage({ view: wm.log, cols, rows, isLight, tokens });
+    const screen = s.client.getState().pluginScreen ?? NOTHING_SHOWN;
+    const layer = buildPluginLogPage({ view: wm.log, screen, cols, rows, isLight, tokens });
     return { kind: 'surface', title: 'Plugins', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
   }
   if (wm.kind === 'plugins') {
@@ -664,6 +678,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       log: wm.log,
+      screen: s.client.getState().pluginScreen,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
@@ -688,6 +703,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
       formEditing: wm.formEditing,
       formValues: wm.formValues,
+      cursorOf: (text) => cursorIn(wm, text),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -706,6 +722,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       ...(wm.powerSummary ? { powerSummary: wm.powerSummary } : {}),
       form: { ...wm.form, focusedField: wm.formField },
+      cursor: cursorIn(wm, typedHostText(wm)),
       isLight,
       tokens,
     });
@@ -727,6 +744,7 @@ function buildWorkspaceModalLayerUncached(
     topic,
     fields,
     selectedIndex: wm.selectedIndex,
+    cursor: cursorIn(wm, String(fields[wm.selectedIndex]?.value ?? '')),
     isLight,
     tokens,
   });
@@ -791,31 +809,23 @@ function drawFrame(s: TuiSessionState): void {
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const contextUse = shownContextUse(s);
-  const usedShare = cur.driverId !== 'native'
-    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
-    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
-  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
-    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+  // How much an outside program has in its window isn't known here.
+  const contextPercent = sessionMsgs.length > 0 && contextUse
+    ? Math.min(100, Math.max(1, Math.round((contextUse.usedTokens / contextUse.contextWindow) * 100)))
     : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
-  const activePluginPrompt = s.pendingPluginPrompts[0];
+  const [askedByPlugin, ...askedLater] = pluginQuestions(s);
   const effectiveStatusMessage =
     s.statusMessage
-    ?? (activePluginPrompt
-      ? `The plugin ${sanitizeDisplayText(activePluginPrompt.pluginId)} waits for your answer${s.pendingPluginPrompts.length > 1 ? `, and ${s.pendingPluginPrompts.length - 1} more` : ''}: ${firstChars(sanitizeDisplayText(activePluginPrompt.prompt), 80)}`
+    ?? (askedByPlugin
+      ? `The plugin ${sanitizeDisplayText(askedByPlugin.pluginId)} waits for your answer${askedLater.length > 0 ? `, and ${askedLater.length} more` : ''}: ${firstChars(sanitizeDisplayText(askedByPlugin.prompt), 80)}`
       : undefined);
 
   const program = programOf(cur);
   const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
 
-  const pluginStatuses = s.pluginStatusItems.size > 0
-    ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
-    : undefined;
-  const pluginWidgets = s.pluginWidgets.size > 0
-    ? [...s.pluginWidgets.entries()].map(([id, content]) => ({ id, content }))
-    : undefined;
-
+  const keys = mainKeys(s.keybindings);
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
@@ -823,6 +833,7 @@ function drawFrame(s: TuiSessionState): void {
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
       isLimited: st.rights !== undefined,
+      keys,
       gitBranch: cur.branchName,
       gitDirty: s.gitDirty,
       activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
@@ -832,7 +843,7 @@ function drawFrame(s: TuiSessionState): void {
       queuedCount: queued.length,
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,
-      ...(pluginStatuses ? { pluginStatuses } : {}),
+      pluginLines: st.pluginScreen?.lines,
       sessionTitle: cur.title,
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),
@@ -866,6 +877,7 @@ function drawFrame(s: TuiSessionState): void {
       lastSessionId: s.deps.lastSessionId,
       version: s.deps.cliVersion,
       noColor: s.deps.noColor,
+      hint: [[keys.menu, 'menu'], ['?', 'help'], [keys.fleet, 'agents']].flatMap(([key, name]) => (key ? [`${key} ${name}`] : [])).join('  /  '),
     },
     transcriptLines: displayLines,
     transcriptBlocks: () => blockStarts(s),
@@ -876,11 +888,12 @@ function drawFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
-    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
-    ...(pluginWidgets ? { pluginWidgets } : {}),
+    fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
+    pluginWidgets: st.pluginScreen?.widgets,
     troubles: [
-      ...(trouble ? [`${trouble} Change it in the menu (ctrl+k) under Accounts of Other Programs.`] : []),
-      ...(st.failedModules?.length ? [`More in the menu (ctrl+k) under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(trouble ? [`${trouble} Change it in the menu under Accounts of Other Programs.`] : []),
+      ...(st.failedModules?.length ? [`More in the menu under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...s.dateReminders.lines,
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,
@@ -920,7 +933,7 @@ function drawFrame(s: TuiSessionState): void {
     && s.modal === null
     && s.activeWorkspaceModal === null
     && !s.search.active
-    && s.pendingPluginPrompts.length === 0;
+    && askedByPlugin === undefined;
   if (!approvalVisiblyRendered) {
     if (s.shownApprovalId !== undefined || s.shownApprovalAt !== 0 || s.pendingApprovalScopeConfirm !== null) {
       s.shownApprovalId = undefined;

@@ -1,5 +1,5 @@
 import { firstChars, type RiskClass } from '@goodvibes/contracts';
-import { extractCommandCandidatesFromRawInput } from '@goodvibes/policy';
+import { extractCommandCandidatesFromRawInput, ownsItsInput, walkInput } from '@goodvibes/policy';
 
 /** What a program's approval request says about the call: the commands, paths and risk in it. */
 
@@ -75,6 +75,7 @@ export function detectUnverifiableCommand(
         readonly acpKind?: string | undefined;
         readonly command?: string | undefined;
         readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+        readonly ownsItsInput?: boolean | undefined;
       },
   commandArg?: string | undefined,
   rawInputArg?: Readonly<Record<string, unknown>>,
@@ -82,8 +83,7 @@ export function detectUnverifiableCommand(
   const req = typeof toolNameOrReq === 'string'
     ? { toolName: toolNameOrReq, command: commandArg, rawInput: rawInputArg }
     : toolNameOrReq;
-  // The arguments of an MCP server's tool are its own. A command in them is still read and judged as one.
-  if (req.toolName.startsWith('mcp:')) return undefined;
+  if (ownsItsInput(req)) return undefined;
   const isShellLike =
     req.riskClass === 'exec'
     || req.kind === 'command'
@@ -123,6 +123,10 @@ export function detectUnverifiableCommand(
     'subject',
   ]);
 
+  const has = (what: string, place: string): string => `the input of ${req.toolName} has ${what} in "${place}".`;
+  const NO_COMMAND = 'something that is no command';
+  const NO_FIELDS = 'something that is no list of fields';
+
   if (rawInput) {
     let foundValidCommand = Boolean(req.command && req.command.trim());
     const inspectContainer = (
@@ -146,11 +150,11 @@ export function detectUnverifiableCommand(
           if (nestedKey in obj && obj[nestedKey] !== undefined) {
             const nested = obj[nestedKey];
             if (!isPlainObj(nested)) {
-              return `Malformed nested "${prefix}${nestedKey}" in ${req.toolName} payload`;
+              return has(NO_FIELDS, `${prefix}${nestedKey}`);
             }
             for (const key of nestedCommandContainerKeys) {
               if (key in nested && nested[key] !== undefined) {
-                return `Nested "${prefix}${nestedKey}.${key}" is not verifiable in ${req.toolName} payload`;
+                return `the input of ${req.toolName} has a command at a place where none belongs, "${prefix}${nestedKey}.${key}".`;
               }
             }
           }
@@ -160,7 +164,7 @@ export function detectUnverifiableCommand(
         if (dirKey in obj && obj[dirKey] !== undefined) {
           const val = obj[dirKey];
           if (typeof val !== 'string' || !val.trim()) {
-            return `Non-string or empty "${prefix}${dirKey}" field (${typeof val}) in ${req.toolName} payload`;
+            return has('something that is no folder', `${prefix}${dirKey}`);
           }
         }
       }
@@ -168,7 +172,7 @@ export function detectUnverifiableCommand(
         if (key in obj && obj[key] !== undefined) {
           const val = obj[key];
           if (typeof val === 'string') {
-            if (!val.trim()) return `Empty "${prefix}${key}" string in ${req.toolName} payload`;
+            if (!val.trim()) return has('an empty command', `${prefix}${key}`);
             foundValidCommand = true;
             hasAnyCommandInObj = true;
             if (key === 'command' || key === 'commandText' || key === 'command_text' || key === 'cmd') {
@@ -176,19 +180,19 @@ export function detectUnverifiableCommand(
             }
           } else if ((key === 'command' || key === 'cmd') && Array.isArray(val)) {
             if (!isValidArgvArray(val)) {
-              return `Malformed "${prefix}${key}" argv array in ${req.toolName} payload`;
+              return has(NO_COMMAND, `${prefix}${key}`);
             }
             foundValidCommand = true;
             hasAnyCommandInObj = true;
             hasBaseCommandInObj = true;
           } else {
-            return `Non-string "${prefix}${key}" field (${typeof val}) in ${req.toolName} payload`;
+            return has(NO_COMMAND, `${prefix}${key}`);
           }
         }
       }
       if ('argv' in obj && obj['argv'] !== undefined) {
         if (!isValidArgvArray(obj['argv'])) {
-          return `Malformed "${prefix}argv" array in ${req.toolName} payload`;
+          return has(NO_COMMAND, `${prefix}argv`);
         }
         foundValidCommand = true;
         hasAnyCommandInObj = true;
@@ -196,7 +200,7 @@ export function detectUnverifiableCommand(
       }
       if ('args' in obj && obj['args'] !== undefined) {
         if (!isValidArgsTail(obj['args'])) {
-          return `Malformed "${prefix}args" array in ${req.toolName} payload`;
+          return has('something that is no list of arguments', `${prefix}args`);
         }
         const argsArr = obj['args'] as string[];
         if (
@@ -204,12 +208,12 @@ export function detectUnverifiableCommand(
           && !hasBaseCommandInObj
           && (requireBaseCommand || requireBaseCommandForArgs || !(req.command && req.command.trim()))
         ) {
-          return `Orphan "${prefix}args" array without verifiable base command in ${req.toolName} payload`;
+          return `the input of ${req.toolName} has arguments in "${prefix}args", but no command for them.`;
         }
       }
       if ('cmd_base64' in obj && obj['cmd_base64'] !== undefined) {
         if (typeof obj['cmd_base64'] !== 'string' || !obj['cmd_base64'].trim()) {
-          return `Malformed "${prefix}cmd_base64" field in ${req.toolName} payload`;
+          return has(NO_COMMAND, `${prefix}cmd_base64`);
         }
         const compactB64 = obj['cmd_base64'].replace(/\s+/g, '');
         if (
@@ -217,38 +221,38 @@ export function detectUnverifiableCommand(
           || compactB64.length % 4 !== 0
           || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compactB64)
         ) {
-          return `Non-base64 "${prefix}cmd_base64" field in ${req.toolName} payload`;
+          return has('something that is not Base64', `${prefix}cmd_base64`);
         }
         const rawBytes = Buffer.from(compactB64, 'base64');
         if (rawBytes.includes(0)) {
-          return `NUL-byte "${prefix}cmd_base64" command in ${req.toolName} payload`;
+          return has('a command with a NUL character', `${prefix}cmd_base64`);
         }
         const decoded = rawBytes.toString('utf8').trim();
         if (!decoded) {
-          return `Empty decoded "${prefix}cmd_base64" command in ${req.toolName} payload`;
+          return has('an empty command', `${prefix}cmd_base64`);
         }
         foundValidCommand = true;
         hasAnyCommandInObj = true;
       }
       if ('commands' in obj && obj['commands'] !== undefined) {
         if (!allowCommandsArray) {
-          return `Nested "${prefix}commands" array is not verifiable in ${req.toolName} payload`;
+          return `the input of ${req.toolName} has a command at a place where none belongs, "${prefix}commands".`;
         }
         const list = obj['commands'];
         if (!Array.isArray(list) || list.length === 0) {
-          return `Malformed "${prefix}commands" array in ${req.toolName} payload`;
+          return has('something that is no list of commands', `${prefix}commands`);
         }
         for (let ci = 0; ci < list.length; ci += 1) {
           const item = list[ci];
           if (typeof item === 'string') {
             if (!item.trim()) {
-              return `Empty "${prefix}commands[${ci}]" string in ${req.toolName} payload`;
+              return has('an empty command', `${prefix}commands[${ci}]`);
             }
             foundValidCommand = true;
             hasAnyCommandInObj = true;
           } else if (Array.isArray(item)) {
             if (!isValidArgvArray(item)) {
-              return `Malformed "${prefix}commands[${ci}]" argv array in ${req.toolName} payload`;
+              return has(NO_COMMAND, `${prefix}commands[${ci}]`);
             }
             foundValidCommand = true;
             hasAnyCommandInObj = true;
@@ -261,12 +265,12 @@ export function detectUnverifiableCommand(
             if (entryErr) return entryErr;
             hasAnyCommandInObj = true;
           } else {
-            return `Malformed "${prefix}commands[${ci}]" element (${item === null ? 'null' : typeof item}) in ${req.toolName} payload`;
+            return has(NO_COMMAND, `${prefix}commands[${ci}]`);
           }
         }
       }
       if (requireBaseCommand && !hasAnyCommandInObj) {
-        return `Unsupported or empty command entry object at "${prefix.replace(/\.$/, '')}" in ${req.toolName} payload`;
+        return has(NO_COMMAND, prefix.replace(/\.$/, ''));
       }
       return undefined;
     };
@@ -276,7 +280,7 @@ export function detectUnverifiableCommand(
       if (nestedKey in rawInput && rawInput[nestedKey] !== undefined && rawInput[nestedKey] !== null) {
         const nested = rawInput[nestedKey];
         if (Array.isArray(nested) || (typeof nested === 'object' && !isPlainObj(nested))) {
-          return `Malformed "${nestedKey}" in ${req.toolName} payload`;
+          return has(NO_FIELDS, nestedKey);
         }
         if (isPlainObj(nested)) {
           const nestedErr = inspectContainer(nested, `${nestedKey}.`, {
@@ -285,93 +289,39 @@ export function detectUnverifiableCommand(
           });
           if (nestedErr) return nestedErr;
         } else if (isShellLike) {
-          return `Malformed "${nestedKey}" (${typeof nested}) in ${req.toolName} payload`;
+          return has(NO_FIELDS, nestedKey);
         }
       }
     }
-    const checkArbitraryNestedCommands = (node: unknown, pathPrefix: string, depth: number): string | undefined => {
-      if (node === null || node === undefined) return undefined;
-      if (depth > 4) {
-        if (isPlainObj(node) || Array.isArray(node)) {
-          return `Tool input exceeded command inspection nesting depth limit at "${pathPrefix.replace(/\.$/, '')}" in ${req.toolName} payload`;
-        }
-        return undefined;
-      }
-      if (Array.isArray(node)) {
-        for (let i = 0; i < node.length; i += 1) {
-          const itemErr = checkArbitraryNestedCommands(node[i], `${pathPrefix}[${i}].`, depth + 1);
-          if (itemErr) return itemErr;
-        }
-        return undefined;
-      }
-      if (!isPlainObj(node)) return undefined;
-      if (depth > 0) {
-        for (const cmdKey of HARNESS_COMMAND_INPUT_KEYS) {
-          if (Object.hasOwn(node, cmdKey) && node[cmdKey] !== undefined) {
-            return `Nested "${pathPrefix}${cmdKey}" is not verifiable in ${req.toolName} payload`;
-          }
-        }
-      }
-      for (const [k, v] of Object.entries(node)) {
-        if (depth === 0 && (k === 'metadata' || k === 'subject')) {
-          if (isPlainObj(v)) {
-            for (const [mk, mv] of Object.entries(v)) {
-              if (mk === 'commands' && Array.isArray(mv)) {
-                for (let ci = 0; ci < mv.length; ci += 1) {
-                  const item = mv[ci];
-                  if (isPlainObj(item)) {
-                    for (const [ik, iv] of Object.entries(item)) {
-                      if (ik === 'args' || ik === 'argv') continue;
-                      if (isPlainObj(iv) || Array.isArray(iv)) {
-                        const subErr = checkArbitraryNestedCommands(iv, `${k}.commands[${ci}].${ik}.`, depth + 3);
-                        if (subErr) return subErr;
-                      }
-                    }
-                  }
-                }
-                continue;
-              }
-              if (mk === 'args' || mk === 'argv') continue;
-              if (isPlainObj(mv) || Array.isArray(mv)) {
-                const subErr = checkArbitraryNestedCommands(mv, `${k}.${mk}.`, depth + 2);
-                if (subErr) return subErr;
-              }
+    // The commands of the outer objects are inspected above. One further in is read by nobody.
+    const findNestedCommand = (obj: Readonly<Record<string, unknown>>, place: string): string | undefined => {
+      for (const [key, value] of Object.entries(obj)) {
+        const at = `${place}${key}`;
+        let nestedAt: string | undefined;
+        if (key === 'commands' && Array.isArray(value)) {
+          for (const item of value) if (isPlainObj(item)) nestedAt ??= findNestedCommand(item, `${at}.`);
+        } else if (place === '' && (key === 'metadata' || key === 'subject')) {
+          if (isPlainObj(value)) nestedAt = findNestedCommand(value, `${at}.`);
+        } else {
+          nestedAt = walkInput(value, at, (node, where, into) => {
+            for (const name of HARNESS_COMMAND_INPUT_KEYS) {
+              if (Object.hasOwn(node, name) && node[name] !== undefined) return `${where}.${name}`;
             }
-          }
-          continue;
+            for (const [name, inner] of Object.entries(node)) into(inner, `${where}.${name}`);
+            return undefined;
+          });
         }
-        if (depth === 0 && k === 'commands' && Array.isArray(v)) {
-          for (let ci = 0; ci < v.length; ci += 1) {
-            const item = v[ci];
-            if (isPlainObj(item)) {
-              for (const [ik, iv] of Object.entries(item)) {
-                if (ik === 'args' || ik === 'argv') continue;
-                if (isPlainObj(iv) || Array.isArray(iv)) {
-                  const subErr = checkArbitraryNestedCommands(iv, `commands[${ci}].${ik}.`, depth + 2);
-                  if (subErr) return subErr;
-                }
-              }
-            }
-          }
-          continue;
-        }
-        if (depth === 0 && (k === 'args' || k === 'argv' || k === 'command' || k === 'cmd') && Array.isArray(v)) {
-          continue;
-        }
-        if (isPlainObj(v) || Array.isArray(v)) {
-          const subErr = checkArbitraryNestedCommands(v, `${pathPrefix}${k}.`, depth + 1);
-          if (subErr) return subErr;
-        }
+        if (nestedAt !== undefined) return nestedAt;
       }
       return undefined;
     };
-    const arbitraryNestedCmdErr = checkArbitraryNestedCommands(rawInput, '', 0);
-    if (arbitraryNestedCmdErr) return arbitraryNestedCmdErr;
+    const nestedCommandAt = findNestedCommand(rawInput, '');
+    if (nestedCommandAt !== undefined) return `the input of ${req.toolName} has a command at a place where none belongs, "${nestedCommandAt}".`;
     if (isShellLike && !foundValidCommand) {
       if (isVerifiedNonShellExecTool(req.toolName, req.kind, req.acpKind, rawInput)) {
         return undefined;
       }
-      return `Missing verifiable command string in ${req.toolName} payload`;
+      return `${req.toolName} was given no command.`;
     }
     return undefined;
   }
@@ -380,7 +330,7 @@ export function detectUnverifiableCommand(
 
   // Even without rawInput, an exec/command call with an empty/missing command string cannot be verified
   if (!req.command || !req.command.trim()) {
-    return `Missing verifiable command string for ${req.toolName}`;
+    return `${req.toolName} was given no command.`;
   }
   return undefined;
 }
@@ -731,7 +681,7 @@ const HARNESS_PATCH_PAYLOAD_KEYS = [
 
 const HARNESS_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(HARNESS_PATCH_PAYLOAD_KEYS);
 
-const NESTED_PATCH_TEXT_KEYS = [
+const NESTED_PATCH_TEXT_KEYS: readonly string[] = [
   'diff',
   'content',
   'text',
@@ -741,7 +691,58 @@ const NESTED_PATCH_TEXT_KEYS = [
   'unified_diff',
   'body',
   'value',
-] as const;
+];
+
+const PATH_KEYS: readonly string[] = [
+  'path',
+  'file_path',
+  'filePath',
+  'filepath',
+  'file',
+  'source',
+  'src',
+  'from',
+  'to',
+  'old_path',
+  'new_path',
+  'oldPath',
+  'newPath',
+  'target',
+  'targetPath',
+  'target_path',
+  'destination',
+  'dest',
+  'notebook_path',
+  'notebookPath',
+  'uri',
+  'fileUri',
+  'file_uri',
+  'directory',
+  'dir',
+  'cwd',
+  'working_dir',
+  'workingDirectory',
+  'grantRoot',
+  'grant_root',
+  'root',
+  'basePath',
+  'base_path',
+  'search_path',
+  'searchPath',
+  'folder',
+  'glob',
+];
+
+const PATH_LIST_KEYS: readonly string[] = [
+  'paths',
+  'files',
+  'targets',
+  'targetPaths',
+  'target_paths',
+  'directories',
+  'dirs',
+  'globs',
+];
 
 const isTripleStarHeader = (line: string): boolean => /^\*\*\*[ \t]/.test(line);
 const isTripleMinusHeader = (line: string): boolean => /^---[ \t]/.test(line);
@@ -777,7 +778,7 @@ export function parsePatchTargetPaths(
   patchText: string,
 ): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
   if (patchText.includes('\0')) {
-    return { paths: [], unverifiableReason: 'NUL byte in patch payload' };
+    return { paths: [], unverifiableReason: 'the patch has a NUL character in it.' };
   }
   const normalized = patchText.replace(/\r\n/g, '\n');
   if (!normalized.trim()) {
@@ -813,7 +814,7 @@ export function parsePatchTargetPaths(
 
     let candidateField = rawField.trim();
     if (!candidateField) {
-      unverifiableReason ??= 'Empty target path in patch header';
+      unverifiableReason ??= 'the patch names a file without a name.';
       return 'error';
     }
 
@@ -822,7 +823,7 @@ export function parsePatchTargetPaths(
       if (tabIdx !== -1) {
         const afterTab = candidateField.slice(tabIdx + 1);
         if (!isSafeDiffHeaderTabMetadata(afterTab)) {
-          unverifiableReason ??= `Suspicious tab-delimited suffix in patch header "${firstChars(candidateField, 80)}"`;
+          unverifiableReason ??= `the patch has something behind the name of a file that does not belong there: "${firstChars(candidateField, 80)}"`;
           // Still inspect the post-tab segment so product-reach probes see smuggled paths
           const trimmedAfter = afterTab.trim();
           if (trimmedAfter) pushPath(trimmedAfter);
@@ -832,11 +833,11 @@ export function parsePatchTargetPaths(
     }
 
     if (!candidateField) {
-      unverifiableReason ??= 'Empty target path in patch header';
+      unverifiableReason ??= 'the patch names a file without a name.';
       return 'error';
     }
     if (/[\x00-\x1f\x7f]/.test(candidateField)) {
-      unverifiableReason ??= `Control character in patch header path "${firstChars(candidateField, 80)}"`;
+      unverifiableReason ??= `the patch names a file with a control character in its name: "${firstChars(candidateField, 80)}"`;
       for (const seg of candidateField.split(/[\x00-\x1f\x7f]+/)) {
         const st = seg.trim();
         if (st && st !== '/dev/null') pushPath(st);
@@ -848,15 +849,15 @@ export function parsePatchTargetPaths(
 
     const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(candidateField);
     if (wasQuotedOrEscaped) {
-      unverifiableReason ??= `Quoted or escaped path "${firstChars(candidateField, 80)}" in patch header`;
+      unverifiableReason ??= `the patch names a file in quotes or with escaped characters: ${firstChars(candidateField, 80)}`;
     }
     if (/[\x00-\x1f\x7f]/.test(decoded)) {
-      unverifiableReason ??= `Control character in decoded patch header path "${firstChars(candidateField, 80)}"`;
+      unverifiableReason ??= `the patch names a file with a control character in its name: "${firstChars(candidateField, 80)}"`;
     }
 
     const strippedTs = allowDiffMeta ? stripStrictDiffTimestamp(decoded) : decoded.trim();
     if (!strippedTs) {
-      unverifiableReason ??= 'Empty target path in patch header';
+      unverifiableReason ??= 'the patch names a file without a name.';
       return 'error';
     }
     if (allowDevNull && strippedTs === '/dev/null') return 'devnull';
@@ -866,7 +867,7 @@ export function parsePatchTargetPaths(
         ? candidate.startsWith('a/') || candidate.startsWith('b/')
         : Boolean(stripPrefix && candidate.startsWith(stripPrefix));
     if (/\s/.test(strippedTs) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
-      unverifiableReason ??= `Ambiguous whitespace traversal "${firstChars(strippedTs, 80)}" in patch header`;
+      unverifiableReason ??= `it is not clear which file the patch means with "${firstChars(strippedTs, 80)}".`;
       const firstTok = strippedTs.split(/\s+/)[0]?.trim();
       if (firstTok) {
         if (matchesStripPrefix(firstTok)) {
@@ -879,7 +880,7 @@ export function parsePatchTargetPaths(
     if (matchesStripPrefix(strippedTs)) {
       const stripped = strippedTs.slice(2).trim();
       if (!stripped) {
-        unverifiableReason ??= `Empty patch path after "${strippedTs.slice(0, 2)}" prefix`;
+        unverifiableReason ??= 'the patch names a file without a name.';
         return 'error';
       }
       pushPath(stripped);
@@ -917,7 +918,7 @@ export function parsePatchTargetPaths(
     const line = lines[i]!;
     if (/^GIT binary patch\b/.test(line) || /^Binary files[ \t]/.test(line)) {
       sawHeader = true;
-      unverifiableReason ??= 'Unverifiable binary patch payload';
+      unverifiableReason ??= 'the patch changes a binary file.';
       continue;
     }
     if (/^\*\*\* (?:Begin Patch|End Patch|End of File)\s*$/.test(line)) {
@@ -956,7 +957,7 @@ export function parsePatchTargetPaths(
       ) {
         const newRes = recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         if (oldRes === 'devnull' && newRes === 'devnull') {
-          unverifiableReason ??= 'Unverifiable context diff targeting only /dev/null';
+          unverifiableReason ??= 'the patch only names /dev/null.';
         }
         i += 1;
       }
@@ -967,7 +968,7 @@ export function parsePatchTargetPaths(
       sawHeader = true;
       const idxRaw = (indexMatch[1] ?? '').trim();
       if (idxRaw === '/dev/null') {
-        unverifiableReason ??= 'Unverifiable Index: /dev/null patch header';
+        unverifiableReason ??= 'the patch only names /dev/null.';
       } else {
         recordTarget(idxRaw, { allowDiffMeta: false, allowDevNull: false });
       }
@@ -981,7 +982,7 @@ export function parsePatchTargetPaths(
         recordTarget(`a/${diffGitMatch[1]!}`, { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
         recordTarget(`b/${diffGitMatch[2]!}`, { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
       } else {
-        unverifiableReason ??= `Unverifiable or quoted "diff --git" header "${firstChars(line, 80)}"`;
+        unverifiableReason ??= `it is not clear which file the patch means with "${firstChars(line, 80)}".`;
         const tokens = splitDiffGitTokens(rest);
         if (tokens[0]) recordTarget(tokens[0], { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
         if (tokens[1]) recordTarget(tokens[1], { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
@@ -1001,7 +1002,7 @@ export function parsePatchTargetPaths(
         const oldRes = recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
         const newRes = recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         if (oldRes === 'devnull' && newRes === 'devnull') {
-          unverifiableReason ??= 'Unverifiable unified diff targeting only /dev/null';
+          unverifiableReason ??= 'the patch only names /dev/null.';
         }
         i += 1;
         continue;
@@ -1024,18 +1025,12 @@ export function parsePatchTargetPaths(
   }
 
   if (!sawHeader && paths.length === 0) {
-    unverifiableReason ??= 'Unverifiable patch payload lacking recognizable target file headers';
+    unverifiableReason ??= 'the patch names no file.';
   }
   return {
     paths,
     ...(unverifiableReason !== undefined ? { unverifiableReason } : {}),
   };
-}
-
-function extractPatchTargetsForApproval(
-  patchText: string,
-): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
-  return parsePatchTargetPaths(patchText);
 }
 
 export function extractHarnessApprovalTargets(input: {
@@ -1045,6 +1040,7 @@ export function extractHarnessApprovalTargets(input: {
   readonly acpKind?: string | undefined;
   readonly command?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly ownsItsInput?: boolean | undefined;
 }): HarnessApprovalTargets {
   let unverifiableReason = detectUnverifiableCommand(input);
   const normalizedRawInput = normalizeHarnessRawInputForPolicy(input.rawInput);
@@ -1083,229 +1079,97 @@ export function extractHarnessApprovalTargets(input: {
       if (t && !targetPaths.includes(t)) targetPaths.push(t);
     }
   };
-  const visitArray = (arr: readonly unknown[], depth: number): number => {
-    if (depth > 4) {
-      if (arr.length > 0) {
-        unverifiableReason ??= 'Tool input exceeded path inspection nesting depth limit';
-      }
-      return 0;
-    }
-    let foundCount = 0;
-    for (const item of arr) {
-      if (isPlainRecord(item)) {
-        foundCount += visitPaths(item, depth + 1);
-      } else if (Array.isArray(item)) {
-        foundCount += visitArray(item, depth + 1);
-      }
-    }
-    return foundCount;
-  };
-  const visitPaths = (obj: Readonly<Record<string, unknown>>, depth: number): number => {
-    if (depth > 4) {
-      if (Object.keys(obj).length > 0) {
-        unverifiableReason ??= 'Tool input exceeded path inspection nesting depth limit';
-      }
-      return 0;
-    }
-    let foundCount = 0;
-    const handledContainerKeys = new Set<string>();
-    const addPathCounted = (p: unknown): void => {
-      if (typeof p === 'string') {
-        const t = p.trim();
-        if (t) {
-          addPath(t);
-          foundCount += 1;
-        }
-      }
+  // Where the input is the tool's own, a `patch` or `diff` can be anything. Paths in it are read all the same.
+  const isOwnInput = ownsItsInput(input);
+  const pathKeys = skipPatternAsPath ? PATH_KEYS : [...PATH_KEYS, 'pattern'];
+  const pathListKeys = skipPatternAsPath ? PATH_LIST_KEYS : [...PATH_LIST_KEYS, 'patterns'];
+
+  /** Adds every path in `from` and says how many there were. `patchDepth` counts the patches around it. */
+  const addPathsIn = (from: unknown, patchDepth: number): number => {
+    let count = 0;
+    const add = (path: unknown): void => {
+      if (typeof path !== 'string' || !path.trim()) return;
+      addPath(path);
+      count += 1;
     };
-    for (const k of [
-      'path',
-      'file_path',
-      'filePath',
-      'filepath',
-      'file',
-      'source',
-      'src',
-      'from',
-      'to',
-      'old_path',
-      'new_path',
-      'oldPath',
-      'newPath',
-      'target',
-      'targetPath',
-      'target_path',
-      'destination',
-      'dest',
-      'notebook_path',
-      'notebookPath',
-      'uri',
-      'fileUri',
-      'file_uri',
-      'directory',
-      'dir',
-      'cwd',
-      'working_dir',
-      'workingDirectory',
-      'grantRoot',
-      'grant_root',
-      'root',
-      'basePath',
-      'base_path',
-      'search_path',
-      'searchPath',
-      'folder',
-      'glob',
-      ...(skipPatternAsPath ? [] : ['pattern']),
-    ]) {
-      addPathCounted(obj[k]);
-    }
-    for (const k of [
-      'paths',
-      'files',
-      'targets',
-      'targetPaths',
-      'target_paths',
-      'directories',
-      'dirs',
-      'globs',
-      ...(skipPatternAsPath ? [] : ['patterns']),
-    ]) {
-      if (Array.isArray(obj[k])) {
-        handledContainerKeys.add(k);
-        for (const item of obj[k] as unknown[]) {
-          if (typeof item === 'string') addPathCounted(item);
-          else if (item && typeof item === 'object' && !Array.isArray(item)) {
-            foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
-          } else if (Array.isArray(item)) {
-            foundCount += visitArray(item, depth + 1);
-          }
+    walkInput<boolean, never>(from, false, (obj, inPatch, into) => {
+      for (const key of pathKeys) add(obj[key]);
+      for (const key of pathListKeys) {
+        const list = obj[key];
+        if (Array.isArray(list)) for (const item of list) add(item);
+      }
+      const permissions = obj['permissions'];
+      for (const fsKey of HARNESS_FS_PERM_KEYS) {
+        const granted = isPlainRecord(permissions) ? permissions[fsKey] : undefined;
+        if (!isPlainRecord(granted)) continue;
+        for (const list of [granted['read'], granted['write']]) if (Array.isArray(list)) for (const item of list) add(item);
+      }
+      for (const key of HARNESS_PATCH_PAYLOAD_KEYS) {
+        const patch = obj[key];
+        if (patch === undefined || patch === null) continue;
+        if (!isOwnInput) {
+          count += addPathsInPatch(key, patch, patchDepth, false);
+          continue;
+        }
+        for (const text of Array.isArray(patch) ? patch : [patch]) {
+          if (typeof text === 'string') for (const path of parsePatchTargetPaths(text).paths) add(path);
         }
       }
-    }
-    for (const k of ['locations', 'edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges']) {
-      const container = obj[k];
-      if (Array.isArray(container)) {
-        handledContainerKeys.add(k);
-        foundCount += visitArray(container, depth + 1);
-      } else if (container && typeof container === 'object') {
-        handledContainerKeys.add(k);
-        foundCount += visitPaths(container as Readonly<Record<string, unknown>>, depth + 1);
-      }
-    }
-    for (const pk of HARNESS_PATCH_PAYLOAD_KEYS) {
-      const pVal = obj[pk];
-      if (pVal === undefined || pVal === null) continue;
-      handledContainerKeys.add(pk);
-      const extractPatchObject = (rec: Readonly<Record<string, unknown>>, pDepth: number): number => {
-        if (pDepth > 4) {
-          unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
-          return 0;
-        }
-        let subCount = visitPaths(rec, depth + 1);
-        for (const textKey of NESTED_PATCH_TEXT_KEYS) {
-          if (HARNESS_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
-          if (!Object.hasOwn(rec, textKey) || rec[textKey] === undefined || rec[textKey] === null) continue;
-          const tv = rec[textKey];
-          if (typeof tv === 'string') {
-            if (tv.trim().length > 0) {
-              const parsedPatch = extractPatchTargetsForApproval(tv);
-              for (const p of parsedPatch.paths) {
-                addPath(p);
-                subCount += 1;
-              }
-              if (parsedPatch.unverifiableReason) {
-                unverifiableReason ??= parsedPatch.unverifiableReason;
-              }
-            }
-          } else {
-            subCount += extractPatchStrings(tv, pDepth + 1, false);
-          }
-        }
-        if (subCount === 0) {
-          unverifiableReason ??= `Unverifiable object entry lacking target paths in "${pk}" patch payload`;
-        }
-        return subCount;
-      };
-      const extractPatchStrings = (val: unknown, pDepth: number, inArray: boolean): number => {
-        if (pDepth > 4) {
-          unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
-          return 0;
-        }
-        if (typeof val === 'string') {
-          if (!val.trim()) {
-            if (inArray) {
-              unverifiableReason ??= `Empty patch string entry in "${pk}" patch array`;
-            }
-            return 0;
-          }
-          const parsedPatch = extractPatchTargetsForApproval(val);
-          let added = 0;
-          for (const p of parsedPatch.paths) {
-            addPath(p);
-            added += 1;
-          }
-          if (parsedPatch.unverifiableReason) {
-            unverifiableReason ??= parsedPatch.unverifiableReason;
-          }
-          if (inArray && added === 0) {
-            unverifiableReason ??= `Unverifiable patch entry in "${pk}" patch array`;
-          }
-          return added;
-        } else if (Array.isArray(val)) {
-          let total = 0;
-          for (const item of val) {
-            if (typeof item === 'string') total += extractPatchStrings(item, pDepth + 1, true);
-            else if (item && typeof item === 'object' && !Array.isArray(item)) {
-              total += extractPatchObject(item as Readonly<Record<string, unknown>>, pDepth + 1);
-            } else if (Array.isArray(item)) {
-              total += extractPatchStrings(item, pDepth + 1, true);
-            } else {
-              unverifiableReason ??= `Malformed entry in "${pk}" patch array`;
-            }
-          }
-          return total;
-        } else if (val && typeof val === 'object') {
-          return extractPatchObject(val as Readonly<Record<string, unknown>>, pDepth + 1);
-        } else {
-          unverifiableReason ??= `Malformed "${pk}" patch payload (${typeof val})`;
-          return 0;
-        }
-      };
-      foundCount += extractPatchStrings(pVal, 0, false);
-    }
-    if (Array.isArray(obj['commands'])) {
-      handledContainerKeys.add('commands');
-      foundCount += visitArray(obj['commands'], depth + 1);
-    }
-    const perms = obj['permissions'];
-    if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
-      const permsRec = perms as Record<string, unknown>;
-      for (const fsKey of ['fileSystem', 'filesystem', 'file_system'] as const) {
-        const fsPerms = permsRec[fsKey];
-        if (fsPerms && typeof fsPerms === 'object' && !Array.isArray(fsPerms)) {
-          for (const side of ['read', 'write'] as const) {
-            const arr = (fsPerms as Record<string, unknown>)[side];
-            if (Array.isArray(arr)) {
-              for (const item of arr) addPathCounted(item);
-            }
-          }
+      if (inPatch) {
+        for (const key of NESTED_PATCH_TEXT_KEYS) {
+          const text = obj[key];
+          if (typeof text === 'string') for (const path of parsePatchTargetPaths(text).paths) add(path);
         }
       }
-    }
-    for (const [key, val] of Object.entries(obj)) {
-      if (handledContainerKeys.has(key)) continue;
-      if (isPlainRecord(val)) {
-        foundCount += visitPaths(val, depth + 1);
-      } else if (Array.isArray(val)) {
-        foundCount += visitArray(val, depth + 1);
+      for (const [key, inner] of Object.entries(obj)) {
+        const isPatch = HARNESS_PATCH_PAYLOAD_KEY_SET.has(key);
+        if (isOwnInput || !isPatch) into(inner, isOwnInput && (inPatch || isPatch));
       }
-    }
-    return foundCount;
+      return undefined;
+    });
+    return count;
   };
-  if (input.rawInput) {
-    visitPaths(input.rawInput, 0);
-  }
+  const addPathsInPatch = (key: string, patch: unknown, patchDepth: number, inArray: boolean): number => {
+    if (patchDepth > 4) {
+      unverifiableReason ??= `the patch in "${key}" is nested too deeply.`;
+      return 0;
+    }
+    if (typeof patch === 'string') {
+      if (!patch.trim()) {
+        if (inArray) unverifiableReason ??= `one of the patches in "${key}" is empty.`;
+        return 0;
+      }
+      const parsed = parsePatchTargetPaths(patch);
+      for (const path of parsed.paths) addPath(path);
+      if (parsed.unverifiableReason) unverifiableReason ??= parsed.unverifiableReason;
+      if (inArray && parsed.paths.length === 0) unverifiableReason ??= `one of the patches in "${key}" names no file.`;
+      return parsed.paths.length;
+    }
+    if (Array.isArray(patch)) {
+      let count = 0;
+      for (const item of patch) {
+        if (typeof item === 'string' || (item !== null && typeof item === 'object')) {
+          count += addPathsInPatch(key, item, patchDepth + 1, true);
+        } else {
+          unverifiableReason ??= `one of the patches in "${key}" is no text.`;
+        }
+      }
+      return count;
+    }
+    if (typeof patch !== 'object' || patch === null) {
+      unverifiableReason ??= `the patch in "${key}" is no text.`;
+      return 0;
+    }
+    let count = addPathsIn(patch, patchDepth + 1);
+    for (const [textKey, text] of Object.entries(patch)) {
+      if (!NESTED_PATCH_TEXT_KEYS.includes(textKey) || HARNESS_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
+      if (text === undefined || text === null) continue;
+      count += addPathsInPatch(key, text, patchDepth + 1, false);
+    }
+    if (count === 0) unverifiableReason ??= `the patch in "${key}" names no file.`;
+    return count;
+  };
+  addPathsIn(input.rawInput, 0);
 
   return {
     commands,
@@ -1316,35 +1180,16 @@ export function extractHarnessApprovalTargets(input: {
   };
 }
 
-/**
- * Detect whether a harness `rawInput` carries any shell-command payload key across arbitrary
- * nested plain objects and arrays up to depth 4 (failing closed when nesting depth > 4).
- */
+/** Whether a harness `rawInput` carries a shell command, however deep it is nested. */
 export function hasRawInputCommandPayload(rawInput: unknown): boolean {
   if (!isPlainRecord(rawInput)) return false;
-  const checkNode = (node: unknown, depth: number): boolean => {
-    if (node === null || node === undefined) return false;
-    if (depth > 4) {
-      return isPlainRecord(node) || Array.isArray(node);
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        if (checkNode(item, depth + 1)) return true;
-      }
-      return false;
-    }
-    if (!isPlainRecord(node)) return false;
+  return walkInput(rawInput, undefined, (node, _known, into) => {
     for (const k of HARNESS_COMMAND_INPUT_KEYS) {
       if (Object.hasOwn(node, k) && node[k] !== undefined) return true;
     }
-    for (const val of Object.values(node)) {
-      if ((isPlainRecord(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return checkNode(rawInput, 0);
+    for (const val of Object.values(node)) into(val, undefined);
+    return undefined;
+  }) === true;
 }
 
 const HARNESS_WRITE_PAYLOAD_KEYS = [
@@ -1368,24 +1213,13 @@ function hasPatchPayload(val: unknown): boolean {
 /**
  * Detect whether a harness approval `rawInput` carries write-granting or file-mutating payloads
  * (`permissions.fileSystem.write`, `edits`, `file_ops`, `notebook_operations`, `file_changes`,
- * `fileChanges`, patch payloads, deeply nested containers beyond depth 4, or malformed `permissions`
- * containers) so read/exec/network claims can NEVER smuggle filesystem writes past non-owner, Plan,
+ * `fileChanges`, patch payloads, or malformed `permissions` containers), however deep they are nested,
+ * so read/exec/network claims can NEVER smuggle filesystem writes past non-owner, Plan,
  * Ask, Jev, or run-by-itself rails.
  */
 export function hasHarnessWritePayload(rawInput: unknown): boolean {
   if (!isPlainRecord(rawInput)) return false;
-  const checkNode = (node: unknown, depth: number): boolean => {
-    if (node === null || node === undefined) return false;
-    if (depth > 4) {
-      return isPlainRecord(node) || Array.isArray(node);
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        if (checkNode(item, depth + 1)) return true;
-      }
-      return false;
-    }
-    if (!isPlainRecord(node)) return false;
+  return walkInput(rawInput, undefined, (node, _known, into) => {
     if (Object.hasOwn(node, 'permissions') && node['permissions'] !== undefined && node['permissions'] !== null) {
       const perms = node['permissions'];
       if (!isPlainRecord(perms)) return true;
@@ -1414,14 +1248,9 @@ export function hasHarnessWritePayload(rawInput: unknown): boolean {
     for (const pk of HARNESS_PATCH_PAYLOAD_KEYS) {
       if (Object.hasOwn(node, pk) && hasPatchPayload(node[pk])) return true;
     }
-    for (const val of Object.values(node)) {
-      if ((isPlainRecord(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return checkNode(rawInput, 0);
+    for (const val of Object.values(node)) into(val, undefined);
+    return undefined;
+  }) === true;
 }
 
 /**

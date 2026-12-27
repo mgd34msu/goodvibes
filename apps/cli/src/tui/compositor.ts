@@ -1,4 +1,4 @@
-import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
+import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
@@ -17,7 +17,7 @@ import {
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { KeybindingsManager } from './keybindings.ts';
-import { buildTuiShortcutsHelpLines } from './modal-key-contexts.ts';
+import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
@@ -941,6 +941,7 @@ export interface CompositorHeaderState {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** This connection may not change the autonomy level. */
   readonly isLimited?: boolean | undefined;
+  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy' | 'fleet'> | undefined;
   readonly gitBranch?: string | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
@@ -959,7 +960,7 @@ export interface CompositorHeaderState {
   readonly throbberElapsedMs?: number | undefined;
   readonly throbberKey?: RunningKey | undefined;
   readonly failoverNote?: string | undefined;
-  readonly pluginStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }> | undefined;
+  readonly pluginLines?: readonly PluginText[] | undefined;
 }
 
 export interface FooterHitTarget {
@@ -999,6 +1000,9 @@ export interface CompositorModalState {
   readonly surfaceLayer?: SurfaceLayer | undefined;
 }
 
+/** One line above the message. Where it is too long, `text` is shortened and `end` stays. */
+export type TroubleLine = string | { readonly text: string; readonly end: string };
+
 export interface CompositorSearchState {
   readonly active: boolean;
   readonly query: string;
@@ -1013,6 +1017,8 @@ export interface CompositorSearchState {
 export interface SecretPromptRow {
   readonly title: string;
   readonly text: string;
+  /** Where the cursor stands in `text`, when that is what is typed. */
+  readonly cursor?: number | undefined;
   readonly controls: ReadonlyArray<{ readonly id: string; readonly key: string; readonly label: string }>;
   /** Whether the person types into it at the moment. */
   readonly inField: boolean;
@@ -1034,9 +1040,9 @@ export interface CompositorRenderState {
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
-  readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
+  readonly pluginWidgets?: readonly PluginText[] | undefined;
   /** What stays wrong until somebody does something, and what to do: why no message can be sent now, for example. */
-  readonly troubles?: readonly string[] | undefined;
+  readonly troubles?: readonly TroubleLine[] | undefined;
   /** What GoodVibes works on for long, apart from replies. */
   readonly waiting?: { readonly text: string; readonly key?: RunningKey | undefined } | undefined;
   readonly modal?: CompositorModalState | null | undefined;
@@ -1156,6 +1162,9 @@ function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean
   out += plain.slice(last);
   return out;
 }
+
+/** So many lines and so many widgets of plugins stand under the chat. All of them stand on the page of the plugins. */
+const MAX_PLUGIN_TEXTS_BELOW = 2;
 
 function singleLine(text: string): string {
   return sanitizeDisplayText(text);
@@ -1400,7 +1409,7 @@ export function buildScreenFrame(
     const questionIndex = state.questionIndex ?? 0;
     const question = a.questions?.[questionIndex];
     const questionWrapped = question
-      ? wrapApprovalText(formatQuestionLines(question, questionIndex, a.questions!.length).join('\n'), availW)
+      ? wrapApprovalText(formatQuestionLines(a, questionIndex).join('\n'), availW)
       : undefined;
     const shownSummary = (questionWrapped ?? summaryWrapped).slice(0, questionWrapped ? remainingAfterNetwork : summaryBudget);
     const shownDetail = detailWrapped.slice(0, detailBudget);
@@ -1510,9 +1519,11 @@ export function buildScreenFrame(
       approvalHeaderVisible && approvalTruncationVisible && approvalActionsVisible;
   }
 
-  const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
+  const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
   const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
+  /** Rows of them that open something when they are clicked. */
+  const openingRows: Array<{ readonly id: string; readonly offset: number }> = [];
 
   if (state.fleetPaneOpen) {
     const fleetBudget = height - headerRows.length - 1 - reservedNonFleetFooterPre - searchBarHeight - (composerChromeRows + 1) - 1;
@@ -1524,17 +1535,20 @@ export function buildScreenFrame(
       const capFg = fg(tokens.backgroundPanel);
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFg}${'▄'.repeat(fillW)}${rst}`, cols));
       const runCount = state.fleetNodes.filter((n) => n.status === 'running').length;
-      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
-      const hdrRight = `${renderKeycapPill('F2', tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}`;
+      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running${runCount < state.fleetNodes.length ? ` · ${state.fleetNodes.length - runCount} waiting` : ''}${rst}`;
+      const fleetKey = state.header.keys?.fleet ?? 'F2';
+      const hdrRight = fleetKey ? `${renderKeycapPill(fleetKey, tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}` : '';
       const hdrGap = innerW - getDisplayWidth(stripAnsi(hdrLeft)) - getDisplayWidth(stripAnsi(hdrRight));
       const hdr = hdrGap >= 2 ? `${hdrLeft}${' '.repeat(hdrGap)}${hdrRight}` : fitDisplayWidth(hdrLeft, innerW);
+      openingRows.push({ id: 'agent:', offset: footerPreRows.length });
       footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(hdr, innerW)}  ${rst}` : `  ┃  Fleet`, cols));
       if (state.fleetNodes.length === 0) {
         const emptyRow = fitDisplayWidth(`${fg(tokens.textFaint)}No agent is at work.${rst}`, innerW);
         footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${emptyRow}  ${rst}` : `  ┃  No agent is at work.`, cols));
       } else {
         const maxFleetRows = Math.min(4, Math.max(1, fleetBudget - 3));
-        for (const n of state.fleetNodes.slice(0, maxFleetRows)) {
+        const isEachShown = state.fleetNodes.length <= maxFleetRows;
+        for (const n of state.fleetNodes.slice(0, isEachShown ? maxFleetRows : Math.max(1, maxFleetRows - 1))) {
           const dot = n.status === 'running'
             ? `${fg(tokens.success)}●${rst}`
             : n.status === 'error'
@@ -1544,11 +1558,18 @@ export function buildScreenFrame(
             `${dot} ${fg(tokens.text, { bold: n.status === 'running' })}${singleLine(n.label)}${rst}  ${fg(tokens.brand)}${singleLine(n.driverId ? nameOfProgram(n.driverId) : AGENT_WORDS[n.kind])}${rst}  ${fg(tokens.textFaint)}${singleLine(stateWords(n.status))}${rst}`,
             innerW,
           );
+          openingRows.push({ id: `agent:${n.id}`, offset: footerPreRows.length });
           footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${content}  ${rst}` : `  ┃  ${singleLine(n.label)} [${singleLine(stateWords(n.status))}]`, cols));
+        }
+        if (!isEachShown && maxFleetRows > 1) {
+          const more = `and ${state.fleetNodes.length - maxFleetRows + 1} more, under Fleet in the menu`;
+          openingRows.push({ id: 'agent:', offset: footerPreRows.length });
+          footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(`${fg(tokens.textFaint)}${more}${rst}`, innerW)}  ${rst}` : `  ┃  ${more}`, cols));
         }
       }
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╹${rst}${capFg}${'▀'.repeat(fillW)}${rst}`, cols));
     } else if (fleetBudget >= 1) {
+      openingRows.push({ id: 'agent:', offset: footerPreRows.length });
       footerPreRows.push(
         fitDisplayWidth(
           `   ${fg(tokens.primary)}▸ Fleet (${state.fleetNodes.length})${rst} ${fg(tokens.textFaint)}make the window higher to see them${rst}`,
@@ -1575,21 +1596,26 @@ export function buildScreenFrame(
       .slice(0, 2)
       .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(shownMessage(q)), 36)}`)
       .join(' · ');
+    openingRows.push({ id: 'waiting', offset: footerPreRows.length });
     footerPreRows.push(
-      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
+      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Waiting to be sent (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
   }
 
-  if (state.pluginWidgets && state.pluginWidgets.length > 0) {
-    for (const w of state.pluginWidgets.slice(0, 2)) {
-      const safeId = truncateDisplay(sanitizeDisplayText(w.id), 20);
-      const safeContent = truncateDisplay(sanitizeDisplayText(w.content), Math.max(12, cols - 10 - safeId.length));
-      footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}`, cols));
-    }
-  }
+  const widgets = state.pluginWidgets ?? [];
+  widgets.slice(0, MAX_PLUGIN_TEXTS_BELOW).forEach(({ key, text }, index) => {
+    const left = index === MAX_PLUGIN_TEXTS_BELOW - 1 ? widgets.length - MAX_PLUGIN_TEXTS_BELOW : 0;
+    const more = left > 0 ? ` · ${left} more under Plugins` : '';
+    const safeId = truncateDisplay(sanitizeDisplayText(key), 20);
+    const safeContent = truncateDisplay(sanitizeDisplayText(text), Math.max(12, cols - 10 - safeId.length - more.length));
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}${fg(tokens.textFaint)}${more}${rst}`, cols));
+  });
 
   for (const trouble of state.troubles ?? []) {
-    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(trouble)), Math.max(12, cols - 6))}${rst}`, cols));
+    const { text, end } = typeof trouble === 'string' ? { text: trouble, end: '' } : trouble;
+    const room = Math.max(12, cols - 6);
+    const start = truncateDisplay(singleLine(sanitizeDisplayText(text)), end ? Math.max(Math.ceil(room / 2), room - getDisplayWidth(end)) : room);
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(`${start}${end}`, room)}${rst}`, cols));
   }
 
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
@@ -1625,7 +1651,7 @@ export function buildScreenFrame(
     readonly cursorCol: number;
   } | undefined;
   if (state.secretPrompt) {
-    const { title, text, inField } = state.secretPrompt;
+    const { title, text, inField, cursor } = state.secretPrompt;
     const drawn = state.secretPrompt.controls.map((c) => {
       const row = `${renderKeycapPill(c.key, tokens, colorOn)} ${fg(tokens.textMuted)}${c.label}${rst}`;
       return { id: c.id, row, width: getDisplayWidth(stripAnsi(row)) };
@@ -1634,7 +1660,10 @@ export function buildScreenFrame(
     while (drawn.length > 1 && drawnWidth() > cols - 30) drawn.pop();
     const room = Math.max(8, cols - Math.max(0, drawnWidth()) - 9);
     const head = truncateDisplay(`▸ ${singleLine(title)}:`, Math.max(6, room - (inField ? 12 : 0)));
-    const rest = truncateDisplay(singleLine(text), Math.max(0, room - getDisplayWidth(head) - 1));
+    const restRoom = Math.max(0, room - getDisplayWidth(head) - 1);
+    // Of a long secret as many dots as there is room for, on both sides of the cursor.
+    const behind = cursor === undefined ? 0 : Math.min(text.length - cursor, Math.floor(restRoom / 3));
+    const rest = cursor === undefined ? truncateDisplay(singleLine(text), restRoom) : text.slice(0, Math.min(cursor, restRoom - behind) + behind);
     const leftWidth = 4 + getDisplayWidth(head) + getDisplayWidth(rest);
     let x = Math.max(leftWidth + 2, cols - drawnWidth() - 3);
     footerPreRows.push(fitDisplayWidth(
@@ -1646,7 +1675,7 @@ export function buildScreenFrame(
       x += c.width + 2;
       return { id: c.id, x: at, width: c.width };
     });
-    secretRow = { offset: footerPreRows.length - 1, controls, cursorCol: leftWidth + 1 };
+    secretRow = { offset: footerPreRows.length - 1, controls, cursorCol: leftWidth + 1 - behind };
   }
 
   // 3. Borderless Tinted Surface Composer (matches main-tui-cockpit.png & main:composer.ts)
@@ -1730,9 +1759,13 @@ export function buildScreenFrame(
     return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;
   };
 
+  const { menu: menuKey, autonomy: autonomyKey } = {
+    menu: (state.header.keys?.menu ?? 'ctrl+k').toLowerCase(),
+    autonomy: (state.header.keys?.autonomy ?? 'shift+tab').toLowerCase(),
+  };
   const leftParts: string[] = [
     renderAutonomySlider(state.header.autonomyLevel),
-    ...(state.header.isLimited ? [] : [renderKeycapPill('shift+tab', tokens, colorOn)]),
+    ...(state.header.isLimited || !autonomyKey ? [] : [renderKeycapPill(autonomyKey, tokens, colorOn)]),
   ];
   if (state.header.pendingApprovals > 0) {
     leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
@@ -1747,8 +1780,12 @@ export function buildScreenFrame(
     if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > width) leftParts.length = 0;
     leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, width)}${rst}`);
   }
-  for (const ps of (state.header.pluginStatuses ?? []).slice(0, 2)) {
-    leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(ps.text), 24)}${rst}`);
+  const pluginLines = state.header.pluginLines ?? [];
+  for (const { text } of pluginLines.slice(0, MAX_PLUGIN_TEXTS_BELOW)) {
+    leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(text), 24)}${rst}`);
+  }
+  if (pluginLines.length > MAX_PLUGIN_TEXTS_BELOW) {
+    leftParts.push(`${fg(tokens.textFaint)}${pluginLines.length - MAX_PLUGIN_TEXTS_BELOW} more under Plugins${rst}`);
   }
 
   const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';
@@ -1767,7 +1804,7 @@ export function buildScreenFrame(
     rightCandidates.push({ priority: 1, rendered: `${fg(tokens.textFaint)}${state.header.conversationTotal}${rst}` });
   }
   rightCandidates.push({ priority: 4, rendered: `${fg(tokens.textFaint)}model ${truncateDisplay(safeModelLabel, 28)}${rst}` });
-  rightCandidates.push({ priority: 5, rendered: `${renderKeycapPill('ctrl+k', tokens, colorOn)} ${fg(tokens.textFaint)}menu${rst}` });
+  rightCandidates.push({ priority: 5, rendered: `${menuKey ? `${renderKeycapPill(menuKey, tokens, colorOn)} ` : ''}${fg(tokens.textFaint)}menu${rst}` });
 
   const leftStr = `   ${leftParts.join('  ')}`;
   const leftWidth = getDisplayWidth(stripAnsi(leftStr));
@@ -1967,9 +2004,10 @@ export function buildScreenFrame(
     col: Math.max(1, Math.min(cols, Math.min(Math.max(1, cols - 3), 6 + wrappedComposer.cursorCol))), // "  ┃  " = 5 cols -> 1-based col 6
     visible: !state.modal && !state.search?.active,
   };
-  const secretRowY = secretRow && secretRow.offset >= trimmedBottomCount
-    ? headerRows.length + fittedViewportRows.length + secretRow.offset - trimmedBottomCount - trimmedTopCount
-    : -1;
+  /** Where a row of `footerPreRows` stands on the screen; below 0 when there was no room for it. */
+  const screenRowOf = (offset: number): number =>
+    (offset >= trimmedBottomCount ? headerRows.length + fittedViewportRows.length + offset - trimmedBottomCount - trimmedTopCount : -1);
+  const secretRowY = secretRow ? screenRowOf(secretRow.offset) : -1;
   if (secretRow && secretRowY >= 0 && state.secretPrompt?.inField) {
     cursor = { ...cursor, row: secretRowY + 1, col: Math.min(cols, secretRow.cursorCol) };
   }
@@ -2125,6 +2163,12 @@ export function buildScreenFrame(
   if (secretRow && secretRowY >= 0 && !state.modal && !state.search?.active) {
     for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
   }
+  if (!state.modal && !state.search?.active) {
+    for (const { id, offset } of openingRows) {
+      const y = screenRowOf(offset);
+      if (y >= 0) modalHitTargets.push({ id, x: 0, y, width: cols, height: 1 });
+    }
+  }
 
   if (!state.modal) {
     // After the list above the message box, which lies over them.
@@ -2232,7 +2276,7 @@ export function buildScreenFrame(
     const endCol = Math.max(startCol, getDisplayWidth(plainStatus.slice(0, endCharEnd)) - 1);
     footerTargets.push({ id, row: statusRowIdx, startCol, endCol });
   };
-  if (!state.header.isLimited) addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
+  if (!state.header.isLimited) addFooterRange('autonomy', 'Autonomy:', autonomyKey);
   if (safeBranch) {
     const fullBranch = `branch ${safeBranch}${state.header.gitDirty ? ', changed' : ''}`;
     addFooterRange('changes', fullBranch);
@@ -2243,7 +2287,8 @@ export function buildScreenFrame(
   }
   if (state.header.conversationTotal) addFooterRange('usage', state.header.conversationTotal);
   addFooterRange('model', `model ${truncateDisplay(safeModelLabel, 28)}`);
-  addFooterRange('palette', 'ctrl+k', 'menu');
+  if (menuKey) addFooterRange('palette', menuKey, 'menu');
+  else addFooterRange('palette', 'menu');
   if (state.header.activeFleetCount > 0) {
     addFooterRange('fleet', `${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}`);
   }

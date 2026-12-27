@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import {
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
@@ -14,10 +15,11 @@ import {
 } from './backends.ts';
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
-import type { ForGit } from './git-box.ts';
+import { missingLinks, type ForGit } from './git-box.ts';
 import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
+import { GitLinks } from './git-links.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
@@ -54,6 +56,7 @@ import {
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
+import { closedInWorktree } from './kept-worktree.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { runLaterPlaces } from './run-later.ts';
@@ -65,7 +68,7 @@ import {
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, worktreesOf } from './worktree-git.ts';
-import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
+import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
@@ -390,21 +393,22 @@ export function wrapContainedCommand(
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
       // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
       // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
-      // $HOME, another user's home, or any sensitive subpath or its ancestors (parity with main:sandbox/backend.ts).
+      // $HOME, another home folder as a whole, or any sensitive subpath or its ancestors.
       const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
       const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
       const isBlockedAutoBindDir = (dir: string): boolean => {
         for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
           if (dir === blocked) return true;
           // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
-          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER sibling dirs or other users' homes.
+          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER what lies beside it there.
           if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
             return true;
           }
           if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            if (!realHome || dir === realHome || escapesRelative(relative(realHome, dir))) {
-              return true;
-            }
+            const isOutside = blocked === '/home' || blocked === '/Users'
+              ? isClosedInOtherHome(dir, realHome)
+              : !realHome || escapesRelative(relative(realHome, dir));
+            if (dir === realHome || isOutside) return true;
           }
         }
         return false;
@@ -438,12 +442,8 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
-          if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
-            return true;
-          }
-        }
+        const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+        if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
         if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
           return true;
         }
@@ -460,7 +460,8 @@ export function wrapContainedCommand(
             for (const p of new Set([resolvedBin, realBin])) {
               const parentDir = dirname(p);
               if (isInOwnFolder(p)) continue;
-              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
+              // A folder that the command's own one lies in isn't shown for it either.
+              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir) || isPathStrictlyInside(realCwd, parentDir)) && !seenRoBinds.has(p)) {
                 seenRoBinds.add(p);
                 addedRoBinds.push(p);
                 realPlaces.set(p, realBin);
@@ -569,9 +570,7 @@ export function wrapContainedCommand(
         ) {
           return false;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || escapesRelative(relative(realHome, norm))) return false;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return false;
         if (
           FORBIDDEN_SYSTEM_ROOTS.has(norm)
           || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
@@ -897,9 +896,7 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return true;
         if (!isInOneOf(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
         if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;
@@ -1260,7 +1257,7 @@ export function wrapContainedCommand(
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canWatch ? boundGitFolders.map(gitFolderView) : [];
-      const othersIn = (folder: string): readonly KnownWorktree[] => worktrees?.all.filter((one) => one.isOfAnother && dirname(one.folder) === folder) ?? [];
+      const othersIn = (git: GitFolder): readonly string[] => worktrees?.all.flatMap(({ isOfAnother, folder }) => (isOfAnother && dirname(folder) === worktreesOf(git) ? [folder] : [])) ?? [];
       // Git takes a worktree for left over when it doesn't find its files, and deletes what it keeps for it.
       const pointers = mountsOf(worktrees?.all.flatMap(({ isOfAnother, pointer }) => (isOfAnother && pointer ? ['--ro-bind', pointer, pointer] : [])) ?? []);
       const boundFolders = [
@@ -1269,8 +1266,8 @@ export function wrapContainedCommand(
           ? gitViews.flatMap((view) => view.mounts)
           // As a mount of its own, a folder can't be moved away with what is fixed in it.
           : mountsOf(boundGitFolders.flatMap((git) => [
-              ...[git.path, ...git.onTheWay].flatMap((path) => ['--bind', path, path]),
-              ...[...git.fixed, ...(git.rebase && existsSync(git.rebase) ? [git.rebase] : []), ...othersIn(worktreesOf(git)).flatMap(filesOfWorktree)].flatMap((path) => ['--ro-bind', path, path]),
+              ...[git.path, ...git.onTheWay, ...othersIn(git)].flatMap((path) => ['--bind', path, path]),
+              ...[...git.fixed, ...(git.rebase && existsSync(git.rebase) ? [git.rebase] : []), ...othersIn(git).flatMap(closedInWorktree)].flatMap((path) => ['--ro-bind', path, path]),
             ]))),
         ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
       ];
@@ -1300,6 +1297,7 @@ export function wrapContainedCommand(
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
+        ...missingLinks(forGit?.links ?? [], isShown),
       ];
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings
@@ -1352,9 +1350,11 @@ export function wrapContainedCommand(
       }
       // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
       const check = areChecked
-        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'))
+        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
         : null;
       if (check) standIns?.watchWorktrees(check);
+      const links = boundGitFolders.length > 0 && !options.noOtherPrograms ? new GitLinks(boundGitFolders.map(({ path }) => path), helper?.canWatch === true) : null;
+      if (links) standIns?.watchLinks(links);
       // A browser may be installed while the command runs, or found where nobody expects one.
       const found = fileWithBrowserFolders();
       const rootOf = new Map([...foldersToCome].map((folder) => {
@@ -1405,11 +1405,11 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns || check || lfsHooks
+          ...(standIns || links || lfsHooks
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...((standIns ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? [])];
+                  return [...(standIns ? [standIns] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1461,12 +1461,18 @@ export function wrapContainedCommand(
     const writableGitFolders = (isOfSession || isAlone) && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     // Where no helper decides what a command does with the worktrees of its repositories, GoodVibes looks after them.
     const worktrees = !hasHelper && gitFolders.some((git) => git.writable) ? findWorktrees() : null;
+    /** Landlock alone closes these, and `GitSteps` does beside them what Git has to do there. */
+    const others = isAlone ? (worktrees?.all ?? []).filter(({ isOfAnother }) => isOfAnother) : [];
+    const closedTrees = others.map(({ folder }) => folder);
     const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
     const gitCopies = writableGitFolders.length > 0 || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
     const check = worktrees && !options.noOtherPrograms
-      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (!seatbelt ? 'nothing' : isOwn || isOfAnother ? 'all' : 'settings'))
+      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
       : null;
     if (check) gitCopies?.watchWorktrees(check);
+    // Landlock has a right of its own for links.
+    const links = seatbelt && check ? new GitLinks(gitFolders.flatMap((git) => (git.writable ? [git.path] : [])), false) : null;
+    if (links) gitCopies?.watchLinks(links);
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
@@ -1480,6 +1486,7 @@ export function wrapContainedCommand(
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
+      hasOthers: closedTrees.some((folder) => dirname(folder) === worktreesOf(git)),
     })), gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
@@ -1487,7 +1494,12 @@ export function wrapContainedCommand(
     const firstGit = closedGit === null
       ? otherGit
       : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
-    const gitCommand = firstGit && forGit ? { ...firstGit, env: { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } } : firstGit;
+    const gitCommand = firstGit && {
+      ...firstGit,
+      env: forGit ? { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } : firstGit.env,
+      // Git takes a worktree for broken if it can see its `.git` but not read it, and wants to write it again.
+      readable: [...firstGit.readable, ...others.flatMap(({ pointer }) => pointer ?? [])],
+    };
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
@@ -1500,7 +1512,7 @@ export function wrapContainedCommand(
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...((gitCopies ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...(gitCopies ? [gitCopies] : [check, links]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             }),
           }
         : {}),
@@ -1533,6 +1545,7 @@ export function wrapContainedCommand(
         extraRwBinds: options.extraRwBinds,
         writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
         worktrees: worktrees?.all,
+        withoutLinks: gitFolders.flatMap((git) => (git.writable ? [git.path] : [])),
         neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
         around,
         extraRoFiles: seatbeltRoFiles,
@@ -1587,10 +1600,12 @@ export function wrapContainedCommand(
         extraRoBinds: [
           ...(options.extraRoBinds ?? []),
           ...gitFolders.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : [...git.fixed, ...(git.rebase ? [git.rebase] : [])].filter((path) => dirname(path) === git.path))),
+          ...closedTrees,
         ],
         helper: landlockHelper,
         worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
-        gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
+        gitFolders: gitFolders.flatMap((git) => (git.writable ? [git.path] : [])),
+        gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: [...closedIn(git), ...closedTrees] }] : [])),
         gitCommand,
         gitSettings,
         questions: questions === undefined ? undefined : new Map(withSubmodules.map((git) => [git.path, questions] as const)),

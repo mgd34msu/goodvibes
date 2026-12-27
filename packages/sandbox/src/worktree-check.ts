@@ -4,6 +4,7 @@ import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { KeptWorktree } from './kept-worktree.ts';
 import { FolderRights, isRefused, openForOwner } from './rights.ts';
 
 /**
@@ -57,8 +58,6 @@ export interface KnownWorktree {
   readonly isOwn: boolean;
   /** Whether it has files, and the command can't change them: the one of another session, for example. */
   readonly isOfAnother: boolean;
-  /** Its `HEAD`, which Git replaces when the branch gets another name, so that it can't be closed. Only for such a one. */
-  readonly head: string | null;
   /** The number of the folder: under another name it is still the same. */
   readonly number: string;
   /** Only for a folder that could not be read: when it was last changed. */
@@ -149,10 +148,6 @@ const birthOf = (path: string): string => orNull(() => {
   const st = lstatSync(path);
   return `${st.ino}:${st.birthtimeMs}`;
 }) ?? '';
-
-/** Those of the three files that a worktree has. */
-export const filesOfWorktree = ({ folder }: KnownWorktree): readonly string[] =>
-  NAMES.map((name) => join(folder, name)).filter((path) => orNull(() => lookAtPlace(path)?.isFile()));
 
 /** Where the `.git` of the files is, as the folder of a worktree says. */
 const pointerIn = (folder: string, text: Text | null | undefined): string | null => {
@@ -295,9 +290,15 @@ export class WorktreeCheck {
   /** What to do once everything is right, if that isn't when the command ends. */
   whenRight: (() => void) | undefined;
 
-  /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. */
-  constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart) {
-    for (const worktree of worktrees.all) this.known.set(worktree.folder, worktree);
+  /** What stays of those the command can't change, where the sandbox can't keep it from deleting anything there. */
+  private readonly kept = new Map<string, KeptWorktree>();
+
+  /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. `mayDelete`: see `KeptWorktree`. */
+  constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart, mayDelete = false) {
+    for (const worktree of worktrees.all) {
+      this.known.set(worktree.folder, worktree);
+      if (mayDelete && worktree.isOfAnother && worktree.pointer) this.kept.set(worktree.folder, KeptWorktree.open(worktree.folder, worktree.pointer));
+    }
     this.settingsBefore = [...worktrees.shared.values(), ...worktrees.all.map(({ texts }) => texts['config.worktree'])].flatMap((text) => plain(text) ?? []);
     this.longest = MORE_BYTES + this.settingsBefore.reduce((most, text) => Math.max(most, text.length), 0);
   }
@@ -334,13 +335,12 @@ export class WorktreeCheck {
             for (const name of NAMES) texts[name] = found[name] ?? null;
           });
         } catch {
-          return [{ folder, texts, pointer: null, isOwn, isOfAnother: false, head: null, number, closedSince: changeOf(folder) }];
+          return [{ folder, texts, pointer: null, isOwn, isOfAnother: false, number, closedSince: changeOf(folder) }];
         }
         const there = pointerIn(folder, texts.gitdir);
         const pointer = there !== null && ledTo(there) === folder ? there : null;
         const isOfAnother = !isOwn && pointer !== null && !mayWrite(pointer);
-        const head = isOfAnother ? plain(orNull(() => textOf(join(folder, 'HEAD')))) : null;
-        return [{ folder, texts, pointer, isOwn, isOfAnother, head, number }];
+        return [{ folder, texts, pointer, isOwn, isOfAnother, number }];
       });
     });
     const shared = new Map(folders.map(dirname).map((repository) => {
@@ -467,8 +467,9 @@ export class WorktreeCheck {
         if (!isUnread(before) || before.stamp !== stampOf(path)) openForOwner(path, READ_AND_WRITE);
       }
     }
-    const head = known?.head;
-    if (head && !lookAtPlace(join(folder, 'HEAD'))) changeIn(folder, (held) => writeNew(held, 'HEAD', head));
+    if (known?.number === numberOf(folder) && this.kept.get(folder)?.look()) {
+      this.notes.add(`${folder} was put back: it belongs to a worktree that this command can't change.`);
+    }
     if (known && this.closed(known) === 'all') return;
     const before = NAMES.map((name) => stampOf(join(folder, name))).join();
     if (!isLast && this.seen.get(folder) === before) return;
@@ -536,6 +537,8 @@ export class WorktreeCheck {
     this.leftWrong = new Set(this.failed.keys());
     if (this.failed.size === 0) {
       WorktreeCheck.open.delete(this);
+      for (const kept of this.kept.values()) kept.close();
+      this.kept.clear();
       this.whenRight?.();
     }
     return notes;
@@ -574,7 +577,6 @@ export class WorktreeCheck {
         pointer,
         isOwn: false,
         isOfAnother: false,
-        head: null,
         number: '',
       })),
       shared: new Map([...noted.folders.map((folder) => [dirname(folder), null] as const), ...noted.shared]),

@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { notAllowed, unrefTimer, type ModuleContext } from '@goodvibes/contracts';
 import { redactExportText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
@@ -16,6 +16,7 @@ import {
   requestPrincipalStorage,
   securityHeaders,
   toPrincipalKey,
+  whyNot,
   type AuthPrincipal,
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
@@ -32,6 +33,7 @@ import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 const HashSchema = z.string().trim().toLowerCase().pipe(Sha256Schema);
 /** So that ones that never end don't fill the memory. */
 const MAX_TRANSFERS = 1_000;
+const DAY_MS = 24 * 60 * 60_000;
 
 /** A chat that comes in the numbered pieces of an older GoodVibes. */
 interface Transfer {
@@ -59,24 +61,10 @@ export interface DaemonHandoffV2Service {
 
 function assertCanReceiveHandoff(principal: AuthPrincipal | undefined): void {
   if (!principal) return;
-  if (principal.sessionId) {
-    throw new Error('Forbidden: continuation tokens cannot invoke chunked handoff endpoints');
-  }
-  if (principal.kind === 'guest') {
-    throw new Error('Forbidden: guest principals cannot invoke chunked handoff endpoints');
-  }
-  if (principal.kind === 'user' && principal.role !== 'admin' && principal.role !== 'editor') {
-    throw new Error(`Forbidden: user "${principal.userId}" lacks write permission for chunked handoff`);
-  }
-  if (principal.kind === 'device') {
-    const hasWrite =
-      principal.scopes.includes('admin')
-      || principal.scopes.includes('session:write')
-      || principal.scopes.includes('*');
-    if (!hasWrite) {
-      throw new Error(`Forbidden: device "${principal.deviceId}" lacks "session:write" scope for chunked handoff`);
-    }
-  }
+  const mayWrite = principal.kind === 'user'
+    ? principal.role === 'admin' || principal.role === 'editor'
+    : principal.kind !== 'device' || ['admin', 'session:write', '*'].some((scope) => principal.scopes.includes(scope));
+  if (principal.sessionId || principal.kind === 'guest' || !mayWrite) throw notAllowed(whyNot(principal));
 }
 
 export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHandoffV2Service {
@@ -99,9 +87,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const principalKey = senderKey();
     const transfer = transfers.get(transferId);
     if (!transfer) throw new Error('Nothing is known here of this chat. Send it again.');
-    if (transfer.principalKey !== principalKey) {
-      throw new Error(`Forbidden: principal "${principalKey}" does not own handoff transfer "${transferId}"`);
-    }
+    if (transfer.principalKey !== principalKey) throw notAllowed('This chat is being sent from somewhere else.');
     return transfer;
   };
 
@@ -276,11 +262,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         assertCanReceiveHandoff(principal);
         return null;
       } catch (err) {
-        return refuse(403, 'FORBIDDEN', err instanceof Error ? err.message : 'Forbidden');
+        return refuse(403, 'FORBIDDEN', err instanceof Error ? err.message : String(err));
       }
     };
-    const notAllowed = forbidden(authRes.principal);
-    if (notAllowed) return notAllowed;
+    const notFromHere = forbidden(authRes.principal);
+    if (notFromHere) return notFromHere;
 
     let liveAuth: ResolvedRequestAuth = authRes;
     const recheckAuthContinuity = async (): Promise<Response | null> => {
@@ -363,5 +349,15 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     }
   };
 
-  return { moves: createChatMoves(daemon), registerRpcs, handleHandoffUpload };
+  const moves = createChatMoves(daemon);
+  /** What moves have left here and on the way that nobody goes on with. */
+  const removeGivenUp = (): void => {
+    void Promise.all([arrivals.removeGivenUp(), moves.removeGivenUp()]).catch(() => {});
+  };
+  removeGivenUp();
+  const daily = setInterval(removeGivenUp, DAY_MS);
+  unrefTimer(daily);
+  daemon.daemonShutdownAbort.signal.addEventListener('abort', () => clearInterval(daily), { once: true });
+
+  return { moves, registerRpcs, handleHandoffUpload };
 }

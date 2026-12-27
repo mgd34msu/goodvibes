@@ -14,13 +14,13 @@
  * and the same with `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`.
  *
  * In the environment, GV_STEPS names the folder with the named pipe `ask`, where the pipe for each answer is made as well.
- * A new file can only be opened by a second name, in a folder where the command may write. A link with the name of the
- * question leads to it. GV_STEPS and this library are taken out of the environment before Git starts, and only a Git that it
- * starts itself gets them again.
+ * A new file can only be opened by a second name, in a folder where the command may write, and so can one that is there
+ * already. A link with the name of the question leads to it. GV_STEPS and this library are taken out of the environment
+ * before Git starts, and only a Git that it starts itself gets them again.
  */
 typedef unsigned long size;
 
-enum { NOT_ALLOWED = 1, INTERRUPTED = 4, FULL = 11, NO_ACCESS = 13, THERE_ALREADY = 17, OTHER_DRIVE = 18, READ_ONLY = 30 };
+enum { NOT_ALLOWED = 1, INTERRUPTED = 4, FULL = 11, NO_ACCESS = 13, OTHER_DRIVE = 18, READ_ONLY = 30 };
 /* The answers besides the errors of the system, which end at 254 here. */
 enum { DONE = 0, NO = 255 };
 enum { HERE = -100, MOST = 4096 };
@@ -218,11 +218,11 @@ static int instead(long result, const char *what, unsigned mode, const char *fir
 
 static int open_at(const char *path, int flags, unsigned mode) {
   long result = call(OPENAT, HERE, (long)path, flags, mode, 0);
-  if (!is_refused(result) || !(flags & MAKE)) return finish(result);
+  if (!is_refused(result) || !(flags & (MAKE | ONLY_WRITE | BOTH))) return finish(result);
   char second[MOST];
   unsigned number = next();
-  long answer = ask("file", number, mode, path, 0, 0);
-  if (answer) return finish(answer == NO || (answer == -THERE_ALREADY && !(flags & IF_NEW)) ? result : answer);
+  long answer = ask(!(flags & MAKE) ? "there" : flags & IF_NEW ? "new" : "file", number, mode, path, 0, 0);
+  if (answer) return finish(answer == NO ? result : answer);
   char to[MOST];
   add_place(second, number, ".new");
   long fd = call(OPENAT, HERE, (long)second, flags & ~(MAKE | IF_NEW), 0, 0);

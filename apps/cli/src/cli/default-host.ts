@@ -4,7 +4,7 @@ import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import { forgetRemovedHost, keepOwnName, loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
 import { createHostClient, openHost, type OpenHost } from '../host-connection.ts';
-import { placeOnHost } from '../session-folder.ts';
+import { lastChat, placeOnHost } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
@@ -70,7 +70,7 @@ async function getReadyOnHost(opened: OpenHost, start: DefaultHostStart, isWindo
   lifecycle.connectAgain = () => createHostClient({ environmentId: host.id, ...access });
   try {
     const place = await placeOnHost(client, snapshot, start.cwd);
-    const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, snapshot.sessions.length > 0);
+    const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, lastChat(snapshot.sessions) !== undefined);
     const ready = await prepareSessionAndMaybeRunHeadless({
       ...start,
       parsed,
@@ -165,7 +165,7 @@ export class DefaultHostCall {
       call.stop();
       return undefined;
     }
-    const isOnlyThere = parsed.resumeSessionId !== undefined || (parsed.continueLast === true && snapshot.sessions.length === 0);
+    const isOnlyThere = parsed.resumeSessionId !== undefined || (parsed.continueLast === true && !lastChat(snapshot.sessions));
     // The full screen opens with the message, and sends it when it is known where to.
     if (!call.hasTried && (isOnlyThere || (says(parsed.prompt) && !opensFullScreen(start)))) {
       start.out(`Calling ${call.name}…\n`);

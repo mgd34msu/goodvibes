@@ -13,6 +13,7 @@ import {
 } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
+import { isTypedAnswer, TypedAnswerSchema, typedAnswerText } from './typed-answers.ts';
 import { COST_KINDS } from './usage.ts';
 
 // ---------------------------------------------------------------------------
@@ -279,6 +280,10 @@ export const SessionRecordSchema = z.object({
   projectId: z.string().min(1),
   parentSessionId: z.string().min(1).optional(),
   title: z.string().min(1),
+  /** It stands above the others in the list of chats. */
+  pinned: z.literal(true).optional(),
+  /** It is only in the list of archived chats. */
+  archived: z.literal(true).optional(),
   driverId: DriverIdSchema,
   model: z.string().optional(),
   /** What the user has set for the model of an outside program, such as its thinking level. */
@@ -314,9 +319,9 @@ export const AccountModelsSchema = z.object({
     name: z.string().trim().max(200).optional(),
     thinking: z.array(z.string().trim().min(1).max(40)).max(20).readonly().optional(),
   })).readonly().optional(),
-  hidden: z.array(z.string().max(300)).max(2_000).readonly().optional(),
-  favourites: z.array(z.string().max(300)).max(2_000).readonly().optional(),
-  order: z.array(z.string().max(300)).max(2_000).readonly().optional(),
+  hidden: z.array(z.string().max(300)).readonly().optional(),
+  favourites: z.array(z.string().max(300)).readonly().optional(),
+  order: z.array(z.string().max(300)).readonly().optional(),
 }) satisfies z.ZodType<AccountModels>;
 
 /** The account of an outside program with what the user set for it, without any secret. */
@@ -461,11 +466,14 @@ export const ApprovalQuestionSchema = z.object({
   /** The least and greatest number of choices of an answer that is given. */
   minSelections: z.number().int().positive().optional(),
   maxSelections: z.number().int().positive().optional(),
+  /** What a typed answer has to be. */
+  typed: TypedAnswerSchema.optional(),
 });
 export type ApprovalQuestion = z.infer<typeof ApprovalQuestionSchema>;
 
-/** How many choices a question takes, when it says. */
-export function choiceLimitText({ minSelections: min, maxSelections: max }: ApprovalQuestion): string | undefined {
+/** How many choices a question takes, or what is to be typed, when it says. */
+export function answerLimitText({ minSelections: min, maxSelections: max, typed }: ApprovalQuestion): string | undefined {
+  if (typed) return typedAnswerText(typed);
   if (min !== undefined && max !== undefined) return min === max ? `Choose ${min}.` : `Choose ${min} to ${max}.`;
   if (min !== undefined) return `Choose at least ${min}.`;
   return max !== undefined ? `Choose at most ${max}.` : undefined;
@@ -478,10 +486,15 @@ export function answerProblem(
 ): string | undefined {
   const count = answer.options.length + (answer.text ? 1 : 0);
   if (count === 0) return question.required === false ? undefined : 'Answer every question or decline.';
+  if (question.typed && answer.text && !isTypedAnswer(question.typed, answer.text)) return answerLimitText(question);
   return count < (question.minSelections ?? 0) || count > (question.maxSelections ?? count)
-    ? choiceLimitText(question)
+    ? answerLimitText(question)
     : undefined;
 }
+
+/** What the program says before its questions; nothing when that is the first question itself. */
+export const beforeQuestions = ({ summary, questions }: Pick<ApprovalRecord, 'summary' | 'questions'>): string | undefined =>
+  (questions?.length && summary !== questions[0]!.question ? summary : undefined);
 
 /** The answer to one question: the positions of the chosen options, and typed text. */
 export const ApprovalAnswerSchema = z.object({

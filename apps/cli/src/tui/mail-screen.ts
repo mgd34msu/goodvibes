@@ -30,7 +30,7 @@ import {
 } from './modals/mail.ts';
 import { saysAway } from './modals/notice.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
-import { placeToOpen, saveToDownloads } from './received-files.ts';
+import { FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -39,12 +39,6 @@ type MailModal = Extract<ActiveWorkspaceModal, { kind: 'mail' }>;
 
 /** The list shows no texts; they come with opening a mail. */
 const MAIL_PREVIEW_CHARS = 0;
-
-/** What the desktop has apps for. A program is not among them: it would run. */
-const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
-
-/** A longer text is read better in the saved file. */
-const MAX_TEXT_CHARS = 1_000_000;
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -291,7 +285,7 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
     const stillOpen = (): OpenedMail | undefined =>
       (tui.activeWorkspaceModal === screen && screen.opened?.mail.id === mail.mail.id ? screen.opened : undefined);
     if (FOR_THE_DESKTOP.test(file.filename)) {
-      const path = await placeToOpen(tui.dataDir, file, read);
+      const path = await placeToOpen(tui.dataDir, file, async (write) => write(await read()));
       if (!stillOpen()) return undefined;
       return tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)
         ? `Opened ${file.filename}`

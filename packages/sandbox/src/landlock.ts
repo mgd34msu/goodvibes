@@ -1,11 +1,13 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
+import { foldersWithoutLinks } from './git-dir.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
@@ -102,7 +104,11 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const OPEN_FLAGS = O_PATH | O_CLOEXEC | O_NOFOLLOW;',
   'const RO_DIR = ((1n << 0n) | (1n << 2n) | (1n << 3n) | (1n << 16n)) & fsAll;',
   'const RO_FILE = ((1n << 0n) | (1n << 2n) | (1n << 16n)) & fsAll;',
-  'const RW_DIR = fsAll;',
+  // In some of Git's folders, every right but the one to make links. The others go without the one to make disks, so that each
+  // kind has a right that the other one lacks: then the kernel lets no folder, with links in it, be moved from one to the other.
+  'const RW_DIR = fsAll & ~(1n << 11n);',
+  'const WITHOUT_LINKS = fsAll & ~(1n << 12n);',
+  'const withoutLinks = new Set(cfg.withoutLinks);',
   'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n) | (1n << 16n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
@@ -118,7 +124,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      const rights = p === "/proc" ? READ : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
+  '      const rights = p === "/proc" ? READ : isRw ? (isDir ? (withoutLinks.has(p) ? WITHOUT_LINKS : RW_DIR) : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
   '      paView.setBigUint64(0, rights, true);',
   '      paView.setInt32(8, fd, true);',
   '      if (Number(scAdd(445n, rfd, 1, ptr(pa), 0)) < 0) {',
@@ -299,6 +305,8 @@ export function buildLandlockWrappedCommand(
      * others are changed through the helper alone.
      */
     readonly worktrees?: ReadonlyMap<string, string> | undefined;
+    /** The Git folders outside the project that the command may write to. */
+    readonly gitFolders?: readonly string[] | undefined;
     /** Only with `helper`: what the commands of a session have in `/tmp`. */
     readonly shared?: SharedTmp | undefined;
   },
@@ -385,9 +393,7 @@ export function buildLandlockWrappedCommand(
     ) {
       return false;
     }
-    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-      if (!realHome || escapesRelative(relative(realHome, norm))) return false;
-    }
+    if (isClosedInOtherHome(norm, realHome)) return false;
     if (
       FORBIDDEN_SYSTEM_ROOTS.has(norm)
       || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
@@ -470,12 +476,8 @@ export function buildLandlockWrappedCommand(
     ) {
       return true;
     }
-    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-      const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
-      if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
-        return true;
-      }
-    }
+    const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+    if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
     if (overlapsDenied(norm)) {
       return true;
     }
@@ -696,9 +698,11 @@ export function buildLandlockWrappedCommand(
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
+  const withoutLinks = new Set(options.helper ? [] : options.gitFolders?.flatMap(foldersWithoutLinks));
   const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
+    withoutLinks: [...rwSet].filter((path) => isInOneOf(path, withoutLinks)),
     ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
     abi: options.abiVersion,
     filter: callsForLandlock(options.abiVersion)?.unanswered ?? '',
@@ -753,6 +757,7 @@ export function buildLandlockWrappedCommand(
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['databases', DATABASE_SOCKETS],
+      ...(options.gitFolders ?? []).map((path) => ['git', path] as const),
       ...(options.isCheckedCwd ? [['cwd', realCwd] as const] : []),
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],

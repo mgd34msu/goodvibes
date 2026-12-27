@@ -1,11 +1,14 @@
 /** Dates to remember, with their gifts, and plans, as pages of the terminal app. */
 import {
+  acknowledgeReminder,
   addGift,
   comingOccasions,
   giftProblem,
   giftText,
   loadGifts,
   loadOccasions,
+  loadReminders,
+  noteRemindersShown,
   NEW_OCCASION,
   NEW_PLAN,
   newGift,
@@ -17,8 +20,10 @@ import {
   planDays,
   planProblem,
   REMINDERS_BY_ITSELF,
+  reminderText,
   saveOccasion,
   savePlan,
+  whenItComes,
   whyNotDone,
   whyNotLoaded,
   type GiftDraft,
@@ -27,6 +32,7 @@ import {
   type OccasionGift,
   type OccasionKind,
   type OccasionPlan,
+  type OccasionReminder,
   type OccasionReminders,
   type Occasions,
   type PlanDraft,
@@ -56,6 +62,8 @@ const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, 
 class DatesScreen extends PagesScreen<Page> {
   readonly name = 'Dates';
   private all: Occasions | undefined;
+  /** The reminders that are due and not acknowledged. */
+  private due: readonly OccasionReminder[] = [];
   private problem: string | undefined;
   /** The gifts of the date that is open, once they were read. */
   private gifts: { readonly of: string; readonly gifts: readonly OccasionGift[] } | undefined;
@@ -84,12 +92,20 @@ class DatesScreen extends PagesScreen<Page> {
   private async load(): Promise<void> {
     const date = this.openDate();
     try {
-      const [all, gifts] = await withModule(this.tui, MODULE, () => Promise.all([loadOccasions(this.client), date && loadGifts(this.client, date.id)]));
+      const [all, due, gifts] = await withModule(this.tui, MODULE, () => Promise.all([
+        loadOccasions(this.client), loadReminders(this.client), date && loadGifts(this.client, date.id),
+      ]));
+      const isFirstLook = this.all === undefined;
+      const mayMove = isFirstLook && !this.isTouched && this.screen.path.length === 1;
       this.keepingRows(() => {
         this.all = all;
+        this.due = due;
         this.problem = undefined;
         if (date && gifts && this.openDate()?.id === date.id) this.gifts = { of: date.id, gifts };
       });
+      if (mayMove) this.beginAt(this.datesView().rows.findIndex(({ id }) => id === `due ${due[0]?.id}`));
+      // The person has just opened it. Should it not get there, a device is told once more.
+      if (isFirstLook && due.length > 0) noteRemindersShown(this.client, due).catch(() => {});
     } catch (err) {
       this.keepingRows(() => { this.problem = whyNotLoaded(err); });
     }
@@ -152,6 +168,10 @@ class DatesScreen extends PagesScreen<Page> {
 
   private datesView(): View {
     const { all, problem } = this;
+    const due = this.due.flatMap((reminder): Row[] => {
+      const date = all?.occasions.find(({ id }) => id === reminder.id);
+      return date ? [{ id: `due ${date.id}`, label: date.title, right: whenItComes(reminder), run: () => this.openDatePage(date) }] : [];
+    });
     const dates = comingOccasions(all?.occasions ?? [], new Date()).map((date): Row => ({
       id: date.id, label: date.title, detail: OCCASION_KINDS[date.kind], right: occasionDay(date), run: () => this.openDatePage(date),
     }));
@@ -177,6 +197,7 @@ class DatesScreen extends PagesScreen<Page> {
           },
         },
         { id: 'new-plan', label: 'New plan', run: () => this.open({ at: 'plan-form' }) },
+        ...headed('Coming Up', due),
         ...headed('Dates', dates),
         ...headed('Plans', plans),
       ],
@@ -187,14 +208,27 @@ class DatesScreen extends PagesScreen<Page> {
     const gifts = this.gifts?.of === date.id ? this.gifts.gifts : undefined;
     const text = [date.notes, gifts && gifts.length > 0 ? `Gifts:\n${gifts.map((gift) => `${gift.year}: ${giftText(gift)}`).join('\n')}` : undefined]
       .filter(Boolean).join('\n\n');
+    const reminder = this.due.find(({ id }) => id === date.id);
     return {
       title: date.title,
       lines: [
+        ...(reminder ? [{ text: reminderText(reminder) }] : []),
         { text: `${occasionDay(date)} · ${OCCASION_KINDS[date.kind]}` },
         { text: `GoodVibes brings it up: ${OCCASION_REMINDERS[date.actionKind].toLowerCase()}` },
         ...(gifts?.length === 0 ? [{ text: 'No gifts noted yet.' }] : []),
       ],
       rows: [
+        ...(reminder ? [{
+          id: 'got-it',
+          label: 'Got it',
+          detail: 'Takes this reminder away',
+          decides: true,
+          run: () => this.work('Saving', async () => {
+            await acknowledgeReminder(this.client, reminder);
+            await this.load();
+            return `Took away the reminder of "${date.title}"`;
+          }),
+        }] : []),
         {
           id: 'change',
           label: 'Change it',
@@ -259,7 +293,7 @@ class DatesScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'reminders' }, draft.actionKind ? REMINDERS.indexOf(draft.actionKind) : 0),
         },
         this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '' }, (notes) => this.fill({ notes })),
-        { id: 'save', label: date ? 'Save' : 'Add it', run: () => this.saveDate(date) },
+        { id: 'save', label: date ? 'Save' : 'Add it', decides: true, run: () => this.saveDate(date) },
       ],
     };
   }

@@ -18,7 +18,7 @@ import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type Driv
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
@@ -117,6 +117,13 @@ export async function copyForCommands(dataDir: string, sessionId: string, file: 
   if (path !== undefined) await workingCopy(dataDir, sessionId, path);
 }
 
+/** Keeps a file with the session, or takes the one it is stored as, and gives where commands and outside programs find a copy. */
+export async function placeForCommands(dataDir: string, sessionId: string, name: string, content: Buffer | { readonly storedAs: string }): Promise<string> {
+  const path = 'storedAs' in content ? await keepStored(dataDir, sessionId, name, content.storedAs) : await keep(dataDir, sessionId, name, content);
+  if (path === undefined) throw new Error(`"${name}" is not here any more.`);
+  return workingCopy(dataDir, sessionId, path);
+}
+
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
 const shownFiles = new Map<string, Promise<string>>();
 
@@ -187,11 +194,13 @@ export function isPictureOrPdf({ mimeType, dataBase64 = '' }: AttachmentRecord):
 interface SavedFile {
   /** More than one for a picture with pages. */
   readonly files: readonly AttachmentRecord[];
-  /** Which of its pages can't be shown, and why. */
+  /** Which of its pages can't be shown or that its text can't be read, and why. */
   readonly notes?: readonly string[] | undefined;
   /** Why a picture can't be shown at all. */
   readonly problem?: string | undefined;
 }
+
+const asSentence = (text: string): string => text.replace(/\.?$/, '.');
 
 /**
  * An attachment with the file it is kept in. The same content is kept once. A picture of a kind that not every model
@@ -202,8 +211,9 @@ async function savedFile(dataDir: string, sessionId: string, attachment: Attachm
   const bytes = attachment.dataBase64 === undefined ? undefined : Buffer.from(attachment.dataBase64, 'base64');
   const path = await keptFile(dataDir, sessionId, attachment);
   if (path === undefined) return { files: [attachment] };
-  const textPath = (await officeTextFile(path, signal))?.path;
-  const file = { ...attachment, path, ...(textPath ? { textPath } : {}) };
+  const office = await officeTextFile(path, signal);
+  const file = { ...attachment, path, ...(office?.path ? { textPath: office.path } : {}) };
+  if (office?.problem !== undefined) return { files: [file], notes: [`The text of "${file.name}" can't be read: ${asSentence(office.problem)}`] };
   if (!bytes && !isPictureOrPdf(attachment)) return { files: [file] };
   if (!bytes && attachment.mimeType === 'application/pdf') {
     return { files: [attachment.sizeBytes > MODEL_PDF_BYTES ? file : { ...file, dataBase64: (await readFile(path)).toString('base64') }] };
@@ -259,13 +269,10 @@ async function filesForProgram(dataDir: string, sessionId: string, attachments: 
     ...(file.textPath === undefined ? {} : { textPath: await copy(file.textPath) }),
     ...(file.originalPath === undefined ? {} : { originalPath: await copy(file.originalPath) }),
   })));
-  return { files, notes: saved.flatMap(({ notes }) => notes ?? []).map((note) => `[${note}]`) };
-}
-
-/** Puts a file a tool brought beside the attachments of the session, and a copy of it where an outside program can open it. Gives the path of the copy. */
-export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile, signal: AbortSignal | undefined): Promise<string | undefined> {
-  const { files: [kept] } = await filesForProgram(dataDir, sessionId, [{ id: name, name, mimeType, sizeBytes: Buffer.byteLength(dataBase64, 'base64'), dataBase64 }], signal);
-  return kept?.path;
+  const notes = saved.flatMap(({ notes: own = [], problem }, i) => (
+    problem === undefined ? own : [...own, `"${attachments[i]!.name}" can't be shown: ${asSentence(problem)}`]
+  ));
+  return { files, notes: notes.map((note) => `[${note}]`) };
 }
 
 function textBlock(name: string, text: string): string {
@@ -293,7 +300,7 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   const path = await keptFile(dataDir, sessionId, file);
   if (path === undefined) return NO_TEXT;
   const office = await officeTextFile(path, signal);
-  if (office?.problem !== undefined) return `Its text can't be read: ${office.problem.replace(/\.?$/, '.')}`;
+  if (office?.problem !== undefined) return `Its text can't be read: ${asSentence(office.problem)}`;
   if (!office && file.storedAs === undefined) return NO_TEXT;
   const place = await realpath(office?.path ?? path);
   const part = await readTextPart(place, { maxChars });

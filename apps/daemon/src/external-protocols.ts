@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
@@ -15,6 +15,8 @@ import {
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
   toPrincipalKey,
+  whyNot,
+  whyNotThat,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -228,13 +230,31 @@ export class ExternalProtocolsHandler {
       this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId });
       return;
     }
-    const found = sink.db.query<{ id: string }, [string, string]>(
-      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    ).get(session.id, run.turnId);
-    const reply = found ? sink.getMessage(found.id) : undefined;
+    const reply = sink.replyOfTurn(session.id, run.turnId);
     if (reply?.content) run.output = reply.content;
-    if (reply?.deliveryState === 'sent') this.endRun(run, 'completed');
-    else this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+    if (reply?.deliveryState === 'sent') {
+      this.endRun(run, 'completed');
+    } else if (reply?.deliveryState === 'cancelled') {
+      // Whether the reply goes on is known once GoodVibes has started. Until then the run is at work.
+      run.status = 'running';
+      run.unsub = () => {};
+      this.runsById.set(run.id, run);
+      void this.goOnAfterRestart(run, run.turnId, reply);
+    } else {
+      this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+    }
+  }
+
+  private async goOnAfterRestart(run: TrackedExternalRun, cutOff: string, before: MessageRecord): Promise<void> {
+    const turnId = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
+    const isCancelled = run.status === 'canceled';
+    if (turnId === undefined) {
+      if (!isCancelled) this.endRun(run, 'failed', RESTARTED);
+    } else if (isCancelled) {
+      OwnReply.follow(this.daemon, run.sessionId, { messageId: '', turnId }).stop();
+    } else {
+      this.followReply(run, { messageId: '', turnId, before });
+    }
   }
 
   private endRun(run: TrackedExternalRun, status: 'completed' | 'failed' | 'canceled', error?: string): void {
@@ -277,7 +297,7 @@ export class ExternalProtocolsHandler {
     }
   }
 
-  private followReply(run: TrackedExternalRun, sent: { readonly messageId: string; readonly turnId?: string | undefined }): void {
+  private followReply(run: TrackedExternalRun, sent: Parameters<typeof OwnReply.follow>[2]): void {
     this.detachRunTracker(run);
     run.wait = undefined;
     const reply = OwnReply.follow(this.daemon, run.sessionId, sent, { onChange: (changed) => this.updateRun(run, changed) });
@@ -425,14 +445,14 @@ export class ExternalProtocolsHandler {
         return { ok: false, status: 409, message: `Session "${opts.sessionId}" is closed` };
       }
       if (!this.canReadSession(principal, existing.id)) {
-        return { ok: false, status: 403, message: 'Forbidden: caller lacks scope for target session' };
+        return { ok: false, status: 403, message: whyNotThat(principal) };
       }
       return { ok: true, session: existing };
     }
     if (principal.sessionId) {
       const scoped = this.daemon.sink.getSession(principal.sessionId);
       if (!scoped || scoped.status === 'closed') {
-        return { ok: false, status: 403, message: 'Scoped session is unavailable or closed' };
+        return { ok: false, status: 403, message: `${MAY_ONLY.oneChat} That chat is closed or gone.` };
       }
       return { ok: true, session: scoped };
     }
@@ -440,15 +460,11 @@ export class ExternalProtocolsHandler {
       principal.kind === 'guest'
       || (principal.kind === 'user' && (principal.role === 'viewer' || principal.role === 'participant'))
     ) {
-      return {
-        ok: false,
-        status: 403,
-        message: 'Forbidden: caller role cannot create brand-new sessions; specify an existing allowed session_id',
-      };
+      return { ok: false, status: 403, message: `A new chat can't be begun here. ${whyNot(principal)} Name one that is there already (session_id).` };
     }
     const project = this.projectForNewSession(principal, opts.projectId);
     if (!project) {
-      return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
+      return { ok: false, status: 400, message: 'There is no project here that this connection can begin a chat in.' };
     }
     const created = this.daemon.engine.createSession({
       projectId: project.id,
@@ -947,14 +963,14 @@ export class ExternalProtocolsHandler {
     const unauthorizedResponse = (): Response =>
       helpers.withCors(
         Response.json(
-          { ok: false, code: 'UNAUTHORIZED', message: 'Authentication revoked or expired during turn execution' },
+          { ok: false, code: 'UNAUTHORIZED', message: 'The key of this connection was taken back or ran out during the reply.' },
           { status: 401, headers: { 'cache-control': 'no-store' } },
         ),
       );
     const forbiddenResponse = (): Response =>
       helpers.withCors(
         Response.json(
-          { ok: false, code: 'FORBIDDEN', message: 'Caller no longer has scope for target session' },
+          { ok: false, code: 'FORBIDDEN', message: 'This connection may not use this chat any more.' },
           { status: 403, headers: { 'cache-control': 'no-store' } },
         ),
       );
@@ -1053,9 +1069,7 @@ export class ExternalProtocolsHandler {
     const auth = await this.authenticate(req, httpCtx, helpers, { requireMutatingStepUp: true });
     if (!auth.ok) return auth.response;
     if (!this.canStartTurns(auth.principal)) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
-      );
+      return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(auth.principal) }, { status: 403 }));
     }
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
@@ -1076,9 +1090,7 @@ export class ExternalProtocolsHandler {
     const livePrincipal = liveAuth.principal;
     const answer = requestPrincipalStorage.run(livePrincipal, async () => {
     if (!this.canStartTurns(livePrincipal)) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
-      );
+      return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(livePrincipal) }, { status: 403 }));
     }
     const model = typeof body['model'] === 'string' && body['model'].trim() ? body['model'].trim() : undefined;
     const streamRequested = body['stream'] === true;
@@ -1227,18 +1239,14 @@ export class ExternalProtocolsHandler {
 
     if (isMutatingRun) {
       if (!this.canStartTurns(auth.principal)) {
-        return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/runs' }, { status: 403 }),
-        );
+        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(auth.principal) }, { status: 403 }));
       }
       const parsed = await this.readJsonBody(req, helpers, auth.authRes);
       if (!parsed.ok) return parsed.response;
       const livePrincipal = parsed.authRes?.principal ?? auth.principal;
       const livePrincipalKey = toPrincipalKey(livePrincipal);
       if (!this.canStartTurns(livePrincipal)) {
-        return helpers.withCors(
-          Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/runs' }, { status: 403 }),
-        );
+        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(livePrincipal) }, { status: 403 }));
       }
       return requestPrincipalStorage.run(livePrincipal, async () => {
       const body = parsed.body;
@@ -1333,7 +1341,7 @@ export class ExternalProtocolsHandler {
         return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `There is no run "${runId}". ${HOW_LONG_KEPT}` }, { status: 404 }));
       }
       if (!this.canReadSession(auth.principal, run.sessionId)) {
-        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: caller lacks scope for run session' }, { status: 403 }));
+        return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNotThat(auth.principal) }, { status: 403 }));
       }
       const activeSusp = this.daemon.sink.getActiveSuspension(run.sessionId);
       const safeOutput = run.output !== undefined ? this.textFor(auth.principal, run.output) : undefined;
@@ -1444,7 +1452,7 @@ export class ExternalProtocolsHandler {
       );
 
     const authAfterBody = parsed.authRes ?? auth.authRes;
-    const mayNotStart = (): Response => a2aError(-32003, 'Forbidden: caller lacks write scope for A2A tasks', 403);
+    const mayNotStart = (): Response => a2aError(-32003, whyNot(authAfterBody.principal), 403);
     const isNewTask = method === 'tasks/send' || method === 'tasks/sendSubscribe';
     if (isNewTask && !this.canStartTurns(authAfterBody.principal)) return mayNotStart();
     const taken = isNewTask
@@ -1462,7 +1470,7 @@ export class ExternalProtocolsHandler {
       const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
-        return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
+        return a2aError(-32003, whyNotThat(livePrincipal), 403);
       }
       const { status, output, error } = task;
       const safeOut = status === 'completed' || status === 'failed' || status === 'canceled'
@@ -1492,14 +1500,14 @@ export class ExternalProtocolsHandler {
 
     if (method === 'tasks/cancel') {
       if (!this.canStartTurns(livePrincipal)) {
-        return a2aError(-32003, 'Forbidden: caller lacks write scope to cancel A2A tasks', 403);
+        return a2aError(-32003, whyNot(livePrincipal), 403);
       }
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.getRunById(taskId);
       if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
-        return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
+        return a2aError(-32003, whyNotThat(livePrincipal), 403);
       }
       if (task.status === 'completed' || task.status === 'failed' || task.status === 'canceled') {
         return a2aError(TASK_HAS_ENDED, `The task "${taskId}" has ended, so it can't be cancelled any more.`);

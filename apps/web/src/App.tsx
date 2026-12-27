@@ -2,12 +2,12 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
+import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
-import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
@@ -15,7 +15,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -27,9 +27,10 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage,safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
+import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
@@ -40,6 +41,7 @@ import {
   buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
   readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
 } from './app/routes-and-cluster.ts';
+import { useChatPlaces } from './app/use-chat-places.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
 import { useStepUpQueue } from './app/useStepUpQueue.ts';
@@ -238,11 +240,14 @@ const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ defa
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
+const DateReminders = lazy(() => import('./components/DateReminders.tsx').then((m) => ({ default: m.DateReminders })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
+const SharePasscode = lazy(() => import('./components/SharePasscode.tsx').then((m) => ({ default: m.SharePasscode })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
+const NoticeRoom = lazy(() => import('./components/NoticeRoom.tsx').then((m) => ({ default: m.NoticeRoom })));
 const ChatView = lazy(() => import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })));
 const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
 const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
@@ -259,7 +264,7 @@ export function App() {
   const clientRef = useRef<GoodVibesClient | null>(null);
   const activeEnvIdRef = useRef<string>('default');
   const hostEpochRef = useRef<number>(1);
-  const prevApprovalsRef = useRef<number>(0);
+  const toldApprovalsRef = useRef(new Set<string>());
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
@@ -336,7 +341,6 @@ export function App() {
     readonly token: string;
     readonly message: string;
   } | null>(null);
-  const [sharePasscodeInput, setSharePasscodeInput] = useState('');
   const [shareRedeemBusy, setShareRedeemBusy] = useState(false);
   const [shareRedeemError, setShareRedeemError] = useState<string | null>(null);
   const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
@@ -345,12 +349,6 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = usePlaceState<string>('chats.project', 'all');
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
-  const [archivedIds, setArchivedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<{
     readonly sessionId: string;
@@ -365,7 +363,6 @@ export function App() {
   const renameTextRef = useRef(renameText);
   renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [pluginPromptQueue, setPluginPromptQueue] = useState<readonly PluginPromptItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
     readonly path: string;
     readonly status: 'unknown' | 'untrusted';
@@ -526,8 +523,6 @@ export function App() {
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
-    pluginStatuses,
-    pluginWidgets,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
@@ -546,12 +541,10 @@ export function App() {
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
     setBlockedExternalNotice,
-    setPluginPromptQueue,
     requestGlobalStepUpAssertion,
     cancelAllGlobalStepUps,
     notify,
@@ -579,25 +572,19 @@ export function App() {
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
   const failedModules = useClientStore(clientStore, (state) => state.failedModules);
+  const pluginScreen = useClientStore(clientStore, (state) => state.pluginScreen) ?? NOTHING_SHOWN;
+  const pluginQuestion = pluginScreen.questions[0];
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
-  const togglePin = (id: string): void => {
-    setPinnedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_pinned_sessions', JSON.stringify(next));
-      return next;
-    });
-  };
-
-  const toggleArchive = (id: string): void => {
-    setArchivedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_archived_sessions', JSON.stringify(next));
-      return next;
+  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(sessions, callWithStepUp, connection === 'connected' ? activeClientState : null);
+  const togglePlace = (place: 'pinned' | 'archived', id: string): void => {
+    const reqEpoch = hostEpochRef.current;
+    void toggle(place, id).catch((err: unknown) => {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     });
   };
 
@@ -832,7 +819,6 @@ export function App() {
       const outcome = await redeemShareToken(token, { passcode });
       if (outcome.ok) {
         setSharePasscodePrompt(null);
-        setSharePasscodeInput('');
         setGuestShareBanner(outcome);
         pendingGuestSessionIdRef.current = outcome.sessionId;
         if (outcome.expiresAt !== undefined) keepShareSignIn(outcome.expiresAt);
@@ -886,15 +872,29 @@ export function App() {
     }
   }, [activeSessionId, connection, sessions]);
 
-  // Trigger desktop notification when a new approval arrives
   useEffect(() => {
-    if (approvals.length > prevApprovalsRef.current) {
-      const latest = approvals[0];
-      if (latest) {
-        void sendDesktopNotification('GoodVibes Asks for Your Approval', latest.summary);
-      }
+    const say = (): void => sayWhatIsShown({
+      scope: resolvePushHostScope(clientRef.current),
+      sessionId: destination === 'chat' ? activeSessionId : undefined,
+      hasFocus: document.hasFocus(),
+    });
+    say();
+    window.addEventListener('focus', say);
+    window.addEventListener('blur', say);
+    return () => {
+      window.removeEventListener('focus', say);
+      window.removeEventListener('blur', say);
+    };
+  }, [activeClientState, activeSessionId, connection, destination]);
+
+  useEffect(() => {
+    for (const approval of approvals) {
+      if (toldApprovalsRef.current.has(approval.id)) continue;
+      toldApprovalsRef.current.add(approval.id);
+      if (document.hasFocus()) continue;
+      const scope = resolvePushHostScope(clientRef.current);
+      void loadPart(() => import('./lib/notes.ts')).then(({ tellOfApproval }) => tellOfApproval(approval, scope)).catch(() => {});
     }
-    prevApprovalsRef.current = approvals.length;
   }, [approvals]);
 
   useEffect(() => {
@@ -1118,17 +1118,17 @@ export function App() {
     }
   }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
 
-  /** Sends to the chat what was written on another page. When that fails, it stands in the message box. */
+  /** Sends to the chat what was written on another page. When that fails, it stands in the message box of the computer it was for. */
   const sendToChat = async (text: string): Promise<void> => {
-    const client = clientRef.current;
+    const service = clientRef.current?.getState().serviceId;
     const reqEpoch = hostEpochRef.current;
     const sentAt = performance.now();
     navigate('chat');
     const sid = await ensureSession();
     let failure: string | undefined;
     try {
-      if (hostEpochRef.current !== reqEpoch) return;
-      if (sid) {
+      if (hostEpochRef.current !== reqEpoch) failure = 'This was not sent, because you went to another computer first.';
+      else if (sid) {
         await callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() });
         return;
       }
@@ -1136,7 +1136,7 @@ export function App() {
       if (!isStepUpCancelledError(err)) failure = errMsg(err);
     }
     const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
-    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
+    putInBox(sid, activeEnvId, service, { text, failure, sentAt });
   };
 
   /**
@@ -1340,7 +1340,7 @@ export function App() {
           || artifactsOpen
           || settingsOpen
           || shortcutsOpen
-          || pluginPromptQueue.length > 0
+          || pluginQuestion !== undefined
           || activeStepUpPrompt !== null
         ) {
           return;
@@ -1356,7 +1356,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1425,21 +1425,19 @@ export function App() {
     readonly value?: string | boolean | undefined;
     readonly cancelled: boolean;
   }): Promise<void> => {
-    setPluginPromptQueue((prev) => prev.filter((p) => p.promptId !== resp.promptId));
     if (!clientRef.current) return;
     const reqEpoch = hostEpochRef.current;
     try {
-      await callWithStepUp('plugins.respondPrompt', {
+      const { resolved } = await callWithStepUp<{ readonly resolved: boolean }>('plugins.respondPrompt', {
         promptId: resp.promptId,
         ...(resp.cancelled ? { cancelled: true } : { value: resp.value, cancelled: false }),
       });
+      if (!resolved && !resp.cancelled && hostEpochRef.current === reqEpoch) notify(PLUGIN_QUESTION_IS_OVER, 'info');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
   }, [callWithStepUp, notify]);
 
-  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
-  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
     const words = foldedSearchTerms(filterText);
     return sessions
@@ -1486,42 +1484,14 @@ export function App() {
       )}
 
       {sharePasscodePrompt && (
-        <div className="gv-banner" role="dialog" aria-label="Passcode of the shared chat" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 12 }}>{sharePasscodePrompt.message}</span>
-          <input
-            type="password"
-            className="gv-input"
-            aria-label="Share link passcode"
-            placeholder="Enter passcode"
-            value={sharePasscodeInput}
-            disabled={shareRedeemBusy}
-            onChange={(e) => setSharePasscodeInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && sharePasscodeInput.trim()) {
-                void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput);
-              }
-            }}
+        <Suspense fallback={null}>
+          <SharePasscode
+            message={sharePasscodePrompt.message}
+            isOpening={shareRedeemBusy}
+            onOpen={(passcode) => void submitShareRedeem(sharePasscodePrompt.token, passcode)}
+            onCancel={leaveShareLink}
           />
-          <button
-            type="button"
-            className="gv-btn gv-btn-accent"
-            disabled={shareRedeemBusy || !sharePasscodeInput.trim()}
-            onClick={() => void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput)}
-          >
-            {shareRedeemBusy ? 'Opening…' : 'Open Chat'}
-          </button>
-          <button
-            type="button"
-            className="gv-btn"
-            disabled={shareRedeemBusy}
-            onClick={() => {
-              leaveShareLink();
-              setSharePasscodeInput('');
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        </Suspense>
       )}
     </>
   );
@@ -1546,12 +1516,6 @@ export function App() {
             onReconnect={handleReconnect}
             onReconnectRelay={handleReconnectRelay}
           />
-          {pluginPromptQueue[0] && (
-            <PluginPromptModal
-              prompt={pluginPromptQueue[0]}
-              onRespond={handleRespondPluginPrompt}
-            />
-          )}
           {activeStepUpPrompt !== null && connection === 'connected' && (
             <StepUpVerificationModal
               key={hostMountKey}
@@ -1564,7 +1528,7 @@ export function App() {
           )}
         </Suspense>
 
-        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+        <ToastStack toasts={toasts} onDismiss={dismissToast}><Suspense fallback={null}><NoticeRoom /></Suspense></ToastStack>
       </ErrorBoundary>
     );
   }
@@ -1602,7 +1566,7 @@ export function App() {
             onAddProject={handleAddProject}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}
-            archivedCount={archivedIds.length}
+            archivedCount={archivedSet.size}
             showFilterInput={showFilterInput}
             onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
             filterText={filterText}
@@ -1625,9 +1589,9 @@ export function App() {
             }}
             pinnedSet={pinnedSet}
             archivedSet={archivedSet}
-            onTogglePin={togglePin}
+            onTogglePin={(id) => togglePlace('pinned', id)}
             onForkSession={handleForkSession}
-            onToggleArchive={toggleArchive}
+            onToggleArchive={(id) => togglePlace('archived', id)}
             onRequestDeleteSession={setConfirmDeleteId}
             onToggleSidebar={toggleSidebar}
             onNewChat={() => void handleNewChat()}
@@ -1646,7 +1610,8 @@ export function App() {
             onOpenSettingsTab={openSettingsTab}
             onOpenShortcuts={() => setShortcutsOpen(true)}
             onSignOut={handleSignOut}
-            pluginWidgets={pluginWidgets}
+            pluginLines={pluginScreen.lines}
+            pluginWidgets={pluginScreen.widgets}
           />
         </Suspense>
 
@@ -1661,7 +1626,7 @@ export function App() {
             autonomyLevel={autonomyLevel}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
-            pluginStatuses={pluginStatuses}
+            pluginLines={pluginScreen.lines}
             onToggleSidebar={toggleSidebar}
             onChangeAutonomy={handleAutonomyChange}
             onOpenPalette={() => setPaletteOpen(true)}
@@ -1678,6 +1643,11 @@ export function App() {
               <div>{failedModules.map((failed) => <div key={failed.id}>{failedModuleText(failed)}</div>)}</div>
               <button type="button" className="gv-btn" onClick={() => openSettingsTab('modules')}>Open Modules</button>
             </div>
+          )}
+          {isAfterStart && (
+            <Suspense fallback={null}>
+              <DateReminders client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
+            </Suspense>
           )}
 
           {workspaceTrustPrompt && connection === 'connected' && (
@@ -1800,8 +1770,8 @@ export function App() {
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                     usageMachines={machinesToAsk()}
                     onOpenConversation={(id, chosen) => {
-                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId;
-                      if (environmentId !== undefined && environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId ?? chosen;
+                      if (environmentId !== activeEnvId && !handleSwitchPoolEnvironment(environmentId)) return;
                       setActiveSessionId(id);
                       navigate('chat');
                     }}
@@ -2150,10 +2120,10 @@ export function App() {
         </Suspense>
       )}
 
-      {pluginPromptQueue[0] && (
+      {pluginQuestion && (
         <Suspense fallback={null}>
           <PluginPromptModal
-            prompt={pluginPromptQueue[0]}
+            prompt={pluginQuestion}
             onRespond={handleRespondPluginPrompt}
           />
         </Suspense>

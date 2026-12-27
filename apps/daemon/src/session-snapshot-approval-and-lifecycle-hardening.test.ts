@@ -140,7 +140,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       { approvalId, sessionId: benignSess.id, approved: true },
       { resolveApprovalSessionId: (id) => daemon.sink.getApproval(id)?.sessionId },
     );
-    expect(preStepUpDeny).toContain(privSess.id);
+    expect(preStepUpDeny).toBe('This request belongs to another chat.');
 
     // 2. HTTP RPC rejects mismatched sessionId with 403 before resolving
     const mismatchRes = await rpc(daemon.url, daemon.token, 'approval.resolve', {

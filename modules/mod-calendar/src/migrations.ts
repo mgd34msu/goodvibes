@@ -87,6 +87,51 @@ const MOD_CALENDAR_V5_KNOWN_CALENDARS = `
      WHERE acc.provider = 'google-oauth';
 `;
 
+// The calendars each account has, and when its list of them was read: 0 for one that was connected before there were lists.
+const MOD_CALENDAR_V6_CALENDARS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_calendar_calendars (
+    source TEXT NOT NULL,
+    calendar_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    name TEXT,
+    is_on INTEGER NOT NULL,
+    PRIMARY KEY (source, calendar_id, address)
+  );
+  CREATE TABLE IF NOT EXISTS mod_calendar_lists (
+    source TEXT PRIMARY KEY,
+    read_at INTEGER NOT NULL
+  );
+`;
+
+// Every account goes on with the calendars that were synced so far. Each calendar of a Microsoft account was its main one, whatever it was called.
+const MOD_CALENDAR_V6_MARKS = `
+  INSERT OR IGNORE INTO mod_calendar_calendars (source, calendar_id, address, name, is_on)
+    SELECT source, calendar_id, address, NULL, 1 FROM mod_calendar_sync_marks WHERE source LIKE '@%';
+  INSERT OR IGNORE INTO mod_calendar_lists (source, read_at)
+    SELECT DISTINCT source, 0 FROM mod_calendar_sync_marks WHERE source LIKE '@%';
+`;
+const MOD_CALENDAR_V6_ACCOUNTS = `
+  DELETE FROM mod_calendar_events
+   WHERE calendar_id <> 'msgraph' AND account_id IN (SELECT id FROM mod_calendar_accounts WHERE provider = 'msgraph-oauth');
+  DELETE FROM mod_calendar_sync_marks
+   WHERE calendar_id <> 'msgraph' AND source IN (SELECT id FROM mod_calendar_accounts WHERE provider = 'msgraph-oauth');
+  INSERT OR IGNORE INTO mod_calendar_calendars (source, calendar_id, address, name, is_on)
+    SELECT id, CASE provider WHEN 'google-oauth' THEN 'primary' WHEN 'msgraph-oauth' THEN 'msgraph' ELSE 'caldav' END, '', NULL, 1
+      FROM mod_calendar_accounts;
+  INSERT OR IGNORE INTO mod_calendar_calendars (source, calendar_id, address, name, is_on)
+    SELECT m.source, m.calendar_id, m.address, NULL, 1 FROM mod_calendar_sync_marks m JOIN mod_calendar_accounts acc ON acc.id = m.source;
+  INSERT OR IGNORE INTO mod_calendar_lists (source, read_at) SELECT id, 0 FROM mod_calendar_accounts;
+`;
+
+// Which times of a calendar are here. Those at Google and Microsoft are read again once: past events were left out before.
+const MOD_CALENDAR_V7_KEPT = `
+  ALTER TABLE mod_calendar_sync_marks ADD COLUMN kept_json TEXT;
+  UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source = '@google';
+`;
+const MOD_CALENDAR_V7_ACCOUNTS = `
+  UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source IN (SELECT id FROM mod_calendar_accounts WHERE provider <> 'caldav');
+`;
+
 export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -149,6 +194,24 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       db.exec(MOD_CALENDAR_V5_SYNC_MARKS_DDL);
       if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V5_KNOWN_CALENDARS);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_calendar_v6_calendars_of_accounts',
+    checksumSource: `${MOD_CALENDAR_V6_CALENDARS_DDL}\n${MOD_CALENDAR_V6_MARKS}\n${MOD_CALENDAR_V6_ACCOUNTS}`,
+    up(db: Database): void {
+      runStatements(db, `${MOD_CALENDAR_V6_CALENDARS_DDL}\n${MOD_CALENDAR_V6_MARKS}`);
+      if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V6_ACCOUNTS);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_calendar_v7_times_that_are_kept',
+    checksumSource: `${MOD_CALENDAR_V7_KEPT}\n${MOD_CALENDAR_V7_ACCOUNTS}`,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V7_KEPT);
+      if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V7_ACCOUNTS);
     },
   },
 ];

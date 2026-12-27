@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileSizeText, firstChars, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { parseJsonExactly } from '@goodvibes/redaction';
-import type { ReadImage, ToolFile } from '../index.ts';
+import type { KeptFile, ReadImage, ToolExecutionContext, ToolFile } from '../index.ts';
 
 export interface McpToolResult {
   readonly isError: boolean;
@@ -67,7 +67,21 @@ function isSaidAlready(structured: unknown, texts: readonly string[]): boolean {
   });
 }
 
-export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult {
+/** What keeps the files of a result. */
+type Keeper = Pick<ToolExecutionContext, 'keepFile'>;
+
+/** Where a file is kept, or why it could not be kept. */
+type Kept = Partial<KeptFile> & { readonly problem?: string };
+
+async function keepWith({ keepFile }: Keeper, name: string, bytes: Buffer): Promise<Kept> {
+  try {
+    return await keepFile?.(name, bytes) ?? {};
+  } catch (err) {
+    return { problem: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function readMcpToolResult(toolName: string, raw: unknown, keeper: Keeper = {}): Promise<McpToolResult> {
   const result = asRecord(raw);
   const texts: string[] = [];
   const images: ReadImage[] = [];
@@ -77,7 +91,7 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
     const ending = EXTENSIONS[mimeType] ?? (/^[a-z0-9]+$/.exec(mimeType.split('/')[1] ?? '')?.[0] ?? 'bin');
     return `${toolName}${files.length > 0 ? `-${files.length + 1}` : ''}.${ending}`;
   };
-  const addFile = (kind: 'picture' | 'sound' | 'file', data: string, givenType: string, givenName: string): void => {
+  const addFile = async (kind: 'picture' | 'sound' | 'file', data: string, givenType: string, givenName: string): Promise<void> => {
     const bytes = Buffer.from(data, 'base64');
     if (bytes.byteLength === 0) {
       texts.push(`[The tool gave an empty ${kind}${givenName ? `: ${givenName}` : ''}.]`);
@@ -96,18 +110,27 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       return;
     }
     const what = `${name}, ${mimeType}, ${fileSizeText(bytes.byteLength)}`;
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      texts.push(`[The tool gave a ${kind}: ${what}. It is too large to be kept.]`);
+    const isLarge = bytes.byteLength > MAX_ATTACHMENT_BYTES;
+    // The model looks at a picture itself.
+    const kept: Kept = picture && !isLarge ? {} : await keepWith(keeper, name, bytes);
+    const { path, storedAs, problem } = kept;
+    const place = path === undefined ? '' : ` Commands find it at "${path}".`;
+    if (isLarge && storedAs === undefined) {
+      texts.push(`[The tool gave a ${kind}: ${what}. It could not be kept: ${problem ?? 'it is too large'}]`);
       return;
     }
-    const dataBase64 = bytes.toString('base64');
-    files.push({ name, mimeType, dataBase64 });
-    if (picture || mimeType === PDF) {
+    const about = { name, mimeType, ...(path === undefined ? {} : { path }) };
+    if (!isLarge && (picture || mimeType === PDF)) {
+      const dataBase64 = bytes.toString('base64');
+      files.push({ ...about, dataBase64 });
       images.push({ mimeType, dataBase64, path: name });
-      texts.push(`[${picture ? 'Picture' : 'File'}: ${what}]`);
-    } else {
-      texts.push(`[The tool gave a ${kind}: ${what}. It is in the conversation for the user; you cannot read it.]`);
+      texts.push(`[${picture ? 'Picture' : 'File'}: ${what}${place ? `.${place}` : ''}]`);
+      return;
     }
+    files.push(storedAs === undefined
+      ? { ...about, dataBase64: bytes.toString('base64') }
+      : { ...about, storedAs, sizeBytes: bytes.byteLength });
+    texts.push(`[The tool gave a ${kind}: ${what}. It is in the conversation for the user.${place || ' You cannot read it.'}]`);
   };
 
   for (const entry of Array.isArray(result['content']) ? result['content'] : []) {
@@ -119,10 +142,10 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
         texts.push(textOf(item['text']));
         break;
       case 'image':
-        addFile('picture', textOf(item['data']), mimeType, '');
+        await addFile('picture', textOf(item['data']), mimeType, '');
         break;
       case 'audio':
-        addFile('sound', textOf(item['data']), mimeType, '');
+        await addFile('sound', textOf(item['data']), mimeType, '');
         break;
       case 'resource_link': {
         const name = textOf(item['title']) || textOf(item['name']);
@@ -134,7 +157,7 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
         const uri = textOf(resource['uri']);
         // A page of the server's own app is drawn by a screen, its code says nothing to a model.
         if (uri.startsWith('ui://')) texts.push(`[Page of the tool: ${uri}]`);
-        else if (typeof resource['blob'] === 'string') addFile('file', resource['blob'], mimeType, nameIn(uri));
+        else if (typeof resource['blob'] === 'string') await addFile('file', resource['blob'], mimeType, nameIn(uri));
         else texts.push(`${uri ? `[File: ${uri}]\n` : ''}${textOf(resource['text'])}`);
         break;
       }

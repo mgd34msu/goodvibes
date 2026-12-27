@@ -1,7 +1,9 @@
-/** What a session that moves to another computer has read from outside, and how much it may do. */
+/** What a session that moves to another computer has read from outside, how much it may do, and what was chosen for it alone. */
+import { z } from 'zod';
 import {
   firstChars,
   MAX_HANDOFF_ORIGIN_CHARS,
+  ReasoningEffortSchema,
   type HandoffContextEdit,
   type HandoffSecurityState,
 } from '@goodvibes/contracts';
@@ -66,6 +68,31 @@ export function applyArrivedSecurity(
     ...(level ? { autonomyLevel: level } : {}),
   });
   daemon.narrowSessionCeiling(sessionId, undefined, linkSessionLimit(daemon.live.peerLinksStore, caller));
+}
+
+/** What was chosen for a session alone, and stands in nothing else of it. */
+export const ChosenSchema = z.object({
+  reasoningEffort: ReasoningEffortSchema.optional(),
+  /** What it follows besides the chat, as given with `--system-prompt`. */
+  instructions: z.string().optional(),
+  /** The program it talks to over ACP. */
+  acpAgentId: z.string().optional(),
+});
+export type Chosen = z.infer<typeof ChosenSchema>;
+
+export function chosenFor({ engine }: Pick<DaemonContext, 'engine'>, sessionId: string): Chosen {
+  const { reasoningEffort, systemPrompt, acpAgentId } = engine.getSessionOverrides(sessionId) ?? {};
+  return { reasoningEffort: ReasoningEffortSchema.safeParse(reasoningEffort).data, instructions: systemPrompt, acpAgentId };
+}
+
+export function choose({ engine }: Pick<DaemonContext, 'engine'>, sessionId: string, { reasoningEffort, instructions, acpAgentId }: Chosen): void {
+  if (!reasoningEffort && !instructions && !acpAgentId) return;
+  engine.setSessionOverrides(sessionId, {
+    ...engine.getSessionOverrides(sessionId),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(instructions ? { systemPrompt: instructions } : {}),
+    ...(acpAgentId ? { acpAgentId } : {}),
+  });
 }
 
 export function collectSecurityStateForSession(

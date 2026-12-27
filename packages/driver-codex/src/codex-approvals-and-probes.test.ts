@@ -186,7 +186,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     );
     expect(seenApprovalReqs[0]).toEqual({ command: 'bun test', unverifiableReason: undefined });
     expect(seenApprovalReqs[1]?.command).toBeUndefined();
-    expect(seenApprovalReqs[1]?.unverifiableReason).toMatch(/malformed/i);
+    expect(seenApprovalReqs[1]?.unverifiableReason).toMatch(/is no command in "command"/);
     await sess2.stop();
 
     // F6: Real Codex wire schema: params.tokenUsage.last, params.turn.{status,error:{message}}, setModel activeModel, and grantRoot/permissions.fileSystem extraction

@@ -3,7 +3,7 @@
  * leave the chat in the same step in which they are kept with the summary, so they are always in one of the two. A chat can
  * have thousands of them, so all that takes time is done before that step, and everything else goes on meanwhile.
  */
-import type { BranchSummaryRecord, MessageRecord, SessionEvent } from '@goodvibes/contracts';
+import { noSuchChat, type BranchSummaryRecord, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { CompactableMessage, CompactionSnapshot, ConversationMessage } from '@goodvibes/driver-native';
 import {
   addChatSummary,
@@ -92,8 +92,8 @@ function inOrder(messages: readonly MessageRecord[], stored: readonly MessageRec
   for (let i = ordered.length - 2; i >= 0; i -= 1) {
     const [message, next] = [ordered[i]!, ordered[i + 1]!];
     const [place, nextPlace] = [places.get(message.id), places.get(next.id)];
-    const isStoredBefore = nextPlace === undefined || (place !== undefined && place < nextPlace && !isNextMoved);
-    const latest = isStoredBefore ? next.createdAt : next.createdAt - 1;
+    const isStoredBefore: boolean = nextPlace === undefined || (place !== undefined && place < nextPlace && !isNextMoved);
+    const latest: number = isStoredBefore ? next.createdAt : next.createdAt - 1;
     isNextMoved = message.createdAt > latest;
     if (isNextMoved) ordered[i] = { ...message, createdAt: latest };
   }
@@ -142,7 +142,7 @@ async function changeChat(sink: EventSink, dataDir: string, sessionId: string, s
   try {
     await sink.chatChanges.store(sessionId, messages.filter(({ id }) => !before.has(id)), change.ahead);
     const session = sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (!session) throw noSuchChat();
     if (session.status !== 'idle' || session.activeTurnId) throw new Error(CHANGED_MEANWHILE);
     expectSame(stateOf(sink, sessionId), stateIn(stored));
     const { ofChat, alongside } = change.atChange(readKeptOfChat(sink.db, sessionId));

@@ -274,6 +274,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         riskClass: req.riskClass,
         command: req.command,
         rawInput: rawInputObj,
+        ownsItsInput: req.ownsItsInput,
       }).commands.length > 0;
       const ptcRiskClass = resolveEffectiveHarnessRiskClass(
         req.riskClass,
@@ -285,6 +286,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         riskClass: ptcRiskClass,
         command: req.command,
         rawInput: rawInputObj,
+        ownsItsInput: req.ownsItsInput,
       });
       const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(req.toolName, rawInputObj) : undefined;
       const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
@@ -301,6 +303,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ...(req.targetPaths !== undefined ? { targetPaths: req.targetPaths } : {}),
         temporaryFolders: req.temporaryFolders,
         ...(rawInputObj !== undefined ? { rawInput: rawInputObj } : {}),
+        ownsItsInput: req.ownsItsInput,
         ...(ptcUnverifiable !== undefined ? { rawCommandUnverifiable: ptcUnverifiable } : {}),
         ...(ptcParty ? { turnInputParty: ptcParty } : {}),
         ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),

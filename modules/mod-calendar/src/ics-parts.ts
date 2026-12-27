@@ -86,6 +86,8 @@ export function* unfoldedLines(pieces: readonly string[]): Generator<string, voi
 
 /** What a first look through a calendar tells, before anything of it is stored. */
 export interface IcsSurvey {
+  /** A server can also give a web page, as to sign in. */
+  readonly isCalendar: boolean;
   readonly events: number;
   /** The UIDs in it, also of events that cannot be read. */
   readonly uids: ReadonlySet<string>;
@@ -100,6 +102,7 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
   const uids = new Set<string>();
   const zones = new Set<string>();
   let zone: string[] | undefined;
+  let isBegun = false;
   let events = 0;
   let first: string | undefined;
   let last = '';
@@ -122,6 +125,8 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
       }
     } else if (/^BEGIN:VEVENT$/i.test(line)) {
       events += 1;
+    } else if (/^BEGIN:VCALENDAR$/i.test(line)) {
+      isBegun = true;
     } else if (CALENDAR_ZONE_LINE_RE.test(line)) {
       zones.add(line);
     } else {
@@ -131,6 +136,7 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
     return true;
   });
   return {
+    isCalendar: isBegun || events > 0,
     events,
     uids,
     zoneLines: [...zones].flatMap((text) => text.split('\n')),

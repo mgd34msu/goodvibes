@@ -167,6 +167,7 @@ function mapRpcMcpServerEntry(
       : {}),
     ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
     ...(srv.changedTools ? { changedTools: srv.changedTools } : {}),
+    leftOutTools: srv.leftOutTools,
   };
 }
 
@@ -182,7 +183,7 @@ export function callAutoEnableRpc<T>(
 /** Asks a module, and turns it on first when it is off. */
 export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
-    throw new Error(`The module ${moduleId} cannot be used while GoodVibes works over --ssh.`);
+    throw new Error('This is about the computer here, and with --ssh you work on the other one only');
   }
   try {
     return await ask();

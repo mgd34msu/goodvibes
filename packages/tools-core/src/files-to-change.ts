@@ -2,7 +2,7 @@
 import { closeSync, fstatSync, read, type Stats } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
-import { openOrMakeFolder, putWholeIn, TO_READ, type HeldFolder } from '@goodvibes/sandbox';
+import { openOrMakeFolder, saveIn, TO_READ, whenWhole, type HeldFolder } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { ChangedMeanwhile, NotChanged, whyTooLarge, type FileToChange } from './change-files.ts';
 import type { FileChange } from './changed-bytes.ts';
@@ -47,8 +47,9 @@ export async function readToChange(at: PlaceOfFile, label: string, action: strin
     if (opened.reason === 'missing') return undefined;
     throw new NotChanged(opened.error);
   }
-  const { fd, stat } = opened;
+  const { fd } = opened;
   try {
+    const stat = await whenWhole(fd, at.realPath);
     const problem = whyTooLarge(label, stat.size);
     if (problem !== undefined && !mayBeUnseen) throw new NotChanged(problem);
     return { stat, bytes: problem === undefined ? await wholeFile(fd, stat.size) : undefined };
@@ -67,7 +68,9 @@ function isAsFound(found: Stats | undefined, folder: HeldFolder, name: string): 
   }
   try {
     const now = fstatSync(fd);
-    return found !== undefined && now.dev === found.dev && now.ino === found.ino && now.size === found.size && now.mtimeMs === found.mtimeMs;
+    // When it has got a second name since, nothing may take its place any more.
+    return found !== undefined && now.dev === found.dev && now.ino === found.ino && now.size === found.size && now.mtimeMs === found.mtimeMs
+      && now.nlink > 1 === found.nlink > 1;
   } finally {
     closeSync(fd);
   }
@@ -97,7 +100,7 @@ export async function putFile(ctx: MultiWorkspaceContextLike, path: string, { by
   }
   try {
     const name = basename(target.realPath);
-    await putWholeIn(folder, name, bytes, () => {
+    await saveIn(folder, name, bytes, () => {
       signal.throwIfAborted();
       if (!isAnyway && !isAsFound(found, folder, name)) throw new ChangedMeanwhile(label);
     });

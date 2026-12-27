@@ -1,9 +1,10 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
+import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   loadedRowsOf,
   PANEL_TABLE_ROWS,
   panelWithRows,
   pluginLoadAction,
+  pluginMessageIn,
   pluginStateSentence,
   programCommandSummary,
   type PanelRowsAnswer,
@@ -11,18 +12,11 @@ import {
   type ProgramCommands,
 } from '@goodvibes/contracts';
 import {
-  extractPluginPanelsFromList,
   loadedPluginText,
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
 } from '../../plugin-command.ts';
-import {
-  formatPluginNotifyLine,
-  formatPluginPromptLines,
-  parsePluginChangedEvent,
-  parsePluginNotifyEvent,
-  parsePluginPromptEvent,
-} from '../../plugin-ui-events.ts';
+import { formatPluginNotifyLine } from '../../plugin-ui-events.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import { doneNotice, failedNotice, failure, isFailure } from '../modals/notice.ts';
 import {
@@ -37,17 +31,17 @@ import {
 } from '../modals/plugins-panels.ts';
 import { followSelectedLog, handleLogKey, openLog } from '../plugin-log.ts';
 import {
-  appendTextToTranscript,
   showNote,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
   type TuiSessionState,
 } from '../tui-state.ts';
+import { pressedInLine, typedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from '../below-chat.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
-const MAX_PLUGIN_STATUS_SLOTS = 16;
-const MAX_PLUGIN_WIDGET_SLOTS = 8;
+type PanelsModal = Extract<ActiveWorkspaceModal, { kind: 'panels' }>;
 
 function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefined): PluginModalEntry[] {
   const rawPlugins = res && Array.isArray(res['plugins']) ? (res['plugins'] as unknown[]) : [];
@@ -120,7 +114,8 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
 
 /** The installed bundles with the trust they have now; what is noted at the install says "untrusted" for ever. */
 async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSummaryEntry[]> {
-  if (tui.deps.sshActive) return [];
+  // Only told where everything may be done
+  if (tui.deps.sshActive || tui.client.getState().rights) return [];
   const res = await tui.client
     .call<{
       readonly bundles?: ReadonlyArray<{
@@ -131,8 +126,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly runtimeState?: string;
         readonly runtimeReason?: string;
       }>;
-    }>('plugins.bundles.list', {})
-    .catch(() => null);
+    }>('plugins.bundles.list', {});
   return (Array.isArray(res?.bundles) ? res.bundles : []).map((b) => ({
     id: b.id,
     version: b.version,
@@ -186,55 +180,41 @@ export async function refreshPluginCommandsLive(
 export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   readonly plugins: PluginModalEntry[];
   readonly bundles: PluginBundleSummaryEntry[];
-  /** Why the plugins could not be read. */
+  /** Why one of the two could not be read. */
   readonly problem?: string | undefined;
 }> {
-  let problem: string | undefined;
+  const problems: string[] = [];
+  const failed = (what: string) => (err: unknown): undefined => {
+    problems.push(failure(whyNotLoaded(err), `${what} could not be loaded`));
+  };
   const [statusRes, bundles] = await Promise.all([
     tui.client
       .call<Record<string, unknown>>('plugins.status', {})
       .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
-      .catch((err: unknown) => {
-        problem = failure(whyNotLoaded(err), 'The plugins could not be loaded');
-        return null;
-      }),
-    loadBundleSummaries(tui),
+      .catch(failed('The plugins')),
+    loadBundleSummaries(tui).catch(failed('The bundles')),
   ]);
-  return { plugins: parsePluginsStatusPayload(statusRes), bundles, problem };
+  return { plugins: parsePluginsStatusPayload(statusRes), bundles: bundles ?? [], problem: problems[0] };
 }
 
-export async function loadPanelsList(tui: TuiSessionState): Promise<PluginPanelModalEntry[]> {
+async function loadPanelsList(tui: TuiSessionState): Promise<{
+  readonly panels: PluginPanelModalEntry[];
+  /** Why they could not be read. */
+  readonly problem?: string | undefined;
+}> {
   try {
-    const res = await tui.client.call<{
-      readonly panels?: ReadonlyArray<{
-        readonly pluginId?: string;
-        readonly panelId?: string;
-        readonly id?: string;
-        readonly title?: string;
-        readonly hasActions?: boolean;
-      }>;
+    const { panels } = await tui.client.call<{
+      readonly panels: ReadonlyArray<{ readonly pluginId: string; readonly panelId: string; readonly title?: string; readonly hasActions?: boolean }>;
     }>('plugins.listPanels', {});
-    if (Array.isArray(res?.panels)) {
-      const out: PluginPanelModalEntry[] = [];
-      for (const p of res.panels) {
-        const id = (p.panelId ?? p.id ?? '').trim();
-        if (!id) continue;
-        const pluginId = (p.pluginId ?? '').trim();
-        const bareId = pluginId && id.startsWith(`${pluginId}:`) ? id.slice(pluginId.length + 1) : id;
-        out.push({
-          pluginId,
-          id: bareId,
-          title: (p.title ?? bareId).trim() || bareId,
-          hasActions: Boolean(p.hasActions),
-        });
-      }
-      return out;
-    }
-  } catch {
-    // Fall back to `plugins.list` when daemon does not expose `plugins.listPanels`
+    return {
+      panels: panels.map(({ pluginId, panelId, title, hasActions }) => {
+        const bareId = panelId.startsWith(`${pluginId}:`) ? panelId.slice(pluginId.length + 1) : panelId;
+        return { pluginId, id: bareId, title: title?.trim() || bareId, hasActions: Boolean(hasActions) };
+      }),
+    };
+  } catch (err) {
+    return { panels: [], problem: failure(whyNotLoaded(err), 'The pages of plugins could not be loaded') };
   }
-  const listRes = await tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null);
-  return extractPluginPanelsFromList(listRes);
 }
 
 function seedPanelFormValues(rendered: RenderedPluginPanelData | null): Record<string, string | boolean> {
@@ -384,7 +364,7 @@ export async function openPanelsWorkspaceModal(
   actions: TuiSessionActions,
   isStaleOpen: () => boolean,
 ): Promise<void> {
-  const panels = await loadPanelsList(tui);
+  const { panels, problem } = await loadPanelsList(tui);
   if (isStaleOpen()) return;
   const wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }> = {
     kind: 'panels',
@@ -396,6 +376,7 @@ export async function openPanelsWorkspaceModal(
     selectedActionIndex: 0,
     formEditing: false,
     formValues: {},
+    statusNotice: problem,
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
@@ -428,8 +409,9 @@ export async function refreshActivePluginModal(
   if (wm.kind === 'panels') {
     const prevSelected = wm.panels[wm.selectedPanelIndex];
     const prevKey = prevSelected ? getPanelKey(prevSelected) : undefined;
-    const panels = await loadPanelsList(tui);
+    const { panels, problem } = await loadPanelsList(tui);
     if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+    if (problem) return problem;
     wm.panels = panels;
     if (panels.length === 0) {
       wm.selectedPanelIndex = 0;
@@ -701,15 +683,49 @@ function pluginSaid({ message, result }: Record<string, unknown>): string | unde
   return said === undefined ? undefined : sanitizeDisplayText(said.trim());
 }
 
+/** The text field that takes what is typed. */
+function selectedText(wm: PanelsModal): string | undefined {
+  const targets = extractPanelInteractiveTargets(wm.renderedPanel);
+  const target = targets[Math.max(0, Math.min(targets.length - 1, wm.selectedActionIndex))];
+  if (target?.kind !== 'form-field' || target.fieldIndex === undefined) return undefined;
+  const field = wm.renderedPanel?.structured?.form?.fields[target.fieldIndex];
+  return field && field.kind !== 'toggle' && field.kind !== 'select' ? target.id : undefined;
+}
+
+function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, change: (text: string) => string): boolean {
+  const name = selectedText(wm);
+  if (name === undefined) return false;
+  const before = wm.formValues[name];
+  wm.formEditing = true;
+  wm.formValues[name] = change(typeof before === 'string' ? before : '');
+  actions.renderNow();
+  return true;
+}
+
+export const typeInPanel = (actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, text: string): boolean =>
+  changeText(actions, wm, typedInLine(wm, text));
+
+/** The pages whose plugin is still doing what was pressed last. */
+const running = new WeakMap<TuiSessionState, Set<string>>();
+
 function invokePanelActionAndRefresh(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  wm: PanelsModal,
   panelKey: string,
   actionId: string,
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
+  const page = `${hostGen}:${panelKey}`;
+  const pages = running.get(tui) ?? new Set();
+  running.set(tui, pages);
+  if (pages.has(page)) {
+    wm.statusNotice = 'The plugin still works on what you pressed before.';
+    actions.renderNow();
+    return;
+  }
+  pages.add(page);
   wm.statusNotice = 'Waiting for the plugin…';
   actions.renderNow();
   void tui.client
@@ -724,10 +740,16 @@ function invokePanelActionAndRefresh(
       renderSelectedPluginPanel(tui, actions, wm, true);
     })
     .catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      if (tui.activeWorkspaceModal !== wm) {
+        const page = wm.panels.find((panel) => getPanelKey(panel) === panelKey);
+        sayBelowChat(tui, actions.renderNow, sanitizeDisplayText(whyNotDone(`${page?.title || page?.id || 'The page of a plugin'}: it did not work`, err)), SAID_ELSEWHERE_MS);
+        return;
+      }
       wm.statusNotice = sanitizeDisplayText(failure(err, 'It did not work'));
       actions.renderNow();
-    });
+    })
+    .finally(() => pages.delete(page));
 }
 
 export function handlePanelsModalKey(
@@ -749,20 +771,8 @@ export function handlePanelsModalKey(
       actions.renderNow();
       return;
     }
-    if (focusedTarget?.kind === 'form-field') {
-      const cur = typeof wm.formValues[focusedTarget.id] === 'string'
-        ? (wm.formValues[focusedTarget.id] as string)
-        : '';
-      if (ev.name === 'backspace') {
-        wm.formValues[focusedTarget.id] = deleteLastCodePoint(cur);
-        actions.renderNow();
-        return;
-      }
-      if (ev.char && !ev.ctrl && !ev.alt) {
-        wm.formValues[focusedTarget.id] = cur + ev.char;
-        actions.renderNow();
-      }
-    }
+    const press = pressedInLine(wm, ev);
+    if (press) changeText(actions, wm, press);
     return;
   }
 
@@ -829,6 +839,8 @@ export function handlePanelsModalKey(
     return;
   }
 
+  if (ev.name === 'backspace' && changeText(actions, wm, (text) => pressedInLine(wm, ev)?.(text) ?? text)) return;
+  if (ev.char && !ev.ctrl && !ev.alt && ev.name !== 'return' && ev.name !== 'enter' && typeInPanel(actions, wm, ev.char)) return;
   if (ev.name === 'space' && focusedTarget?.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
     const field = formFields[focusedTarget.fieldIndex];
     if (field?.kind === 'toggle') {
@@ -915,37 +927,14 @@ export function handlePluginsPanelsMouseHit(
   return false;
 }
 
-function setBoundedMapSlot(map: Map<string, string>, key: string, value: string, maxSize: number): void {
-  const safe = sanitizeDisplayText(value).trim();
-  if (!safe) {
-    map.delete(key);
-    return;
-  }
-  if (!map.has(key) && map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, safe);
-}
-
-/**
- * Handle `plugin.changed`, `plugin.notify` (including `kind: 'status'` and `kind: 'widget'`),
- * and `plugin.prompt` daemon broadcast events.
- */
+/** When a plugin changed or says something. What plugins ask and show is in the client's state. */
 export function handlePluginDaemonEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  rawEvent: unknown,
+  event: { readonly type: string },
   noteId?: string,
 ): boolean {
-  const pluginChanged = parsePluginChangedEvent(rawEvent);
-  if (pluginChanged) {
-    if (pluginChanged.hasEnded) {
-      const prefix = `${pluginChanged.pluginId}:`;
-      for (const slots of [tui.pluginStatusItems, tui.pluginWidgets]) {
-        for (const key of slots.keys()) if (key.startsWith(prefix)) slots.delete(key);
-      }
-    }
+  if (event.type === 'plugin.changed') {
     void actions.refreshPluginCommands?.();
     void actions.refreshOpenModelList?.();
     void refreshActivePluginModal(tui, actions);
@@ -953,39 +942,11 @@ export function handlePluginDaemonEvent(
     return true;
   }
 
-  const pluginNotify = parsePluginNotifyEvent(rawEvent);
-  if (pluginNotify) {
-    if (pluginNotify.kind === 'status') {
-      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'default'}`;
-      setBoundedMapSlot(tui.pluginStatusItems, slotKey, pluginNotify.message, MAX_PLUGIN_STATUS_SLOTS);
-      actions.renderNow();
-      return true;
-    }
-    if (pluginNotify.kind === 'widget') {
-      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'widget'}`;
-      setBoundedMapSlot(tui.pluginWidgets, slotKey, pluginNotify.message, MAX_PLUGIN_WIDGET_SLOTS);
-      actions.renderNow();
-      return true;
-    }
-    const line = formatPluginNotifyLine(pluginNotify);
-    showNote(tui, line, pluginNotify.level === 'error', noteId);
-    actions.setTransientStatus(line);
-    actions.renderNow();
-    return true;
-  }
-
-  const pluginPrompt = parsePluginPromptEvent(rawEvent);
-  if (pluginPrompt) {
-    if (!tui.pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
-      tui.pendingPluginPrompts.push(pluginPrompt);
-      if (tui.pendingPluginPrompts.length === 1) {
-        appendTextToTranscript(tui, formatPluginPromptLines(pluginPrompt));
-        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" is waiting for an answer (Enter on an empty line cancels)`);
-        actions.renderNow();
-      }
-    }
-    return true;
-  }
-
-  return false;
+  const said = pluginMessageIn(event);
+  if (!said) return false;
+  const line = formatPluginNotifyLine(said);
+  showNote(tui, line, said.level === 'error', noteId);
+  actions.setTransientStatus(line);
+  actions.renderNow();
+  return true;
 }

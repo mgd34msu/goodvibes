@@ -115,8 +115,13 @@ export interface OnboardingField {
   readonly validationError?: string | undefined;
 }
 
+/** Whether a field is one to type in. */
+export const isTypedField = ({ kind }: OnboardingField): boolean => kind === 'text' || kind === 'masked' || kind === 'modelPicker';
+
 export function buildOnboardingWizardModal(input: {
   readonly topic: OnboardingTopic;
+  /** Where the cursor stands in the text of the selected field. */
+  readonly cursor?: number | undefined;
   readonly fields: readonly OnboardingField[];
   readonly selectedIndex: number;
   readonly cols: number;
@@ -147,7 +152,10 @@ export function buildOnboardingWizardModal(input: {
     else if (f.kind === 'action') displayVal = '▶';
     else if (f.kind === 'masked') displayVal = f.value ? '••••••••' : 'none';
     else displayVal = sanitizeModalInput(String(f.value || 'none'));
+    const value = String(f.value);
     return {
+      ...(idx === clamped && f.value && isTypedField(f)
+        ? { typed: { text: f.kind === 'masked' ? '•'.repeat(value.length) : value, cursor: input.cursor ?? value.length } } : {}),
       mark: f.dirty ? '◇' : undefined,
       markFg: tokens.warning,
       label: f.label,

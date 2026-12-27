@@ -3,6 +3,8 @@ import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   getEventDomain,
+  MAY_ONLY,
+  notAllowed,
   type AgentRunRecord,
   type ApprovalRecord,
   type DriverStatusRecord,
@@ -217,12 +219,6 @@ export type RpcAuthDecision =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: RpcAuthDenialCode; readonly message: string };
 
-const denyRpcAuth = (code: RpcAuthDenialCode, message: string): RpcAuthDecision => ({
-  ok: false,
-  code,
-  message,
-});
-
 export function isOwnerPrincipal(principal: AuthPrincipal | undefined): boolean {
   return principal?.kind === 'owner';
 }
@@ -361,15 +357,32 @@ export function isPrincipalAllowedProject(
   return true;
 }
 
+/** Why GoodVibes refuses something to one that may not do everything, for the person who reads it there. */
+export function whyNot(principal: AuthPrincipal | undefined): string {
+  if (!principal || (isHostAdminPrincipal(principal) && !principal.sessionId)) return MAY_ONLY.onlyThere;
+  if (isPeerPrincipal(principal)) return MAY_ONLY.ofOtherComputer;
+  if (principal.kind === 'guest') return principal.role === 'view' ? 'This link only shows one chat.' : 'This link is for one chat only.';
+  if (principal.sessionId) return MAY_ONLY.oneChat;
+  if (principal.kind === 'owner') return MAY_ONLY.onlyThere;
+  if (principal.kind === 'user') {
+    if (principal.role === 'viewer') return MAY_ONLY.read;
+    return principal.role === 'participant' ? 'This connection may only read, and write in rooms.' : MAY_ONLY[limitedRightsOf(principal)];
+  }
+  const may = principal.scopes.includes('session:write') || principal.scopes.includes('*')
+    ? 'This device may only use the chats.'
+    : principal.scopes.includes('session:read') ? 'This device may only read the chats.' : 'This device may not do this.';
+  return `${may} Do it on the computer GoodVibes runs on, or pair the device again and let it do everything.`;
+}
+
+/** Why it can't have to do with a chat or a project that isn't among its own. */
+export const whyNotThat = (principal: AuthPrincipal | undefined): string =>
+  principal?.kind === 'user' && !principal.sessionId ? MAY_ONLY.projects : whyNot(principal);
+
 export function assertPrincipalCanAccessSession(
   principal: AuthPrincipal | undefined,
   session: Pick<SessionRecord, 'id' | 'projectId'> | null | undefined,
-  actionLabel = 'access session',
 ): void {
-  if (!principal || !session) return;
-  if (!isPrincipalAllowedSession(principal, session)) {
-    throw new Error(`Forbidden: principal "${toPrincipalKey(principal)}" cannot ${actionLabel} "${session.id}"`);
-  }
+  if (principal && session && !isPrincipalAllowedSession(principal, session)) throw notAllowed(whyNotThat(principal));
 }
 
 export function getPrincipalAllowedSessionIds(
@@ -473,59 +486,32 @@ export function authorizePrincipalRpc(
   hasPasskeyRegOffer?: (deviceId: string) => boolean,
 ): RpcAuthDecision {
   const policy = resolveRpcAuthPolicy(method, reg);
+  const deny = (code: RpcAuthDenialCode, message = whyNot(principal)): RpcAuthDecision => ({ ok: false, code, message });
 
   if (principal.kind === 'owner') {
     if (principal.sessionId) {
-      if (!policy) {
-        return denyRpcAuth('FORBIDDEN_UNCLASSIFIED_RPC', `Unclassified RPC "${method}" denied (no authPolicy registered)`);
-      }
-      if ((policy.sessionScoped ?? 'forbidden') === 'forbidden') {
-        return denyRpcAuth('FORBIDDEN_SESSION_SCOPED', `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`);
-      }
+      if (!policy) return deny('FORBIDDEN_UNCLASSIFIED_RPC');
+      if ((policy.sessionScoped ?? 'forbidden') === 'forbidden') return deny('FORBIDDEN_SESSION_SCOPED');
     }
     return { ok: true };
   }
 
-  if (!policy) {
-    return denyRpcAuth(
-      'FORBIDDEN_UNCLASSIFIED_RPC',
-      `Unclassified RPC "${method}" denied for "${toPrincipalKey(principal)}" (no authPolicy registered)`,
-    );
-  }
-
-  if (policy.access === 'owner-only') {
-    return denyRpcAuth(
-      'FORBIDDEN_OWNER_ONLY',
-      `This can only be done on the computer GoodVibes runs on ("${method}" is owner-only).`,
-    );
-  }
+  if (!policy) return deny('FORBIDDEN_UNCLASSIFIED_RPC');
+  if (policy.access === 'owner-only') return deny('FORBIDDEN_OWNER_ONLY', MAY_ONLY.onlyThere);
 
   if (principal.kind === 'guest') {
-    if (policy.access === 'admin') {
-      return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Guest share "${principal.shareId}" cannot invoke admin RPC "${method}"`);
-    }
+    if (policy.access === 'admin') return deny('FORBIDDEN_ADMIN_REQUIRED');
     const allowedSet =
       principal.role === 'participate'
         ? GUEST_PARTICIPATE_RPC_METHODS
         : principal.role === 'comment'
           ? GUEST_COMMENT_RPC_METHODS
           : GUEST_VIEW_RPC_METHODS;
-    if (!allowedSet.has(method)) {
-      return denyRpcAuth(
-        'FORBIDDEN_MISSING_SCOPE',
-        `Guest share "${principal.shareId}" with role "${principal.role}" is not permitted to invoke "${method}"`,
-      );
-    }
-    return { ok: true };
+    return allowedSet.has(method) ? { ok: true } : deny('FORBIDDEN_MISSING_SCOPE');
   }
 
   if (principal.kind === 'user') {
-    if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') {
-      return denyRpcAuth(
-        'FORBIDDEN_SESSION_SCOPED',
-        `Session-scoped user "${principal.userId}" cannot invoke "${method}"`,
-      );
-    }
+    if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') return deny('FORBIDDEN_SESSION_SCOPED');
     if (principal.role === 'admin' && principal.workspaceIds === undefined) {
       return { ok: true };
     }
@@ -533,48 +519,20 @@ export function authorizePrincipalRpc(
       if (WORKSPACE_SCOPED_ADMIN_ALLOWED_METHODS.has(method)) {
         return { ok: true };
       }
-      if (policy.access === 'admin') {
-        return denyRpcAuth(
-          'FORBIDDEN_ADMIN_REQUIRED',
-          `Workspace-scoped admin user "${principal.userId}" cannot invoke host-global admin RPC "${method}"`,
-        );
-      }
-      if (USER_NON_ADMIN_DENIED_PREFIXES.some((prefix) => method.startsWith(prefix))) {
-        return denyRpcAuth(
-          'FORBIDDEN_MISSING_SCOPE',
-          `Workspace-scoped admin user "${principal.userId}" cannot invoke host/privileged RPC "${method}"`,
-        );
-      }
+      if (policy.access === 'admin') return deny('FORBIDDEN_ADMIN_REQUIRED');
       const requiredScopes = policy.requiredScopes ?? [];
-      if (requiredScopes.length === 0) {
-        return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `User "${principal.userId}" denied "${method}" (empty requiredScopes policy)`);
-      }
-      for (const required of requiredScopes) {
-        if (!WORKSPACE_SCOPED_ADMIN_SCOPES.has(required)) {
-          return denyRpcAuth(
-            'FORBIDDEN_MISSING_SCOPE',
-            `Workspace-scoped admin user "${principal.userId}" lacks host "${required}" scope required for "${method}"`,
-          );
-        }
-      }
-      return { ok: true };
+      return USER_NON_ADMIN_DENIED_PREFIXES.some((prefix) => method.startsWith(prefix))
+        || requiredScopes.length === 0
+        || !requiredScopes.every((required) => WORKSPACE_SCOPED_ADMIN_SCOPES.has(required))
+        ? deny('FORBIDDEN_MISSING_SCOPE')
+        : { ok: true };
     }
-    if (policy.access === 'admin') {
-      return denyRpcAuth(
-        'FORBIDDEN_ADMIN_REQUIRED',
-        `User "${principal.userId}" (role="${principal.role}") lacks admin role required for "${method}"`,
-      );
-    }
+    if (policy.access === 'admin') return deny('FORBIDDEN_ADMIN_REQUIRED');
     const deniedPrefixes =
       principal.role === 'viewer' || principal.role === 'participant'
         ? USER_VIEWER_DENIED_PREFIXES
         : USER_NON_ADMIN_DENIED_PREFIXES;
-    if (deniedPrefixes.some((prefix) => method.startsWith(prefix))) {
-      return denyRpcAuth(
-        'FORBIDDEN_MISSING_SCOPE',
-        `User "${principal.userId}" (role="${principal.role}") cannot invoke host/privileged RPC "${method}"`,
-      );
-    }
+    if (deniedPrefixes.some((prefix) => method.startsWith(prefix))) return deny('FORBIDDEN_MISSING_SCOPE');
     if (
       principal.role === 'participant'
       && (
@@ -590,61 +548,30 @@ export function authorizePrincipalRpc(
     }
     const scopes = userRoleScopes(principal.role);
     const requiredScopes = policy.requiredScopes ?? [];
-    if (requiredScopes.length === 0) {
-      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `User "${principal.userId}" denied "${method}" (empty requiredScopes policy)`);
-    }
-    for (const required of requiredScopes) {
-      if (!scopes.has(required)) {
-        return denyRpcAuth(
-          'FORBIDDEN_MISSING_SCOPE',
-          `User "${principal.userId}" (role="${principal.role}") lacks "${required}" scope required for "${method}"`,
-        );
-      }
-    }
-    return { ok: true };
+    return requiredScopes.length > 0 && requiredScopes.every((required) => scopes.has(required))
+      ? { ok: true }
+      : deny('FORBIDDEN_MISSING_SCOPE');
   }
 
   // Paired device / peer link
-  if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') {
-    return denyRpcAuth(
-      'FORBIDDEN_SESSION_SCOPED',
-      `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`,
-    );
-  }
-  if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) {
-    return denyRpcAuth('FORBIDDEN_PEER_DENIED', `Peer link "${principal.deviceId}" is not permitted to invoke "${method}"`);
-  }
+  if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') return deny('FORBIDDEN_SESSION_SCOPED');
+  if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) return deny('FORBIDDEN_PEER_DENIED');
   // A device adds a passkey only through the WebAuthn ceremony and only when it was offered one;
   // admin scope gives it neither.
-  if (method === 'stepup.credentials.register') {
-    return denyRpcAuth(
-      'FORBIDDEN_OWNER_ONLY',
-      `Paired device "${principal.deviceId}" must register a passkey with stepup.registration.begin and stepup.registration.complete`,
-    );
-  }
+  if (method === 'stepup.credentials.register') return deny('FORBIDDEN_OWNER_ONLY', MAY_ONLY.onlyThere);
   if (PASSKEY_OFFER_RPC_METHODS.has(method)) {
     return principal.peerCeiling === undefined && hasPasskeyRegOffer?.(principal.deviceId) === true
       ? { ok: true }
-      : denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" has no passkey registration offer`);
+      : deny('FORBIDDEN_MISSING_SCOPE', MAY_ONLY.noPasskeyOffer);
   }
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
-  const lacks = (scope: string): string =>
-    `This device was paired without full rights: it lacks "${scope}" scope required for "${method}". Do it on the computer GoodVibes runs on, or pair the device again and allow admin actions.`;
   // Of a linked computer only what it may use comes this far, and its own scopes decide about that
-  if (policy.access === 'admin' && principal.peerCeiling === undefined) {
-    return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', lacks('admin'));
-  }
+  if (policy.access === 'admin' && principal.peerCeiling === undefined) return deny('FORBIDDEN_ADMIN_REQUIRED');
   const requiredScopes = policy.requiredScopes ?? [];
-  if (requiredScopes.length === 0) {
-    return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" denied "${method}" (empty requiredScopes policy)`);
-  }
-  for (const required of requiredScopes) {
-    if (!scopes.has(required) && !(scopes.has('*') && (required === 'session:read' || required === 'session:write'))) {
-      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', lacks(required));
-    }
-  }
-  return { ok: true };
+  const isHeld = (required: string): boolean =>
+    scopes.has(required) || (scopes.has('*') && (required === 'session:read' || required === 'session:write'));
+  return requiredScopes.length > 0 && requiredScopes.every(isHeld) ? { ok: true } : deny('FORBIDDEN_MISSING_SCOPE');
 }
 
 /** For the apps, as `authorizePrincipalRpc` decides about one that may not do everything. */
@@ -929,6 +856,7 @@ export function sanitizeEventEnvelopeForPrincipal(
       // What it says depends on the pieces around it: see `CleanedReplies`.
       return { ...envelope, event: { ...sanitizedEvent, delta: '' } };
     case 'turn.tool_result':
+    case 'turn.files':
     case 'queue.edited':
       return { ...envelope, event: cleanWithFiles(sanitizedEvent, effectiveCtx) };
     case 'queue.enqueued':
@@ -1046,7 +974,7 @@ export function buildFleetReadFilterForPrincipal(
     principalKey: principal ? toPrincipalKey(principal) : 'owner',
     ...(principal?.sessionId ? { sessionId: principal.sessionId } : {}),
     ...(allowedSessionIds !== undefined ? { allowedSessionIds } : {}),
-    ...(isRestricted ? { redactText: (text: string) => redactExportText(text, effectiveCtx) } : {}),
+    ...(isRestricted ? { redactText: (text: string) => redactExportText(text, effectiveCtx), whyNot: whyNot(principal) } : {}),
   };
 }
 

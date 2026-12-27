@@ -34,7 +34,7 @@ describe('calendar dates', () => {
   test('an all-day event is on its own date in every time zone, and still is after an export and import', async () => {
     const store = new CalendarStore(new Database(':memory:'));
     await store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
-    const exported = store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
+    const { ics: exported } = await store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
     const again = new CalendarStore(new Database(':memory:'));
     await again.importIcs(exported, 'imported', true);
     // Midnight to midnight on January 2, 3 and 4 in each zone.
@@ -214,6 +214,34 @@ describe('calendar dates', () => {
       expect(await account.remove()).toBe(true);
       expect([name, ...titles()]).toEqual([name, 'File', 'Own']);
     }
+  });
+
+  test('a month long ago is read once when it is looked at, and a sync of the time around today removes nothing of it', async () => {
+    const secrets = new Map<string, string>();
+    const asked: string[] = [];
+    const old = { id: 'old', summary: 'Old', start: { dateTime: '2015-03-05T09:00:00Z' }, end: { dateTime: '2015-03-05T10:00:00Z' } };
+    const store = new CalendarStore(new Database(':memory:'), {
+      secretStore: { get: (key) => secrets.get(key), set: (key, value) => { secrets.set(key, value); }, delete: (key) => secrets.delete(key) },
+      fetchImpl: Object.assign(async (url: unknown) => {
+        const { pathname, searchParams } = new URL(String(url));
+        if (pathname.endsWith('/calendarList')) return Response.json({ items: [{ id: 'me@example.test', summary: 'Me', primary: true }] });
+        asked.push(pathname);
+        const [from, to] = [searchParams.get('timeMin'), searchParams.get('timeMax')];
+        return Response.json({ items: from !== null && from < old.end.dateTime && (to === null || to > old.start.dateTime) ? [old] : [] });
+      }, { preconnect: fetch.preconnect }),
+    });
+    const { id } = store.accounts.registerAccount({ label: 'Mine', provider: 'google-oauth', emailOrUser: 'me@example.test', credentials: { accessToken: 'stand-in' } });
+    await store.syncAccount('google-oauth', id);
+    const march = ['2015-03-01T00:00:00.000Z', '2015-03-31T23:59:59.999Z'] as const;
+    const titles = (): string[] => store.range(...march).map((ev) => ev.title);
+    expect([await store.isTimeMissing(CalendarStore.stretchOf(...march)), ...titles()]).toEqual([true]);
+    expect(await store.readTime(CalendarStore.stretchOf(...march), 500)).toEqual([]);
+    expect(titles()).toEqual(['Old']);
+    asked.length = 0;
+    expect(await store.isTimeMissing(CalendarStore.stretchOf(...march))).toBe(false);
+    expect(asked).toEqual([]);
+    await store.syncAccount('google-oauth', id);
+    expect(titles()).toEqual(['Old']);
   });
 
   test('a large feed is stored to its last event and loses what is gone, and one that is too large changes nothing', async () => {

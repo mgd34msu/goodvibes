@@ -1,7 +1,7 @@
 /**
  * Moves chats with their agents, files and folders to other computers. What is large goes while the chat can still be
- * used here, and only what is left at the end holds it up. What was packed here is kept until the chat is there, as is
- * what has arrived, so that a move that broke off goes on from where it was.
+ * used here, and only what is left at the end holds it up. What was packed of its repositories is kept until the chat is
+ * there, as is what has arrived, so that a move that broke off goes on from where it was.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isUnknownMethod } from '@goodvibes/client-runtime';
 import { RefusedThereError } from '@goodvibes/client-runtime/other-service';
-import { StoppedError, type RpcCall } from '@goodvibes/contracts';
+import { noSuchChat, StoppedError, type RpcCall } from '@goodvibes/contracts';
 import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { withKeyedLock } from './auth-principals.ts';
@@ -29,6 +29,7 @@ import {
 } from './handoff-folders.ts';
 import { chatForOlder } from './handoff-older.ts';
 import { FileGoneError, NoConnectionError, OtherComputer, whyNotTaken, type PlaceOfComputer, type Sending } from './other-computer.ts';
+import { whyNotIdle } from './turn-driver.ts';
 
 /** The chats that wait to be moved or are on their way, for the screen to show and for the next start to clear. */
 const MOVING_KEY = 'handoff.waiting';
@@ -73,6 +74,8 @@ export interface ChatMoves {
   readonly move: (move: ChatMove, call?: RpcCall) => { readonly waits: boolean; readonly moved: Promise<MovedChat> };
   /** Leaves the chat here. False when it does not move, or is there already. */
   readonly cancel: (sessionId: string) => boolean;
+  /** Removes what was packed for chats that are not here any more, and for moves that nobody has tried again for long. */
+  readonly removeGivenUp: () => Promise<void>;
 }
 
 /** What the screen shows of a move. */
@@ -126,6 +129,20 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
   const shutdown = daemon.daemonShutdownAbort.signal;
   const moves = new Map<string, Moving>();
   const packedDir = join(dataDir, 'handoffs');
+  const linesFile = (folder: string): string => join(folder, 'chat.jsonl');
+
+  /** Leaves of a chat that doesn't move only what the next try can go on from: the chat itself is written anew each time. */
+  const tidy = async (sessionId: string): Promise<void> => {
+    if (moves.has(sessionId) || sink.isClosed()) return;
+    const folder = join(packedDir, sessionId);
+    const touched = (await stat(folder).catch(() => undefined))?.mtimeMs;
+    if (touched === undefined || moves.has(sessionId) || sink.isClosed()) return;
+    if (!sink.getSession(sessionId) || Date.now() - touched > GIVEN_UP_AFTER_MS) await removeTree(folder);
+    else await rm(linesFile(folder), { force: true });
+  };
+  const removeGivenUp = async (): Promise<void> => {
+    for (const sessionId of await readdir(packedDir).catch(() => [])) await tidy(sessionId);
+  };
 
   const note = (sessionId: string, text: string, tone: 'plain' | 'error' = 'plain'): void => {
     if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `${MOVE_NOTE}${randomUUID()}`, text, tone });
@@ -149,9 +166,9 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
 
   const assertCanMove = (sessionId: string): void => {
     const session = sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (!session) throw noSuchChat();
     if (session.status === 'closed' || session.status === 'suspended') {
-      throw new Error(`Cannot hand off session "${sessionId}" while status is "${session.status}"`);
+      throw new Error(whyNotIdle(session));
     }
   };
 
@@ -236,7 +253,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const { signal } = moving.stop;
     const sessions = handoffTree(sink.listSessions(), sessionId);
     const root = sessions[0];
-    if (!root) throw new Error(`Session not found: ${sessionId}`);
+    if (!root) throw noSuchChat();
     const described = await describeHandoffFolders(daemon, sessions, { includeGit });
     signal.throwIfAborted();
 
@@ -275,9 +292,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       packed.set(repository.key, result.packed);
       bundles.set(repository.key, result.bundles);
     }
-    const lines = join(folder, 'chat.jsonl');
-    await rm(lines, { force: true });
-    const chat = await writeChat(daemon, { sessions, targetProjectId, ...foldersToWrite(described, packed, bundles) }, lines, { isWhole: false, signal });
+    const chat = await writeChat(daemon, { sessions, targetProjectId, ...foldersToWrite(described, packed, bundles) }, linesFile(folder), { isWhole: false, signal });
     const left = await other.send([...chat.files, chat.file], { until: until?.(), onSending: (sending: Sending) => show(moving, sending) }).catch((err: unknown) => {
       // It was deleted in the chat in the meantime. The next round goes without it.
       if (err instanceof FileGoneError) return [chat.file];
@@ -408,6 +423,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     } finally {
       shutdown.removeEventListener('abort', stop);
       call?.signal.removeEventListener('abort', stop);
+      await tidy(wanted.sessionId).catch(() => {});
     }
   };
 
@@ -431,10 +447,16 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     note(sessionId, `GoodVibes was restarted before this session could move to ${to}. It is still here: send it again.`, 'error');
   }
   keep();
-  void removeGivenUp(packedDir).catch(() => {});
+  sink.subscribe(({ event }) => {
+    if (event.type !== 'session.deleted') return;
+    const moving = moves.get(event.sessionId);
+    if (moving && !moving.isThere) moving.stop.abort(new StoppedError('The session was deleted.'));
+    else void tidy(event.sessionId).catch(() => {});
+  });
 
   return {
     move,
+    removeGivenUp,
     cancel(sessionId) {
       const moving = moves.get(sessionId);
       if (!moving || moving.isThere) return false;
@@ -443,12 +465,4 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       return true;
     },
   };
-}
-
-async function removeGivenUp(packedDir: string): Promise<void> {
-  for (const name of await readdir(packedDir).catch(() => [])) {
-    const folder = join(packedDir, name);
-    const touched = (await stat(folder).catch(() => undefined))?.mtimeMs;
-    if (touched !== undefined && Date.now() - touched > GIVEN_UP_AFTER_MS) await removeTree(folder);
-  }
 }

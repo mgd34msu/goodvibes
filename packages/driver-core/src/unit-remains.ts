@@ -4,20 +4,11 @@
  * can't be ended before that goes on, so it gets a scope of its own and the service is free of it.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { byProgram, endToldPrograms, finishingProcesses, isInUnit, mayEnd, programName, type SayWaiting } from '@goodvibes/sandbox';
+import { byProgram, endToldPrograms, finishingProcesses, isInUnit, mayEnd, programName, takeOver, UNIT_GROUPS, type SayWaiting } from '@goodvibes/sandbox';
 import { KILLED_MS, LOOK_AGAIN_MS } from './program-remains.ts';
 import { runCommand } from './run-command.ts';
-
-/**
- * Where the groups of all units are, and by what name `/proc/<number>/cgroup` lists the group systemd has put a process
- * in. Before systemd 243 (as in Red Hat Enterprise Linux 8), that is one of several trees.
- */
-const GROUPS = existsSync('/sys/fs/cgroup/cgroup.controllers')
-  ? { folder: '/sys/fs/cgroup', name: '' }
-  : { folder: '/sys/fs/cgroup/systemd', name: 'name=systemd' };
 
 /** What a command of systemd says. */
 async function output(argv: readonly string[]): Promise<string> {
@@ -41,7 +32,7 @@ async function propertiesOf<Name extends string>(unit: string, names: readonly N
 
 /** The processes in a group and in those below it, without this one and those that nobody but another user can end. */
 async function processesIn(group: string): Promise<number[]> {
-  const folder = join(GROUPS.folder, group);
+  const folder = join(UNIT_GROUPS.folder, group);
   const files = (await readdir(folder, { recursive: true }).catch(() => [])).filter((name) => /(?:^|\/)cgroup\.procs$/.test(name));
   const lists = await Promise.all(files.map((name) => readFile(join(folder, name), 'latin1').catch(() => '')));
   return lists.flatMap((list) => list.split('\n').filter(Boolean).map(Number)).filter((pid) => pid !== process.pid && mayEnd(pid));
@@ -64,24 +55,12 @@ function signalAll(pids: readonly number[], signal: NodeJS.Signals): void {
   }
 }
 
-/** Run in a new scope, brings a process into it: gets its number, and `GROUPS`. */
-const TAKE_OVER = `
-while IFS=: read -r _ name group; do
-  [ "$name" = "$3" ] && echo "$1" > "$2$group/cgroup.procs" && exit
-done < /proc/self/cgroup
-exit 1`;
-
 /** Gives a process that can't be ended a scope of its own. Returns what it is, or nothing when it is gone since. */
 async function moveOut(pid: number): Promise<string | undefined> {
   try {
     const name = await programName([pid]);
     if (!name) return undefined;
-    // Not by a message to systemd, which could do it as well: that needs a bus, and not every server has one.
-    await output([
-      'systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=goodvibes-left-${randomUUID().slice(0, 8)}.scope`,
-      '--description=Ended by GoodVibes, hangs in the system', '--property=Delegate=yes', '--',
-      '/bin/sh', '-c', TAKE_OVER, 'goodvibes', String(pid), GROUPS.folder, GROUPS.name,
-    ]);
+    await output(takeOver(String(pid), 'Ended by GoodVibes, hangs in the system', `--unit=goodvibes-left-${randomUUID().slice(0, 8)}.scope`));
     return name;
   } catch {
     return undefined;

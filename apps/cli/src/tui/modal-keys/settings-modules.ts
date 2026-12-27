@@ -12,24 +12,26 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
-import { keepChoice } from '../../limited-rights.ts';
+import { keepChoice, keepOrSay } from '../../limited-rights.ts';
 import { modelNames, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
   filterSettingsEntries,
   isSettingsSidebarVisible,
+  isTypedField,
   ONBOARDING_TOPICS,
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, type ListRow } from '../found-chats.ts';
+import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { openChat } from '../open-chat.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
@@ -209,8 +211,10 @@ export function activateSettingsEntry(
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          void keepChoice(tui.client, 'drivers.default', nextChoice).catch(() => {});
           tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
+          void keepOrSay(tui.client, 'drivers.default', nextChoice).then((notKept) => {
+            if (notKept && !tui.closed) tellOutcome(tui, actions, wm, failedNotice, notKept);
+          });
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
@@ -453,13 +457,17 @@ export function handleThemeModalKey(
   if (nav === 'choose') {
     const chosen = wm.themes[wm.selectedIndex];
     actions.closeModal(null);
-    if (chosen) {
-      actions.setThemeId(chosen.id);
-      void keepChoice(tui.client, 'display.theme', chosen.id).catch(() => {});
-      actions.setTransientStatus(`Theme: ${chosen.name}`);
-    }
+    if (chosen) chooseTheme(tui, actions, chosen);
   }
   return;
+}
+
+export function chooseTheme(tui: TuiSessionState, actions: TuiSessionActions, { id, name }: { readonly id: string; readonly name: string }): void {
+  actions.setThemeId(id);
+  actions.setTransientStatus(`Theme: ${name}`);
+  void keepOrSay(tui.client, 'display.theme', id).then((notKept) => {
+    if (notKept && !tui.closed) actions.setTransientStatus(notKept);
+  });
 }
 
 /** Opens a chat of the list. With `--ssh` only those GoodVibes answers itself can be opened. */
@@ -509,6 +517,14 @@ export function handleSessionsModalKey(
     wm.selectedIndex = Math.min(Math.max(0, listed.length - 1), wm.selectedIndex + listStep(ev));
     readMoreFound(tui, actions, wm);
     actions.renderNow();
+    return;
+  }
+  if (ev.name === 'tab') {
+    showArchive(tui, actions, wm, !wm.isArchive);
+    return;
+  }
+  if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {
+    togglePlace(tui, actions, wm, ev.name === 'p' ? 'pinned' : 'archived');
     return;
   }
   if (ev.ctrl && ev.name === 'o') {
@@ -596,6 +612,20 @@ export function loadSetupModels(
     .catch(() => {});
 }
 
+/** Changes the text of the selected field of the setup; `false` when it has none to type. */
+export function typeInSetup(
+  actions: Pick<TuiSessionActions, 'renderNow'>, wm: Extract<ActiveWorkspaceModal, { kind: 'setup' }>, change: (text: string) => string,
+): boolean {
+  const fields = wm.fieldsByTopic[ONBOARDING_TOPICS[wm.topicIndex] ?? 'model'] ?? [];
+  const field = fields[wm.selectedIndex];
+  if (!field || typeof field.value !== 'string' || !isTypedField(field)) return false;
+  wm.pendingYoloConfirm = false;
+  const value = change(field.value);
+  if (value !== field.value) fields[wm.selectedIndex] = { ...field, value, dirty: true, validationError: undefined };
+  actions.renderNow();
+  return true;
+}
+
 export function handleOnboardingModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -606,6 +636,9 @@ export function handleOnboardingModalKey(
   // `setup` (Onboarding Wizard)
   const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
   const fields = wm.fieldsByTopic[topic] ?? [];
+  const press = pressedInLine(wm, ev);
+  // The arrows alone go to another topic.
+  if ((ev.name === 'left' || ev.name === 'right') && (ev.ctrl || ev.alt) && press && typeInSetup(actions, wm, press)) return;
   if (nav === 'move-left' || ev.name === 'left') {
     wm.pendingYoloConfirm = false;
     wm.topicIndex = (wm.topicIndex - 1 + ONBOARDING_TOPICS.length) % ONBOARDING_TOPICS.length;
@@ -663,25 +696,13 @@ export function handleOnboardingModalKey(
         const names = ['auto', ...(wm.modelNames?.names ?? [])];
         const curIdx = names.indexOf(acpSelection(String(f.value)).model ?? 'auto');
         fields[wm.selectedIndex] = { ...f, value: names[(curIdx + 1) % names.length]!, dirty: true, validationError: undefined };
-      } else if (ev.char === ' ' && typeof f.value === 'string' && f.kind === 'text') {
-        fields[wm.selectedIndex] = { ...f, value: `${f.value} `, dirty: true, validationError: undefined };
+      } else if (ev.char === ' ' && f.kind === 'text' && press) {
+        typeInSetup(actions, wm, press);
       }
       actions.renderNow();
     }
-  } else if (ev.name === 'backspace') {
-    const f = fields[wm.selectedIndex];
-    if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-      wm.pendingYoloConfirm = false;
-      fields[wm.selectedIndex] = { ...f, value: deleteLastCodePoint(f.value), dirty: true, validationError: undefined };
-      actions.renderNow();
-    }
-  } else if (ev.char && !ev.ctrl && !ev.alt) {
-    const f = fields[wm.selectedIndex];
-    if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-      wm.pendingYoloConfirm = false;
-      fields[wm.selectedIndex] = { ...f, value: f.value + ev.char, dirty: true, validationError: undefined };
-      actions.renderNow();
-    }
+  } else if (press) {
+    typeInSetup(actions, wm, press);
   } else if (ev.ctrl && ev.name === 's') {
     const allowedDrivers: readonly DriverId[] = tui.deps.sshActive
       ? ['native']
@@ -810,7 +831,9 @@ export function handleOnboardingModalKey(
             },
             onSuccess: () => {
               if (!tui.closed && tui.hostGen === hostGen) {
-                void tui.client.call('settings.set', { key: 'drivers.default', value: driverVal }).catch(() => {});
+                void keepOrSay(tui.client, 'drivers.default', driverVal).then((notKept) => {
+                  if (notKept && !tui.closed) actions.setTransientStatus(notKept);
+                });
               }
             },
           });

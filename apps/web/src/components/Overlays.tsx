@@ -5,8 +5,10 @@ import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalT
 import { noteNewPlace } from '../lib/one-press.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
+import { LongText } from './LongText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
+import { SecretInput } from './SecretInput.tsx';
 import {
   foundText,
   fromService,
@@ -16,6 +18,7 @@ import {
   type ParsedRelayPairingPayload,
   type redeemPairingCodeOverRelay,
 } from '@goodvibes/client-runtime';
+import type { PluginQuestion } from '@goodvibes/contracts';
 import {
   getDaemonBootDiagnostics,
   runLocalDaemon,
@@ -178,6 +181,10 @@ export function CommandPalette(props: {
     movedByKey.current = true;
     setActiveIndex((i) => (i + by + totalItems) % totalItems);
   };
+  // The browser says that the pointer moved also when the list was scrolled under it
+  const pointedAt = (idx: number) => ({ movementX, movementY }: { readonly movementX: number; readonly movementY: number }): void => {
+    if (movementX !== 0 || movementY !== 0) setActiveIndex(idx);
+  };
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
@@ -187,7 +194,7 @@ export function CommandPalette(props: {
           <input
             autoFocus
             className="gv-palette-input"
-            placeholder="Search chats, or find an action"
+            placeholder="Search chats and actions"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -223,7 +230,7 @@ export function CommandPalette(props: {
                   type="button"
                   className={`gv-palette-item ${activeIndex === idx ? 'active' : ''}`}
                   style={activeIndex === idx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onMouseEnter={() => setActiveIndex(idx)}
+                  onPointerMove={pointedAt(idx)}
                   onClick={() => executeIndex(idx)}
                 >
                   <span><strong>{r.title || r.sessionId}</strong>{r.excerpt && <> — <span className="gv-muted">{r.excerpt}</span></>}</span>
@@ -235,7 +242,7 @@ export function CommandPalette(props: {
                   type="button"
                   className={`gv-palette-item ${activeIndex === chats.length ? 'active' : ''}`}
                   style={activeIndex === chats.length ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onMouseEnter={() => setActiveIndex(chats.length)}
+                  onPointerMove={pointedAt(chats.length)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => executeIndex(chats.length)}
                 >
@@ -254,7 +261,7 @@ export function CommandPalette(props: {
                 type="button"
                 className={`gv-palette-item ${activeIndex === globalIdx ? 'active' : ''}`}
                 style={activeIndex === globalIdx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                onMouseEnter={() => setActiveIndex(globalIdx)}
+                onPointerMove={pointedAt(globalIdx)}
                 onClick={() => executeIndex(globalIdx)}
               >
                 <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
@@ -1092,14 +1099,13 @@ export function ConnectionGate(props: {
           )}
           {mode === 'direct' ? (
             <>
-              <input
+              <SecretInput
                 className="gv-input"
                 style={{ width: 150 }}
-                type="password"
                 aria-label="Access token"
                 placeholder="Access token"
                 value={token}
-                onChange={(e) => setToken(e.target.value)}
+                onText={setToken}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') connectDirect();
                 }}
@@ -1333,16 +1339,8 @@ export function ConfirmDialog(props: {
   return renderInModalPortal(modal, portalTarget);
 }
 
-export interface PluginPromptItem {
-  readonly promptId: string;
-  readonly pluginId: string;
-  readonly kind: 'select' | 'confirm' | 'input';
-  readonly prompt: string;
-  readonly choices?: readonly string[] | undefined;
-}
-
 export function PluginPromptModal(props: {
-  readonly prompt: PluginPromptItem | null;
+  readonly prompt: PluginQuestion | null;
   readonly onRespond: (response: {
     readonly promptId: string;
     readonly value?: string | boolean | undefined;
@@ -1389,7 +1387,8 @@ export function PluginPromptModal(props: {
     // The next question stands where the last one was answered.
     if (props.prompt?.kind !== 'input') dialogRef.current?.focus();
     noteNewPlace();
-  }, [props.prompt]);
+    // A connection that is made again brings the same question as another object, and what is typed here stays.
+  }, [props.prompt?.promptId]);
 
   const submitForPrompt = async (
     promptId: string,
@@ -1449,7 +1448,23 @@ export function PluginPromptModal(props: {
             <X size={15} />
           </button>
         </div>
-        <p className="gv-muted" style={{ margin: '0 0 12px', fontSize: 13 }}>{active.prompt}</p>
+        <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12, minHeight: 0, overflow: 'auto' }}>
+          <p className="gv-muted" style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            <LongText key={active.promptId} text={active.prompt} chars={20_000} />
+          </p>
+          {active.kind === 'select' && (active.choices ?? []).map((choice) => (
+            <button
+              key={choice}
+              type="button"
+              className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
+              style={{ flex: 'none', justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+              disabled={submitting}
+              onClick={() => setSelectedChoice(choice)}
+            >
+              {choice}
+            </button>
+          ))}
+        </div>
         {active.kind === 'input' && (
           <input
             autoFocus
@@ -1465,22 +1480,6 @@ export function PluginPromptModal(props: {
               }
             }}
           />
-        )}
-        {active.kind === 'select' && (
-          <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 14 }}>
-            {(active.choices ?? []).map((choice) => (
-              <button
-                key={choice}
-                type="button"
-                className={`gv-btn ${selectedChoice === choice ? 'gv-btn-accent' : ''}`}
-                style={{ justifyContent: 'flex-start' }}
-                disabled={submitting}
-                onClick={() => setSelectedChoice(choice)}
-              >
-                {choice}
-              </button>
-            ))}
-          </div>
         )}
         <div className="gv-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
           <button

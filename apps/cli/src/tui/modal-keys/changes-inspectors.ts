@@ -7,7 +7,6 @@ import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
-  buildSteerMessageFromReviewComments,
   canStopCommit,
   commitViewOf,
   filterBookmarks,
@@ -15,6 +14,7 @@ import {
   measureChangesDiffMaxScroll,
   maxOpenItemScroll,
   measureContextInspectorScroll,
+  withReviewComment,
   type ChangedFileEntry,
   type ChangesViewScope,
   type ResourceInspectorItem,
@@ -27,6 +27,7 @@ import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
 import {
@@ -77,7 +78,6 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
     commentDraft: '',
     commitMode: false,
     commitDraft: '',
-    comments: [],
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
@@ -203,10 +203,11 @@ export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: 
     !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.scope === scope && tui.changesLoadSeq === ticket;
   let files: ChangedFileEntry[] = [];
   let problem: string | undefined;
+  const known = (): readonly ChangedFileEntry[] => (wm.files.length > 0 ? wm.files : wm.reviewedIn?.[scope] ?? []);
   try {
     files = await loadChangesModalFiles(tui, scope);
     // Whether a large file is still as it was reviewed shows only in all of its lines
-    const reviewed = new Set(wm.files.filter((file) => file.reviewed && !file.isCut).map(({ path }) => path));
+    const reviewed = new Set(known().filter((file) => file.reviewed && !file.isCut).map(({ path }) => path));
     if (files.some((file) => file.isCut && reviewed.has(file.path))) {
       files = await Promise.all(files.map((file) => (file.isCut && reviewed.has(file.path)
         ? loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), scope, file)
@@ -216,7 +217,7 @@ export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: 
     problem = describeChangesError(err);
   }
   if (!isCurrent()) return false;
-  const seen = new Map(wm.files.map((file) => [file.path, file]));
+  const seen = new Map(known().map((file) => [file.path, file]));
   const selected = wm.files[wm.selectedIndex]?.path;
   wm.isLoading = false;
   wm.problem = problem;
@@ -255,6 +256,7 @@ export function switchChangesScope(
   wm: ChangesModal,
   nextScope: ChangesViewScope,
 ): void {
+  if (!wm.isLoading) wm.reviewedIn = { ...wm.reviewedIn, [wm.scope]: wm.files.filter((file) => file.reviewed) };
   wm.scope = nextScope;
   wm.files = [];
   wm.problem = undefined;
@@ -373,23 +375,19 @@ export function handleChangesModalKey(
     if (ev.name === 'return') {
       const activeFile = wm.files[wm.selectedIndex];
       if (activeFile && wm.commentDraft.trim()) {
-        wm.comments.push({ path: activeFile.path, comment: wm.commentDraft.trim() });
-        const steerMsg = buildSteerMessageFromReviewComments(wm.comments);
+        const message = withReviewComment(tui.composer.getDisplayText(), stripAllAnsi(activeFile.path), wm.commentDraft.trim());
         wm.commentMode = false;
         wm.commentDraft = '';
         actions.closeModal(null);
-        tui.composer.setValue(stripAllAnsi(steerMsg));
-        actions.setTransientStatus('Your comments stand in the message now. Enter sends it.');
+        tui.composer.setValue(message);
+        actions.setTransientStatus('Your comment stands in the message now. Enter sends it.');
         actions.renderNow();
         return;
       }
       wm.commentMode = false;
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.commentDraft = deleteLastCodePoint(wm.commentDraft);
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.commentDraft += ev.char;
+    } else {
+      wm.commentDraft = pressedInLine(wm, ev)?.(wm.commentDraft) ?? wm.commentDraft;
       actions.renderNow();
     }
     return;
@@ -413,11 +411,8 @@ export function handleChangesModalKey(
       }
       if (msg) startCommit(tui, actions, wm, msg);
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.commitDraft = deleteLastCodePoint(wm.commitDraft);
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.commitDraft += ev.char;
+    } else {
+      wm.commitDraft = pressedInLine(wm, ev)?.(wm.commitDraft) ?? wm.commitDraft;
       actions.renderNow();
     }
     return;
@@ -564,12 +559,13 @@ export function handleChangesModalKey(
         const rawEditor = (process.env['VISUAL'] || process.env['EDITOR'] || 'vi').trim();
         const argv = splitCommandLine(rawEditor);
         if (argv.length > 0 && argv[0]) {
+          let exitCode = 0;
           actions.runWithSuspendedTty(() => {
-            runInteractiveTtyCommand([...argv, fullPath], { cwd, env: process.env });
+            exitCode = runInteractiveTtyCommand([...argv, fullPath], { cwd, env: process.env });
           });
           tui.compositor.invalidate();
           void refreshChanges(tui, actions, wm);
-          actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
+          actions.setTransientStatus(exitCode === 0 ? `Edited ${cur.path} in ${argv[0]}` : `"${argv[0]}" ended with an error (${exitCode}).`);
         }
       } catch (err) {
         actions.setTransientStatus(whyNotDone(`${cur.path} could not be opened`, err));
@@ -599,8 +595,10 @@ export function handleChangesModalKey(
     trustFolder(tui, actions, wm, wm.commitState);
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
+    const path = wm.files[wm.selectedIndex]?.path;
+    if (wm.commentPath !== path) wm.commentDraft = '';
+    wm.commentPath = path;
     wm.commentMode = true;
-    wm.commentDraft = '';
     actions.renderNow();
   } else if (ev.char === 'q') {
     clearModalConfirm(wm);

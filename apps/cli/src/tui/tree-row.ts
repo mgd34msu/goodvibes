@@ -24,6 +24,8 @@ export interface TreeRowText {
   readonly time?: TextPart | undefined;
   /** What Enter does on this row, when it is the selected one. */
   readonly enter?: string | undefined;
+  /** It stands for a file, which is more often saved than copied. */
+  readonly isFile?: boolean | undefined;
 }
 
 /**
@@ -141,16 +143,18 @@ function selectCodeEnd(line: Line, focusBar: string, tokens: TuiThemeTokens): Li
   });
 }
 
-/** A row of a reply as the selected one. */
+/** A row of a message as the selected one. */
 export function selectTextRow(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
-  const { folds, offers } = line[0] ?? {};
+  const { folds, offers, file } = line[0] ?? {};
   if (folds) return selectCodeEnd(line, focusBar, tokens);
+  if (file) return selectLink(line, [['⏎', 'open'], ['s', 'save']], focusBar, tokens);
   return selectLink(line, offers ? [['⏎', 'do it']] : [['⏎', 'open'], ['y', 'copy whole table']], focusBar, tokens);
 }
 
-/** The block of a reply's row that can be selected: the link under a cut-off table, the end of long code, or a way on after a failure. */
+/** The block of a row that can be selected: a file of a message, the link under a cut-off table, the end of long code, or a way on after a failure. */
 export function textRowBlock(line: Line, name: string, row: number, ownerId?: string): PaintedWorkTreeBlock | undefined {
-  const { opens: table, folds: code, offers } = line[0] ?? {};
+  const { opens: table, folds: code, offers, file } = line[0] ?? {};
+  if (file) return { id: `file:${name}`, kind: 'file', startRow: row, endRow: row, rawContent: file.name, file };
   if (offers) return { id: `way:${name}`, kind: 'way', startRow: row, endRow: row, rawContent: offers.reason, offers };
   return table || code ? linkBlock({ table, code }, name, row, ownerId) : undefined;
 }
@@ -209,7 +213,7 @@ export function drawRowText(row: TreeRowText, from: number, width: number, colum
   let shown: readonly Fact[] = facts;
   let caps: Fact | undefined;
   if (selected) {
-    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), ['y', 'copy']], tokens);
+    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), row.isFile ? ['s', 'save'] : ['y', 'copy']], tokens);
     const nameEnd = from + row.left.reduce((n, p) => n + getDisplayWidth(sanitizeDisplayText(p.text)) + 1, 0);
     const beside = start() - 2 - keys.length;
     // Between the name and the columns when they fit there, else over the last columns.

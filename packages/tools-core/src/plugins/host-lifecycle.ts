@@ -22,7 +22,7 @@ import {
   resolvePluginWorkspacePath,
   type HostConfinementContext,
 } from './confinement.ts';
-import { EventsForPlugin } from './host-calls.ts';
+import { chatOfPluginCall, EventsForPlugin, runForChat, type PluginHostCall } from './host-calls.ts';
 import {
   emitPluginEvent,
   endHooks,
@@ -40,6 +40,7 @@ import {
   REFUSED_BY_POLICY,
   SAVING,
   UNLOADED,
+  WAITS_FOR_ANSWER,
 } from './not-running.ts';
 import {
   clampPluginToolRiskClass,
@@ -77,6 +78,7 @@ import {
   type PluginRuntimeProviderRegistration,
   type PluginRuntimeStatus,
   type PluginRuntimeToolRegistration,
+  type PluginRuntimeUiPromptRequest,
   type PluginRuntimeVirtualModelRegistration,
   type PluginStart,
   type PluginUnloadState,
@@ -120,7 +122,6 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly allowThirdPartyPlugins: boolean;
   readonly allowUnverifiedTrusted: boolean;
   readonly allowedPluginsSet?: ReadonlySet<string> | undefined;
-  readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   readonly useWorker?: boolean | undefined;
   readonly runtimeVersion?: string | undefined;
@@ -128,8 +129,10 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly statuses: Map<string, PluginRuntimeStatus>;
   /** Unloaded by the owner, as `kind:id`; they are not loaded. */
   readonly unwanted: Set<string>;
-  /** Ends the loading of the plugin that is being loaded now. */
+  /** Ends the loading of a plugin that is being loaded now. */
   readonly beingLoaded: Map<string, AbortController>;
+  /** Of these, the ones that ask the user something before they are up. The others are loaded beside them. */
+  readonly asking: Map<string, { readonly fingerprint: string; readonly end: AbortController; readonly over: Promise<void> }>;
   /** Those that are gone only until their new version has begun, or they themselves again, with their capabilities. */
   readonly replacing: Map<string, readonly string[]>;
   /** Those that end and still save what they want to keep. */
@@ -249,8 +252,16 @@ export async function performUnloadPlugin(
   return unloadedPlugin || unloadedBundle;
 }
 
+/** Ends the start of a plugin that waits for an answer of the user. */
+async function endAsking(ctx: PluginHostLifecycleContext, pluginId: string): Promise<void> {
+  const asking = ctx.asking.get(pluginId);
+  asking?.end.abort();
+  await asking?.over;
+}
+
 /** For one that can't go on running. It keeps its files for its end, unless its rights were taken away. */
 async function deactivateAndUnloadPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsFiles = true): Promise<void> {
+  await endAsking(ctx, pluginId);
   const active = ctx.activePlugins.get(pluginId);
   if (active) await endPlugin(ctx, active, { keepsFiles });
 }
@@ -374,7 +385,7 @@ export async function performPluginReload(
 
   // 1. Managed policy kill switch: quarantine all plugins & non-plugin bundles and load zero
   if (!ctx.allowThirdPartyPlugins) {
-    for (const activeId of [...ctx.activePlugins.keys()]) {
+    for (const activeId of [...ctx.activePlugins.keys(), ...ctx.asking.keys()]) {
       await deactivateAndUnloadPlugin(ctx, activeId, false);
       if (ctx.isDisposed()) return ctx.getStatus();
     }
@@ -398,7 +409,7 @@ export async function performPluginReload(
   }
 
   // 2. Unload any previously active or tracked plugins that were uninstalled
-  for (const activeId of [...ctx.activePlugins.keys()]) {
+  for (const activeId of [...ctx.activePlugins.keys(), ...ctx.asking.keys()]) {
     if (!installedIds.has(activeId)) {
       await deactivateAndUnloadPlugin(ctx, activeId);
       if (ctx.isDisposed()) return ctx.getStatus();
@@ -442,7 +453,8 @@ export async function performPluginReload(
         isOver = true;
       } finally {
         const wasReplaced = ctx.replacing.delete(receipt.id);
-        if (wasReplaced || (wasLoading && isOver)) ctx.callbacks.onPluginSettled?.(receipt.id);
+        // One that asks the user something first tells it itself when it is up.
+        if ((wasReplaced || (wasLoading && isOver)) && !ctx.asking.has(receipt.id)) ctx.callbacks.onPluginSettled?.(receipt.id);
       }
     }
   };
@@ -588,6 +600,11 @@ export async function performPluginReload(
       caps: plan.activeCapabilities,
     });
 
+    const asking = ctx.asking.get(manifest.id);
+    if (asking?.fingerprint === fingerprint && !asking.end.signal.aborted) continue;
+    await endAsking(ctx, manifest.id);
+    if (ctx.isDisposed()) break;
+
     const prior = ctx.activePlugins.get(manifest.id);
     if (prior && isLiveActive(prior) && prior.start.fingerprint === fingerprint) {
       prior.newer = undefined;
@@ -642,33 +659,52 @@ export async function performPluginReload(
       entryFile,
       fingerprint,
     };
-    const why = await startPlugin(start, { snapshot }, makeWay);
-    if (why === undefined || ctx.isDisposed()) continue;
-    let reason = why;
-    if (older && hasMadeWay) {
-      const { script, css, leftOut } = older.instance;
-      const whyNotOlder = await startPlugin(older.start, { bundle: { script, css, leftOut } });
-      if (ctx.isDisposed()) break;
-      if (whyNotOlder !== undefined) reason = noneRuns(why, whyNotOlder);
-    }
-    const running = ctx.activePlugins.get(manifest.id);
-    if (running) {
-      running.newer = { fingerprint, why };
-      ctx.statuses.set(manifest.id, buildActivePluginStatus(running));
-      continue;
-    }
-    if (isStopped(receipt)) continue;
-    ctx.statuses.set(
-      manifest.id,
-      buildInactivePluginStatus({
-        id: manifest.id,
-        displayName: manifest.name,
-        version: manifest.version,
-        trustTier: effectiveTier,
-        state: 'error',
-        reason,
-      }),
-    );
+    const asks = Promise.withResolvers<void>();
+    const end = new AbortController();
+    /** From its first question on, the others are loaded beside it. */
+    const onQuestion = (): void => {
+      if (ctx.asking.has(manifest.id)) return;
+      ctx.asking.set(manifest.id, { fingerprint, end, over: started });
+      ctx.replacing.delete(manifest.id);
+      asks.resolve();
+    };
+    const startOrGoBack = async (): Promise<void> => {
+      // Nothing waits from here until it can be ended.
+      ctx.beingLoaded.set(manifest.id, end);
+      const why = await startPlugin(start, { snapshot }, { end: end.signal, onQuestion, makeWay });
+      if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
+      let reason = why;
+      if (older && hasMadeWay) {
+        const { script, css, leftOut } = older.instance;
+        const whyNotOlder = await startPlugin(older.start, { bundle: { script, css, leftOut } }, { end: end.signal, onQuestion });
+        if (ctx.isDisposed() || end.signal.aborted) return;
+        if (whyNotOlder !== undefined) reason = noneRuns(why, whyNotOlder);
+      }
+      const running = ctx.activePlugins.get(manifest.id);
+      if (running) {
+        running.newer = { fingerprint, why };
+        ctx.statuses.set(manifest.id, buildActivePluginStatus(running));
+        return;
+      }
+      if (isStopped(receipt)) return;
+      ctx.statuses.set(
+        manifest.id,
+        buildInactivePluginStatus({
+          id: manifest.id,
+          displayName: manifest.name,
+          version: manifest.version,
+          trustTier: effectiveTier,
+          state: 'error',
+          reason,
+        }),
+      );
+    };
+    const started = startOrGoBack().finally(() => {
+      ctx.beingLoaded.delete(manifest.id);
+      if (!ctx.asking.delete(manifest.id) || ctx.isDisposed()) return;
+      try { ctx.callbacks.onPluginSettled?.(manifest.id); } catch { /* best-effort */ }
+    });
+    await Promise.race([started, asks.promise]);
   }
 
   // 4. Reload non-plugin bundles (skill, hook-pack, policy-pack)
@@ -680,27 +716,27 @@ export async function performPluginReload(
   return ctx.getStatus();
 
   /**
-   * Starts a plugin. `makeWay` ends the one that runs in its place: it is called when the new one's script is there and its
-   * sandbox can read it, and the new one begins when that is done. Gives why it did not start, and nothing when it runs or
-   * nobody wants it any more.
+   * Starts a plugin, until `end` ends that. `makeWay` ends the one that runs in its place: it is called when the new one's
+   * script is there and its sandbox can read it, and the new one begins when that is done. `onQuestion` is called when it
+   * asks the user something before it is up. Gives why it did not start, and nothing when it runs or nobody wants it any more.
    */
   async function startPlugin(
     start: PluginStart,
     source: Pick<LoadLimitedPluginOptions, 'snapshot' | 'bundle'>,
-    makeWay?: () => Promise<void>,
+    { end, onQuestion, makeWay }: {
+      readonly end: AbortSignal;
+      readonly onQuestion: () => void;
+      readonly makeWay?: (() => Promise<void>) | undefined;
+    },
   ): Promise<string | undefined> {
     const { manifest, allowedDomains, tier: effectiveTier, granted, installDir, entryFile } = start;
-    // Nothing waits from here until it can be ended.
-    const end = new AbortController();
-    ctx.beingLoaded.set(manifest.id, end);
-
     const guard = createBundleCapabilityGuard(manifest.id, granted);
     const unloadState: PluginUnloadState = { unloaded: false };
     const mayUseFiles = (): void => {
       if (unloadState.hasNoFiles) throw new Error(`Plugin "${manifest.id}" may not run any more. It can still use its storage, but no files.`);
     };
     const mayAskOthers = (): void => {
-      if (unloadState.unloaded) throw pluginIsEnding(manifest.id);
+      if (unloadState.unloaded || end.aborted) throw pluginIsEnding(manifest.id);
     };
     const activeCommitState: { committed: boolean } = { committed: false };
     const stagedTools: PluginRuntimeToolRegistration[] = [];
@@ -727,6 +763,31 @@ export async function performPluginReload(
     let newInstance: SandboxedPluginInstance | undefined;
     let endedBecause: string | undefined;
     const endedMeanwhile = (): Error => new Error(endedBecause ?? 'It ended while it was starting.');
+    let hasShown = false as boolean;
+    let openQuestions = 0;
+    const askUser = async (question: Omit<PluginRuntimeUiPromptRequest, 'pluginId'>, { signal }: PluginHostCall): Promise<string | boolean | undefined> => {
+      mayAskOthers();
+      if (!ctx.callbacks.uiPrompt) return undefined;
+      /** Its row says so while the plugin is not up, and what comes after it doesn't wait for it. */
+      const tellWaits = (reason?: string): void => {
+        if (activeCommitState.committed || unloadState.unloaded || ctx.isDisposed() || end.aborted) return;
+        setStarting(ctx, manifest, effectiveTier, reason);
+        if (reason !== undefined) onQuestion();
+        try { ctx.callbacks.onPluginWaits?.(manifest.id); } catch { /* best-effort */ }
+      };
+      openQuestions += 1;
+      if (openQuestions === 1) tellWaits(WAITS_FOR_ANSWER);
+      try {
+        const sessionId = chatOfPluginCall();
+        return await ctx.callbacks.uiPrompt(
+          { pluginId: manifest.id, ...question, ...(sessionId !== undefined ? { sessionId } : {}) },
+          AbortSignal.any([signal, end]),
+        );
+      } finally {
+        openQuestions -= 1;
+        if (openQuestions === 0) tellWaits();
+      }
+    };
     try {
       const bridgedToolMap = new WeakMap<BridgedPluginTool, PluginRuntimeToolRegistration>();
       const bridgedCommandMap = new WeakMap<BridgedPluginCommand, PluginRuntimeCommandRegistration>();
@@ -754,7 +815,7 @@ export async function performPluginReload(
           ? {
               beforeStart: async () => {
                 await makeWay();
-                if (!ctx.isDisposed() && !end.signal.aborted) setStarting(ctx, manifest, effectiveTier);
+                if (!ctx.isDisposed() && !end.aborted) setStarting(ctx, manifest, effectiveTier);
               },
             }
           : {}),
@@ -763,10 +824,9 @@ export async function performPluginReload(
         getWorkspaceRoot: () => ctx.resolveRawWorkspaceRoot(),
         ...(allowedDomains !== undefined ? { allowedDomains } : {}),
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-        ...(ctx.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: ctx.uiPromptWaitTimeoutMs } : {}),
         ...(ctx.memoryBytes !== undefined ? { memoryBytes: ctx.memoryBytes } : {}),
         ...(ctx.useWorker !== undefined ? { useWorker: ctx.useWorker } : {}),
-        signal: end.signal,
+        signal: end,
         host: {
           log: (level, msg) => ctx.callbacks.log?.(manifest.id, level, msg),
           getConfig: (key) => {
@@ -918,7 +978,7 @@ export async function performPluginReload(
                   ?? (toolCtx?.sessionId
                     ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(toolCtx.sessionId))
                     : undefined);
-                return runWithPluginWorkspaceRoot(scopedRoot, () => tool.execute(args));
+                return runForChat(toolCtx?.sessionId, () => runWithPluginWorkspaceRoot(scopedRoot, () => tool.execute(args)));
               },
             };
             bridgedToolMap.set(tool, reg);
@@ -990,7 +1050,7 @@ export async function performPluginReload(
                       : cmdCtx && typeof cmdCtx['sessionId'] === 'string'
                         ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(cmdCtx['sessionId']))
                         : undefined;
-                return runWithPluginWorkspaceRoot(rawRoot, () => cmd.execute(args, print, cmdCtx));
+                return runForChat(cmdCtx?.['sessionId'], () => runWithPluginWorkspaceRoot(rawRoot, () => cmd.execute(args, print, cmdCtx)));
               },
             };
             bridgedCommandMap.set(cmd, reg);
@@ -1076,7 +1136,7 @@ export async function performPluginReload(
                   ?? (typeof payloadRec?.['sessionId'] === 'string'
                     ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(payloadRec['sessionId']))
                     : undefined);
-                return runWithPluginWorkspaceRoot(scopedRoot, () => hook.invoke(payload));
+                return runForChat(payloadRec?.['sessionId'], () => runWithPluginWorkspaceRoot(scopedRoot, () => hook.invoke(payload)));
               },
             };
             bridgedHookMap.set(hook, reg);
@@ -1555,6 +1615,7 @@ export async function performPluginReload(
             },
             setStatus: (key, text) => {
               if (unloadState.unloaded) return;
+              hasShown = true;
               ctx.callbacks.uiNotify?.({
                 pluginId: manifest.id,
                 kind: 'status',
@@ -1564,6 +1625,7 @@ export async function performPluginReload(
             },
             setWidget: (id, content) => {
               if (unloadState.unloaded) return;
+              hasShown = true;
               ctx.callbacks.uiNotify?.({
                 pluginId: manifest.id,
                 kind: 'widget',
@@ -1571,36 +1633,17 @@ export async function performPluginReload(
                 message: content,
               });
             },
-            select: async (prompt, choices) => {
-              mayAskOthers();
-              if (!ctx.callbacks.uiPrompt) return undefined;
-              const res = await ctx.callbacks.uiPrompt({
-                pluginId: manifest.id,
-                kind: 'select',
-                prompt,
-                choices,
-              });
-              return typeof res === 'string' ? res : undefined;
+            select: async (prompt, choices, call) => {
+              const answer = await askUser({ kind: 'select', prompt, choices }, call);
+              return typeof answer === 'string' ? answer : undefined;
             },
-            confirm: async (prompt) => {
-              mayAskOthers();
-              if (!ctx.callbacks.uiPrompt) return false;
-              const res = await ctx.callbacks.uiPrompt({
-                pluginId: manifest.id,
-                kind: 'confirm',
-                prompt,
-              });
-              return Boolean(res);
+            confirm: async (prompt, call) => {
+              const answer = await askUser({ kind: 'confirm', prompt }, call);
+              return typeof answer === 'boolean' ? answer : undefined;
             },
-            input: async (prompt) => {
-              mayAskOthers();
-              if (!ctx.callbacks.uiPrompt) return undefined;
-              const res = await ctx.callbacks.uiPrompt({
-                pluginId: manifest.id,
-                kind: 'input',
-                prompt,
-              });
-              return typeof res === 'string' ? res : undefined;
+            input: async (prompt, call) => {
+              const answer = await askUser({ kind: 'input', prompt }, call);
+              return typeof answer === 'string' ? answer : undefined;
             },
           },
           onQuarantined: (reason) => {
@@ -1610,7 +1653,7 @@ export async function performPluginReload(
         },
       });
 
-      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
+      if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.aborted) {
         unloadState.unloaded = true;
         throw endedMeanwhile();
       }
@@ -1748,13 +1791,15 @@ export async function performPluginReload(
       ctx.statuses.set(manifest.id, buildActivePluginStatus(activeRecord));
       return undefined;
     } catch (err) {
+      unloadState.unloaded = true;
       if (newInstance) {
         try { newInstance.dispose(); } catch { /* ignore */ }
       }
-      if (ctx.isDisposed() || ctx.unwanted.has(`plugin:${manifest.id}`)) return undefined;
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      ctx.beingLoaded.delete(manifest.id);
+      const why = err instanceof Error ? err.message : String(err);
+      if (hasShown) {
+        try { ctx.callbacks.onPluginUnloaded?.(manifest.id, why); } catch { /* best-effort */ }
+      }
+      return ctx.isDisposed() || end.aborted || ctx.unwanted.has(`plugin:${manifest.id}`) ? undefined : why;
     }
   }
 }

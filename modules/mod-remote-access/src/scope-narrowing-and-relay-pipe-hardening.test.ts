@@ -122,7 +122,7 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
           isOwnerCaller: false,
           callerScopes: ['*'],
         }),
-      ).toThrow(/exceed parent device scopes/i);
+      ).toThrow(/more rights than it has/);
     }
 
     // Session-level scopes ARE permitted for a ['*'] parent device
@@ -176,7 +176,7 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
 
     await expect(
       rpcs.get('remote.createPairingCode')!.handler({ scopes: ['admin'] }),
-    ).rejects.toThrow(/exceed caller scopes/i);
+    ).rejects.toThrow(/more rights than it has/);
 
     await expect(
       rpcs.get('pairing.continuation.mint')!.handler({
@@ -185,7 +185,7 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
         targetSurface: 'desktop',
         scopes: ['admin', 'exec', 'network', 'terminal:operate'],
       }),
-    ).rejects.toThrow(/exceed parent device scopes/i);
+    ).rejects.toThrow(/more rights than it has/);
 
     const okOffer = await rpcs.get('remote.createPairingCode')!.handler({ scopes: ['session:read', 'session:write'] });
     expect((okOffer as { readonly scopes: readonly string[] }).scopes).toEqual(['session:read', 'session:write']);

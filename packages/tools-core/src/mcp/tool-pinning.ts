@@ -102,6 +102,15 @@ function withExclusivePinLockSync<T>(lockPath: string, fn: () => T): T {
   }
 }
 
+/** Whether `canonicalToolSchemaHash` can't go through all of a tool's description. */
+export function isNestedTooDeeply(tool: PinnableMcpTool): boolean {
+  const goesOn = (value: unknown, depth: number): boolean => {
+    if (depth > MAX_CANONICAL_JSON_DEPTH) return true;
+    return typeof value === 'object' && value !== null && Object.values(value).some((item) => goesOn(item, depth + 1));
+  };
+  return goesOn(tool, 0);
+}
+
 function canonicalizeJson(value: unknown, depth = 0): unknown {
   if (depth > MAX_CANONICAL_JSON_DEPTH) {
     throw new Error(`MCP tool schema exceeded maximum canonicalization nesting depth (${MAX_CANONICAL_JSON_DEPTH}).`);
@@ -148,7 +157,8 @@ export function pinServerKey(serverName: string, endpoint: string): string {
 
 const FORBIDDEN_MCP_ID_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MCP_SERVER_ID_RE = /^[^\s:\x00-\x1f\x7f]{1,128}$/;
-const MCP_TOOL_NAME_RE = /^[^\s:\x00-\x1f\x7f]{1,256}$/;
+const NOT_IN_A_TOOL_NAME = /[\s:\x00-\x1f\x7f]/;
+const MAX_TOOL_NAME = 256;
 
 export function validateMcpServerId(serverId: string): string {
   if (typeof serverId !== 'string' || !MCP_SERVER_ID_RE.test(serverId) || FORBIDDEN_MCP_ID_KEYS.has(serverId)) {
@@ -157,10 +167,17 @@ export function validateMcpServerId(serverId: string): string {
   return serverId;
 }
 
+/** What is wrong with the name of a tool, in a few words. */
+export function whyNotAToolName(name: string): string | undefined {
+  if (name.length === 0) return 'no name';
+  if (name.length > MAX_TOOL_NAME) return `a name longer than ${MAX_TOOL_NAME} characters`;
+  if (NOT_IN_A_TOOL_NAME.test(name)) return 'a space, a colon or a control character in the name';
+  return FORBIDDEN_MCP_ID_KEYS.has(name) ? 'a reserved name' : undefined;
+}
+
 export function validateMcpToolName(toolName: string): string {
-  if (typeof toolName !== 'string' || !MCP_TOOL_NAME_RE.test(toolName) || FORBIDDEN_MCP_ID_KEYS.has(toolName)) {
-    throw new Error(`Invalid MCP tool name "${String(toolName)}": must be 1-256 printable chars without whitespace or ":"`);
-  }
+  const why = whyNotAToolName(toolName);
+  if (why !== undefined) throw new Error(`The MCP tool "${toolName}" can't be used (${why}).`);
   return toolName;
 }
 

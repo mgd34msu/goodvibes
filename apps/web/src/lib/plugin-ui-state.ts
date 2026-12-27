@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { firstChars, type PluginText } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import {
   safeGetSessionStorage,
@@ -9,6 +10,24 @@ import { parsePluginPageDeepLink } from './work-deeplink.ts';
 
 export const PLUGIN_UI_STATE_KEY_PREFIX = 'gv_plugin_ui_state:';
 
+/** So many lines of plugins stand in the bar at the top, and so much of each. */
+const LINES_ABOVE = 2;
+const LINE_CHARS_ABOVE = 60;
+
+const textOf = ({ key, text }: PluginText): string => `${key}: ${text}`;
+
+/** The lines as they stand in the bar at the top. */
+export function pluginLinesAbove(lines: readonly PluginText[]): readonly PluginText[] {
+  return lines.slice(0, LINES_ABOVE).map((line) => {
+    const text = textOf(line);
+    return { ...line, text: text.length > LINE_CHARS_ABOVE ? `${firstChars(text, LINE_CHARS_ABOVE)}…` : text };
+  });
+}
+
+/** Whether the bar at the top holds all lines whole. Otherwise they stand in the side bar too. */
+export const fitAbove = (lines: readonly PluginText[]): boolean =>
+  lines.length <= LINES_ABOVE && lines.every((line) => textOf(line).length <= LINE_CHARS_ABOVE);
+
 const VALID_INSPECTOR_TABS = new Set<string>(['fleet', 'git', 'terminal', 'preview', 'plugins']);
 
 export interface PersistedPluginUiState {
@@ -16,38 +35,6 @@ export interface PersistedPluginUiState {
   readonly selectedPluginPanelKey?: string | undefined;
   readonly activePluginPageKey?: string | undefined;
 }
-
-export interface PluginStatusEntry {
-  readonly pluginId: string;
-  readonly key: string;
-  readonly text: string;
-}
-
-export interface PluginWidgetEntry {
-  readonly pluginId: string;
-  readonly id: string;
-  readonly content: string;
-}
-
-export type ParsedPluginNotifyEvent =
-  | {
-    readonly kind: 'notify';
-    readonly pluginId: string;
-    readonly message: string;
-    readonly tone: 'info' | 'success' | 'error';
-  }
-  | {
-    readonly kind: 'status';
-    readonly pluginId: string;
-    readonly key: string;
-    readonly text: string;
-  }
-  | {
-    readonly kind: 'widget';
-    readonly pluginId: string;
-    readonly id: string;
-    readonly content: string;
-  };
 
 export function pluginUiStateStorageKey(hostId: string): string {
   const clean = hostId.trim();
@@ -137,67 +124,6 @@ export function clearPluginUiState(hostId?: string): void {
   } catch {
     // Restricted storage contexts
   }
-}
-
-export function parsePluginNotifyEvent(rawEv: Readonly<Record<string, unknown>>): ParsedPluginNotifyEvent | null {
-  const pluginId = typeof rawEv['pluginId'] === 'string' && rawEv['pluginId'].trim()
-    ? rawEv['pluginId'].trim()
-    : 'plugin';
-  const rawKind = typeof rawEv['kind'] === 'string' ? rawEv['kind'].trim().toLowerCase() : 'notify';
-
-  if (rawKind === 'status') {
-    const key = typeof rawEv['key'] === 'string' ? rawEv['key'].trim() : '';
-    if (!key) return null;
-    const text = typeof rawEv['message'] === 'string'
-      ? rawEv['message'].trim()
-      : typeof rawEv['text'] === 'string'
-        ? rawEv['text'].trim()
-        : '';
-    return { kind: 'status', pluginId, key, text };
-  }
-
-  if (rawKind === 'widget') {
-    const id = typeof rawEv['key'] === 'string' && rawEv['key'].trim()
-      ? rawEv['key'].trim()
-      : typeof rawEv['id'] === 'string' && rawEv['id'].trim()
-        ? rawEv['id'].trim()
-        : '';
-    if (!id) return null;
-    const content = typeof rawEv['message'] === 'string'
-      ? rawEv['message']
-      : typeof rawEv['content'] === 'string'
-        ? rawEv['content']
-        : '';
-    return { kind: 'widget', pluginId, id, content };
-  }
-
-  const message = typeof rawEv['message'] === 'string' ? rawEv['message'].trim() : '';
-  if (!message) return null;
-  const level = typeof rawEv['level'] === 'string' ? rawEv['level'].trim().toLowerCase() : 'info';
-  const tone: 'info' | 'success' | 'error' = level === 'error'
-    ? 'error'
-    : level === 'success'
-      ? 'success'
-      : 'info';
-  return { kind: 'notify', pluginId, message, tone };
-}
-
-export function applyPluginStatusUpdate(
-  prev: readonly PluginStatusEntry[],
-  update: { readonly pluginId: string; readonly key: string; readonly text: string },
-): readonly PluginStatusEntry[] {
-  const filtered = prev.filter((item) => !(item.pluginId === update.pluginId && item.key === update.key));
-  if (!update.text.trim()) return filtered;
-  return [...filtered, { pluginId: update.pluginId, key: update.key, text: update.text.trim() }];
-}
-
-export function applyPluginWidgetUpdate(
-  prev: readonly PluginWidgetEntry[],
-  update: { readonly pluginId: string; readonly id: string; readonly content: string },
-): readonly PluginWidgetEntry[] {
-  const filtered = prev.filter((item) => !(item.pluginId === update.pluginId && item.id === update.id));
-  if (!update.content.trim()) return filtered;
-  return [...filtered, { pluginId: update.pluginId, id: update.id, content: update.content }];
 }
 
 function getInitialHostId(): string {

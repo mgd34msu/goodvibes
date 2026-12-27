@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, MessageRecord } from '@goodvibes/contracts';
+import type { EventEnvelope, MessageRecord, SessionDetailSnapshot } from '@goodvibes/contracts';
 import { markOfText } from '@goodvibes/contracts/texts-once';
-import { applyReply, askForReply, withTextsHere } from './replies-here.ts';
+import { applyDetailAgain, applyReply, askForReply, askForSession, withTextsHere } from './replies-here.ts';
 import { createInitialClientState, type ClientRuntimeState } from './state-reducer.ts';
 
 const reply = (content: string): MessageRecord => ({
@@ -36,6 +36,24 @@ describe('the end of a reply without its text', () => {
       return { cursor: 9, message: { ...reply('words'), deliveryState: 'sent' }, goesOnAt: { content: 5, thinking: 0 } };
     });
     expect({ cursor, message }).toMatchObject({ cursor: 9, message: { content: 'Some words', deliveryState: 'sent' } });
+  });
+
+  test('of a chat that is opened only the rest is asked for, and pieces that came meanwhile go on after it', async () => {
+    const [here, onTheWay, later] = ['a'.repeat(600), 'b'.repeat(600), 'c'];
+    const state = { ...having(here), loadedSessions: { s: true as const } };
+    const detail = await askForSession(state, { sessionId: 's', maxChars: 1_000 }, async ({ held }) => {
+      expect(held).toEqual([{ messageId: 'reply', content: markOfText(here) }]);
+      const session = { id: 's' } as SessionDetailSnapshot['session'];
+      return {
+        cursor: 5, session, messages: [reply(onTheWay)], queued: [], checkpoints: [], goesOnAt: [{ messageId: 'reply', content: 600, thinking: 0 }],
+      };
+    });
+    const piece: EventEnvelope = {
+      seq: 0, eventId: 'piece', ts: 3, sessionId: 's',
+      event: { type: 'turn.delta', sessionId: 's', turnId: 't', assistantMessageId: 'reply', offset: 1_200, delta: later },
+    };
+    const { state: loaded } = applyDetailAgain(state, detail, [piece]);
+    expect(loaded.messagesBySession['s']?.[0]?.content).toBe(here + onTheWay + later);
   });
 
   test('an answer from before the last change of the reply is not put in its place', () => {

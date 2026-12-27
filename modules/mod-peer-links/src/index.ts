@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
-import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
+import { defineModule, MAY_ONLY, notAllowed, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';
 
@@ -370,6 +370,10 @@ export function createPeerLinksModule(
     if (!store) store = new PeerLinkStore(db);
     return store;
   };
+  const assertMayChangeLinks = (): void => {
+    const caller = getCallerPrincipal?.();
+    if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) throw notAllowed(MAY_ONLY.shortTime);
+  };
   return defineModule({
     manifest: {
       id: 'mod-peer-links',
@@ -395,10 +399,7 @@ export function createPeerLinksModule(
           allowInsecureHttp: z.boolean().optional(),
         }),
         handler: async (p, call) => {
-          const caller = getCallerPrincipal?.();
-          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
-          }
+          assertMayChangeLinks();
           return getStore().forwardRpc({ ...p, signal: call?.signal });
         },
       });
@@ -415,10 +416,7 @@ export function createPeerLinksModule(
           allowInsecureHttp: z.boolean().optional(),
         }),
         handler: async (p) => {
-          const caller = getCallerPrincipal?.();
-          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: short-lived or continuation credentials cannot create peer links');
-          }
+          assertMayChangeLinks();
           const liveHostCeiling = getHostCeiling();
           const effectiveHostCeiling = p.hostCeiling
             ? intersectModeCeiling(liveHostCeiling, p.hostCeiling)
@@ -450,10 +448,7 @@ export function createPeerLinksModule(
           currentHostCeiling: PermissionModeSchema.optional(),
         }),
         handler: async (p) => {
-          const caller = getCallerPrincipal?.();
-          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: short-lived or continuation credentials cannot verify peer link tokens');
-          }
+          assertMayChangeLinks();
           const liveHostCeiling = getHostCeiling();
           const effectiveHostCeiling = p.currentHostCeiling
             ? intersectModeCeiling(liveHostCeiling, p.currentHostCeiling)
@@ -467,10 +462,7 @@ export function createPeerLinksModule(
         description: 'Revoke a peer daemon link',
         inputSchema: z.object({ linkId: z.string().min(1).max(128) }),
         handler: async (p) => {
-          const caller = getCallerPrincipal?.();
-          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-            throw new Error('Forbidden: short-lived or continuation credentials cannot revoke peer links');
-          }
+          assertMayChangeLinks();
           const revoked = getStore().revokeLink(p.linkId);
           if (revoked) onLinkRevoked?.(p.linkId);
           return { revoked };

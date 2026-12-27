@@ -4,24 +4,26 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
   addCosts,
+  agentRowId,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   effortSettingKey,
   firstChars,
   getAutonomyLevelSpec,
+  MAY_ONLY,
+  notAllowed,
   permissionModeToAutonomyLevel,
   type AttachmentRecord,
   type AutonomyLevel,
   type Cost,
   type DriverId,
-  type EventEnvelope,
   type OptionValue,
   type PermissionMode,
   type RiskClass,
   type ToolActivitySummary,
   type TurnUsage,
+  MAY_HAVE_BEEN_DONE,
   nameProgramWork,
-  PLACE_WAIT,
   sameValues,
   unrefTimer,
   waitRowId,
@@ -63,7 +65,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  assertLeadsWhereAdded, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -84,6 +86,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import type { CallsOfTurn } from './calls-to-servers.ts';
 import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -99,6 +102,7 @@ import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
+import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
@@ -109,10 +113,8 @@ import {
   attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
   withLongTexts,
 } from './attachment-files.ts';
-import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
-import { onlyWaits } from './workflow-calls.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -211,104 +213,38 @@ export interface ApprovalAwareStepTimeout {
   readonly cancel: () => void;
   readonly isPaused: () => boolean;
   readonly getRemainingMs: () => number;
-  readonly onEnvelope: (envelope: EventEnvelope) => void;
 }
 
+/** A step's own time limit. It stands still while the step waits for the user, for a place, or for something that does. */
 export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTimeout>>(options: {
-  readonly sink: Pick<DaemonContext['sink'], 'subscribe' | 'getSession' | 'isClosed'>;
+  readonly waits: Pick<SessionWaits, 'of' | 'onChange'>;
   readonly sessionId: string;
   readonly timeoutMs: number;
   readonly onTimeout: () => void;
-  readonly isStopped?: (() => boolean) | undefined;
-  /** Whether the user has paused the session. */
-  readonly isPaused?: (() => boolean) | undefined;
   readonly clock?: PausableTimerClock<THandle> | undefined;
-  /** When true, caller forwards envelopes via `onEnvelope` instead of creating a separate `sink.subscribe`. */
-  readonly manualFeed?: boolean | undefined;
 }): ApprovalAwareStepTimeout {
-  const pendingApprovalIds = new Set<string>();
-  let sessionWaitingApproval = false;
-  let waitsForPlace = false;
-  /** The workflows it called, with whether each only waits. */
-  const calledRuns = new Map<string, boolean>();
-  let disposed = false;
-
-  const isClosedOrStopped = (): boolean =>
-    disposed || Boolean(options.isStopped?.()) || options.sink.isClosed();
-
   const stepTimeout = createPausableStepTimeout(
     options.timeoutMs,
     () => {
-      if (disposed) return;
-      disposed = true;
-      unsub();
+      stopFollowing();
       options.onTimeout();
     },
     options.clock,
   );
-
-  const syncApprovalPause = (): void => {
-    if (disposed) return;
-    const liveStatus = !isClosedOrStopped()
-      ? options.sink.getSession(options.sessionId)?.status
-      : undefined;
-    const waitsForWorkflows = calledRuns.size > 0 && [...calledRuns.values()].every(Boolean);
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || waitsForPlace || waitsForWorkflows || liveStatus === 'waiting_approval' || options.isPaused?.()) {
-      stepTimeout.pause();
-    } else {
-      stepTimeout.resume();
-    }
+  const follow = (): void => {
+    if (options.waits.of(options.sessionId)) stepTimeout.pause();
+    else stepTimeout.resume();
   };
-
-  const onEnvelope = (envelope: EventEnvelope): void => {
-    if (disposed) return;
-    const ev = envelope.event;
-    if (ev.type === 'approval.requested' && ev.approval.sessionId === options.sessionId) {
-      if (ev.approval.status === 'pending') {
-        pendingApprovalIds.add(ev.approval.id);
-      }
-      syncApprovalPause();
-    } else if (ev.type === 'approval.resolved' && ev.approval.sessionId === options.sessionId) {
-      pendingApprovalIds.delete(ev.approval.id);
-      const liveStatus = !isClosedOrStopped()
-        ? options.sink.getSession(options.sessionId)?.status
-        : undefined;
-      if (liveStatus !== 'waiting_approval') {
-        sessionWaitingApproval = false;
-      }
-      syncApprovalPause();
-    } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
-      sessionWaitingApproval = ev.session.status === 'waiting_approval';
-      syncApprovalPause();
-    } else if (ev.type === 'turn.tool_call' && ev.sessionId === options.sessionId && ev.tool.callId === waitRowId(ev.turnId, PLACE_WAIT)) {
-      waitsForPlace = ev.tool.status === 'running';
-      syncApprovalPause();
-    } else if (ev.type === 'workflow.updated' && ev.sessionId === options.sessionId) {
-      if (ev.run.finishedAt === undefined) calledRuns.set(ev.run.runId, onlyWaits(ev.run));
-      else calledRuns.delete(ev.run.runId);
-      syncApprovalPause();
-    } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
-      // The new turn waits for a workflow again when it calls it again.
-      calledRuns.clear();
-      syncApprovalPause();
-    }
-  };
-
-  const unsub = options.manualFeed ? () => {} : options.sink.subscribe(onEnvelope);
-
-  // Sync initial session status in case the session is already parked in waiting_approval
-  syncApprovalPause();
+  const stopFollowing = options.waits.onChange(follow);
+  follow();
 
   return {
     cancel(): void {
-      if (disposed) return;
-      disposed = true;
+      stopFollowing();
       stepTimeout.cancel();
-      unsub();
     },
     isPaused: () => stepTimeout.isPaused(),
     getRemainingMs: () => stepTimeout.getRemainingMs(),
-    onEnvelope,
   };
 }
 
@@ -413,7 +349,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const allSessionIds = (): ReadonlySet<string> => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id));
   void removeOldSessionFolders(allSessionIds, dataDir).catch(() => {});
   void removeOldWorkingCopies(dataDir, allSessionIds).catch(() => {});
-  void removeGivenUpFiles(dataDir).catch(() => {});
   void tidyAttachmentFiles(dataDir, () => sink.isClosed()).catch(() => {});
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
@@ -568,7 +503,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       const callerIsPeer = isPeerPrincipal(requestPrincipalStorage.getStore());
       if (callerIsPeer && req.worktree === true) {
-        throw new Error('Forbidden: peer principals cannot provision host git worktrees');
+        throw notAllowed(MAY_ONLY.ofOtherComputer);
       }
 
       let effectiveWorktreePath = req.worktreePath;
@@ -1166,7 +1101,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
         // The reply of an agent on another machine is no turn of this one.
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
-        return engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
+        return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
           let settled = false;
           const finish = (res: { sessionId: string; status: string; content: string }): void => {
             if (settled) return;
@@ -1242,7 +1177,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               content: last.content,
             });
           }
-        }));
+        })));
       },
     });
     tools.registerAll(
@@ -1300,6 +1235,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             riskClass: tool.riskClass,
             command: desc.command,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
           }).commands.length > 0;
           const codemodeRiskClass = resolveEffectiveHarnessRiskClass(
             tool.riskClass,
@@ -1311,6 +1247,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             riskClass: codemodeRiskClass,
             command: desc.command,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
           });
           const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
           const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
@@ -1329,6 +1266,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             placesThere: desc.placesThere,
             temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
             ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
@@ -1612,6 +1550,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
       let resolvedDriverId: DriverId = ctx.session.driverId;
       let recordedModel: string | undefined = ctx.session.model;
+      let callsToServers: CallsOfTurn | undefined;
       let latestUsage: DriverTurnUsage | undefined;
       let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
@@ -2227,24 +2166,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         const dSession = cached!.session;
 
-        // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
-        const fleetNodeId = `turn_${ctx.turnId}`;
-        const activeFleetNodeId = driver.id !== 'native'
-          ? fleetNodeId
-          : delegatedChildSessions.has(ctx.session.id)
-            ? `sub_${ctx.session.id}`
-            : undefined;
-        if (driver.id !== 'native') {
-          fleet.upsertNode({
-            id: fleetNodeId,
-            sessionId: ctx.session.id,
-            label: `${driver.displayName}: ${ctx.session.title}`,
-            kind: 'external-harness',
-            driverId: driver.id,
-            status: 'running',
-            isBackgroundService: false,
-          });
-        }
+        const activeFleetNodeId = delegatedChildSessions.has(ctx.session.id)
+          ? agentRowId(ctx.session.id)
+          : driver.id !== 'native' ? `session:${ctx.session.id}` : undefined;
 
         const isTurnOpen = (): boolean => {
           if (sink.isClosed()) return false;
@@ -2392,6 +2316,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               placesThere: req.placesThere,
               temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
+              ownsItsInput: req.ownsItsInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
               ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
@@ -2562,6 +2487,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let notesOnFiles = 0;
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
+          // GoodVibes' own agent says itself what its calls brought.
+          if (driver.id !== 'native') callsToServers = daemon.execution?.mcpGateway.beginReply(ctx.session.id, ctx.turnId);
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
             onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
@@ -2696,11 +2623,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onMcpCall: (callId, call) => {
-              if (isCurrentTurnActive()) pages.note(callId, call);
+              if (!isCurrentTurnActive()) return;
+              pages.note(callId, call);
+              callsToServers?.show(callId, call);
             },
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
               endRetry('done');
+              callsToServers?.showRow(tool);
               engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));
               if (activeFleetNodeId) {
                 fleet.recordActivity(activeFleetNodeId, {
@@ -2719,6 +2649,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!isCurrentTurnActive()) return undefined;
               const withPage = pages.lateRow(callId);
               if (withPage) engine.emitToolCall(ctx.session.id, ctx.turnId, withPage);
+              callsToServers?.end(callId);
               const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
               if (p) {
                 pendingToolResultHooks.add(p);
@@ -2732,6 +2663,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
+          for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note);
           const runDriverTurn = () =>
             (isHeld && dSession.showOwnTurn
               ? dSession.showOwnTurn(turnCallbacks, ctx.signal)
@@ -2769,9 +2701,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (result.usage) {
               emitUsageIfChanged(result.usage);
             }
-            if (driver.id !== 'native') {
-              fleet.finishNode(fleetNodeId);
-            }
             // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
             const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
             if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
@@ -2779,18 +2708,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             } else {
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
             }
-          } else if (!live.daemonStopped && !sink.isClosed() && driver.id !== 'native') {
-            try { fleet.finishNode(fleetNodeId); } catch { /* ignore */ }
           }
           turnSpanStatus = 'ok';
         } catch (err) {
           turnSpanStatus = 'error';
-          if (!live.daemonStopped && !sink.isClosed() && driver.id !== 'native') {
-            try { fleet.finishNode(fleetNodeId, 'error'); } catch { /* ignore */ }
-          }
           throw err;
         }
       } finally {
+        callsToServers?.close();
         void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
         // GoodVibes' own agent has no program to close.
         const idleEntry = activeDriverSessions.get(ctx.session.id);
@@ -2956,6 +2881,23 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (isNowExposed) noteReadOutside(sink, runId, undefined);
   };
 
+  /** Has a run say what the session of a step waits for, until the step is over. */
+  const tellWaits = (context: WorkflowStepRunContext | undefined, sessionId: string): (() => void) => {
+    let told: string | undefined;
+    const tell = (waitsOn: string | undefined): void => {
+      if (waitsOn === told) return;
+      told = waitsOn;
+      context?.onWaiting?.(waitsOn);
+    };
+    const look = (): void => tell(daemon.sessionWaits.of(sessionId)?.text);
+    const stop = daemon.sessionWaits.onChange(look);
+    look();
+    return () => {
+      stop();
+      tell(undefined);
+    };
+  };
+
   // Real daemon session step runner for `mod-workflows`
   const runWorkflowStepInDaemon = async (
     step: WorkflowStepDef,
@@ -3011,8 +2953,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     return new Promise<string>((resolveStep, rejectStep) => {
       let settled = false;
+      const stopTelling = tellWaits(context, sess.id);
       const cleanup = (): void => {
         stepTimeout.cancel();
+        stopTelling();
         unsub();
         effectiveCallerSignal?.removeEventListener('abort', onAbort);
         daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
@@ -3037,7 +2981,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(`Workflow step "${step.name}" ${why}`));
       };
-      const stepTimeout = ownTimeoutMs === undefined
+      const hangWatch = ownTimeoutMs === undefined
         ? watchForHang({
             sessionId: sess.id,
             getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
@@ -3045,21 +2989,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             isPaused: (id) => engine.isCutOffByPause(id),
             onHang: () => stopStep(TURN_HUNG),
           })
-        : createApprovalAwareStepTimeout({
-            sink,
-            sessionId: sess.id,
-            timeoutMs: ownTimeoutMs,
-            isStopped: () => live.daemonStopped,
-            isPaused: () => engine.isCutOffByPause(sess.id),
-            clock: stepClock,
-            manualFeed: true,
-            onTimeout: () => stopStep('timed out'),
-          });
+        : undefined;
+      const stepTimeout = hangWatch ?? createApprovalAwareStepTimeout({
+        waits: daemon.sessionWaits,
+        sessionId: sess.id,
+        timeoutMs: ownTimeoutMs!,
+        clock: stepClock,
+        onTimeout: () => stopStep('timed out'),
+      });
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
         if (settled) return;
-        stepTimeout.onEnvelope(envelope);
+        hangWatch?.onEnvelope(envelope);
         const ev = envelope.event;
         if (envelope.sessionId !== sess.id && !(ev.type === 'session.deleted' && ev.sessionId === sess.id)) return;
         if (ev.type === 'turn.completed') {
@@ -3101,6 +3043,52 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const runWorkflowToolInDaemon: WorkflowToolRunner = async (step, context) => {
+    let stopTelling = (): void => {};
+    const onSession = (sessionId: string): void => {
+      context.onSession?.(sessionId);
+      stopTelling = tellWaits(context, sessionId);
+    };
+    try {
+      return await callToolOfStep(step, { ...context, onSession });
+    } finally {
+      stopTelling();
+    }
+  };
+
+  /** Notes in the session of a step whether its tool has begun. That it has is on the disk before it does, so that a power cut can't undo it. */
+  const noteToolBegun = (sessionId: string, hasBegun: boolean): void => {
+    const note = (): void => {
+      sink.db.query('UPDATE daemon_workflow_run_sessions SET tool_begun = ? WHERE session_id = ?').run(hasBegun ? 1 : 0, sessionId);
+    };
+    if (!hasBegun) return note();
+    sink.db.exec('PRAGMA synchronous = FULL');
+    try {
+      note();
+    } finally {
+      sink.db.exec(`PRAGMA synchronous = ${sink.synchronousMode}`);
+    }
+  };
+
+  /**
+   * What is known of the tool of a step that the end of GoodVibes cut off in this session: what came of it when only the
+   * step had not ended yet, or nothing when it may have been at work. Undefined when it had not begun, or its card was open.
+   */
+  const cutOffTool = (sessionId: string): { readonly ok: boolean; readonly output: string; readonly error?: string | undefined } | 'unknown' | undefined => {
+    if (!sink.getSession(sessionId)) return 'unknown';
+    const message = sink.listMessages(sessionId).find(({ tools: calls }) => calls?.length);
+    const call = message?.tools?.[0];
+    if (!message || !call) return undefined;
+    if (call.status === 'done' || call.status === 'error') {
+      const [kept] = message.turnId ? sink.getToolOutputs(sessionId, message.turnId, [call.callId]) : [];
+      return { ok: call.status === 'done', output: kept?.text ?? '', error: call.error };
+    }
+    const noted = sink.db.query<{ tool_begun: number | null }, [string]>(
+      'SELECT tool_begun FROM daemon_workflow_run_sessions WHERE session_id = ?',
+    ).get(sessionId);
+    return noted?.tool_begun === 0 || sink.isLastApprovalDenied(sessionId) ? undefined : 'unknown';
+  };
+
+  const callToolOfStep: WorkflowToolRunner = async (step, context) => {
     const callerSignal = context.signal ?? stepCallStorage.getStore()?.signal;
     const combinedSignal = callerSignal
       ? AbortSignal.any([callerSignal, daemonShutdownAbort.signal])
@@ -3125,6 +3113,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
+    if (context.continueIn !== undefined && tool.riskClass !== 'read' && !tool.isRepeatable) {
+      const before = cutOffTool(context.continueIn);
+      if (before === 'unknown') throw new Error(MAY_HAVE_BEEN_DONE);
+      if (before) {
+        snapshotWorkflowRunExposure(context, context.continueIn);
+        if (!before.ok) throw new Error(toolFailureText(toolName, before));
+        return before.output;
+      }
+    }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort, signal: combinedSignal });
     const parsed = readToolInput(tool.inputSchema, repaired.args);
@@ -3141,6 +3138,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
+    noteToolBegun(sess.id, false);
     if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
@@ -3152,6 +3150,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       riskClass: tool.riskClass,
       command: desc.command,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
     }).commands.length > 0;
     const wfRiskClass = resolveEffectiveHarnessRiskClass(
       tool.riskClass,
@@ -3163,6 +3162,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       riskClass: wfRiskClass,
       command: desc.command,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
     });
     const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
     const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
@@ -3188,6 +3188,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
       ...(wfTaintSpec && Object.keys(wfTaintSpec.outgoingFields).length > 0 ? { outgoingFields: wfTaintSpec.outgoingFields } : {}),
@@ -3220,7 +3221,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     let result: Awaited<ReturnType<typeof tool.execute>>;
     try {
-      result = await tool.execute(gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed, {
+      const input = gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed;
+      noteToolBegun(sess.id, true);
+      result = await tool.execute(input, {
         sessionId: sess.id,
         workspaceRoot: project.path,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),

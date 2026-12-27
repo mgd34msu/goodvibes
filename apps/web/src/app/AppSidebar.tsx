@@ -19,13 +19,13 @@ import {
   User,
 } from 'lucide-react';
 import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
-import type { SessionRecord } from '@goodvibes/contracts';
+import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { ListEnd } from '../components/ListEnd.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import { lazy } from '../lib/lazy-part.ts';
-import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
+import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
@@ -89,7 +89,8 @@ export interface AppSidebarProps {
   readonly onOpenSettingsTab: (tab?: SettingsSection) => void;
   readonly onOpenShortcuts: () => void;
   readonly onSignOut: () => void;
-  readonly pluginWidgets?: readonly PluginWidgetEntry[] | undefined;
+  readonly pluginLines?: readonly PluginText[] | undefined;
+  readonly pluginWidgets?: readonly PluginText[] | undefined;
 }
 
 interface SidebarSessionRowProps {
@@ -315,9 +316,15 @@ export function AppSidebar(props: AppSidebarProps) {
     onOpenSettingsTab,
     onOpenShortcuts,
     onSignOut,
-    pluginWidgets,
+    pluginLines = [],
+    pluginWidgets = [],
   } = props;
   const [widgetsCollapsed, setWidgetsCollapsed] = useState(false);
+  // The bar at the top has no room for them on a phone.
+  const fromPlugins = [
+    ...(!isNarrowViewport && fitAbove(pluginLines) ? [] : pluginLines).map((line) => ({ ...line, kind: 'line' })),
+    ...pluginWidgets.map((widget) => ({ ...widget, kind: 'widget' })),
+  ];
 
   if (!sidebarOpen && isNarrowViewport) {
     return null;
@@ -464,11 +471,11 @@ export function AppSidebar(props: AppSidebarProps) {
 
           <SidebarSessionList {...props} />
 
-          {pluginWidgets && pluginWidgets.length > 0 && (
+          {fromPlugins.length > 0 && (
             <section
               className="gv-card"
               data-plugin-widget-slot="true"
-              aria-label="Plugin Widgets"
+              aria-label="From plugins"
               style={{ margin: '6px 8px', padding: 8, gap: 6 }}
             >
               <button
@@ -478,20 +485,20 @@ export function AppSidebar(props: AppSidebarProps) {
                 aria-expanded={!widgetsCollapsed}
                 onClick={() => setWidgetsCollapsed((v) => !v)}
               >
-                <strong>Plugin Widgets ({pluginWidgets.length})</strong>
+                <strong>From plugins ({fromPlugins.length})</strong>
                 <span className="gv-muted">{widgetsCollapsed ? 'Show' : 'Hide'}</span>
               </button>
-              {!widgetsCollapsed && pluginWidgets.map((w) => (
+              {!widgetsCollapsed && fromPlugins.map(({ pluginId, key, text, kind }) => (
                 <div
-                  key={`${w.pluginId}:${w.id}`}
-                  data-plugin-widget-id={`${w.pluginId}:${w.id}`}
+                  key={`${kind}:${pluginId}:${key}`}
+                  data-plugin-widget-id={`${pluginId}:${key}`}
                   style={{ fontSize: 11, borderTop: '1px solid var(--line)', paddingTop: 4 }}
                 >
                   <div className="gv-row-between">
-                    <strong>{w.id}</strong>
-                    <span className="gv-muted">{w.pluginId}</span>
+                    <strong>{key}</strong>
+                    <span className="gv-muted">{pluginId}</span>
                   </div>
-                  <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{w.content}</div>
+                  <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{text}</div>
                 </div>
               ))}
             </section>

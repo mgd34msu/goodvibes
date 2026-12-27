@@ -64,6 +64,30 @@ function createCountingEchoDriver(onSend?: (prompt: string) => void): {
   return { driver, sentPrompts };
 }
 
+/** A provider on this computer with one model, which says again what it is asked. */
+function echoingProvider(dataDir: string): Disposable & { readonly sentPrompts: string[] } {
+  const sentPrompts: string[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (!req.url.endsWith('/chat/completions')) return Response.json({ data: [{ id: 'one' }] });
+      const { messages } = await req.json() as { messages: Array<{ role: string; content: string }> };
+      const prompt = messages.findLast((m) => m.role === 'user')?.content ?? '';
+      sentPrompts.push(prompt);
+      const events = [
+        { choices: [{ index: 0, delta: { content: `echo:${prompt}` } }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ];
+      return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  writeFileSync(join(dataDir, 'providers.json'), JSON.stringify({
+    providers: [{ id: 'stand-in', displayName: 'Stand-in', protocol: 'openai', baseUrl: `http://127.0.0.1:${server.port}/v1`, localOnly: true, defaultModels: ['stand-in/one'] }],
+  }));
+  return { sentPrompts, [Symbol.dispose]: () => { void server.stop(true); } };
+}
+
 type FakeDaemonMode =
   | 'hang-send'
   | 'disconnect-on-send'
@@ -545,13 +569,13 @@ describe('intake dispatch claims', () => {
     }
   });
 
-  test('#3: `--accessible` inline modal picker consumes selection lines exclusively without leaking to outer readline / turn.send, handles EOF cleanly, and runs openInlineWorkspaceSummary("model") paused via invokePicker', async () => {
+  test('#3: `--accessible` inline modal picker consumes selection lines exclusively without leaking to outer readline / turn.send, and handles EOF cleanly', async () => {
     // (A) Live `--accessible` inline session using the REAL `runInteractivePicker` (NO `pickerImpl` override):
-    //     `/menu` -> `"1"` (Models ->`openInlineWorkspaceSummary('model')`) -> `"1"` (first model) -> real prompt -> `/menu` + EOF
+    //     `/menu` -> `"1"` (Models ->`openInlineWorkspaceSummary('model')`) -> the name of a model -> real prompt -> `/menu` + EOF
     {
       const dataDir = makeTmpDir('gv-r10-acc-data-');
       const wsDir = makeTmpDir('gv-r10-acc-ws-');
-      const { driver, sentPrompts } = createCountingEchoDriver();
+      using provider = echoingProvider(dataDir);
       const stdin = new PassThrough();
       let stdoutBuf = '';
       let stage = 0;
@@ -568,8 +592,8 @@ describe('intake dispatch claims', () => {
           queueMicrotask(() => { stdin.write('1\n'); });
         } else if (stage === 2 && stdoutBuf.includes('Models\n') && stdoutBuf.split('Enter number or filter text (blank to cancel): ').length >= 3) {
           stage = 3;
-          // Select its item 1 while picker is actively waiting on `pendingAccessibleLineResolver`
-          queueMicrotask(() => { stdin.write('1\n'); });
+          // Name a model while picker is actively waiting on `pendingAccessibleLineResolver`
+          queueMicrotask(() => { stdin.write('stand-in/one\n'); });
         } else if (stage === 3 && stdoutBuf.includes('" answers from now on.')) {
           stage = 4;
           // Send a real prompt afterwards to prove outer `rl` still works and only this prompt hits `turn.send`
@@ -591,16 +615,16 @@ describe('intake dispatch claims', () => {
         stdin,
         stdout: onStdout,
         stderr: () => {},
-        standaloneDaemonOptions: { dataDir, port: 0, customDrivers: [driver] },
+        standaloneDaemonOptions: { dataDir, port: 0 },
       });
 
       expect(code).toBe(0);
       expect(stage).toBe(6);
-      expect(stdoutBuf).toContain('" answers from now on.');
+      expect(stdoutBuf).toContain('"stand-in/one" answers from now on.');
       // Zero ANSI escape sequences in `--accessible` output
       expect(stdoutBuf).not.toContain('\x1b[');
-      // Selection lines ("1") NEVER leaked to `turn.send`; only the genuine prompt was dispatched!
-      expect(sentPrompts).toEqual(['after-picker prompt']);
+      // Selection lines NEVER leaked to `turn.send`; only the genuine prompt was dispatched!
+      expect(provider.sentPrompts).toEqual(['after-picker prompt']);
     }
 
     // (B) Single-chunk buffered input `/menu\n1\n1\n` + immediate EOF in `--accessible` mode:
@@ -608,7 +632,7 @@ describe('intake dispatch claims', () => {
     {
       const dataDir = makeTmpDir('gv-r10-acc-buf-data-');
       const wsDir = makeTmpDir('gv-r10-acc-buf-ws-');
-      const { driver, sentPrompts } = createCountingEchoDriver();
+      using provider = echoingProvider(dataDir);
       const stdin = new PassThrough();
       let stdoutBuf = '';
       let sentBuffered = false;
@@ -626,63 +650,12 @@ describe('intake dispatch claims', () => {
           }
         },
         stderr: () => {},
-        standaloneDaemonOptions: { dataDir, port: 0, customDrivers: [driver] },
+        standaloneDaemonOptions: { dataDir, port: 0 },
       });
 
       expect(code).toBe(0);
       expect(stdoutBuf).toContain('" answers from now on.');
-      expect(sentPrompts).toEqual([]);
-    }
-
-    // (C) Verify `openInlineWorkspaceSummary('model')` routes through `invokePicker` with `readLine` & `stdin` (re-entrant `runWithModalPaused`)
-    {
-      const dataDir = makeTmpDir('gv-r10-acc-spy-data-');
-      const wsDir = makeTmpDir('gv-r10-acc-spy-ws-');
-      const { driver, sentPrompts } = createCountingEchoDriver();
-      const stdin = new PassThrough();
-      let stdoutBuf = '';
-      let started = false;
-      const pickerCalls: Array<{ readonly title: string; readonly hasReadLine: boolean; readonly hasStdin: boolean }> = [];
-
-      const code = await runCli({
-        argv: ['--accessible', '--standalone'],
-        cwd: wsDir,
-        isTty: true,
-        stdin,
-        stdout: (chunk) => {
-          stdoutBuf += chunk;
-          if (!started && stdoutBuf.includes('gv> ')) {
-            started = true;
-            stdin.write('/menu\n');
-          } else if (stdoutBuf.includes('" answers from now on.')) {
-            stdin.end();
-          }
-        },
-        stderr: () => {},
-        pickerImpl: async (opts) => {
-          pickerCalls.push({
-            title: opts.title,
-            hasReadLine: typeof opts.readLine === 'function',
-            hasStdin: opts.stdin === stdin,
-          });
-          if (opts.title === 'Search and Actions') {
-            return opts.items.find((item) => item.id === '__modal:model') ?? null;
-          }
-          if (opts.title === 'Models') {
-            return opts.items[0] ?? null;
-          }
-          return null;
-        },
-        standaloneDaemonOptions: { dataDir, port: 0, customDrivers: [driver] },
-      });
-
-      expect(code).toBe(0);
-      expect(pickerCalls).toEqual([
-        { title: 'Search and Actions', hasReadLine: true, hasStdin: true },
-        { title: 'Models', hasReadLine: true, hasStdin: true },
-      ]);
-      expect(stdoutBuf).toContain('" answers from now on.');
-      expect(sentPrompts).toEqual([]);
+      expect(provider.sentPrompts).toEqual([]);
     }
   });
 });

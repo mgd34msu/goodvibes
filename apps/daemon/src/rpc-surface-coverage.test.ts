@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { PreviewTargetRecord } from '@goodvibes/contracts';
+import { MAY_ONLY, type PreviewTargetRecord } from '@goodvibes/contracts';
 import { NativeAgentDriver } from '@goodvibes/driver-native';
 import { gateRegistry, saveGateCalibrationRecord, type GateCalibrationRecord } from '@goodvibes/policy';
 import type { StoredPhoneCommand } from './phone-command-store.ts';
@@ -248,16 +248,16 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       for (const device of [readDevice, writeOnlyDevice]) {
         const denied = await callRpc(daemon.url, device.bearerToken, 'cache.metrics', {});
         expect(denied.ok).toBe(false);
-        expect(denied.message ?? '').toMatch(/lacks "admin" scope/i);
+        expect(denied.message ?? '').toMatch(/may only/);
       }
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'cache.metrics', {});
       expect(deniedPeer.ok).toBe(false);
-      expect(deniedPeer.message ?? '').toMatch(/Peer link/i);
+      expect(deniedPeer.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const deniedScoped = await callRpc(daemon.url, scopedToken, 'cache.metrics', {});
       expect(deniedScoped.ok).toBe(false);
-      expect(deniedScoped.message ?? '').toMatch(/Forbidden|scoped/i);
+      expect(deniedScoped.message ?? '').toBe(MAY_ONLY.oneChat);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -360,11 +360,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
 
       const deniedNonAdmin = await callRpc(daemon.url, nonAdminDevice.bearerToken, 'calibration.reload', {});
       expect(deniedNonAdmin.ok).toBe(false);
-      expect(deniedNonAdmin.message ?? '').toMatch(/admin/i);
+      expect(deniedNonAdmin.message ?? '').toMatch(/may only use the chats/);
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'calibration.reload', {});
       expect(deniedPeer.ok).toBe(false);
-      expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|admin/i);
+      expect(deniedPeer.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const allowedAdmin = await callRpc<{ readonly ok: boolean }>(daemon.url, adminDevice.bearerToken, 'calibration.reload', {});
       expect(allowedAdmin.ok).toBe(true);
@@ -509,7 +509,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         output: { hijacked: true },
       });
       expect(crossDeviceReport.ok).toBe(false);
-      expect(crossDeviceReport.message ?? '').toMatch(/Forbidden/i);
+      expect(crossDeviceReport.message ?? '').toBe('Another device was asked for this.');
 
       const spoofedDeviceId = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
         commandId: cmdAId,
@@ -517,25 +517,25 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         deviceId: phoneB.deviceId,
       });
       expect(spoofedDeviceId.ok).toBe(false);
-      expect(spoofedDeviceId.message ?? '').toMatch(/Forbidden/i);
+      expect(spoofedDeviceId.message ?? '').toBe('Another device was asked for this.');
 
       const readOnlyReport = await callRpc(daemon.url, phoneReadOnly.bearerToken, 'phone.result', {
         commandId: cmdAId,
         ok: true,
       });
       expect(readOnlyReport.ok).toBe(false);
-      expect(readOnlyReport.message ?? '').toMatch(/session:write/i);
+      expect(readOnlyReport.message ?? '').toMatch(/may only read the chats/);
 
       const peerReport = await callRpc(daemon.url, peerToken, 'phone.result', {
         commandId: cmdAId,
         ok: true,
       });
       expect(peerReport.ok).toBe(false);
-      expect(peerReport.message ?? '').toMatch(/Peer link|Forbidden/i);
+      expect(peerReport.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const peerList = await callRpc(daemon.url, peerToken, 'phone.commands.list', {});
       expect(peerList.ok).toBe(false);
-      expect(peerList.message ?? '').toMatch(/Peer link/i);
+      expect(peerList.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       // 4. phone.result happy path on phoneA: wakes awaiting phone.dispatch & hands the output on as it is
       const reportA = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
@@ -738,14 +738,14 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         tokens: 32_000,
       });
       expect(deniedNonAdmin.ok).toBe(false);
-      expect(deniedNonAdmin.message ?? '').toMatch(/admin/i);
+      expect(deniedNonAdmin.message ?? '').toMatch(/may only use the chats/);
 
       const deniedPeer = await callRpc(daemon.url, peerToken, 'providers.contextWindows.setOverride', {
         model: 'openai/gpt-4.1',
         tokens: 32_000,
       });
       expect(deniedPeer.ok).toBe(false);
-      expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|admin/i);
+      expect(deniedPeer.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       const allowedAdmin = await callRpc<{ readonly ok: boolean }>(
         daemon.url,
@@ -814,11 +814,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
 
       const roList = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.list', {});
       expect(roList.ok).toBe(false);
-      expect(roList.message ?? '').toMatch(/lacks "admin" scope/i);
+      expect(roList.message ?? '').toMatch(/may only/);
 
       const peerPreviewList = await callRpc(daemon.url, peerToken, 'preview.list', {});
       expect(peerPreviewList.ok).toBe(false);
-      expect(peerPreviewList.message ?? '').toMatch(/Peer link/i);
+      expect(peerPreviewList.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
       // Read-only device cannot call preview.register or preview.remove
       const roRegister = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.register', {
@@ -827,11 +827,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         title: 'Denied',
       });
       expect(roRegister.ok).toBe(false);
-      expect(roRegister.message ?? '').toMatch(/lacks "admin" scope/i);
+      expect(roRegister.message ?? '').toMatch(/may only/);
 
       const roRemove = await callRpc(daemon.url, readOnlyDevice.bearerToken, 'preview.remove', { id: targetId });
       expect(roRemove.ok).toBe(false);
-      expect(roRemove.message ?? '').toMatch(/lacks "admin" scope/i);
+      expect(roRemove.message ?? '').toMatch(/may only/);
 
       // Owner removes preview target cleanly
       const removed = await callRpc<{ readonly removed: boolean; readonly targets: PreviewTargetRecord[] }>(
@@ -854,11 +854,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       ] as const) {
         const deniedRw = await callRpc(daemon.url, readWriteDevice.bearerToken, method, params);
         expect(deniedRw.ok).toBe(false);
-        expect(deniedRw.message ?? '').toMatch(/network/i);
+        expect(deniedRw.message ?? '').toMatch(/may only use the chats/);
 
         const deniedPeer = await callRpc(daemon.url, peerToken, method, params);
         expect(deniedPeer.ok).toBe(false);
-        expect(deniedPeer.message ?? '').toMatch(/peer link.*not permitted|network/i);
+        expect(deniedPeer.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
       }
     } finally {
       await daemon.stop();

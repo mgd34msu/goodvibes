@@ -1,5 +1,6 @@
 /** How far each other calendar was read, so that a sync with nothing new costs one small request. */
 import type { Database } from 'bun:sqlite';
+import type { Stretch } from './stretches.ts';
 
 /** A calendar the owner has at Google, Microsoft or a CalDAV server. */
 export interface SyncedCalendar {
@@ -13,53 +14,51 @@ export interface SyncedCalendar {
 export interface SyncMark {
   /** What the other side is asked with for what has changed since. */
   readonly mark: string | null;
-  /** When all of it was read. */
+  /** When it was read. */
   readonly readAt: number;
   /** When it was last seen to be in step. */
   readonly syncedAt: number | null;
+  /** The times in which everything it has is here and kept up to date. */
+  readonly kept: readonly Stretch[];
 }
 
 /** The calendars that are set up through secrets or environment values instead of an account. No account can have such an id. */
 export const FROM_ENVIRONMENT = { 'google-oauth': '@google', caldav: '@caldav' } as const;
 
-/** The calendar of an account that is synced when no other is named. */
+/** The account a source stands for, if it is one. */
+export const accountOf = (source: string): string | undefined => (source.startsWith('@') ? undefined : source);
+
+/** The main calendar of an account, which is synced when no other is named. Here it has this id whatever its own one is. */
 export const FIRST_CALENDAR = { 'google-oauth': 'primary', 'msgraph-oauth': 'msgraph', caldav: 'caldav' } as const;
 const FIRST_IDS: ReadonlySet<string> = new Set(Object.values(FIRST_CALENDAR));
 
+export const isFirstCalendar = ({ calendarId, address }: Omit<SyncedCalendar, 'source'>): boolean => address === '' && FIRST_IDS.has(calendarId);
+
 /** The first calendar of an account has the account's id, so that how it stands with it is found under that. */
-export function syncKey({ source, calendarId, address }: SyncedCalendar): string {
-  return address === '' && FIRST_IDS.has(calendarId) ? source : `${source}\0${calendarId}\0${address}`;
+export function syncKey(calendar: SyncedCalendar): string {
+  return isFirstCalendar(calendar) ? calendar.source : `${calendar.source}\0${calendar.calendarId}\0${calendar.address}`;
 }
 
 export class SyncMarks {
   constructor(private readonly db: Database) {}
 
   get({ source, calendarId, address }: SyncedCalendar): SyncMark | null {
-    return this.db.query<SyncMark, [string, string, string]>(
-      `SELECT mark, read_at AS readAt, synced_at AS syncedAt FROM mod_calendar_sync_marks
+    const row = this.db.query<Omit<SyncMark, 'kept'> & { readonly keptJson: string | null }, [string, string, string]>(
+      `SELECT mark, read_at AS readAt, synced_at AS syncedAt, kept_json AS keptJson FROM mod_calendar_sync_marks
         WHERE source = ? AND calendar_id = ? AND address = ?`,
     ).get(source, calendarId, address);
+    if (!row) return null;
+    const { keptJson, ...mark } = row;
+    return { ...mark, kept: (JSON.parse(keptJson ?? '[]') as Array<[number, number]>).map(([fromMs, toMs]) => ({ fromMs, toMs })) };
   }
 
-  /** The calendars of a source that were synced before. */
-  calendarsOf(source: string): SyncedCalendar[] {
-    return this.db.query<SyncedCalendar, [string]>(
-      'SELECT source, calendar_id AS calendarId, address FROM mod_calendar_sync_marks WHERE source = ? ORDER BY calendar_id, address',
-    ).all(source);
-  }
-
-  lastSyncedAt(source: string): number | undefined {
-    return this.db.query<{ at: number | null }, [string]>(
-      'SELECT MIN(synced_at) AS at FROM mod_calendar_sync_marks WHERE source = ?',
-    ).get(source)?.at ?? undefined;
-  }
-
-  /** All of the calendar was read. An older mark can stay: with it, at most too much counts as changed. */
-  wasRead(calendar: SyncedCalendar, mark = this.get(calendar)?.mark ?? null, at = Date.now()): void {
+  /** The calendar was read, in the times that are `kept`. An older mark can stay: with it, at most too much counts as changed. */
+  wasRead(calendar: SyncedCalendar, kept: readonly Stretch[], mark = this.get(calendar)?.mark ?? null, at = Date.now()): void {
     this.db.query(
-      `INSERT INTO mod_calendar_sync_marks (source, calendar_id, address, mark, read_at, synced_at) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (source, calendar_id, address) DO UPDATE SET mark = excluded.mark, read_at = excluded.read_at, synced_at = excluded.synced_at`,
-    ).run(calendar.source, calendar.calendarId, calendar.address, mark, at, at);
+      `INSERT INTO mod_calendar_sync_marks (source, calendar_id, address, mark, read_at, synced_at, kept_json) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (source, calendar_id, address)
+        DO UPDATE SET mark = excluded.mark, read_at = excluded.read_at, synced_at = excluded.synced_at, kept_json = excluded.kept_json`,
+    ).run(calendar.source, calendar.calendarId, calendar.address, mark, at, at, JSON.stringify(kept.map(({ fromMs, toMs }) => [fromMs, toMs])));
   }
 
   /** The other side has nothing new. */
@@ -67,5 +66,10 @@ export class SyncMarks {
     this.db.query(
       'UPDATE mod_calendar_sync_marks SET mark = ?, synced_at = ? WHERE source = ? AND calendar_id = ? AND address = ?',
     ).run(mark, at, source, calendarId, address);
+  }
+
+  /** The events of the calendar are not here any more. */
+  forget({ source, calendarId, address }: SyncedCalendar): void {
+    this.db.query('DELETE FROM mod_calendar_sync_marks WHERE source = ? AND calendar_id = ? AND address = ?').run(source, calendarId, address);
   }
 }

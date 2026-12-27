@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GoodVibesClient, applyEnvelope, createInitialClientState } from '@goodvibes/client-runtime';
+import { GoodVibesClient, applyEnvelope, createInitialClientState, whenLoaded } from '@goodvibes/client-runtime';
 import { WEBSOCKET_CHUNK_CHARS, type EventEnvelope } from '@goodvibes/contracts';
 import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, decideCrashLoopRollback, writePreviousVersionSidecar } from './boot-rollback.ts';
@@ -11,6 +11,20 @@ import { addSummary } from './conversation-summary.ts';
 import { packPiece } from './left-chat.ts';
 import { compareVersions, DaemonAutoUpdater } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
+
+/** What a stream gives up to `last`, or its first piece. */
+async function streamedUpTo(res: Response, last = ''): Promise<string> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  do {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  } while (!text.includes(last));
+  await reader.cancel().catch(() => {});
+  return text;
+}
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -442,7 +456,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       expect(metrics.sseClients).toBeGreaterThanOrEqual(1);
       expect(metrics.outboxWorker.maxConcurrentEffects).toBe(8);
 
-      // Emit a tool event and confirm SSE delivers it live
+      // Emit a tool event and confirm SSE delivers it live. What happens before the state has come is part of the state.
+      await whenLoaded(sseClient);
       const proj = daemon.engine.upsertProject({ name: 'sse-proj', path: dir });
       const sess = daemon.engine.createSession({ projectId: proj.id, title: 'SSE Session' });
       const seqBeforeTool = daemon.sink.getCurrentSeq();
@@ -466,6 +481,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         isBackgroundService: true,
         updatedAt: Date.now(),
       });
+      daemon.engine.emitToolCall(sess.id, 't_sse', { callId: 'c_sse_last', toolName: 'exec', label: 'Run check', status: 'done', startedAt: Date.now() });
       const replayAllAbort = new AbortController();
       const replayAllRes = await fetch(`${daemon.url}/api/events?sessionId=${encodeURIComponent(sess.id)}`, {
         headers: {
@@ -475,10 +491,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         signal: replayAllAbort.signal,
       });
       expect(replayAllRes.status).toBe(200);
-      const allReader = replayAllRes.body!.getReader();
-      const allChunk = new TextDecoder().decode((await allReader.read()).value);
+      const allChunk = await streamedUpTo(replayAllRes, 'c_sse_last');
       replayAllAbort.abort();
-      try { await allReader.cancel(); } catch { /* ignore */ }
       expect(allChunk).toContain('turn.tool_call');
       expect(allChunk).toContain('fleet.upserted');
       expect(allChunk).not.toContain('event: snapshot');
@@ -492,15 +506,13 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         signal: replayAbort.signal,
       });
       expect(replayRes.status).toBe(200);
-      const reader = replayRes.body!.getReader();
-      const firstChunk = new TextDecoder().decode((await reader.read()).value);
+      const firstChunk = await streamedUpTo(replayRes, 'c_sse_last');
       replayAbort.abort();
-      try { await reader.cancel(); } catch { /* ignore */ }
       expect(firstChunk).toContain('turn.tool_call');
       expect(firstChunk).not.toContain('fleet.upserted');
       expect(firstChunk).not.toContain('event: snapshot');
 
-      // P1-11: caught-up Last-Event-ID immediately flushes `: connected\n\n` instead of stalling headers
+      // P1-11: with nothing to catch up on, something comes at once all the same instead of stalling headers
       const caughtUpAbort = new AbortController();
       const caughtUpRes = await fetch(`${daemon.url}/api/events`, {
         headers: {
@@ -509,11 +521,10 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         },
         signal: caughtUpAbort.signal,
       });
-      const caughtUpReader = caughtUpRes.body!.getReader();
-      const caughtUpChunk = new TextDecoder().decode((await caughtUpReader.read()).value);
+      const caughtUpChunk = await streamedUpTo(caughtUpRes);
       caughtUpAbort.abort();
-      try { await caughtUpReader.cancel(); } catch { /* ignore */ }
-      expect(caughtUpChunk).toContain(': connected');
+      expect(caughtUpChunk).not.toBe('');
+      expect(caughtUpChunk).not.toContain('event: snapshot');
 
       // P1-9: out-of-order ephemeral seq=0 chunk with offset > existing.length is ignored so durable catch-up doesn't corrupt text
       let gapSt = createInitialClientState();
@@ -1271,7 +1282,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const rwBody = await rwRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
       expect(rwBody.ok).toBe(false);
       const rwErr = typeof rwBody.error === 'string' ? rwBody.error : (rwBody.error?.message ?? rwBody.message ?? '');
-      expect(rwErr).toMatch(/Cannot rewind session while status is "running"/i);
+      expect(rwErr).toContain('A reply is still running in this chat');
 
       // 15. G-R5 #5a: Origin allowlist rejects malformed / non-serialized Origins (paths, credentials, queries, trailing slash)
       const badOrigins = [

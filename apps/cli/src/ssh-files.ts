@@ -41,7 +41,57 @@ def go_on_reading():
     raise NotRead("Stopped.")
 
 class Behind(Exception):
-  """Where a path leads that goes through a link. Nothing was done there yet."""
+  """Where a path leads that goes through a link, and what else the file is called. Nothing was done there yet."""
+
+# By the number of the disk: when all folders were looked through, and the names of each file with several, by its number
+WALKS = {}
+
+def looked_at(path):
+  try:
+    return os.lstat(path)
+  except (OSError, ValueError):
+    return None
+
+def look_through(disk):
+  walk = {"since": time.time(), "begun": time.monotonic(), "names": {}}
+  folders = [ROOT]
+  while folders:
+    folder = folders.pop()
+    there = looked_at(folder)
+    if not there or there.st_dev != disk:
+      continue
+    go_on_reading()
+    is_in_git = ".git" in folder.split("/")
+    try:
+      with os.scandir(folder) as entries:
+        for entry in entries:
+          if entry.is_dir(follow_symlinks=False):
+            if entry.name != "node_modules" and not (is_in_git and entry.name == "objects"):
+              folders.append(entry.path)
+          elif entry.is_file(follow_symlinks=False):
+            file = looked_at(entry.path)
+            if file and file.st_nlink > 1:
+              walk["names"].setdefault(file.st_ino, []).append(entry.path)
+    except OSError:
+      # Then nothing in it can be used either.
+      pass
+  WALKS[disk] = walk
+  return walk
+
+def other_names(path, file=None, asked_at=None):
+  # What else a file is called in the workspace (hard links), as "other-names.ts" of the sandbox finds it.
+  file = file or looked_at(path)
+  if not file or not stat.S_ISREG(file.st_mode) or file.st_nlink < 2:
+    return []
+  asked_at = time.monotonic() if asked_at is None else asked_at
+  walk = WALKS.get(file.st_dev) or look_through(file.st_dev)
+  while True:
+    known = [(name, looked_at(name)) for name in walk["names"].get(file.st_ino, [])]
+    names = [name for name, now in known if now and (now.st_ino, now.st_dev) == (file.st_ino, file.st_dev)]
+    # One that it got since would have changed its time. Those outside of the workspace aren't found.
+    if len(names) == file.st_nlink or file.st_ctime < walk["since"] - 2 or walk["begun"] >= asked_at:
+      return [name for name in names if name != path]
+    walk = look_through(file.st_dev)
 
 def behind_links(path):
   # Goes along a path as the system does, so that "link/.." is the folder above the one the link leads to.
@@ -88,15 +138,26 @@ def look_behind(path):
     behind["folders"] = {folder: there["real"] for folder, there in leads if there}
   return behind
 
+def seen_behind(path):
+  behind = look_behind(path)
+  if not isinstance(path, str) or (behind and behind["isDead"]):
+    return Behind(behind, [])
+  names = other_names(os.path.normpath(behind["real"] if behind else os.path.join(ROOT, path)))
+  if any(is_prot_gv(name) for name in names):
+    raise PermissionError("Refused access to a file that is also in .goodvibes/")
+  return Behind(behind, names)
+
 def place_of(params):
-  # The file or folder of a tool. For a path with a link in it the computer of the session decides whether the tool goes
-  # there, and then asks with the real path and the one it was called with.
+  # The file or folder of a tool. For a path with a link in it, and for a file with several names, the computer of the
+  # session decides whether the tool goes there, and then asks with the real path and the one it was called with.
   path = params["path"]
   called_as = params.get("calledAs")
   if params.get("asksBehindLinks"):
-    behind = look_behind(called_as or path)
-    if (behind and behind["real"]) != (os.path.normpath(os.path.join(ROOT, path)) if called_as else None):
-      raise Behind(behind)
+    there = seen_behind(called_as or path)
+    behind, names = there.args
+    is_known = (behind and behind["real"]) == (os.path.normpath(os.path.join(ROOT, path)) if called_as else None)
+    if not is_known or set(names) != {os.path.join(ROOT, name) for name in params.get("alsoCalled") or []}:
+      raise there
   full = check_gv_path(path)
   if called_as and os.path.realpath(full) != full:
     raise PermissionError(called(params) + " leads somewhere else since a moment ago.")
@@ -300,7 +361,7 @@ def read_path(full, given):
     return read_folder(full, params)
   fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
   try:
-    st = settled(fd)
+    st = settled(fd, full)
     if not stat.S_ISREG(st.st_mode):
       raise NotRead(called(params) + " is not a regular file.")
     if params["path"].endswith("/"):
@@ -355,12 +416,14 @@ interface FileParams extends Record<string, unknown> {
   readonly path: string;
 }
 
-/** Where a path leads that goes through a link on the other computer. */
+/** Where a path leads that goes through a link on the other computer, or that a file there has with others. */
 export interface PlaceThere {
-  /** In the words of the user: from the workspace on where it is in there. */
-  readonly place: string;
-  /** The same for the path itself and for each folder above it that stands for another one. */
-  readonly placesThere: ReadonlyMap<string, string>;
+  /** In the words of the user: from the workspace on where it is in there. Nothing for its own place. */
+  readonly place: string | undefined;
+  /** What else the file is called (hard links). A rule for one of its names is a rule for the file. */
+  readonly names: readonly string[];
+  /** The place for the path itself, and one for each folder above it that stands for another one. */
+  readonly placesThere: ReadonlyMap<string, string> | undefined;
   /** Why the tools don't go there. */
   readonly why: string | undefined;
 }
@@ -368,46 +431,48 @@ export interface PlaceThere {
 /** What the program there says of a path it hasn't done anything with. */
 interface LookedBehind {
   readonly behind: BehindLinks & { readonly folders?: Readonly<Record<string, string>> | undefined } | null;
+  readonly names: readonly string[];
   readonly root: string;
 }
 
-/** `undefined`: the path leads to its own place, or to none at all. */
+/** `undefined`: the path leads to its own place, or to none at all, and what is there has no other name. */
 export function placeThere(path: string, answer: unknown): PlaceThere | undefined {
-  const { behind, root } = answer as LookedBehind;
-  if (!behind || behind.isDead) return undefined;
+  const { behind, root, names: found } = answer as LookedBehind;
+  if (behind?.isDead || (!behind && found.length === 0)) return undefined;
+  const names = found.map((name) => shownPlace(name, root));
+  if (!behind) return { place: undefined, names, placesThere: undefined, why: undefined };
   const place = shownPlace(behind.real, root);
   const folders = Object.entries(behind.folders ?? {}).map(([folder, real]) => [folder, shownPlace(real, root)] as const);
-  return { place, placesThere: new Map([...folders, [path.trim(), place]]), why: whyNotBehindLinks(path, behind, [root]) };
+  return { place, names, placesThere: new Map([...folders, [path.trim(), place]]), why: whyNotBehindLinks(path, behind, [root]) };
 }
 
-/** What the service has judged about a call whose path goes through a link on the other computer. */
+/** What the service has judged about a call whose path goes through a link on the other computer, or whose file has several names. */
 export interface JudgedCall {
-  /** Where the path led the last time, when the call was judged for that place too. */
-  readonly place: string | undefined;
+  /** Where the path led the last time, when the call was judged for that too. */
+  readonly known: PlaceThere | undefined;
   /** The path leads to this place now, or to none but its own. Has the call judged for it, and throws when it may not go on. */
   readonly found: (place: PlaceThere | undefined) => Promise<void>;
 }
 
 /**
  * Asks the program on the other computer to do something with a file. Of a path with a link in it that program only says
- * where it leads, and is asked again for the real path if the tools and the user's rules go there. `params`: what was
- * asked in the end.
+ * where it leads, and of a file with several names what the others are. It is asked again for the real path if the tools and
+ * the user's rules go there. `params`: what was asked in the end.
  */
 export async function throughLinks<Params extends FileParams>(ask: (params: FileParams) => Promise<unknown>, params: Params, judged: JudgedCall): Promise<{ readonly answer: unknown; readonly params: FileParams & Params }> {
   const { path } = params;
-  let { place } = judged;
+  let there = judged.known;
   for (let tries = 0; tries < MOST_TRIES; tries += 1) {
-    const wanted = place === undefined ? params : { ...params, path: realPathOf(path, place), calledAs: path };
-    const answer = await ask({ ...wanted, asksBehindLinks: true });
+    const wanted = there?.place === undefined ? params : { ...params, path: realPathOf(path, there.place), calledAs: path };
+    const answer = await ask({ ...wanted, asksBehindLinks: true, alsoCalled: there?.names });
     const { behind, root } = answer as Partial<LookedBehind>;
     if (behind === undefined || root === undefined) return { answer, params: wanted };
     if (behind?.isDead) throw new Error(whyNotBehindLinks(path, behind, [root]));
-    const there = placeThere(path, answer);
+    there = placeThere(path, answer);
     if (there?.why !== undefined) throw new Error(there.why);
     await judged.found(there);
-    place = there?.place;
   }
-  throw new Error(`"${path}" leads somewhere else each time it is looked at.`);
+  throw new Error(`"${path}" ${there && there.place === undefined ? 'has other names' : 'leads somewhere else'} each time it is looked at.`);
 }
 
 type ReadThere = (params: FileParams, signal: AbortSignal | undefined) => Promise<unknown>;

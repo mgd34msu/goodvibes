@@ -1,6 +1,7 @@
 /** The calendar as the apps show it: when events are, loading them, and what a person writes about one. */
 import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
 import type { GoodVibesClient } from './client.ts';
+import { whyNotDone } from './not-reached.ts';
 
 /** The dates of an event as the calendar gives them. An all-day event runs from 00:00:00Z of its first date to 23:59:59Z of its last. */
 export interface EventDates {
@@ -138,11 +139,28 @@ export interface CalendarSyncState {
   readonly lastSyncedAt?: number | undefined;
   /** Why its events don't come at the moment. */
   readonly problem?: string | undefined;
+  /** Those of an account. */
+  readonly calendars?: readonly AccountCalendar[] | undefined;
 }
 
-/** Another calendar that is connected, whose events are taken over. */
-export interface CalendarAccount extends CalendarSyncState {
+/** One calendar of an account. */
+export interface AccountCalendar extends CalendarSyncState {
   readonly id: string;
+  /** Together with `id` it says which one it is. */
+  readonly address: string;
+  readonly name: string;
+  /** Whether its events are taken over. */
+  readonly isOn: boolean;
+}
+
+interface WithCalendars extends CalendarSyncState {
+  readonly id: string;
+  /** Empty until it was read which ones there are. */
+  readonly calendars: readonly AccountCalendar[];
+}
+
+/** An account elsewhere that is connected, whose events are taken over. */
+export interface CalendarAccount extends WithCalendars {
   readonly label: string;
   readonly provider: keyof typeof CALENDAR_PROVIDERS;
   readonly emailOrUser: string;
@@ -157,7 +175,7 @@ export interface CalendarFeed extends CalendarSyncState {
 }
 
 /** A calendar the service is signed in to by its settings, without a connected account. */
-export interface CalendarWithoutAccount extends CalendarSyncState {
+export interface CalendarWithoutAccount extends WithCalendars {
   readonly provider: 'google-oauth' | 'caldav';
 }
 
@@ -175,11 +193,23 @@ export async function loadCalendars(client: Pick<GoodVibesClient, 'call'>): Prom
   return { accounts, withoutAccount, feeds: subscriptions };
 }
 
-/** How it stands with the events of another calendar, in words. */
-export function calendarSyncText({ lastSyncedAt, problem }: CalendarSyncState): string {
+/** How it stands with the events of another calendar, or of all calendars of an account, in words. */
+export function calendarSyncText({ lastSyncedAt, problem, calendars = [] }: CalendarSyncState): string {
+  if (problem === undefined && calendars.length > 0 && !calendars.some(({ isOn }) => isOn)) return 'None of its calendars is switched on';
   if (lastSyncedAt === undefined) return problem ?? 'Not all of its events are here yet';
   if (problem === undefined) return 'Kept up to date';
   return `${problem} · Last up to date ${new Date(lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`;
+}
+
+/** What there is to say of one calendar beside what the line of its account says. */
+export function oneCalendarText(calendar: AccountCalendar, account: CalendarSyncState): string | undefined {
+  if (!calendar.isOn || (calendar.problem === undefined ? calendar.lastSyncedAt !== undefined : calendar.problem === account.problem)) return undefined;
+  return calendarSyncText(calendar);
+}
+
+/** Switches a calendar of an account on, which takes over its events, or off, which removes them here. */
+export async function turnCalendar(client: Pick<GoodVibesClient, 'call'>, account: WithCalendars, { id, address }: AccountCalendar, isOn: boolean): Promise<void> {
+  await client.call('calendar.accounts.setCalendar', { id: account.id, calendarId: id, address, isOn });
 }
 
 /** What a person fills in to connect another calendar. */
@@ -193,6 +223,9 @@ export interface CalendarAccountDraft {
 }
 
 export const EMPTY_CALENDAR_ACCOUNT: CalendarAccountDraft = { label: '', provider: 'google-oauth', user: '', url: '', password: '', tokens: NO_TOKENS };
+
+/** What removing a connected account does. */
+export const REMOVING_CALENDAR = 'Its events go from your calendar here, and its sign-in is deleted. Nothing changes in the account itself.';
 
 /** Signing in again to a calendar that is connected: only the secrets are missing. */
 export const calendarAccountAgain = ({ label, provider, emailOrUser, caldavUrl = '' }: CalendarAccount): CalendarAccountDraft => ({
@@ -220,9 +253,9 @@ export async function connectCalendar(client: GoodVibesClient, { label, provider
 
 const SYNC_METHODS = { 'google-oauth': 'calendar.syncGoogle', 'msgraph-oauth': 'calendar.syncMicrosoftGraph', caldav: 'calendar.syncCalDav' } as const;
 
-/** Gets the events of another calendar now. The number of them. */
+/** Gets the events of an account now, of all its calendars that are switched on. The number of them. */
 export async function syncCalendar(client: GoodVibesClient, calendar: CalendarAccount | CalendarWithoutAccount): Promise<number> {
-  const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'id' in calendar ? { accountId: calendar.id } : {});
+  const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'label' in calendar ? { accountId: calendar.id } : {});
   return synced;
 }
 
@@ -236,13 +269,39 @@ export async function syncFeed(client: GoodVibesClient, { id }: CalendarFeed): P
 export const syncedText = (label: string, events: number | undefined): string =>
   (events === undefined ? `Nothing new in ${label}` : `${events} event${events === 1 ? '' : 's'} from ${label}`);
 
-/** Every event in a stretch of time, in the order of their starts. The calendar gives so many of them at a time. */
-export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, fromIso: string, toIso: string): Promise<CalendarEvent[]> {
+/** A connected calendar that could not give what it has in a stretch of time, and why. */
+export interface CalendarNotRead {
+  readonly calendar: string;
+  readonly problem: string;
+}
+
+export interface CalendarStretch {
+  readonly events: readonly CalendarEvent[];
+  /** Connected calendars have not given all of it yet. */
+  readonly isPartial: boolean;
+  readonly notRead: readonly CalendarNotRead[];
+}
+
+/** What a stretch of time lacks, for the reader. */
+export const notReadText = ({ calendar, problem }: CalendarNotRead): string => whyNotDone(`The events of ${calendar} in this time could not be loaded`, problem);
+
+/**
+ * The events in a stretch of time, in the order of their starts: those that are here, which comes at once. Where that is
+ * only a part of them, `isWhole` waits for what the connected calendars have besides.
+ */
+export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, fromIso: string, toIso: string, isWhole = false): Promise<CalendarStretch> {
   const events = new Map<string, CalendarEvent>();
+  const notRead = new Map<string, CalendarNotRead>();
+  let isPartial = false;
   let from = fromIso;
   let limit = EVENTS_PER_CALL;
+  // The calendar gives so many of them at a time.
   for (;;) {
-    const res = await client.call<{ events?: CalendarEvent[] }>('calendar.range', { fromIso: from, toIso, timeZone: deviceTimeZone(), limit });
+    const res = await client.call<{ events?: CalendarEvent[]; isPartial?: boolean; notRead?: CalendarNotRead[] }>(
+      'calendar.range', { fromIso: from, toIso, timeZone: deviceTimeZone(), limit, ...(isWhole ? { isWhole } : {}) },
+    );
+    isPartial ||= res.isPartial === true;
+    for (const missing of res.notRead ?? []) notRead.set(missing.calendar, missing);
     const got = res.events ?? [];
     const known = events.size;
     for (const ev of got) events.set(ev.id, ev);
@@ -257,7 +316,7 @@ export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, 
     // Go on where the last one starts. An all-day event has a date there, which begins up to a day earlier on this clock.
     from = new Date(Date.parse(last.startIso) - (last.allDay ? DAY_MS : 0)).toISOString();
   }
-  return [...events.values()];
+  return { events: [...events.values()], isPartial, notRead: [...notRead.values()] };
 }
 
 /** Import the text of a calendar file, in several calls when it is too large for one. */
@@ -283,15 +342,6 @@ export async function importIcs(client: GoodVibesClient, ics: string, calendarId
     imported = await send(ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL), { ...file, index });
   }
   return imported;
-}
-
-/** All events of the calendar as the text of a calendar file. */
-export async function exportIcs(client: GoodVibesClient): Promise<string> {
-  const { ics } = await client.call<{ ics: string }>(
-    'calendar.exportIcs',
-    { fromIso: '0001-01-01T00:00:00Z', toIso: '9999-12-31T23:59:59Z' },
-  );
-  return ics;
 }
 
 /** What stands in the form for an event: what is known of one that is changed, or an hour from the next full one on. */

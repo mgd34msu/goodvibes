@@ -1,13 +1,17 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import {
+  listNotices,
   nameOfProgram,
   programState,
   ruleLine,
   SPEECH_WORDS,
   speechServiceName,
+  storeKeys,
+  whyNotLoaded,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ModelLists,
   type SpeechService,
 } from '@goodvibes/client-runtime';
 import {
@@ -17,7 +21,6 @@ import {
   PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
-  typedSecret,
   type DriverId,
   type PermissionMode,
   type ReasoningEffort,
@@ -25,6 +28,7 @@ import {
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -53,8 +57,8 @@ import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
+import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
-import { SecretInput } from './SecretInput.tsx';
 import {
   LIMITED_SECTION_META,
   SETTINGS_SEARCH_INDEX,
@@ -166,11 +170,8 @@ export function SettingsModal(props: {
   const [archiveV3AfterImport, setArchiveV3AfterImport] = useState(false);
   const [confirmYoloMode, setConfirmYoloMode] = useState(false);
 
-  // Inline provider API key form
-  const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
-  const [editingKeyValue, setEditingKeyValue] = useState('');
-  const typedKey = useRef({ name: editingKeyEnv, value: editingKeyValue });
-  typedKey.current = { name: editingKeyEnv, value: editingKeyValue };
+  /** The provider whose form is open. */
+  const [providerToSet, setProviderToSet] = useState<string | null>(null);
 
   // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
@@ -245,6 +246,32 @@ export function SettingsModal(props: {
     setProviders(refreshed);
     noteReading('providers');
   };
+  const saveAccess = async (provider: ProviderEntry, keyName: string, changes: Readonly<Record<string, string | null>>): Promise<boolean> => {
+    if (!client) return false;
+    const reqHostGen = hostGenRef.current;
+    const isPast = (): boolean => !isCurrentHost(client, reqHostGen);
+    const name = resolveProviderDisplayName(provider);
+    try {
+      await storeKeys(callWithStepUp, changes);
+    } catch (err) {
+      if (!isPast()) notifyRpcErr(err);
+      return false;
+    }
+    if (isPast()) return false;
+    onNotify(`${savedAccess(name, keyName, changes)}.`, 'success');
+    void refreshProviders().catch(notifyRpcErr);
+    // Whether the provider takes what was entered shows when it is asked for its models.
+    void client.call<ModelLists>('models.refresh', { force: true, providerId: provider.id }).then(
+      (lists) => {
+        const notice = listNotices(lists)[provider.id.toLowerCase()];
+        if (notice && !isPast()) onNotify(notice, 'error');
+      },
+      (err: unknown) => {
+        if (!isPast()) onNotify(`The models of ${name} could not be read: ${whyNotLoaded(err)}`, 'error');
+      },
+    );
+    return true;
+  };
   const signInInput = { client, onNotify, onError: notifyRpcErr, onSignedIn: () => void refreshProviders().catch(notifyRpcErr) };
   const chatGptSignIn = useSubscriptionSignIn({ ...signInInput, provider: 'openai-codex', name: 'ChatGPT' });
   const copilotSignIn = useSubscriptionSignIn({ ...signInInput, provider: 'github-copilot', name: 'GitHub Copilot' });
@@ -294,8 +321,7 @@ export function SettingsModal(props: {
       setDriverUsage([]);
       setImportStatus('');
       setConfirmYoloMode(false);
-      setEditingKeyEnv(null);
-      setEditingKeyValue('');
+      setProviderToSet(null);
       setStoredToolRounds('200');
       setTypedToolRounds(undefined);
       setSavingMaxToolRounds(false);
@@ -326,8 +352,7 @@ export function SettingsModal(props: {
       stopActiveAudio();
       setConfirmYoloMode(false);
       setConfirmSecurityAction(null);
-      setEditingKeyEnv(null);
-      setEditingKeyValue('');
+      setProviderToSet(null);
     }
     return () => {
       stopActiveAudio();
@@ -335,10 +360,7 @@ export function SettingsModal(props: {
   }, [open]);
 
   useEffect(() => {
-    if (section !== 'providers') {
-      setEditingKeyEnv(null);
-      setEditingKeyValue('');
-    }
+    if (section !== 'providers') setProviderToSet(null);
   }, [section]);
 
   useEffect(() => {
@@ -846,58 +868,21 @@ export function SettingsModal(props: {
                         <div className="gv-row">
                           {p.hold
                             ? <span className="gv-pill gv-pill-warn">{keyHoldLine(p.hold)}</span>
-                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'ready' : 'not set up'}</span>}
+                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'ready' : onlyMissing(p) ?? 'not set up'}</span>}
                           {p.apiKeyEnv && (
-                            <button
-                              type="button"
-                              className="gv-btn"
-                              onClick={() => {
-                                setEditingKeyEnv(editingKeyEnv === p.apiKeyEnv ? null : p.apiKeyEnv!);
-                                setEditingKeyValue('');
-                              }}
-                            >
-                              <KeyRound size={11} /> Set key
+                            <button type="button" className="gv-btn" onClick={() => setProviderToSet(providerToSet === p.id ? null : p.id)}>
+                              <KeyRound size={11} /> {p.settings ? 'Set it up' : 'Set key'}
                             </button>
                           )}
                         </div>
                       </div>
-                      {p.apiKeyEnv && editingKeyEnv === p.apiKeyEnv && (
-                        <div className="gv-row">
-                          <SecretInput
-                            {...AS_TYPED}
-                            className="gv-input"
-                            style={{ flex: 1, minWidth: 0 }}
-                            autoComplete="new-password"
-                            aria-label={`Key for ${resolveProviderDisplayName(p)}`}
-                            placeholder="Stored encrypted"
-                            value={editingKeyValue}
-                            onText={setEditingKeyValue}
-                          />
-                          <button
-                            type="button"
-                            className="gv-btn gv-btn-accent"
-                            disabled={!editingKeyValue.trim()}
-                            onClick={async () => {
-                              const reqClient = client;
-                              if (!reqClient) return;
-                              const reqHostGen = hostGenRef.current;
-                              try {
-                                await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: typedSecret(editingKeyValue) });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                // Another key may be typed by now.
-                                if (typedKey.current.name === p.apiKeyEnv && typedKey.current.value === editingKeyValue) {
-                                  setEditingKeyEnv(null);
-                                  setEditingKeyValue('');
-                                }
-                                await refreshProviders();
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                onNotify(`Saved the key for ${resolveProviderDisplayName(p)}.`, 'success');
-                              } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                            }}
-                          >
-                            Save
-                          </button>
-                        </div>
+                      {p.apiKeyEnv && providerToSet === p.id && (
+                        <ProviderForm
+                          provider={p}
+                          keyName={p.apiKeyEnv}
+                          onSave={(changes) => saveAccess(p, p.apiKeyEnv!, changes)}
+                          onClose={() => setProviderToSet((now) => (now === p.id ? null : now))}
+                        />
                       )}
                     </div>
                   ))}
@@ -1431,6 +1416,7 @@ export function SettingsModal(props: {
                   client={client}
                   connected={state.connection === 'connected'}
                   sessions={state.sessions}
+                  undelivered={state.listChanges?.undelivered}
                   onNotify={onNotify}
                 />
               </Suspense>

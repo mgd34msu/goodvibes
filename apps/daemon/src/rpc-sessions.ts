@@ -8,17 +8,21 @@ import {
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
+  CHAT_IS_CLOSED,
   DriverIdSchema,
   failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  MessageMarksSchema,
+  NO_LONGER_WAITS,
+  noSuchChat,
+  notAllowed,
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
-  RefusedError,
   ReplyMarksSchema,
   sameValues,
   sentParts,
@@ -85,8 +89,9 @@ import {
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   shouldStripHostPathsForPrincipal,
-  toPrincipalKey,
   validateWorkspacePath,
+  whyNot,
+  whyNotThat,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -107,14 +112,16 @@ import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
-import { withoutHeld } from './texts-once.ts';
-import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
+import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel, whyNotIdle } from './turn-driver.ts';
+import { turnOutcome } from './turn-outcome.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
+const ONLY_FOR_THE_CHAT ='From here you can allow this once or for this chat, but not for more.';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -154,6 +161,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     markTriggerOrigin,
     isTriggerOrigin,
     deleteSessionProvenance,
+    auth,
   } = daemon;
 
   const buildExportRedactionContext = () =>
@@ -168,9 +176,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
-    if (caller?.sessionId && caller.sessionId !== sessionId) {
-      throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${sessionId}"`);
-    }
+    if (caller?.sessionId && caller.sessionId !== sessionId) throw notAllowed(whyNot(caller));
     assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
 
@@ -225,20 +231,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
     const caller = requestPrincipalStorage.getStore();
-    if (caller?.sessionId !== undefined) {
-      throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot set or mutate worktreePath`);
-    }
-    if (shouldStripHostPathsForPrincipal(caller)) {
-      throw new Error('Forbidden: restricted principal cannot set or mutate worktreePath');
-    }
+    if (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller)) throw notAllowed(whyNot(caller));
     if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
       const proj = sink.listProjects().find((pr) => pr.id === projectId);
       if (!proj) {
         throw new Error(`Project not found: ${projectId}`);
       }
-      if (!isPrincipalAllowedProject(caller, proj.id)) {
-        throw new Error(`Forbidden: principal cannot access workspace "${projectId}"`);
-      }
+      if (!isPrincipalAllowedProject(caller, proj.id)) throw notAllowed(whyNotThat(caller));
       const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
       return validateWorkspacePath(contained);
     }
@@ -268,19 +267,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (!isPrincipalAllowedProject(caller, p.projectId)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller!)}" cannot create sessions in workspace "${p.projectId}"`);
-      }
-      if (isRestrictedDevicePrincipal(caller)) {
-        if (shouldStripHostPathsForPrincipal(caller) && p.worktreePath !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
-        }
-        if (p.systemPrompt !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot set a custom systemPrompt');
-        }
-        if (p.turnInputParty !== undefined) {
-          throw new Error('Forbidden: restricted principal cannot override turnInputParty');
-        }
+      if (!isPrincipalAllowedProject(caller, p.projectId)) throw notAllowed(whyNotThat(caller));
+      if (
+        isRestrictedDevicePrincipal(caller)
+        && (p.systemPrompt !== undefined || p.turnInputParty !== undefined || (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)))
+      ) {
+        throw notAllowed(whyNot(caller));
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
@@ -358,7 +350,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
         assertSessionScope(p.sessionId);
         const existing = sink.getSession(p.sessionId);
-        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+        if (!existing) throw noSuchChat();
         if (existing.status === 'closed') {
           throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
         }
@@ -415,7 +407,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const existing = sink.getSession(p.sessionId);
-      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
       }
@@ -498,10 +490,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, driver, model with its options, or worktree',
+    description: 'Update session title, place in the list (pinned, archived), driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
+      pinned: z.boolean().optional(),
+      archived: z.boolean().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
@@ -513,19 +507,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async ({ pinned, archived, ...p }) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (pinned !== undefined || archived !== undefined) {
+        const placed = engine.placeSession(p.sessionId, { pinned, archived });
+        if (Object.values(p).filter((value) => value !== undefined).length === 1) {
+          return sanitizeSessionRecordForPrincipal(placed, caller, buildExportRedactionContext());
+        }
+      }
       const existing = sink.getSession(p.sessionId);
-      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!existing) throw noSuchChat();
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
       }
-      const caller = requestPrincipalStorage.getStore();
-      if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
-        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
-      }
-      if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
-        throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
+      if (p.worktreePath !== undefined && (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller))) {
+        throw notAllowed(whyNot(caller));
       }
       // A reply ends as it began; another program or model starts with the next message.
       const isAnswering = existing.status !== 'idle' || Boolean(existing.activeTurnId);
@@ -677,7 +674,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
-      if (!source) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!source) throw noSuchChat();
       const forked = await forkSession(source, p);
       return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     }),
@@ -691,13 +688,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
   ) => {
     const caller = requestPrincipalStorage.getStore();
-    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
-      throw new Error('Forbidden: restoring workspace checkpoints with a rewind requires owner or admin authorization');
-    }
+    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
     const targetSession = sink.getSession(sessionId);
-    if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
+    if (!targetSession) throw noSuchChat();
     if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
-      throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+      throw new Error(whyNotIdle(targetSession));
     }
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
@@ -717,10 +712,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }
     const liveSess = sink.getSession(sessionId);
     if (!liveSess) {
-      throw new Error(`Session "${sessionId}" was deleted during rewind`);
+      throw new Error('This chat was deleted meanwhile');
     }
     if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-      throw new Error(`Cannot commit rewind for session "${sessionId}": status changed to "${liveSess.status}"`);
+      throw new Error(whyNotIdle(liveSess));
     }
     return restored;
   };
@@ -759,7 +754,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const principal = requestPrincipalStorage.getStore();
       const detail = await sink.getSessionDetailAsync(p.sessionId);
-      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (!detail) throw noSuchChat();
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
@@ -787,7 +782,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       if ((p.worktreePath || p.forceDeleteWorktree) && caller && !isAdminPrincipal(caller)) {
-        throw new Error('Forbidden: a worktree with unmerged work is only thrown away on a connection with full rights (admin scope). Do it on the computer GoodVibes runs on.');
+        throw notAllowed(`A worktree with unmerged work can't be thrown away from here. ${whyNot(caller)}`);
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
       if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
@@ -864,6 +859,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       filesLater: z.boolean().optional(),
       /** The same, with a size of its own: how much of the files of each message comes along, in characters of base64. */
       filesUpTo: z.number().int().nonnegative().optional(),
+      /** What the app has of the texts already. Of one that begins like that it gets the rest. */
+      held: z.array(MessageMarksSchema).optional(),
+      /** The app keeps the answer, and has given its events this name. They bring none of these texts once more. */
+      stream: z.string().min(1).optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
@@ -873,11 +872,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
-      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
-      if (p.before === undefined) programAdditions.lookLater(p.sessionId);
+      if (!detail) throw noSuchChat();
+      if (p.before === undefined) {
+        programAdditions.lookLater(p.sessionId);
+        if (p.stream && caller) auth.eventStreams.loads(caller, p.stream, detail);
+      }
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
-      return doInSteps(sanitizeSessionDetailForPrincipal(
+      const shown = await doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
           messages: detail.messages.map((message) => withFilesUpTo(message, room)),
@@ -893,6 +895,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       ));
+      return p.held?.length ? withoutHeldTexts(shown, p.held) : shown;
     },
   });
 
@@ -965,8 +968,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async ({ sessionId, ...piece }) => {
       assertSessionScope(sessionId);
       const session = sink.getSession(sessionId);
-      if (!session) throw new Error(`Session not found: ${sessionId}`);
-      if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+      if (!session) throw noSuchChat();
+      if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return addPiece(dataDir, sessionId, piece);
     },
   });
@@ -1006,7 +1009,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
       return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
     },
@@ -1097,7 +1100,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      if (!sink.getSession(p.sessionId)) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sink.getSession(p.sessionId)) throw noSuchChat();
       engine.addNote(p);
       return { ok: true };
     },
@@ -1148,8 +1151,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return (await readyToSend(targetSession, p))(p.sessionId);
     }),
   });
@@ -1158,22 +1161,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'turn.resend',
     riskClass: 'write',
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
-      + 'or with inCopy they stay and the message goes out in a copy of the session that ends before it. Without attachments it takes the files of the earlier one along',
+      + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
+      + 'session that ends before it. Without attachments it takes the files of the earlier one along',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
+      restoreWorkspace: z.boolean().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (p.inCopy && caller?.sessionId !== undefined) {
-        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot copy it`);
-      }
+      if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!session) throw noSuchChat();
       const messages = sink.listMessages(p.sessionId);
       const at = messages.findIndex(({ id }) => id === p.messageId);
       const earlier = messages[at];
@@ -1186,9 +1189,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
-      await readyToRewind({ sessionId: p.sessionId, upToMessageId });
-      return send(p.sessionId, upToMessageId);
+      const restored = await readyToRewind({ sessionId: p.sessionId, upToMessageId, restoreWorkspace: p.restoreWorkspace });
+      return { ...send(p.sessionId, upToMessageId), ...(restored ? { restored } : {}) };
     }),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.outcome',
+    riskClass: 'read',
+    description: 'Say how the reply to a message stands and what is written of it, with the replies that went on with it after a restart, a pause or an instruction',
+    inputSchema: z.object({ sessionId: z.string().min(1), messageId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      if (!sink.getSession(p.sessionId)) throw noSuchChat();
+      return cleanRpcOutputForPrincipal(await turnOutcome(daemon, p.sessionId, p.messageId), requestPrincipalStorage.getStore(), buildExportRedactionContext());
+    },
   });
 
   ctx.registerRpc({
@@ -1223,8 +1238,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
      const steered = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
-      if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!session) throw noSuchChat();
+      if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       if (pausedFleetSessions.has(p.sessionId)) {
         throw new Error(CHAT_IS_PAUSED);
       }
@@ -1267,10 +1282,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         assertNotStopped();
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (liveSessAfterHook.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(CHAT_IS_PAUSED);
@@ -1295,7 +1310,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (inPlaceSteerDelivered) {
           const freshSess = sink.isClosed() ? undefined : sink.getSession(p.sessionId);
           if (live.daemonStopped || sink.isClosed() || !freshSess) {
-            throw new Error(`Session not found: ${p.sessionId}`);
+            throw noSuchChat();
           }
           const now = Date.now();
           const steerMessageId = randomUUID();
@@ -1319,10 +1334,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         const liveAfterFallback = sink.getSession(p.sessionId);
         if (!liveAfterFallback) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (liveAfterFallback.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed`);
+          throw new Error(CHAT_IS_CLOSED);
         }
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(CHAT_IS_PAUSED);
@@ -1352,17 +1367,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
       const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
-      if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
+      if (!item) throw new Error(NO_LONGER_WAITS);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const { attachments: before = [] } = item;
       const { content, attachments } = await withFilesNamed(targetSession, p.content, before);
       const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
-      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(`Queued message not found: ${p.itemId}`);
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(NO_LONGER_WAITS);
       return { ok: true };
     }),
   });
@@ -1375,8 +1390,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!targetSession) throw noSuchChat();
+      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
       return { ok: true, deleted };
     }),
@@ -1398,37 +1413,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const approval = sink.getApproval(p.approvalId);
+      const isBeyondTheChat = p.scope === 'always' || p.scope === 'workspace';
       if (caller?.sessionId) {
-        if (!approval || approval.sessionId !== caller.sessionId) {
-          throw new Error(
-            `Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot resolve approval "${p.approvalId}"`,
-          );
-        }
-        if (p.scope === 'always' || p.scope === 'workspace') {
-          throw new Error(
-            `Forbidden: single-session continuation token scoped to session "${caller.sessionId}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
-          );
-        }
+        if (!approval || approval.sessionId !== caller.sessionId) throw notAllowed(whyNot(caller));
+        if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
       if (!approval) {
         throw new Error(`Approval not found: ${p.approvalId}`);
       }
       if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
         const approvalSess = sink.getSession(approval.sessionId);
-        if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) {
-          throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" cannot resolve approval "${p.approvalId}"`);
-        }
-        if (p.scope === 'always' || p.scope === 'workspace') {
-          throw new Error(
-            `Forbidden: workspace-scoped principal "${toPrincipalKey(caller)}" cannot widen approval scope to "${p.scope}" (only "once" or "session" is permitted)`,
-          );
-        }
+        if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) throw notAllowed(whyNotThat(caller));
+        if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
-      if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) {
-        throw new Error(
-          `Forbidden: approval "${p.approvalId}" belongs to session "${approval.sessionId}", not "${p.sessionId.trim()}"`,
-        );
-      }
+      if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) throw notAllowed('This question belongs to another chat.');
       if (approval.status !== 'pending') {
         throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
       }
@@ -1500,9 +1498,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || sess.activeTurnId) {
-        throw new Error(`Cannot restore checkpoint while session "${p.sessionId}" is ${sess.status}`);
+        throw new Error(whyNotIdle(sess));
       }
       const primaryCwd = resolveSessionCwd(p.sessionId);
       if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
@@ -1519,7 +1517,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
         const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
         if (dirs.length === 0) {
-          throw new Error(`Forbidden: checkpoint "${cp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
+          throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
         }
         resolvedEntries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
       }
@@ -1632,11 +1630,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       const isNonAdminOrPeer = isRestrictedDevicePrincipal(caller);
       const hideTopology = isNonAdminOrPeer || shouldStripHostPathsForPrincipal(caller);
-      if (isNonAdminOrPeer && p.worktree === true) {
-        throw new Error('Forbidden: non-admin paired devices and peer links cannot create host Git worktrees via delegate.spawn');
-      }
-      if (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined)) {
-        throw new Error('Forbidden: restricted or workspace-scoped principals cannot specify remote cluster placement in delegate.spawn');
+      if (
+        (isNonAdminOrPeer && p.worktree === true)
+        || (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined))
+      ) {
+        throw notAllowed(whyNot(caller));
       }
       const sanitizedReq = hideTopology
         ? { ...p, worktree: false, targetNodeId: undefined, placement: undefined }
@@ -1674,9 +1672,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || sess.activeTurnId) {
-        throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
+        throw new Error(whyNotIdle(sess));
       }
       // An outside program keeps its own conversation and shortens that; the transcript stays as it is.
       const outside = await outsideProgram(sess);
@@ -1739,7 +1737,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       });
       const projected = resolvedEdits.length > 0
         ? applyContextEdits(sourceMsgs, resolvedEdits)
-        : sourceMsgs;
+        : [...sourceMsgs];
       const focusText = p.focus?.trim() || undefined;
       const focusNote = focusText ? `[Compaction Focus]: ${focusText}` : undefined;
       let compacted: CompactableMessage[] = projected;
@@ -1928,7 +1926,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       const mode = p.action ?? (p.operation !== undefined ? 'add' : 'list');
       const caller = requestPrincipalStorage.getStore();
       if (mode === 'list') {
@@ -1986,7 +1984,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ),
         );
         if (isSyntheticSystemId || matchesStoredSystem || matchesLiveSystem) {
-          throw new Error('Forbidden: session.contextEdit cannot omit or rewrite system messages');
+          throw notAllowed('The instructions of GoodVibes itself can\'t be left out or changed.');
         }
       }
       const hydratedNonSystemMessages = storedMessages.filter(
@@ -2067,12 +2065,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p, call) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.sessionId) {
-        throw new Error('Forbidden: single-session continuation tokens cannot invoke session.handoff');
-      }
-      if (caller && !isAdminPrincipal(caller)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for session.handoff`);
-      }
+      if (caller && (caller.sessionId || !isAdminPrincipal(caller))) throw notAllowed(whyNot(caller));
       const { moves } = daemon.handoffV2!;
       if (p.stay) return { ok: moves.cancel(p.sessionId), handedOff: false };
       if (p.peerId && p.linkId && p.peerId !== p.linkId) {
@@ -2130,9 +2123,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
 
       if (!resolvedToken) {
-        throw new Error(
-          'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
-        );
+        throw new Error('The other computer needs a token of its own to take this chat (targetBearerToken).');
       }
       const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
         if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });
@@ -2396,7 +2387,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
       }

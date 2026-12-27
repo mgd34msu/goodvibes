@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
@@ -12,17 +12,25 @@ import type { FullTable } from './cell-grid.ts';
 
 let tablesDir: string | undefined;
 
-/** Write the table's file, again if temporary space was cleared since, and return its path. */
-export function writeFullTable(table: FullTable): string {
-  tablesDir ??= mkdtempSync(join(tmpdir(), 'goodvibes-tables-'));
+function folderForTables(): string {
+  if (tablesDir === undefined) {
+    const folder = mkdtempSync(join(tmpdir(), 'goodvibes-tables-'));
+    process.once('exit', () => rmSync(folder, { recursive: true, force: true }));
+    tablesDir = folder;
+  }
   ensurePrivateStateDir(tablesDir, 'tables');
-  const path = join(tablesDir, `table-${table.id}.md`);
+  return tablesDir;
+}
+
+/** Write the table's file, again if temporary space was cleared since, and return its path. It goes when the app ends. */
+export function writeFullTable(table: FullTable): string {
+  const path = join(folderForTables(), `table-${table.id}.md`);
   writePrivateTextAtomic(path, `${table.markdown}\n`, 'full table');
   return path;
 }
 
 /** Whether a file opened here appears in front of the person: not over SSH, and not without a desktop. */
-function hasDesktop(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+export function hasDesktop(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
   if (env['SSH_CONNECTION'] || env['SSH_TTY'] || env['GOODVIBES_TEST_ISOLATED'] === '1') return false;
   return process.platform === 'darwin' || Boolean(env['WAYLAND_DISPLAY'] || env['DISPLAY']);
 }

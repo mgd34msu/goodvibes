@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
+import { GitLinks } from './git-links.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
@@ -81,6 +82,8 @@ const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
+/** The links that were in its Git folder then. */
+const LINKS_NAME = 'git-links.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
 /** Empty folders to show the copies of Git's settings in. */
@@ -287,6 +290,7 @@ export class StandInFolders {
   private gitReports: GitReports | undefined;
   private gitSteps: GitSteps | undefined;
   private worktrees: WorktreeCheck | undefined;
+  private gitLinks: GitLinks | undefined;
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
@@ -409,6 +413,8 @@ export class StandInFolders {
         if (!submodule) continue;
         const trees = worktreesOf(submodule);
         if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
+        this.gitLinks?.add(submodule.path);
+        if (this.gitLinks) this.watchLinks(this.gitLinks);
         return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
       }
       return '';
@@ -453,10 +459,11 @@ export class StandInFolders {
    * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
    * `gitSettings` are the settings of the person for the command, and `openSettings` the person's own files that it can read.
-   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder.
+   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder. `hasOthers`: a repository
+   * has worktrees that the command can't change.
    */
   makeGitCommand(
-    repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[],
+    repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string; readonly hasOthers: boolean }[],
     gitSettings: string,
     openSettings: ReadonlySet<string>,
     isAlone: boolean,
@@ -491,6 +498,12 @@ export class StandInFolders {
   watchWorktrees(check: WorktreeCheck): void {
     this.worktrees = check;
     this.write(WORKTREES_NAME, check.toText());
+  }
+
+  /** The same for links that the command makes in the Git folders of these repositories, and of each submodule it asks about. */
+  watchLinks(links: GitLinks): void {
+    this.gitLinks = links;
+    this.write(LINKS_NAME, links.toText());
   }
 
   /**
@@ -546,7 +559,7 @@ export class StandInFolders {
     running.add(this);
     this.worktrees?.begin();
     this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees || this.gitLinks) this.lookOften();
     return mounts.filter((mount) => !linked.has(mount));
   }
 
@@ -636,6 +649,7 @@ export class StandInFolders {
     this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
     this.worktrees?.look();
+    this.gitLinks?.look();
     if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
       try {
@@ -758,7 +772,7 @@ export class StandInFolders {
     removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const git = [this.worktrees, this.gitReports, this.gitSteps, ...this.gitFolders, ...this.gitSettings].filter((each) => each !== undefined);
+    const git = [this.worktrees, this.gitLinks, this.gitReports, this.gitSteps, ...this.gitFolders, ...this.gitSettings].filter((each) => each !== undefined);
     const notes: string[] = git.flatMap((each) => {
       try {
         return each.finish();
@@ -767,6 +781,11 @@ export class StandInFolders {
       }
     });
     this.gitReports = this.gitSteps = undefined;
+    if (this.gitLinks) {
+      this.gitLinks = undefined;
+      this.written.delete(LINKS_NAME);
+      removeIfPossible(join(this.dir, LINKS_NAME));
+    }
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
@@ -1013,6 +1032,8 @@ export class StandInFolders {
     const left = new StandInFolders(dir, null, folders);
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
+    left.gitLinks = GitLinks.abandoned(join(dir, LINKS_NAME));
+    if (!left.gitLinks) removeIfPossible(join(dir, LINKS_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);

@@ -27,12 +27,19 @@ import {
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import { HOST_OVER_SSH } from '../setting-switches.ts';
 import { forgetDeletedSessions, goOnOnOtherService, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
+import { pressedInLine, typedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 type HostsScreen = Extract<ActiveWorkspaceModal, { kind: 'hosts' }>;
 
 const TYPED_IN: readonly ('label' | 'url' | 'relayUrl' | 'pairingCode' | undefined)[] = ['label', 'url', 'relayUrl', undefined, undefined, 'pairingCode'];
+
+/** The text of the row the cursor is on. */
+export function typedHostText({ form, formField }: Pick<HostsScreen, 'form' | 'formField'>): string {
+  const row = TYPED_IN[formField];
+  return row === undefined ? '' : form[row];
+}
 
 /** Changes the text of the row the cursor is on, when there is one to type. */
 function changeTyped(wm: HostsScreen, change: (typed: string) => string): void {
@@ -63,7 +70,7 @@ export function leaveHostForm(wm: HostsScreen): void {
 export function typeInHosts(actions: TuiSessionActions, wm: HostsScreen, text: string): void {
   if (wm.confirmRemoveId || wm.saving) return;
   if (wm.mode === 'form') {
-    changeTyped(wm, (typed) => typed + text);
+    changeTyped(wm, typedInLine(wm, text));
   } else {
     wm.query += text;
     wm.selectedIndex = 0;
@@ -346,17 +353,11 @@ export function handleHostsModalKey(
       submitHostForm(tui, actions, wm);
       return;
     }
-    if (ev.name === 'backspace') {
-      changeTyped(wm, deleteLastCodePoint);
+    const press = pressedInLine(wm, ev);
+    if (press) {
+      changeTyped(wm, press);
       actions.renderNow();
-      return;
     }
-    if (ev.ctrl && ev.name === 'u') {
-      changeTyped(wm, () => '');
-      actions.renderNow();
-      return;
-    }
-    if (ev.char && !ev.ctrl && !ev.alt) typeInHosts(actions, wm, ev.char);
     return;
   }
 
@@ -473,6 +474,7 @@ export function handleHostsModalHit(
   const wm = tui.activeWorkspaceModal;
   if (!wm || wm.kind !== 'hosts') return false;
   if (hitId.startsWith('host:')) {
+    if (wm.confirmRemoveId) return true;
     const idx = Number.parseInt(hitId.slice('host:'.length), 10);
     const filtered = filterHostModalEntries(wm.hosts, wm.query);
     if (Number.isInteger(idx) && idx >= 0 && idx < filtered.length) {

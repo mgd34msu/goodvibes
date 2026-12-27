@@ -11,16 +11,19 @@ import {
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  mcpLeftOutToolsLine,
   mcpServerNeedLabel,
   mcpServerNextLine,
   mcpServerSignInLine,
   mcpServerStateLabel,
   offersSignIn,
+  onlyMissing,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
   programSetupAction,
   programVersionLine,
+  providerSettingLine,
   toolCountText,
   updateForTerminal,
   type Connection,
@@ -34,6 +37,8 @@ import {
   type ProgramServerRef,
   type ProgramSetup,
   type ProgramSignIn,
+  type ProviderAccess,
+  type ProviderSetting,
   type SignInField,
   type SignInMethod,
 } from '@goodvibes/contracts';
@@ -53,7 +58,6 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
-  tailText,
   wrapLines,
   type InsetLine,
   type KitHint,
@@ -63,7 +67,6 @@ import {
   canRemoveMcpField, isMcpSecret, isRemovedMcpField, MCP_KINDS, mcpFieldText, mcpFormFields, mcpTargetLabel, type McpForm,
 } from '../mcp-form.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
 import { dayOrTime } from './mail.ts';
 import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
@@ -127,6 +130,8 @@ export function buildMcpWorkspaceModal(input: {
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly codeDraft?: string | undefined;
   readonly form?: McpForm & { readonly editingId?: string | undefined; readonly focusedField: number } | undefined;
+  /** Where the cursor stands in what is being typed. */
+  readonly cursor?: number | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -143,7 +148,8 @@ export function buildMcpWorkspaceModal(input: {
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [
         ['tab', 'next field'],
-        ['←→', typeof current === 'number' ? (isMcpSecret(f, current) ? 'show value' : 'make secret') : 'other value'],
+        ...(typeof current === 'number' ? [['←→', isMcpSecret(f, current) ? 'show value' : 'make secret']] satisfies KitHint[]
+          : current === 'scope' || current === 'transport' ? [['←→', 'other value']] satisfies KitHint[] : []),
         ...(canRemoveMcpField(f, current) ? [['ctrl+d', isRemovedMcpField(f, current) ? 'keep' : 'remove']] satisfies KitHint[] : []),
         ['⏎', 'save'], ['esc', 'back'],
       ],
@@ -155,17 +161,9 @@ export function buildMcpWorkspaceModal(input: {
     });
     const innerW = Math.max(12, frame.r - frame.l + 1);
     const maxValW = Math.max(10, innerW - 20);
-    const formatEditable = (raw: string, whenEmpty: string, focused: boolean): string => {
-      const clean = sanitizeModalInput(raw);
-      if (!clean) return focused ? `${whenEmpty}▏` : whenEmpty;
-      if (focused) {
-        const avail = Math.max(1, maxValW - 1);
-        const visible = getDisplayWidth(clean) > avail
-          ? `…${tailText(clean, Math.max(1, avail - 1))}`
-          : clean;
-        return `${visible}▏`;
-      }
-      return clipText(clean, maxValW);
+    const typedOrShown = (text: string, whenEmpty: string, isSelected: boolean): Pick<KitRow, 'typed' | 'right'> => {
+      if (text === '') return { right: isSelected ? `${whenEmpty}▏` : whenEmpty };
+      return isSelected ? { typed: { text, cursor: input.cursor ?? text.length } } : { right: clipText(sanitizeModalInput(text), maxValW) };
     };
     const rows: KitRow[] = fields.map((field, at) => {
       const selected = at === f.focusedField;
@@ -173,7 +171,7 @@ export function buildMcpWorkspaceModal(input: {
       if (field === 'scope') return { label: 'Used in', right: `◀ ${mcpProjectText(f)} ▶`, ...place };
       if (field === 'transport') return { label: 'Kind', right: `◀ ${MCP_KINDS[f.transport]} ▶`, ...place };
       const { label, text, whenEmpty } = mcpFieldText(f, field);
-      return { label: sanitizeModalInput(label), right: formatEditable(text, whenEmpty, selected), ...place };
+      return { label: sanitizeModalInput(label), ...typedOrShown(text, whenEmpty, selected), ...place };
     });
     // What is said about the form has its place, however many fields there are.
     const noticeRows = notice ? Math.min(3, wrapLines(notice.text, innerW).length) : 0;
@@ -211,7 +209,7 @@ export function buildMcpWorkspaceModal(input: {
     const p = inset(frame.canvas, frame.l, frame.top, Math.max(1, frame.r - frame.l + 1), Math.max(1, frame.bottom - frame.top + 1));
     insetLines(frame.canvas, p, p.l, p.top, [
       ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
-      ...programSignInLines(input.programSignIn, input.codeDraft ?? '', tokens),
+      ...programSignInLines(input.programSignIn, input.codeDraft ?? '', input.cursor, tokens),
     ]);
     return finishModal(frame);
   }
@@ -232,6 +230,7 @@ export function buildMcpWorkspaceModal(input: {
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
   const nextLine = focused && mcpServerNextLine(focused);
+  const leftOutLine = mcpLeftOutToolsLine(focused?.leftOutTools);
   const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
@@ -319,6 +318,7 @@ export function buildMcpWorkspaceModal(input: {
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `${mcpTargetLabel(focused.transport)}: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
+            ...(leftOutLine ? [{ text: sanitizeModalInput(leftOutLine), style: { fg: tokens.textMuted } }] : []),
             ...(focused.key && !isForKey ? [{ text: `Key: saved, sent in ${sanitizeModalInput(focused.key.header ?? 'Authorization')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.variables ? [{ text: `Variables: ${focused.variables.map(({ name }) => sanitizeModalInput(name)).join(', ')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.changedTools
@@ -355,6 +355,7 @@ export function buildMcpWorkspaceModal(input: {
     for (const notice of notices) say(noticeLine(notice, tokens));
     if (focused && signInLine) say({ text: sanitizeModalInput(`${focused.id}: ${signInLine}`), style: { fg: signInFg } });
     if (focused && nextLine) say({ text: `${focused.id}: ${nextLine}`, style: { fg: tokens.brand } });
+    if (focused && leftOutLine) say({ text: sanitizeModalInput(`${focused.id}: ${leftOutLine}`), style: { fg: tokens.textMuted } });
     if (focused && lastError) say({ text: sanitizeModalInput(`✕ ${focused.id}: ${redactLocalText(lastError)}`), style: { fg: tokens.error } });
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
@@ -394,6 +395,9 @@ export interface ProviderModalEntry {
   readonly altApiKeyEnv?: string | undefined;
   readonly configured: boolean;
   readonly hold?: KeyHold | undefined;
+  /** What it needs beside its key. */
+  readonly settings?: readonly ProviderSetting[] | undefined;
+  readonly access?: ProviderAccess | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
@@ -529,7 +533,7 @@ function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): 
   return {
     text: entry.subscriptionProvider
       ? (entry.configured ? '● Signed in' : '○ Not signed in')
-      : entry.configured ? '● Ready' : entry.localOnly ? '○ Not running' : '○ No key yet',
+      : entry.configured ? '● Ready' : `○ ${entry.localOnly ? 'Not running' : onlyMissing(entry) ?? 'No key yet'}`,
     style: { fg: entry.configured ? tokens.success : tokens.warning },
   };
 }
@@ -572,10 +576,12 @@ function programSignInHints(view: ProgramSignInView): KitHint[] {
   }
 }
 
-function programSignInLines(view: ProgramSignInView, typed: string, tokens: TuiThemeTokens): InsetLine[] {
+/** What is typed, with a dot for each letter. */
+const typedHidden = (typed: string, cursor = typed.length): InsetLine['typed'] => ({ text: '•'.repeat(typed.length), cursor });
+
+function programSignInLines(view: ProgramSignInView, typed: string, cursor: number | undefined, tokens: TuiThemeTokens): InsetLine[] {
   const { name, signIn } = view;
   const { step } = signIn;
-  const shown = typed ? '•'.repeat(Math.min(28, typed.length)) : '';
   const field = fieldToFill(view);
   const lines: InsetLine[] = [
     { text: sanitizeDisplayText(`Signing in to ${name}`), style: { fg: tokens.text, bold: true } },
@@ -583,7 +589,11 @@ function programSignInLines(view: ProgramSignInView, typed: string, tokens: TuiT
   ];
   if (step?.kind === 'page') {
     if (step.bringsBack) {
-      lines.push({ text: `${step.bringsBack === 'code' ? 'Code from the page' : 'Address the browser ended on'}: ▏ ${shown}▌`, style: { fg: tokens.text } });
+      lines.push({
+        text: `${step.bringsBack === 'code' ? 'Code from the page' : 'Address the browser ended on'}:`,
+        typed: typedHidden(typed, cursor),
+        style: { fg: tokens.text },
+      });
     }
     lines.push({ text: sanitizeDisplayText(step.url), style: { fg: tokens.textMuted } });
   } else if (step?.kind === 'code') {
@@ -594,7 +604,11 @@ function programSignInLines(view: ProgramSignInView, typed: string, tokens: TuiT
   } else if (field) {
     const label = sanitizeDisplayText(field.label);
     lines.push(
-      { text: `${label}${field.isOptional ? ' (optional)' : ''}: ▏ ${field.isSecret ? shown : sanitizeDisplayText(typed)}▌`, style: { fg: tokens.text } },
+      {
+        text: `${label}${field.isOptional ? ' (optional)' : ''}:`,
+        typed: field.isSecret ? typedHidden(typed, cursor) : { text: typed, cursor: cursor ?? typed.length },
+        style: { fg: tokens.text },
+      },
       ...(field.isStored ? [{ text: 'A value is stored. Enter keeps it.', style: { fg: tokens.textFaint } }] : []),
     );
   }
@@ -610,6 +624,8 @@ export function buildProvidersModal(input: {
   readonly keyDraft: string;
   readonly setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
   readonly codeDraft?: string | undefined;
+  /** Where the cursor stands in the key or the code. */
+  readonly cursor?: number | undefined;
   readonly oauthInfo?: ProviderOAuthModalState | undefined;
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly showsEmail?: boolean | undefined;
@@ -654,7 +670,7 @@ export function buildProvidersModal(input: {
               ? (p.configured ? 'signed in' : 'not signed in')
               : p.connection?.check === 'running'
                 ? 'checking…'
-                : modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
+                : onlyMissing(p) ?? modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
       rightFg: hold ? tokens.warning : p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
       muted: !p.configured && !hasOwnSignIn(p),
     };
@@ -675,7 +691,7 @@ export function buildProvidersModal(input: {
             ['↑↓', 'move'],
             ...(focused?.program && (!focused.program.method || isSignInElsewhere(focused.program.status))
               ? []
-              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'enter a key'] as const]),
+              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : focused?.settings ? 'set it up' : 'enter a key'] as const]),
             ['ctrl+o', 'models'],
             ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
               ? []
@@ -716,15 +732,14 @@ export function buildProvidersModal(input: {
   const keyTarget = input.setKeyTarget ?? focused;
   const buildSubmodeLines = (): InsetLine[] => {
     if (input.mode === 'set-key' && keyTarget) {
-      const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
       return [
         { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
-        { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
+        { text: '', typed: typedHidden(input.keyDraft, input.cursor), style: { fg: tokens.text } },
         { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
       ];
     }
     if (input.mode === 'sign-in' && input.programSignIn) {
-      return programSignInLines(input.programSignIn, input.codeDraft ?? '', tokens);
+      return programSignInLines(input.programSignIn, input.codeDraft ?? '', input.cursor, tokens);
     }
     if (input.mode === 'oauth-pending' && input.oauthInfo) {
       const oi = input.oauthInfo;
@@ -738,8 +753,6 @@ export function buildProvidersModal(input: {
       const urlDisplay = oi.authorizationUrl
         ? (oi.authorizationUrl.length > 84 ? `${oi.authorizationUrl.slice(0, 81)}…` : oi.authorizationUrl)
         : '';
-      const rawCodeDraft = input.codeDraft ?? '';
-      const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
       return [
         { text: 'Sign in on the page that opened in your browser.', style: { fg: tokens.brand, bold: true } },
         ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
@@ -749,7 +762,7 @@ export function buildProvidersModal(input: {
             : 'Then paste the address the browser ended on, and press Enter.',
           style: { fg: tokens.textFaint },
         },
-        { text: `Address or code: ▏ ${maskedCode}▌`, style: { fg: tokens.text } },
+        { text: 'Address or code:', typed: typedHidden(input.codeDraft ?? '', input.cursor), style: { fg: tokens.text } },
       ];
     }
     return [];
@@ -804,7 +817,10 @@ export function buildProvidersModal(input: {
         lines.push({
           text: `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
           style: { fg: tokens.textMuted },
-        });
+        }, ...(focused.settings ?? []).map((setting) => ({
+          text: sanitizeDisplayText(`${setting.label}: ${providerSettingLine(setting)}`),
+          style: { fg: setting.value === undefined ? tokens.warning : tokens.textMuted },
+        })));
       } else if (focused.localOnly) {
         lines.push({ text: 'It runs on this computer and needs no key.', style: { fg: tokens.textMuted } });
       }
@@ -824,7 +840,7 @@ export function buildProvidersModal(input: {
                 : 'Press Enter to sign in.')
             : focused.localOnly
               ? 'Press Ctrl+R to look whether it runs, or Ctrl+O for its models.'
-              : 'Press Enter to enter a key, Ctrl+X to remove it, or Ctrl+O for its models.',
+              : `Press Enter to ${focused.settings ? 'set it up, Ctrl+X to remove its key' : 'enter a key, Ctrl+X to remove it'}, or Ctrl+O for its models.`,
           style: { fg: tokens.brand },
         },
       );
@@ -867,6 +883,7 @@ export function buildProgramServerModal(input: {
   readonly selectedIndex: number;
   readonly programSignIn?: ProgramSignInView | undefined;
   readonly codeDraft: string;
+  readonly cursor?: number | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -890,7 +907,7 @@ export function buildProgramServerModal(input: {
   const lines: InsetLine[] = [
     ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
     ...(view
-      ? programSignInLines(view, input.codeDraft, tokens)
+      ? programSignInLines(view, input.codeDraft, input.cursor, tokens)
       : [{ text: programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`, style: { fg: tokens.text } }]),
   ];
   const listHeight = view ? 0 : choices.length + 1;
@@ -1077,6 +1094,7 @@ export function buildPermissionsModal(input: {
   readonly selectedIndex: number;
   readonly addingNeverRun: boolean;
   readonly neverRunDraft: string;
+  readonly cursor?: number | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -1084,6 +1102,8 @@ export function buildPermissionsModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const { neverRunDraft, cursor = neverRunDraft.length } = input;
+  const neverRunLine: InsetLine = { text: '', typed: { text: neverRunDraft, cursor }, style: { fg: tokens.text } };
   const problem = input.problems?.[input.tab];
   const statusNotice = input.statusNotice ?? problem;
   const countOf = (tab: PermissionsTab, list: readonly unknown[]): string => (input.problems?.[tab] ? '' : ` (${list.length})`);
@@ -1188,7 +1208,7 @@ export function buildPermissionsModal(input: {
         { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
         { text: 'It is refused at every autonomy level, also at YOLO.', style: { fg: tokens.textMuted } },
         { text: '' },
-        { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
+        neverRunLine,
       );
     } else if (input.tab === 'rules') {
       const r = input.rules[clamped];
@@ -1243,7 +1263,7 @@ export function buildPermissionsModal(input: {
     if (input.addingNeverRun && curTop <= frame.bottom) {
       const promptLines: InsetLine[] = [
         { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
-        { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
+        neverRunLine,
       ];
       const promptH = Math.min(5, frame.bottom - curTop + 1);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);

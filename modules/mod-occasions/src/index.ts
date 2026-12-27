@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   calendarDayIn,
   chatsOf,
+  clockTime,
   defineModule,
   isTimeZone,
   MOD_OCCASIONS_DDL,
@@ -73,6 +74,9 @@ const MOD_OCCASIONS_V3_SQL = `
     SELECT id FROM mod_occasions WHERE subject_attribution = 'other';
 `;
 
+/** When the user acknowledged one reminder. `mod_occasion_acks` has those of a whole year. */
+const MOD_OCCASIONS_V4_SQL = 'ALTER TABLE mod_occasion_dispatches ADD COLUMN acked_at INTEGER;';
+
 const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -100,6 +104,14 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_OCCASIONS_V3_SQL,
     up(db: Database): void {
       runStatements(db, MOD_OCCASIONS_V3_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_occasions_v4_acknowledge_one_reminder',
+    checksumSource: MOD_OCCASIONS_V4_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_OCCASIONS_V4_SQL);
     },
   },
 ];
@@ -199,7 +211,32 @@ function mentionsOwner(title: string, ownerNames: readonly string[]): boolean {
     .some((name) => new RegExp(`(?:^|[^a-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`).test(lower));
 }
 
-export type OccasionCadenceStage = 'plan_gift' | 'order_gift' | 'final_reminder' | 'day_of' | 'heads_up' | 'none';
+const REMINDER_STAGES = ['plan_gift', 'order_gift', 'final_reminder', 'heads_up', 'day_of'] as const;
+export type ReminderStage = (typeof REMINDER_STAGES)[number];
+export type OccasionCadenceStage = ReminderStage | 'none';
+
+/** One reminder of a date: each stage it goes through in a year has its own. */
+export interface ReminderOf {
+  readonly occasionId: string;
+  readonly year: number;
+  readonly stage: ReminderStage;
+}
+
+/** A date whose reminder is due. */
+export type DueOccasion = OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: ReminderStage };
+
+/** For those who tell the user of reminders outside the apps. Several of them stand in one text. */
+export interface OutsideReminders {
+  /** Whether what was said about them at that time still holds, and the user has not acknowledged them in an app. */
+  readonly areStillSo: (reminders: string, saidAt: number) => boolean;
+  /** The user was told, so they are not brought up again. */
+  readonly given: (reminders: string) => void;
+}
+
+/** `reminders` stands for them in `OutsideReminders`. */
+type OnDue = (due: readonly DueOccasion[], reminders: string) => void;
+
+const reminderName = ({ id, targetYear, cadenceStage }: DueOccasion): string => `${id}/${targetYear}/${cadenceStage}`;
 
 function defaultActionKindForKind(kind?: OccasionRecord['kind']): OccasionActionKind {
   if (kind === 'birthday' || kind === 'anniversary') return 'gift-giving';
@@ -219,12 +256,30 @@ export function resolveOccasionCadenceStage(actionKind: OccasionActionKind, days
   return daysUntil <= 3 ? 'heads_up' : 'none';
 }
 
-const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
-const DEFAULT_TICKER_INTERVAL_MS = 3_600_000;
+/** Where the reminder of a date stands: the stage it is at, or why it has none now. */
+type OccasionStanding = ReminderStage | 'later' | 'never' | 'own' | 'acknowledged';
+
+const STANDING_FOR_AGENT: Readonly<Record<OccasionStanding, string>> = {
+  plan_gift: 'plan_gift, time to think of a gift',
+  order_gift: 'order_gift, time to get the gift',
+  final_reminder: 'final_reminder, the last days before it',
+  heads_up: 'heads_up, the last days before it',
+  day_of: 'day_of, it is today',
+  later: 'none yet, too early for a reminder',
+  never: 'none, set to have no reminder',
+  own: "none, it is the user's own date",
+  acknowledged: 'none any more, the user has acknowledged it',
+};
+
+const DAY_AND_MONTH = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+
+/** The first reminder comes this many days before a date. */
+const REMINDED_DAYS = 14;
+/** The hour from which the reminders of a day are brought up. */
+const MORNING = 8;
+const MINUTE_MS = 60_000;
 
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?$/;
-const DEFAULT_ON_DUE_TIMEOUT_MS = 30_000;
-const MAX_ON_DUE_TIMEOUT_MS = 300_000;
 
 function parseStrictIsoTimestamp(raw: string, label: string): { readonly ms: number; readonly iso: string } {
   const trimmed = raw.trim();
@@ -286,11 +341,14 @@ function parseFrom(raw: string | undefined): Date | CalendarDay {
   return utc === undefined && sign === undefined ? { year: Number(year), month: Number(month), day: Number(day) } : new Date(ms);
 }
 
-export class OccasionStore {
-  private ticker: ReturnType<typeof setInterval> | null = null;
-  private tickerInFlight = false;
-  private tickerGen = 0;
-  private activeOnDueTimeout: ReturnType<typeof setTimeout> | null = null;
+/** Such as `2027-01-07`. */
+const dayIn = (zone: string, at: number): string => new Date(clockTime(at, zone)).toISOString().slice(0, 10);
+
+export class OccasionStore implements OutsideReminders {
+  private nextLook: ReturnType<typeof setTimeout> | undefined;
+  /** The day it was at the last look, and the one whose morning is over. */
+  private day: string | undefined;
+  private morningOf: string | undefined;
   private disposed = false;
   private markedDatesJudged = false;
   private readonly disposeController = new AbortController();
@@ -384,7 +442,7 @@ export class OccasionStore {
   dispose(): void {
     this.disposed = true;
     this.notice.end();
-    this.stopTicker();
+    clearTimeout(this.nextLook);
     this.disposeController.abort(new Error('OccasionStore disposed'));
   }
 
@@ -586,6 +644,10 @@ export class OccasionStore {
     }));
   }
 
+  private timeZone(): string {
+    return userTimeZone(this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.());
+  }
+
   upcoming(
     withinDays = 30,
     from: Date | CalendarDay = new Date(),
@@ -594,7 +656,7 @@ export class OccasionStore {
     if (from instanceof Date && Number.isNaN(from.getTime())) throw new Error('Invalid date');
     if (!Number.isFinite(withinDays) || withinDays < 0) throw new Error('withinDays must be a non-negative finite number');
     const cappedDays = Math.min(366, Math.floor(withinDays));
-    const zone = userTimeZone(timezone ?? this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.());
+    const zone = timezone === undefined ? this.timeZone() : userTimeZone(timezone);
     const today = from instanceof Date ? calendarDayIn(zone, from) : from;
     const baseUtc = Date.UTC(today.year, today.month - 1, today.day);
     const year = today.year;
@@ -622,6 +684,19 @@ export class OccasionStore {
     this.db.query(
       'INSERT OR REPLACE INTO mod_occasion_acks (occasion_id, year, acked_at, note) VALUES (?, ?, ?, ?)',
     ).run(occasionId, year, Date.now(), note || null);
+    this.notice.changed();
+    return { ok: true };
+  }
+
+  /** The other reminders of that date still come. */
+  acknowledgeReminder({ occasionId, year, stage }: ReminderOf, sessionId?: string): { readonly ok: boolean } {
+    this.assertNotDisposed();
+    this.chats.ofCall(sessionId);
+    const now = Date.now();
+    this.db.query(`INSERT INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at, acked_at)
+      SELECT id, ?, ?, ?, ? FROM mod_occasions WHERE id = ?
+      ON CONFLICT DO UPDATE SET acked_at = excluded.acked_at`).run(year, stage, now, now, occasionId);
+    this.notice.changed();
     return { ok: true };
   }
 
@@ -633,165 +708,108 @@ export class OccasionStore {
     );
   }
 
-  isStageDispatched(occasionId: string, year: number, stage: OccasionCadenceStage): boolean {
-    return Boolean(
-      this.db.query<{ occasion_id: string }, [string, number, string]>(
-        'SELECT occasion_id FROM mod_occasion_dispatches WHERE occasion_id = ? AND year = ? AND stage = ?',
-      ).get(occasionId, year, stage),
-    );
+  /** How far a reminder has come; null while the user knows nothing of it. */
+  private stateOf({ occasionId, year, stage }: ReminderOf): { readonly acked_at: number | null } | null {
+    return this.db.query<{ acked_at: number | null }, [string, number, string]>(
+      'SELECT acked_at FROM mod_occasion_dispatches WHERE occasion_id = ? AND year = ? AND stage = ?',
+    ).get(occasionId, year, stage);
   }
 
-  markStagesDispatched(
-    items: ReadonlyArray<{ readonly id: string; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>,
-    at = Date.now(),
-  ): void {
-    if (this.disposed || items.length === 0) return;
+  /** The user was told of these reminders, or an app shows them. */
+  noteGiven(reminders: readonly ReminderOf[]): void {
+    this.assertNotDisposed();
     this.db.transaction(() => {
-      const stmt = this.db.query(
-        'INSERT OR REPLACE INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at) VALUES (?, ?, ?, ?)',
-      );
-      for (const item of items) {
-        stmt.run(item.id, item.targetYear, item.cadenceStage, at);
-      }
+      const note = this.db.query(`INSERT OR IGNORE INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at)
+        SELECT id, ?, ?, ? FROM mod_occasions WHERE id = ?`);
+      for (const { occasionId, year, stage } of reminders) note.run(year, stage, Date.now(), occasionId);
     })();
   }
+
+  private standingOf(
+    { id, title, actionKind, subjectAttribution, targetYear, daysUntil }: OccasionRecord & { readonly targetYear: number; readonly daysUntil: number },
+    ownerNames: readonly string[],
+  ): OccasionStanding {
+    if (actionKind === 'neither') return 'never';
+    if (subjectAttribution === 'owner') return 'own';
+    if (subjectAttribution === 'unattributed' && inferSubjectAttribution(title, ownerNames) === 'owner') return 'own';
+    if (this.isAcknowledged(id, targetYear)) return 'acknowledged';
+    const stage = resolveOccasionCadenceStage(actionKind, daysUntil);
+    return stage === 'none' ? 'later' : stage;
+  }
+
+  /** The dates of the next days as the agent reads them, one line each. */
+  listForAgent(withinDays: number): { readonly output: string; readonly count: number } {
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    const dates = this.upcoming(withinDays);
+    const lines = dates.map((date) => {
+      const { id, title, kind, month, day, targetYear, daysUntil } = date;
+      const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
+      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date, ownerNames)]}`;
+    });
+    return { output: lines.join('\n') || `(no dates in the next ${withinDays} days)`, count: dates.length };
+  }
+
+  /** The dates whose reminder is due and not acknowledged, for the year or for the stage it is at. */
+  sweepDue(withinDays = REMINDED_DAYS, from: Date | CalendarDay = new Date(), timezone?: string): DueOccasion[] {
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    return this.upcoming(withinDays, from, timezone).flatMap((occ) => {
+      const standing = this.standingOf(occ, ownerNames);
+      if (standing === 'later' || standing === 'never' || standing === 'own' || standing === 'acknowledged') return [];
+      const isAcknowledged = typeof this.stateOf({ occasionId: occ.id, year: occ.targetYear, stage: standing })?.acked_at === 'number';
+      return isAcknowledged ? [] : [{ ...occ, cadenceStage: standing }];
+    });
+  }
+
+  private dueOf(reminders: string): readonly DueOccasion[] {
+    const names = new Set(reminders.split(','));
+    return this.sweepDue().filter((due) => names.has(reminderName(due)));
+  }
+
+  readonly areStillSo = (reminders: string, saidAt: number): boolean => {
+    if (this.disposed) return false;
+    const zone = this.timeZone();
+    // It was said in how many days they are
+    return dayIn(zone, saidAt) === dayIn(zone, Date.now()) && this.dueOf(reminders).length > 0;
+  };
+
+  readonly given = (reminders: string): void => {
+    if (this.disposed) return;
+    this.noteGiven(this.dueOf(reminders).map(({ id, targetYear, cadenceStage }) => ({ occasionId: id, year: targetYear, stage: cadenceStage })));
+  };
 
   /**
-   * Sweep actionable upcoming occasions, suppressing:
-   * - Owner's own milestones (`subjectAttribution === 'owner'` or matching `ownerNames`)
-   * - Informational `actionKind === 'neither'` dates
-   * - Already acknowledged occurrences for `targetYear`
+   * Hands on what the user was not told of yet: at once, and from then on at eight each morning. A timer stands still while
+   * the computer is asleep, so the clock is looked at each minute, and what came in between is there after waking up.
    */
-  sweepDue(
-    withinDays = 14,
-    from: Date | CalendarDay = new Date(),
-    timezone?: string,
-  ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }> {
-    const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    return this.upcoming(withinDays, from, timezone)
-      .filter((occ) => {
-        if (occ.actionKind === 'neither') return false;
-        if (occ.subjectAttribution === 'owner') return false;
-        if (occ.subjectAttribution === 'unattributed' && inferSubjectAttribution(occ.title, ownerNames) === 'owner') return false;
-        if (this.isAcknowledged(occ.id, occ.targetYear)) return false;
-        return true;
-      })
-      .map((occ) => ({
-        ...occ,
-        cadenceStage: resolveOccasionCadenceStage(occ.actionKind, occ.daysUntil),
-      }))
-      .filter((occ) => occ.cadenceStage !== 'none');
-  }
-
-  private markStagesDispatchedIfUnchanged(
-    items: ReadonlyArray<OccasionRecord & { readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>,
-    at = Date.now(),
-  ): void {
-    if (this.disposed || items.length === 0) return;
-    this.db.transaction(() => {
-      const selectStmt = this.db.query<
-        { kind: string; month: number; day: number; action_kind: string | null; subject_attribution: string | null },
-        [string]
-      >('SELECT kind, month, day, action_kind, subject_attribution FROM mod_occasions WHERE id = ?');
-      const insertStmt = this.db.query(
-        'INSERT OR REPLACE INTO mod_occasion_dispatches (occasion_id, year, stage, dispatched_at) VALUES (?, ?, ?, ?)',
-      );
-      for (const item of items) {
-        const current = selectStmt.get(item.id);
-        if (!current) continue;
-        const currentActionKind = (current.action_kind as OccasionActionKind | null) ?? 'remember-only';
-        const currentSubject = (current.subject_attribution as OccasionSubjectAttribution | null) ?? 'unattributed';
-        if (
-          current.kind !== item.kind
-          || current.month !== item.month
-          || current.day !== item.day
-          || currentActionKind !== item.actionKind
-          || currentSubject !== item.subjectAttribution
-        ) {
-          continue;
-        }
-        insertStmt.run(item.id, item.targetYear, item.cadenceStage, at);
-      }
-    })();
-  }
-
-  startTicker(
-    intervalMs: number,
-    onDue: (due: ReadonlyArray<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>) => Promise<void> | void,
-    withinDays = 14,
-    onDueTimeoutMs = DEFAULT_ON_DUE_TIMEOUT_MS,
-  ): void {
-    if (!Number.isFinite(withinDays) || withinDays < 0) {
-      throw new Error('withinDays must be a non-negative finite number');
-    }
-    const safeWithinDays = Math.min(366, Math.floor(withinDays));
-    const safeOnDueTimeoutMs = Number.isFinite(onDueTimeoutMs)
-      ? Math.max(1_000, Math.min(MAX_ON_DUE_TIMEOUT_MS, Math.floor(onDueTimeoutMs)))
-      : DEFAULT_ON_DUE_TIMEOUT_MS;
-    this.stopTicker();
+  startLooking(onDue: OnDue): void {
     if (this.disposed) return;
-    const gen = this.tickerGen;
-    const normalized = Number.isFinite(intervalMs)
-      ? Math.floor(intervalMs)
-      : (intervalMs === Number.POSITIVE_INFINITY ? MAX_TIMER_INTERVAL_MS : DEFAULT_TICKER_INTERVAL_MS);
-    const clamped = Math.max(60_000, Math.min(MAX_TIMER_INTERVAL_MS, normalized));
-    this.ticker = setInterval(() => {
-      if (this.disposed || this.tickerInFlight || gen !== this.tickerGen) return;
-      try {
-        const due = this.sweepDue(safeWithinDays).filter(
-          (occ) => !this.isStageDispatched(occ.id, occ.targetYear, occ.cadenceStage),
-        );
-        if (due.length > 0 && !this.disposed) {
-          this.tickerInFlight = true;
-          let timer: ReturnType<typeof setTimeout> | null = null;
-          const timeoutPromise = new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error(`Occasions onDue callback timed out after ${safeOnDueTimeoutMs}ms`));
-            }, safeOnDueTimeoutMs);
-            unrefTimer(timer);
-            this.activeOnDueTimeout = timer;
-          });
-          void Promise.race([
-            Promise.resolve().then(() => onDue(due)),
-            timeoutPromise,
-          ])
-            .then(() => {
-              if (!this.disposed && gen === this.tickerGen) {
-                this.markStagesDispatchedIfUnchanged(due);
-              }
-            })
-            .catch(() => {
-              // Do not mark dispatched on handler error or timeout so the stage retries on a subsequent tick
-            })
-            .finally(() => {
-              if (timer) {
-                clearTimeout(timer);
-                if (this.activeOnDueTimeout === timer) {
-                  this.activeOnDueTimeout = null;
-                }
-              }
-              if (gen === this.tickerGen) {
-                this.tickerInFlight = false;
-              }
-            });
-        }
-      } catch {
-        // Isolate transient SQLite or close errors inside background ticker
-      }
-    }, clamped);
-    unrefTimer(this.ticker);
+    this.look(onDue, Date.now(), true);
+    const goOn = (): void => {
+      this.nextLook = setTimeout(() => {
+        this.look(onDue);
+        goOn();
+      }, MINUTE_MS - Date.now() % MINUTE_MS);
+      unrefTimer(this.nextLook);
+    };
+    clearTimeout(this.nextLook);
+    goOn();
   }
 
-  stopTicker(): void {
-    this.tickerGen += 1;
-    this.tickerInFlight = false;
-    if (this.activeOnDueTimeout) {
-      clearTimeout(this.activeOnDueTimeout);
-      this.activeOnDueTimeout = null;
-    }
-    if (this.ticker) {
-      clearInterval(this.ticker);
-      this.ticker = null;
+  look(onDue: OnDue, now = Date.now(), isStart = false): void {
+    try {
+      const zone = this.timeZone();
+      const day = dayIn(zone, now);
+      // The apps say in how many days a date is
+      if (this.day !== undefined && this.day !== day) this.notice.changed();
+      this.day = day;
+      const isMorning = new Date(clockTime(now, zone)).getUTCHours() >= MORNING && this.morningOf !== day;
+      if (!isMorning && !isStart) return;
+      const due = this.sweepDue(REMINDED_DAYS, new Date(now))
+        .filter(({ id, targetYear, cadenceStage }) => this.stateOf({ occasionId: id, year: targetYear, stage: cadenceStage }) === null);
+      if (due.length > 0) onDue(due, due.map(reminderName).join(','));
+      if (isMorning) this.morningOf = day;
+    } catch {
+      // The database can be busy, or closing. It is looked at again in a minute.
     }
   }
 
@@ -986,9 +1004,11 @@ export function createOccasionsModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     /** Called after dates, plans or gift ideas changed, once for all that happens in one go. */
     readonly onChanged?: (() => void) | undefined;
-    readonly tickerIntervalMs?: number | undefined;
-    readonly tickerWithinDays?: number | undefined;
-    readonly onDue?: ((due: ReadonlyArray<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>) => Promise<void> | void) | undefined;
+    /** Tells the user outside the apps of what is due, and says to `OutsideReminders` which of it has arrived. */
+    readonly onDue?: OnDue | undefined;
+    readonly onOutsideReminders?: ((reminders: OutsideReminders) => void) | undefined;
+    /** Resolves when somebody can be told. */
+    readonly whenStarted?: (() => Promise<void>) | undefined;
   },
 ): GoodVibesModule {
   let store: OccasionStore | null = null;
@@ -1003,7 +1023,7 @@ export function createOccasionsModule(
       description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
       capabilities: [
         'occasions.save', 'occasions.edit', 'occasions.classify', 'occasions.list', 'occasions.upcoming', 'occasions.sweepDue',
-        'occasions.ack', 'occasions.gifts.add', 'occasions.gifts.list',
+        'occasions.ack', 'occasions.shown', 'occasions.gifts.add', 'occasions.gifts.list',
         'occasions.plans.save', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
       ],
     },
@@ -1030,14 +1050,9 @@ export function createOccasionsModule(
         }
         return st;
       };
-      if (
-        typeof options?.tickerIntervalMs === 'number'
-        && Number.isFinite(options.tickerIntervalMs)
-        && options.tickerIntervalMs > 0
-        && options.onDue
-      ) {
-        st.startTicker(options.tickerIntervalMs, options.onDue, options.tickerWithinDays ?? 14);
-      }
+      options?.onOutsideReminders?.(st);
+      const onDue = options?.onDue;
+      if (onDue) void Promise.resolve(options.whenStarted?.()).then(() => st.startLooking(onDue), () => {});
       const { chats } = st;
       ctx.registerRpc({
         method: 'occasions.save',
@@ -1109,7 +1124,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List all occasions',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
@@ -1120,7 +1135,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.upcoming',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List upcoming occasions within N days',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
@@ -1138,8 +1153,8 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.sweepDue',
-        riskClass: 'admin',
-        description: 'Return actionable upcoming occasions (excludes owner own milestones and already acknowledged years)',
+        riskClass: 'read',
+        description: 'Return the dates whose reminder is due and not acknowledged yet (leaves out the owner own milestones)',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
           fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),
@@ -1150,24 +1165,43 @@ export function createOccasionsModule(
           const active = assertActive();
           chats.ofCall(p?.sessionId);
           return {
-            due: active.sweepDue(p?.withinDays ?? 14, parseFrom(p?.fromIso), p?.timezone),
+            due: active.sweepDue(p?.withinDays, parseFrom(p?.fromIso), p?.timezone),
           };
         },
       });
       ctx.registerRpc({
         method: 'occasions.ack',
         riskClass: 'admin',
-        description: 'Acknowledge an occasion for a given calendar year',
+        description: 'Acknowledge the reminder of a date at one stage, or without a stage all its reminders in that calendar year',
         inputSchema: z.object({
           occasionId: z.string().min(1).max(128),
           year: z.number().int().min(2000).max(2200),
+          stage: z.enum(REMINDER_STAGES).optional(),
           note: z.string().max(16_384).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async ({ occasionId, year, stage, note, sessionId: from }) => {
           const active = assertActive();
-          const sessionId = chats.ofCall(p.sessionId);
-          return active.acknowledge(p.occasionId, p.year, p.note, sessionId);
+          const sessionId = chats.ofCall(from);
+          return stage === undefined
+            ? active.acknowledge(occasionId, year, note, sessionId)
+            : active.acknowledgeReminder({ occasionId, year, stage }, sessionId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'occasions.shown',
+        riskClass: 'write',
+        description: 'Say that an app shows these reminders, so that they are not brought up again elsewhere',
+        inputSchema: z.object({
+          reminders: z.array(z.object({
+            occasionId: z.string().min(1).max(128),
+            year: z.number().int().min(2000).max(2200),
+            stage: z.enum(REMINDER_STAGES),
+          })).max(1_000),
+        }),
+        handler: async ({ reminders }) => {
+          assertActive().noteGiven(reminders);
+          return { ok: true };
         },
       });
       ctx.registerRpc({
@@ -1190,7 +1224,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.gifts.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List past gifts recorded for an occasion',
         inputSchema: z.object({
           occasionId: z.string().min(1).max(128),
@@ -1222,7 +1256,7 @@ export function createOccasionsModule(
       });
       ctx.registerRpc({
         method: 'occasions.plans.list',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List saved travel and personal plans',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
@@ -1261,7 +1295,7 @@ export function createOccasionsModule(
       });
       ctx.registerTool?.({
         name: 'occasions_upcoming',
-        description: 'List upcoming actionable birthdays, anniversaries, and occasions with gift/remember cadence stages.',
+        description: 'List the birthdays, anniversaries, holidays and other dates of the next days (`withinDays`, 30 without it), each with the stage its reminder is at. Those without a reminder are listed too, with the reason.',
         riskClass: 'read',
         inputSchema: z.object({ withinDays: z.number().int().min(0).max(366).optional() }),
         activityLabel: () => 'Checking upcoming occasions',
@@ -1269,12 +1303,9 @@ export function createOccasionsModule(
           const active = assertActive();
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
-          const p = input as { withinDays?: number };
-          const due = active.sweepDue(p.withinDays ?? 14);
-          return {
-            output: due.map((d) => `- [${d.id}] ${d.title} (${d.month}/${d.day}, in ${d.daysUntil}d, stage: ${d.cadenceStage})`).join('\n') || '(no due occasions)',
-            detail: `${due.length} due occasions`,
-          };
+          const { withinDays = 30 } = input as { withinDays?: number };
+          const { output, count } = active.listForAgent(withinDays);
+          return { output, detail: count === 1 ? '1 date' : `${count} dates` };
         },
       });
       ctx.registerTool?.({

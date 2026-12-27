@@ -12,6 +12,7 @@ import {
   withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -105,6 +106,7 @@ import {
   type TurnUsage,
   addTextPart,
   addThinkingPart,
+  agentRows,
   firstChars,
 } from '@goodvibes/contracts';
 
@@ -260,6 +262,9 @@ export interface EventSinkDiagnostics {
 /** Under this key a database says in which run it was closed at the end. The next run then needs no look at the whole file. */
 const CLOSED_IN_RUN = 'closed_in_run';
 
+/** A reply that is over ended when it did, whatever its calls bring after that. */
+const CHANGED_WHILE_RUNNING_SQL = "updated_at = CASE WHEN delivery_state = 'streaming' THEN ? ELSE updated_at END";
+
 /** Whether the last one that wrote to a `goodvibes.db` also closed it. */
 function wasClosedAtTheEnd(db: Database): boolean {
   return db.query(`
@@ -310,6 +315,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
+  /** Is called when something joins or leaves what a restart cut off or what failed at every try. */
+  onUndelivered?: (() => void) | undefined;
+  private readonly undelivered = new ChangeNotice(() => this.onUndelivered?.(), LIST_TOLD_EVERY_MS);
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
@@ -699,6 +707,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             turnId: m.turn_id,
             assistantMessageId: m.id,
             partialContent: m.content,
+            isCutOff: true,
           },
         });
       }
@@ -1007,6 +1016,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
+      this.undelivered.end();
       for (const worker of [this.readWorker, this.longWorker, this.moduleWorker, this.checkWorker]) worker?.close();
       this.noteClosing();
       if (this.journalMode === 'wal') {
@@ -1430,9 +1440,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM settings WHERE key = ?').run(`session.overrides.${sessionId}`);
     treeDurable.deleteDurableSessionRowsInDb(this.db, sessionId);
     this.transcript.forget();
-    this.db.query(
+    const { changes } = this.db.query(
       'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
     ).run(sessionId, `"sessionId":"${sessionId}"`);
+    if (changes > 0) this.undelivered.changed();
   }
 
   private settledParts(
@@ -1441,6 +1452,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     now: number,
   ): string | null {
     return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
+  }
+
+  private addFiles(reply: { readonly id: string; readonly attachments_json: string | null }, files: readonly AttachmentRecord[], now: number): void {
+    const earlier = reply.attachments_json ? JSON.parse(reply.attachments_json) as AttachmentRecord[] : undefined;
+    this.db.query(`UPDATE messages SET attachments_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
+      .run(JSON.stringify(withToolAttachments(earlier, files)), now, reply.id);
   }
 
   private applyProjection(event: SessionEvent, now: number): void {
@@ -1478,8 +1495,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
@@ -1494,12 +1511,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             status = excluded.status,
             active_turn_id = excluded.active_turn_id,
             last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            pinned = excluded.pinned,
+            archived = excluded.archived
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
           s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
+          s.pinned ? 1 : null, s.archived ? 1 : null,
         );
         if (isNewAgent) this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?').run(s.id);
         if (s.workspaceRoots !== undefined) {
@@ -1643,7 +1663,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         if (msgRow?.tools_json) {
           const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
             .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
-          this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
+          this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`).run(JSON.stringify(tools), now, msgRow.id);
         }
         break;
       }
@@ -1652,11 +1672,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
         ).get(event.sessionId, event.turnId);
         if (msgRow) {
-          if (event.attachments) {
-            const earlier = msgRow.attachments_json ? JSON.parse(msgRow.attachments_json) as AttachmentRecord[] : undefined;
-            this.db.query('UPDATE messages SET attachments_json = ? WHERE id = ?')
-              .run(JSON.stringify(withToolAttachments(earlier, event.attachments)), msgRow.id);
-          }
+          if (event.attachments) this.addFiles(msgRow, event.attachments, now);
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
@@ -1668,10 +1684,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               ...(event.error !== undefined ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
             };
-            this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?')
+            this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
               .run(JSON.stringify(tools), now, msgRow.id);
           }
         }
+        break;
+      }
+      case 'turn.files': {
+        const msgRow = this.db.query<{ id: string; attachments_json: string | null }, [string, string]>(
+          'SELECT id, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        ).get(event.sessionId, event.turnId);
+        if (msgRow) this.addFiles(msgRow, event.attachments, now);
         break;
       }
       case 'turn.completed':
@@ -1888,6 +1911,29 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query(
       'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
     ).run(error, now, id);
+    this.undelivered.changed();
+  }
+
+  /**
+   * Puts something among what failed for good that was tried elsewhere, so that the person finds it there and can have it
+   * tried again. It takes the place of an earlier one with the same reason and the same value in the field `sameIn`.
+   */
+  addDeadLetter({ kind, payload, error, attempts, sameIn }: {
+    readonly kind: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly error: string;
+    readonly attempts: number;
+    readonly sameIn: string;
+  }, now = Date.now()): void {
+    if (this.closed) return;
+    const same = payload[sameIn];
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM outbox WHERE status = 'dead_letter' AND kind = ? AND last_error = ? AND json_extract(payload_json, ?) = ?")
+        .run(kind, error, `$.${sameIn}`, typeof same === 'string' ? same : null);
+      this.db.query(`INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, max_attempts, last_error, dead_lettered_at, created_at)
+        VALUES (?, ?, ?, 'dead_letter', ?, ?, ?, ?, ?)`).run(this.getCurrentSeq(), kind, JSON.stringify(payload), attempts, attempts, error, now, now);
+    })();
+    this.undelivered.changed();
   }
 
   /**
@@ -1910,6 +1956,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.db.query(
           'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
         ).run(error, now, id);
+        this.undelivered.changed();
         return { status: 'dead_letter' as const };
       }
       const nextAttemptAt = now + Math.max(0, Math.floor(backoffMs));
@@ -1992,17 +2039,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.pageOfOutbox('unknown', limit).rows;
   }
 
-  /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. */
+  /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. One that failed for good can be abandoned, too. */
   resolveUnknownOutboxRow(id: number, resolution: 'requeue' | 'abandon'): boolean {
     if (this.closed) return false;
     if (resolution === 'abandon') {
-      const res = this.db.query(
-        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'You dropped it without knowing whether it went through.' WHERE id = ? AND status = 'unknown'",
-      ).run(id);
+      const res = this.db.query(`
+        UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = CASE status
+          WHEN 'unknown' THEN 'You dropped it without knowing whether it went through.' ELSE 'You dropped it after it failed at every try.' END
+        WHERE id = ? AND status IN ('unknown', 'dead_letter')
+      `).run(id);
       if (res.changes > 0) {
         this.db.query(
           "DELETE FROM outbox WHERE status = 'abandoned' AND id NOT IN (SELECT id FROM outbox WHERE status = 'abandoned' ORDER BY id DESC LIMIT 200)",
         ).run();
+        this.undelivered.changed();
       }
       return res.changes > 0;
     }
@@ -2083,6 +2133,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ).run(id, expectedStatus);
       return res.changes > 0;
     })();
+    if (ok) this.undelivered.changed();
     if (ok && turnRestartInfo) {
       this.commit([this.turnRestarted(turnRestartInfo as StartedTurn)]);
     }
@@ -2108,6 +2159,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         'DELETE FROM idempotency WHERE created_at < ? AND rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
       ).run(now - 2 * RPC_RESEND_WITHIN_MS);
     })();
+  }
+
+  /** Whether the last card of a session was refused, or still open when GoodVibes ended. */
+  isLastApprovalDenied(sessionId: string): boolean {
+    return this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM approvals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    ).get(sessionId)?.status === 'denied';
   }
 
   getApproval(approvalId: string): ApprovalRecord | undefined {
@@ -2264,6 +2322,36 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): ReadEventsSinceResult {
     this.flushStreamingDeltas();
     return readEventsSince(this.db, sinceSeq, sessionId, mostMissed);
+  }
+
+  /** The turn that went on with one a pause had cut off, as far as the events of that time are still kept. */
+  turnResumedFrom(sessionId: string, turnId: string): string | undefined {
+    return this.db.query<{ turnId: string }, [string, string]>(
+      "SELECT json_extract(payload_json, '$.turnId') AS turnId FROM events WHERE session_id = ? AND type = 'turn.started' AND json_extract(payload_json, '$.goesOnFrom') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId, turnId)?.turnId;
+  }
+
+  /** Whether the end of GoodVibes cut a turn off, as far as the events of that time are still kept. */
+  wasCutOff(sessionId: string, turnId: string): boolean {
+    return this.db.query<{ isCutOff: number | null }, [string, string]>(
+      "SELECT json_extract(payload_json, '$.isCutOff') AS isCutOff FROM events WHERE session_id = ? AND type = 'turn.cancelled' AND json_extract(payload_json, '$.turnId') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId, turnId)?.isCutOff === 1;
+  }
+
+  /** The reply of a turn, also when it is on another branch than the one the session shows. */
+  replyOfTurn(sessionId: string, turnId: string): MessageRecord | undefined {
+    const found = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(sessionId, turnId);
+    return found ? this.getMessage(found.id) : undefined;
+  }
+
+  /** What was first sent right after a reply. */
+  sentAfter({ sessionId, id }: Pick<MessageRecord, 'sessionId' | 'id'>): MessageRecord | undefined {
+    const found = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND parent_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1",
+    ).get(sessionId, id);
+    return found ? this.getMessage(found.id) : undefined;
   }
 
   listProjects(): ProjectRecord[] {
@@ -2802,7 +2890,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
       endsAfter: this.endsAfter,
-      fleet: this.listFleetNodes(),
+      fleet: [...agentRows(this.listFleetNodes())],
       previews: this.previewTargets,
     };
   }
@@ -3210,6 +3298,8 @@ interface RawSessionRow {
   last_usage_json?: string | null;
   created_at: number;
   updated_at: number;
+  pinned: number | null;
+  archived: number | null;
 }
 
 function rowToSession(
@@ -3225,6 +3315,8 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.pinned ? { pinned: true } : {}),
+    ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),

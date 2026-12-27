@@ -75,7 +75,7 @@ export function isValidIanaTimeZone(timeZone: string | undefined): boolean {
  * How far each zone's clock was from UTC at the minutes asked for. A large calendar asks for the same ones over and over, and
  * the formatter takes a hundred times as long. Since 1973 every clock has been whole minutes from UTC and changed on a minute.
  */
-const WHOLE_MINUTES_SINCE = Date.UTC(1973, 0, 1);
+export const WHOLE_MINUTES_SINCE = Date.UTC(1973, 0, 1);
 const MAX_KNOWN_OFFSETS = 100_000;
 const knownOffsets = new Map<string, Map<number, number>>();
 let knownOffsetCount = 0;
@@ -135,6 +135,20 @@ export function zoneOffsetMs(utcMs: number, timeZone: string): number {
   const wall = formatWallClock(utcMs, timeZone);
   const offsetMs = safeUtcMs(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second) - Math.floor(utcMs / 1000) * 1000;
   return Math.abs(offsetMs) <= 2 * DAY_MS ? offsetMs : 0;
+}
+
+/** What the clock in `timeZone` shows at a moment, written as if it were UTC: the form the dates of all-day events are in. */
+export function clockAsUtcMs(ms: number, timeZone: string): number {
+  return Math.floor(ms / 1000) * 1000 + zoneOffsetMs(ms, timeZone);
+}
+
+/** The moment the clock in `timeZone` shows what `clockAsUtcMs` made of it. */
+export function clockToMs(clockMs: number, timeZone: string): number {
+  const clock = new Date(clockMs);
+  return zonedWallClockToUtcMs({
+    year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
+    hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
+  }, timeZone);
 }
 
 /** The second time a clock shows what it shows at `utcMs`, when it is set back within a day after it. */

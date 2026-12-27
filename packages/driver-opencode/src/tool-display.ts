@@ -25,6 +25,24 @@ function readLines(text: string, path: string): ToolOutput | undefined {
   return firstLine > 0 ? { kind: 'code', text: lines.join('\n'), firstLine, ...(path ? { path } : {}) } : undefined;
 }
 
+/** Of OpenCode's own tools these give a file too: one that is there already, for the model to look at. */
+const LOOKS_AT_A_FILE: ReadonlySet<string> = new Set(['read', 'webfetch']);
+
+/** The pictures and files a tool of a server gave, in the form its server gave them. */
+export function filesGiven(tool: string, parts: unknown): { readonly content: readonly unknown[] } | undefined {
+  if (LOOKS_AT_A_FILE.has(tool) || !Array.isArray(parts)) return undefined;
+  const content = parts.flatMap((entry: unknown): readonly object[] => {
+    const part = asRecord(entry);
+    const [, type = '', data] = /^data:([^;,]*)[^,]*;base64,(.*)$/s.exec(str(part?.['url']) ?? str(part?.['uri']) ?? '') ?? [];
+    if (!data) return [];
+    const mimeType = str(part?.['mime']) ?? type;
+    if (mimeType.startsWith('image/')) return [{ type: 'image', data, mimeType }];
+    const name = str(part?.['filename']) ?? str(part?.['name']) ?? '';
+    return [{ type: 'resource', resource: { uri: encodeURIComponent(name), mimeType, blob: data } }];
+  });
+  return content.length > 0 ? { content } : undefined;
+}
+
 /** What a finished OpenCode call gave back: the lines an edit changed, the part of a file it read, or its text. */
 export function openCodeToolOutput(
   tool: string,

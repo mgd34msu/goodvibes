@@ -2,24 +2,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  answeringAddress, answerInvitation, answerOf, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, exportIcs, invitedLines,
-  loadCalendarEvents, repeatProblem, type CalendarEvent, type EventAnswer, type EventDraft, type GoodVibesClient,
+  answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, invitedLines,
+  loadCalendarEvents, notInFileText, notReadText, repeatProblem,
+  type CalendarEvent, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
-import { WARNING } from './FormField.tsx';
+import { Field, WARNING } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
 const NOTES_CHARS = 300;
-const NO_EVENTS: readonly CalendarEvent[] = [];
+const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [] };
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
 const monthName = (date: Date): string => date.toLocaleString(undefined, { month: 'long', year: 'numeric' });
@@ -59,8 +60,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
 }) {
   const [view, setView] = usePlaceState<'agenda' | 'month'>('calendar.view', 'month');
   const [monthOffset, setMonthOffset] = usePlaceState('calendar.month', 0);
-  /** The events of each stretch of time that was looked at, so that it is there at once when it is shown again. */
-  const [seen, setSeen] = useState<Readonly<Record<string, readonly CalendarEvent[]>>>({});
+  /** Each stretch of time that was looked at, so that it is there at once when it is shown again. */
+  const [seen, setSeen] = useState<Readonly<Record<string, CalendarStretch>>>({});
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
   /** The address to answer invitations with, when it is not to be found by itself. */
   const [typedAddress, setTypedAddress] = useState('');
@@ -85,13 +86,27 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   const fromIso = first.toISOString();
   const toIso = new Date(after.getTime() - 1).toISOString();
   const asked = `${fromIso} ${toIso}`;
-  const { readings: { [asked]: reading }, load: loadPart } = useReadings(client);
-  const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => loadPart(asked, async (from, isNewest) => {
-    const events = await loadCalendarEvents(from, fromIso, toIso);
-    if (!isNewest()) return false;
-    setSeen((before) => ({ ...before, [asked]: events }));
-    return true;
-  }, why);
+  const rest = `rest ${asked}`;
+  const { readings: { [asked]: reading, [rest]: restReading }, load: loadPart } = useReadings(client);
+  const load = async (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
+    let isPartial = false;
+    await loadPart(asked, async (from, isNewest) => {
+      const here = await loadCalendarEvents(from, fromIso, toIso);
+      if (!isNewest()) return false;
+      ({ isPartial } = here);
+      setSeen((before) => ({ ...before, [asked]: isPartial ? { ...here, notRead: before[asked]?.notRead ?? [] } : here }));
+      return true;
+    }, why);
+    // The connected calendars can take their time, and nothing that is done here waits for them.
+    if (isPartial) {
+      void loadPart(rest, async (from, isNewest) => {
+        const whole = await loadCalendarEvents(from, fromIso, toIso, true);
+        if (!isNewest()) return false;
+        setSeen((before) => ({ ...before, [asked]: whole }));
+        return true;
+      }, why);
+    }
+  };
   useReadingByItself(client, isConnected, news, (why) => void load(why), asked);
   const changesRead = useRef(changes);
   useEffect(() => {
@@ -101,7 +116,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   }, [isConnected, changes]);
   useOnChange([client, asked], () => setDrawn(LIST_PAGE_ROWS));
 
-  const events = seen[asked] ?? NO_EVENTS;
+  const { events, isPartial, notRead } = seen[asked] ?? NOTHING_SEEN;
+  const areAllHere = isRead(reading) && (!isPartial || isRead(restReading)) && notRead.length === 0;
   const rows = events.slice(0, drawn);
   const stretch = view === 'month' ? monthName(first) : `${monthName(first)} to ${monthName(new Date(after.getTime() - 1))}`;
 
@@ -118,14 +134,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
       if (!wasThere) onNotify(`"${ev.title}" was already gone`, 'info');
     });
   };
-  const exportAll = (): void => {
-    void run(exportIcs, (ics) => saveFile(
-      'goodvibes-calendar.ics',
-      new Blob([ics], { type: 'text/calendar' }),
-      onNotify,
-      'Exported all events of the calendar',
-    ));
-  };
+  const file = useCalendarFile(client);
+  useEffect(() => () => calendarFiles.seen(client), [client]);
 
   const changeForm = changing && (
     <EventForm
@@ -145,28 +155,38 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   return (
     <div className="gv-card gv-first-on-phone">
       <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
-        <strong aria-live="polite">{stretch}{reading?.isShown ? ` (${events.length} event${events.length === 1 ? '' : 's'})` : ''}</strong>
+        <strong aria-live="polite">{stretch}{events.length > 0 || areAllHere ? ` (${events.length} event${events.length === 1 ? '' : 's'})` : ''}</strong>
         <div className="gv-row-wrap">
           <button type="button" className="gv-btn" aria-label="Month before" onClick={() => setMonthOffset((o) => o - 1)}>←</button>
           <button type="button" className="gv-btn" onClick={() => setMonthOffset(0)}>Today</button>
           <button type="button" className="gv-btn" aria-label="Month after" onClick={() => setMonthOffset((o) => o + 1)}>→</button>
           <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setView('month')}>Month</button>
           <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setView('agenda')}>Agenda</button>
-          <button type="button" className="gv-btn" onClick={exportAll}>Export as .ics File</button>
+          <button type="button" className="gv-btn" disabled={file?.isReading} onClick={() => { if (client) void saveCalendarFile(client, onNotify); }}>Export as .ics File</button>
         </div>
       </div>
+      {file?.isReading && (
+        <div className="gv-row-wrap" role="status" style={{ fontSize: 12 }}>
+          <span>{CALENDAR_FILE.isRead}</span>
+          <button type="button" className="gv-btn" aria-label={CALENDAR_FILE.stop} onClick={file.stop}>Stop</button>
+        </div>
+      )}
+      {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
       {events.some(isInvitation) && (
-        <input
-          className="gv-input"
-          aria-label="Answer invitations as"
-          placeholder={`Answer invitations as ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}
-          value={typedAddress}
-          onChange={(e) => setTypedAddress(e.target.value)}
-        />
+        <Field label="Answer invitations as" help={`Left empty: ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}>
+          <input
+            className="gv-input"
+            aria-label="Answer invitations as"
+            value={typedAddress}
+            onChange={(e) => setTypedAddress(e.target.value)}
+          />
+        </Field>
       )}
       <ReadingLine reading={reading} what="The events" onLoad={() => void load()} />
-      {isRead(reading) && events.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No events in this time.</div>}
+      {isPartial && isRead(reading) && <ReadingLine reading={restReading} what="More events of this time" onLoad={() => void load()} />}
+      {notRead.map((missing) => <div key={missing.calendar} role="alert" style={WARNING}>{notReadText(missing)}</div>)}
+      {areAllHere && events.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No events in this time.</div>}
       {/* Another month is shown, or somebody else has moved or deleted it: what is typed stays */}
       {changing && !rows.some(({ id }) => id === changing.id) && (
         <div className="gv-card">

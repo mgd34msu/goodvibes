@@ -2,6 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  CHAT_IS_CLOSED,
+  MAY_ONLY,
+  noSuchChat,
+  notAllowed,
   PUBLIC_AGENTS_URL,
   RefusedError,
   type ModuleContext,
@@ -32,10 +36,12 @@ import {
   isPrincipalAllowedProject,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
+  NOT_IN_ITS_PROJECTS,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
   shouldStripHostPathsForPrincipal,
   validateWorkspacePath,
+  whyNot,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -100,36 +106,28 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   const assertSessionAccess = (sessionId: string, method: string): void => {
     const caller = requestPrincipalStorage.getStore();
     const denied = authorizePrincipalSessionScope(caller, method, { sessionId }, sessionScopeLookup);
-    if (denied) {
-      throw new Error(`Forbidden: ${denied}`);
-    }
+    if (denied) throw notAllowed(denied);
   };
 
   const assertCanMutateSessionWorkspaces = (): void => {
     const caller = requestPrincipalStorage.getStore();
     if (!caller) return;
-    if (isPeerPrincipal(caller)) {
-      throw new Error('Forbidden: peer links cannot attach or detach session workspace roots');
-    }
-    if (isSessionScopedPrincipal(caller)) {
-      throw new Error('Forbidden: continuation tokens cannot attach or detach session workspace roots');
-    }
-    if (isGuestPrincipal(caller)) {
-      throw new Error('Forbidden: guest principals cannot attach or detach session workspace roots');
-    }
-    if (caller.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor') {
-      throw new Error('Forbidden: workspace root mutation requires owner, admin, or editor role');
+    if (
+      isPeerPrincipal(caller)
+      || isSessionScopedPrincipal(caller)
+      || isGuestPrincipal(caller)
+      || (caller.kind === 'user' && caller.role !== 'admin' && caller.role !== 'editor')
+    ) {
+      throw notAllowed(whyNot(caller));
     }
   };
 
-  const assertOwnerOnly = (method: string): void => {
+  const assertOwnerOnly = (): void => {
     const caller = requestPrincipalStorage.getStore();
-    if (caller && !isOwnerPrincipal(caller)) {
-      throw new Error(`Forbidden: "${method}" is strictly owner-only`);
-    }
+    if (caller && !isOwnerPrincipal(caller)) throw notAllowed(MAY_ONLY.onlyThere);
   };
 
-  const assertMcpAppsAuthorized = (method: string): void => {
+  const assertMcpAppsAuthorized = (): void => {
     const caller = requestPrincipalStorage.getStore();
     if (!caller) return;
     if (
@@ -138,7 +136,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       || isSessionScopedPrincipal(caller)
       || !isAdminPrincipal(caller)
     ) {
-      throw new Error(`Forbidden: "${method}" blocks peer links and restricted devices`);
+      throw notAllowed(whyNot(caller));
     }
   };
 
@@ -164,24 +162,22 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertCanMutateSessionWorkspaces();
       assertSessionAccess(p.sessionId, 'session.workspace.attach');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!sess) throw noSuchChat();
+      if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
 
       const caller = requestPrincipalStorage.getStore();
       const requiresProjectContainment =
         Boolean(caller && !isAdminPrincipal(caller))
         || (caller?.kind === 'user' && caller.workspaceIds !== undefined);
       let safePath = requiresProjectContainment
-        ? daemon.containment.assertContainedInRegisteredProject(p.path, 'session.workspace.attach')
+        ? daemon.containment.assertContainedInRegisteredProject(p.path)
         : validateWorkspacePath(p.path);
       const registeredProjects = sink.listProjects();
       let resolvedProjectId = p.projectId?.trim() || undefined;
       if (resolvedProjectId) {
         const proj = registeredProjects.find((pr) => pr.id === resolvedProjectId);
         if (!proj) throw new Error(`Unknown projectId: ${resolvedProjectId}`);
-        if (!isPrincipalAllowedProject(caller, proj.id)) {
-          throw new Error(`Forbidden: principal cannot attach workspace from project "${proj.id}"`);
-        }
+        if (!isPrincipalAllowedProject(caller, proj.id)) throw notAllowed(NOT_IN_ITS_PROJECTS);
         if (requiresProjectContainment) {
           safePath = validateWorkspacePath(assertWithinWorkspace(proj.path, safePath));
         }
@@ -202,10 +198,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           }
         }
       }
-      if (requiresProjectContainment) {
-        if (!resolvedProjectId || !isPrincipalAllowedProject(caller, resolvedProjectId)) {
-          throw new Error('Forbidden: session.workspace.attach requires a path inside an allowed registered project');
-        }
+      if (requiresProjectContainment && (!resolvedProjectId || !isPrincipalAllowedProject(caller, resolvedProjectId))) {
+        throw notAllowed(NOT_IN_ITS_PROJECTS);
       }
 
       const attached = sink.attachSessionWorkspace(p.sessionId, {
@@ -246,7 +240,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertCanMutateSessionWorkspaces();
       assertSessionAccess(p.sessionId, 'session.workspace.detach');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
 
       const existingRoots = sink.listSessionWorkspaces(p.sessionId);
       let normalizedCandidate = p.path.trim();
@@ -297,8 +291,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.signal');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+      if (!sess) throw noSuchChat();
+      if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
 
       const payload = p.payload ?? {};
       const recorded = sink.recordTurnSignal({
@@ -355,7 +349,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertSessionAccess(p.sessionId, 'session.tree');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       return cleanRpcOutputForPrincipal(
         sink.getSessionTree(p.sessionId, p.previewChars),
         requestPrincipalStorage.getStore(),
@@ -375,7 +369,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.branch.switch');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
       if (sess.status === 'running' || sess.activeTurnId) {
         throw new Error(`Cannot switch branch while session "${p.sessionId}" is running an active turn`);
       }
@@ -415,7 +409,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionAccess(p.sessionId, 'session.branch.summarize');
       const sess = sink.getSession(p.sessionId);
-      if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!sess) throw noSuchChat();
 
       const tree = sink.getSessionTree(p.sessionId);
       const targetLeafId = p.leafMessageId?.trim() || tree.activeLeafId;
@@ -644,7 +638,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       callId: z.string().min(1),
     }),
     handler: async (p) => {
-      assertMcpAppsAuthorized('mcp.apps.ofCall');
+      assertMcpAppsAuthorized();
       assertSessionAccess(p.sessionId, 'mcp.apps.ofCall');
       return callOfPage(daemon, p);
     },
@@ -661,17 +655,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     }),
     handler: async (p, call) => {
       const signal = untilStopped(call);
-      assertMcpAppsAuthorized('mcp.apps.readResource');
+      assertMcpAppsAuthorized();
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
         targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
         }
-        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'read MCP App resource for session');
+        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
       const trimmedUri = p.uri.trim();
@@ -771,17 +765,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     }),
     handler: async (p, call) => {
       const signal = untilStopped(call);
-      assertMcpAppsAuthorized('mcp.apps.callTool');
+      assertMcpAppsAuthorized();
       let targetSess: SessionRecord | undefined;
       if (p.sessionId) {
         targetSess = sink.getSession(p.sessionId);
         if (!targetSess) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
           throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
         }
-        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess, 'call MCP App tool for session');
+        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
       await daemon.whenMcpServerRunsAgain(p.serverName, signal);
@@ -941,16 +935,16 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       context: z.unknown(),
     }),
     handler: async (p) => {
-      assertMcpAppsAuthorized('mcp.apps.updateModelContext');
+      assertMcpAppsAuthorized();
       assertSessionAccess(p.sessionId, 'mcp.apps.updateModelContext');
       const sess = sink.getSession(p.sessionId);
       if (!sess) {
-        throw new Error(`Session not found: ${p.sessionId}`);
+        throw noSuchChat();
       }
       if (sess.status === 'closed' || sess.status === 'suspended') {
         throw new Error(`Session "${p.sessionId}" is ${sess.status} and cannot update MCP App model context`);
       }
-      assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess, 'update MCP App model context for session');
+      assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess);
       const sourceRef = `mcp-app:${p.serverName}:${p.uri?.trim() || 'context'}`;
       const text = daemon.pageContexts.set(p.sessionId, { server: p.serverName, uri: p.uri?.trim() ?? '' }, p.context);
       daemon.exposure.record(p.sessionId, 'mcp', sourceRef);
@@ -982,7 +976,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       saveToVaultScope: z.enum(['daemon-needed', 'surface-local']).optional(),
     }),
     handler: async (p) => {
-      assertOwnerOnly('secretPrompt.submit');
+      assertOwnerOnly();
       const execution = requireExecution();
       const resolved = execution.secretRefStore.resolveSecretPrompt(p.promptId, p.value);
       if (!resolved.ok) {
@@ -1017,7 +1011,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       reason: z.string().max(256).optional(),
     }),
     handler: async (p) => {
-      assertOwnerOnly('secretPrompt.cancel');
+      assertOwnerOnly();
       const execution = requireExecution();
       const cancelled = execution.secretRefStore.cancelSecretPrompt(
         p.promptId,

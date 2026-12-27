@@ -28,6 +28,10 @@
       "types": "./src/failed-modules.ts",
       "default": "./src/failed-modules.ts"
     },
+    "./fleet-rows": {
+      "types": "./src/fleet-rows.ts",
+      "default": "./src/fleet-rows.ts"
+    },
     "./hook-runs": {
       "types": "./src/hook-runs.ts",
       "default": "./src/hook-runs.ts"
@@ -68,6 +72,10 @@
       "types": "./src/panel-table.ts",
       "default": "./src/panel-table.ts"
     },
+    "./plugin-screen": {
+      "types": "./src/plugin-screen.ts",
+      "default": "./src/plugin-screen.ts"
+    },
     "./plugin-states": {
       "types": "./src/plugin-states.ts",
       "default": "./src/plugin-states.ts"
@@ -79,6 +87,10 @@
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
+    },
+    "./provider-settings": {
+      "types": "./src/provider-settings.ts",
+      "default": "./src/provider-settings.ts"
     },
     "./recorder-failure": {
       "types": "./src/recorder-failure.ts",

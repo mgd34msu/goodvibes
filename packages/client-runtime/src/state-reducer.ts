@@ -16,6 +16,7 @@ import type {
   NextMessageSuggestion,
   OneUseSecretPromptRecord,
   PermissionMode,
+  PluginScreen,
   PreviewTargetRecord,
   ProgramAccountSettings,
   ProgramActivity,
@@ -38,6 +39,8 @@ import {
   withProgress,
   withToolAttachments,
 } from '@goodvibes/contracts/message-parts';
+import { agentRows } from '@goodvibes/contracts/fleet-rows';
+import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import type { WaitingCall } from './answered-call.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
@@ -91,6 +94,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** The questions, lines and widgets of plugins. The service sends all of it anew to each connection. */
+  readonly pluginScreen?: PluginScreen | undefined;
   /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
   readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
@@ -469,8 +474,10 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    // With limited rights this connection no longer hears of them.
+    pluginScreen: snap.rights ? undefined : state.pluginScreen,
     endsAfter: snap.endsAfter,
-    fleet: snap.fleet,
+    fleet: agentRows(snap.fleet),
     previews: snap.previews,
     messagesBySession,
     ...(prevSwitchedAt && !isAfterGap ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
@@ -929,6 +936,10 @@ const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: 
   changeSession(sessions, sessionId, (s) => (s.activeTurnId === turnId
     ? { ...s, status: isAtRest(s) ? s.status : 'idle', activeTurnId: null, updatedAt: at }
     : s));
+
+/** A reply that is over ended when it did, whatever its calls bring after that. */
+const changedAt = ({ deliveryState, updatedAt }: MessageRecord, at: number): number =>
+  (deliveryState === 'streaming' ? Math.max(updatedAt, at) : updatedAt);
 
 /** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
@@ -1472,7 +1483,7 @@ export function applySessionEvent(
         if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
         touchedIds.push(m.id);
         const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
-        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+        return { ...m, tools, updatedAt: changedAt(m, effectiveTs) };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
@@ -1503,13 +1514,25 @@ export function applySessionEvent(
           ...m,
           tools,
           ...(ev.attachments ? { attachments: withToolAttachments(m.attachments, ev.attachments) } : {}),
-          updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs),
+          updatedAt: changedAt(m, Math.max(ev.finishedAt, effectiveTs)),
         };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {
         ...state,
         messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
+    case 'turn.files': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const isReply = (m: MessageRecord): boolean => m.turnId === ev.turnId && m.role === 'assistant';
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, prev.filter(isReply).map(({ id }) => id), eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, prev.map((m) => (
+          isReply(m) ? { ...m, attachments: withToolAttachments(m.attachments, ev.attachments), updatedAt: changedAt(m, effectiveTs) } : m))),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
@@ -1709,7 +1732,7 @@ export function applySessionEvent(
       };
     }
     case 'fleet.upserted':
-      return { ...state, fleet: upsertById(state.fleet, ev.node) };
+      return { ...state, fleet: agentRows(upsertById(state.fleet, ev.node)) };
     case 'fleet.removed':
       return { ...state, fleet: state.fleet.filter((n) => n.id !== ev.nodeId) };
     case 'preview.updated':
@@ -1768,9 +1791,11 @@ export function applySessionEvent(
       return { ...state, failedModules: ev.failedModules };
     case 'service.ending':
       return { ...state, endsAfter: ev.waitsFor };
-    default:
-      // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
-      // or unknown future event variants leave core ClientRuntimeState intact.
-      return state;
+    default: {
+      // Of the events that are only told, and of those of later versions, just what plugins show is kept.
+      const before = state.pluginScreen ?? NOTHING_SHOWN;
+      const pluginScreen = pluginScreenAfter(before, ev);
+      return pluginScreen === before ? state : { ...state, pluginScreen };
+    }
   }
 }

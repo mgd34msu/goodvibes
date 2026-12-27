@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { deviceRemovedAnswer, RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
+import { deviceRemovedAnswer, MAY_ONLY, RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type {
   DaemonLocalResponse,
@@ -14,10 +14,9 @@ import {
   authorizePrincipalSessionScope,
   createSessionScopeLookup,
   isAllowedWsOrigin,
-  isPeerPrincipal,
-  isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
+  whyNot,
   type DaemonAuthManager,
   type ResolvedRequestAuth,
   type SessionScopeLookup,
@@ -25,7 +24,7 @@ import {
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
-import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
+import { refusalOfModuleRoute } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
@@ -468,21 +467,18 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 return null;
               }
               if (pathnameOnly === '/mcp/up' || pathnameOnly.startsWith('/mcp/up/')) {
-                return 'Forbidden: upstream MCP gateway is strictly loopback-only and forbidden over relay';
+                return MAY_ONLY.onlyThere;
               }
               if (resolved.principal.sessionId) {
                 if (pathnameOnly === '/api/preview/http' || pathnameOnly === '/api/preview/tunnel') {
-                  return `Forbidden: continuation token scoped to session "${resolved.principal.sessionId}" cannot access preview endpoints`;
+                  return whyNot(resolved.principal);
                 }
                 const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(pathnameOnly);
                 if (sessionPathMatch) {
                   try {
-                    const requestedSid = decodeURIComponent(sessionPathMatch[1]!);
-                    if (requestedSid !== resolved.principal.sessionId) {
-                      return `Forbidden: continuation token is scoped to session "${resolved.principal.sessionId}" and cannot access session "${requestedSid}"`;
-                    }
+                    if (decodeURIComponent(sessionPathMatch[1]!) !== resolved.principal.sessionId) return whyNot(resolved.principal);
                   } catch {
-                    return 'Forbidden: malformed session path';
+                    return 'The chat in this address can\'t be read.';
                   }
                 }
               }
@@ -494,39 +490,20 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 || pathnameOnly === '/api/mcp/sse'
                 || pathnameOnly === '/api/mcp/messages'
               ) {
-                if (resolved.principal.kind !== 'owner') {
-                  return 'Forbidden: MCP operator endpoint requires owner authentication';
-                }
+                if (resolved.principal.kind !== 'owner') return whyNot(resolved.principal);
               }
-              if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) {
-                return 'Forbidden: backup import is strictly offline and cannot be invoked remotely';
-              }
+              if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) return MAY_ONLY.onlyThere;
               if (pathnameOnly === '/api/backup/export') {
                 if (
                   resolved.principal.kind !== 'owner'
                   || resolved.principal.sessionId !== undefined
                   || resolved.principal.authSource === 'continuation'
                 ) {
-                  return 'Forbidden: backup export requires owner authentication';
+                  return whyNot(resolved.principal);
                 }
               }
               const matchedModuleRoute = registry.matchHttpRoute(method, pathnameOnly);
-              if (matchedModuleRoute && matchedModuleRoute.auth !== 'public') {
-                if (matchedModuleRoute.auth === 'owner' && resolved.principal.kind !== 'owner') {
-                  return `Forbidden: route ${matchedModuleRoute.method} ${matchedModuleRoute.path} requires owner authentication`;
-                }
-                if (isSessionScopedPrincipal(resolved.principal)) {
-                  return `Forbidden: continuation token scoped to session "${resolved.principal.sessionId}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`;
-                }
-                if (isPeerPrincipal(resolved.principal)) {
-                  return `Forbidden: peer link "${resolved.principal.kind === 'device' ? resolved.principal.deviceId : 'peer'}" cannot access module HTTP route ${matchedModuleRoute.method} ${matchedModuleRoute.path}`;
-                }
-                const scopeDenied = authorizeModuleHttpRouteDeviceScopes(resolved.principal, matchedModuleRoute);
-                if (scopeDenied) {
-                  return scopeDenied;
-                }
-              }
-              return null;
+              return matchedModuleRoute ? refusalOfModuleRoute(resolved.principal, matchedModuleRoute)?.message ?? null : null;
             },
           },
         );

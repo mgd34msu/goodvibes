@@ -7,6 +7,8 @@ import {
   autonomyLevelToPermissionMode,
   AutonomyLevelSchema,
   getAutonomyLevelSpec,
+  MAY_ONLY,
+  notAllowed,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
@@ -42,6 +44,7 @@ import {
   isPathAtOrInside,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { EventStreams } from './event-streams.ts';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
 import {
   assertPrincipalCanAccessSession,
@@ -79,6 +82,8 @@ import {
   snapshotForConnection,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
+  whyNot,
+  whyNotThat,
   type AuthPrincipal,
   type FolderInUse,
   type PrincipalRevocationKind,
@@ -129,6 +134,8 @@ export {
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
+  whyNot,
+  whyNotThat,
   type AuthPrincipal,
   type PrincipalRevocationKind,
   type ResolvedAuthSource,
@@ -459,6 +466,8 @@ export interface WsData {
   deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly principalKey?: string | undefined; readonly close: () => void } | undefined;
   remotePowerSignalId?: string | undefined;
   liveWsClient?: ActiveLiveWsClient | undefined;
+  /** It has asked for events, and has got what the plugins show. */
+  hasSubscribed?: boolean | undefined;
   presentedRelayCode?: string | undefined;
   relayCodeEntry?: { readonly relayCode: string; readonly close: () => void } | undefined;
   transport?: RequestTransportKind | undefined;
@@ -468,6 +477,8 @@ export interface WsData {
   loadsFilesLater?: boolean | undefined;
   /** The client keeps what comes piece by piece and doesn't want it once more (`texts=once`). */
   wantsTextsOnce?: boolean | undefined;
+  /** How the client calls this connection when it loads a session. */
+  stream?: string | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
@@ -477,6 +488,7 @@ export interface WsData {
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onRoom: () => void;
+    readonly onLoads: (sessionId: string, cursor: number) => void;
     readonly onClose: () => void;
   } | undefined;
 }
@@ -684,6 +696,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.setOverrides',
   'session.tightenCeiling',
   'session.toolOutputs',
+  'turn.outcome',
   'turn.send',
   'turn.resend',
   'turn.cancel',
@@ -741,15 +754,28 @@ function resolveFleetNodeSessionIdWithFallback(
   return undefined;
 }
 
-/**
- * Enforce single-session continuation scoping (`principal.sessionId`) on RPCs.
- * Uses fail-closed allowlist containment so host-global and cross-session RPCs (`pty.*`,
- * `preview.*`, `settings.*`, `secrets.*`, `plugins.*`, `mcp.*`, `remote.*`, `cluster.*`,
- * `cloudflare.*`, `payments.*`, `memory.*`, `knowledge.*`, `schedules.*`, `triggers.*`,
- * `watchers.*`, `channels.*`, `email.*`, `calendar.*`, `browser.*`, `ha.*`, `voice.*`,
- * `project.*`, `workspace.*`, `git.*`, etc.) cannot bypass single-session containment.
- * Returns a denial string if the call attempts to access another session or a non-session-scoped operation.
- */
+/** Whether `fleet.register` adds something for a chat the caller may use, and takes the place of nothing else. */
+function isRegisteredForOwnChat(
+  params: Record<string, unknown> | undefined,
+  isOwn: (sessionId: string | undefined) => boolean,
+  lookup?: SessionScopeLookup,
+): boolean {
+  const textOf = (key: string): string => (typeof params?.[key] === 'string' ? params[key].trim() : '');
+  const id = textOf('id');
+  if (!isOwn(textOf('sessionId')) || (params?.['id'] !== undefined && typeof params['id'] !== 'string')) return false;
+  if (id) {
+    const existing = resolveFleetNodeSessionIdWithFallback(id, lookup);
+    const mustBeOwn = existing !== undefined || lookup?.hasFleetNode?.(id) === true;
+    if (/^(?:svc_|external-harness|obs_)/i.test(id) || (mustBeOwn && !isOwn(existing))) return false;
+    for (const prefix of ['session:', 'sub_']) {
+      if (id.startsWith(prefix) && !isOwn(id.slice(prefix.length).trim())) return false;
+    }
+  }
+  if (params?.['parentId'] === undefined) return true;
+  const parentId = textOf('parentId');
+  return parentId !== '' && isOwn(resolveFleetNodeSessionIdWithFallback(parentId, lookup));
+}
+
 function collectSessionIdsInParams(
   value: unknown,
   out: Set<string>,
@@ -778,6 +804,17 @@ function collectSessionIdsInParams(
   }
 }
 
+const ONLY_ITS_FOLDER = 'This connection may only use the folder of its chat.';
+
+/**
+ * Enforce single-session continuation scoping (`principal.sessionId`) on RPCs.
+ * Uses fail-closed allowlist containment so host-global and cross-session RPCs (`pty.*`,
+ * `preview.*`, `settings.*`, `secrets.*`, `plugins.*`, `mcp.*`, `remote.*`, `cluster.*`,
+ * `cloudflare.*`, `payments.*`, `memory.*`, `knowledge.*`, `schedules.*`, `triggers.*`,
+ * `watchers.*`, `channels.*`, `email.*`, `calendar.*`, `browser.*`, `ha.*`, `voice.*`,
+ * `project.*`, `workspace.*`, `git.*`, etc.) cannot bypass single-session containment.
+ * Returns why, if the call attempts to access another session or a non-session-scoped operation.
+ */
 export function authorizePrincipalSessionScope(
   principal: AuthPrincipal | undefined,
   method: string,
@@ -788,116 +825,44 @@ export function authorizePrincipalSessionScope(
     params && typeof params === 'object' && !Array.isArray(params)
       ? (params as Record<string, unknown>)
       : undefined;
+  const textOf = (key: string): string => (typeof paramsObj?.[key] === 'string' ? paramsObj[key].trim() : '');
 
   // Enforce caller-supplied `sessionId` binding on `approval.resolve` BEFORE WebAuthn step-up
   // so a step-up challenge minted for `sessionId: 'sess-benign'` can never resolve an approval
   // belonging to another session.
   if (method === 'approval.resolve' && paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'sessionId') && paramsObj['sessionId'] !== undefined) {
-    const requestedSid = typeof paramsObj['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
-    if (!requestedSid) {
-      return 'Forbidden: approval.resolve requires a non-empty sessionId when provided';
-    }
-    const approvalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
-    if (approvalId && lookup?.resolveApprovalSessionId) {
-      const approvalSid = lookup.resolveApprovalSessionId(approvalId);
-      if (approvalSid !== undefined && approvalSid !== requestedSid) {
-        return `Forbidden: approval "${approvalId}" belongs to session "${approvalSid}", not "${requestedSid}"`;
-      }
-    }
+    const requestedSid = textOf('sessionId');
+    const approvalId = textOf('approvalId');
+    const approvalSid = approvalId ? lookup?.resolveApprovalSessionId?.(approvalId) : undefined;
+    if (!requestedSid || (approvalSid !== undefined && approvalSid !== requestedSid)) return 'This request belongs to another chat.';
   }
 
   if (principal?.kind === 'user' && principal.workspaceIds !== undefined) {
     const allowedWorkspaces = principal.workspaceIds;
     const isSessionInAllowedWorkspace = (sid: string | undefined): boolean => {
-      if (!sid) return false;
-      if (!lookup?.resolveSessionProjectId) return false;
-      const projId = lookup.resolveSessionProjectId(sid);
+      const projId = sid ? lookup?.resolveSessionProjectId?.(sid) : undefined;
       return projId !== undefined && allowedWorkspaces.includes(projId);
     };
-    if (method === 'fleet.register') {
-      const requestedSid = typeof paramsObj?.['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
-      if (!requestedSid) {
-        return `Forbidden: user "${principal.userId}" must bind registered fleet nodes to an allowed session`;
-      }
-      if (!isSessionInAllowedWorkspace(requestedSid)) {
-        return `Forbidden: user "${principal.userId}" cannot register fleet nodes for session "${requestedSid}" outside allowed workspaces`;
-      }
-      if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'id') && paramsObj['id'] !== undefined) {
-        if (typeof paramsObj['id'] !== 'string') {
-          return `Forbidden: user "${principal.userId}" received an invalid fleet node id`;
-        }
-        const trimmedId = paramsObj['id'].trim();
-        if (trimmedId.length > 0) {
-          const lowerId = trimmedId.toLowerCase();
-          if (lowerId.startsWith('svc_') || lowerId.startsWith('external-harness') || lowerId.startsWith('obs_')) {
-            return `Forbidden: user "${principal.userId}" cannot register host fleet node "${trimmedId}"`;
-          }
-          const existingSid = resolveFleetNodeSessionIdWithFallback(trimmedId, lookup);
-          const alreadyExists = lookup?.hasFleetNode?.(trimmedId) === true;
-          if (alreadyExists) {
-            if (!existingSid) {
-              return `Forbidden: user "${principal.userId}" cannot overwrite unscoped fleet node "${trimmedId}"`;
-            }
-            if (!isSessionInAllowedWorkspace(existingSid)) {
-              return `Forbidden: user "${principal.userId}" cannot overwrite fleet node "${trimmedId}" outside allowed workspaces`;
-            }
-          }
-          if (existingSid !== undefined && !isSessionInAllowedWorkspace(existingSid)) {
-            return `Forbidden: user "${principal.userId}" cannot register fleet node "${trimmedId}" outside allowed workspaces`;
-          }
-          if (trimmedId.startsWith('session:')) {
-            const idSid = trimmedId.slice('session:'.length).trim();
-            if (!idSid || !isSessionInAllowedWorkspace(idSid)) {
-              return `Forbidden: user "${principal.userId}" cannot register engine session fleet node "${trimmedId}"`;
-            }
-          }
-          if (trimmedId.startsWith('sub_')) {
-            const idSid = trimmedId.slice('sub_'.length).trim();
-            if (!idSid || !isSessionInAllowedWorkspace(idSid)) {
-              return `Forbidden: user "${principal.userId}" cannot register delegated fleet node "${trimmedId}"`;
-            }
-          }
-          if (trimmedId.startsWith('turn_')) {
-            if (!existingSid || !isSessionInAllowedWorkspace(existingSid)) {
-              return `Forbidden: user "${principal.userId}" cannot register turn fleet node "${trimmedId}"`;
-            }
-          }
-        }
-      }
-      if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'parentId') && paramsObj['parentId'] !== undefined) {
-        const parentId = typeof paramsObj['parentId'] === 'string' ? paramsObj['parentId'].trim() : '';
-        if (!parentId) {
-          return `Forbidden: user "${principal.userId}" requires a valid parentId`;
-        }
-        const parentSid = resolveFleetNodeSessionIdWithFallback(parentId, lookup);
-        if (!parentSid || !isSessionInAllowedWorkspace(parentSid)) {
-          return `Forbidden: user "${principal.userId}" cannot attach to parent fleet node "${parentId}" outside allowed workspaces`;
-        }
-      }
-    }
+    if (method === 'fleet.register' && !isRegisteredForOwnChat(paramsObj, isSessionInAllowedWorkspace, lookup)) return MAY_ONLY.projects;
     if (paramsObj) {
-      const requestedProjectId = typeof paramsObj['projectId'] === 'string' ? paramsObj['projectId'].trim() : '';
-      if (requestedProjectId && !allowedWorkspaces.includes(requestedProjectId)) {
-        return `Forbidden: user "${principal.userId}" cannot access workspace "${requestedProjectId}"`;
-      }
+      const requestedProjectId = textOf('projectId');
+      if (requestedProjectId && !allowedWorkspaces.includes(requestedProjectId)) return MAY_ONLY.projects;
       if (lookup?.resolveSessionProjectId) {
         const candidateSids = new Set<string>();
         collectSessionIdsInParams(params, candidateSids);
-        const rawNodeId = typeof paramsObj['nodeId'] === 'string' ? paramsObj['nodeId'].trim() : '';
+        const rawNodeId = textOf('nodeId');
         if (rawNodeId) {
           const nodeSid = resolveFleetNodeSessionIdWithFallback(rawNodeId, lookup);
           if (nodeSid) candidateSids.add(nodeSid);
         }
-        const rawApprovalId = typeof paramsObj['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
+        const rawApprovalId = textOf('approvalId');
         if (rawApprovalId && lookup.resolveApprovalSessionId) {
           const appSid = lookup.resolveApprovalSessionId(rawApprovalId);
           if (appSid) candidateSids.add(appSid);
         }
         for (const sid of candidateSids) {
           const sessProjId = lookup.resolveSessionProjectId(sid);
-          if (sessProjId !== undefined && !allowedWorkspaces.includes(sessProjId)) {
-            return `Forbidden: user "${principal.userId}" cannot access session "${sid}" outside allowed workspaces`;
-          }
+          if (sessProjId !== undefined && !allowedWorkspaces.includes(sessProjId)) return MAY_ONLY.projects;
         }
       }
     }
@@ -905,37 +870,22 @@ export function authorizePrincipalSessionScope(
 
   const scopedSessionId = principal?.sessionId;
   if (!scopedSessionId) return null;
+  const denied = whyNot(principal);
+  const isOwn = (sid: string | undefined): boolean => sid === scopedSessionId;
+  const isInOwnFolder = (): boolean => {
+    const cwd = textOf('cwd');
+    const own = lookup?.resolveSessionCwd?.(scopedSessionId)?.trim();
+    return Boolean(cwd && own && canonicalizeFsPath(cwd) === canonicalizeFsPath(own));
+  };
 
   // Reject any top-level or nested `sessionId` / `parentSessionId` / `sourceSessionId` mismatch
   // (e.g. `params.checkpoint?.sessionId`, `params.input?.sessionId`, `params.target?.sessionId`, `params.payload?.sessionId`).
-  const foreignSid = findForeignSessionIdInParams(params, scopedSessionId);
-  if (foreignSid) {
-    return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot access session "${foreignSid}"`;
-  }
+  if (findForeignSessionIdInParams(params, scopedSessionId)) return denied;
 
   if (SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS.has(method)) {
-    const requestedSid = typeof paramsObj?.['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
-    if (requestedSid !== scopedSessionId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}"`;
-    }
-    if (method === 'session.update') {
-      if (
-        paramsObj
-        && (
-          (Object.prototype.hasOwnProperty.call(paramsObj, 'worktreePath') && paramsObj['worktreePath'] !== undefined)
-          || (Object.prototype.hasOwnProperty.call(paramsObj, 'cwd') && paramsObj['cwd'] !== undefined)
-        )
-      ) {
-        return `Forbidden: continuation token scoped to session "${scopedSessionId}" cannot mutate session worktreePath or cwd`;
-      }
-    }
-    if (method === 'git.checkpoint.create') {
-      const rawCwd = typeof paramsObj?.['cwd'] === 'string' ? paramsObj['cwd'].trim() : '';
-      const expectedCwd = lookup?.resolveSessionCwd?.(scopedSessionId)?.trim() ?? '';
-      if (!rawCwd || !expectedCwd || canonicalizeFsPath(rawCwd) !== canonicalizeFsPath(expectedCwd)) {
-        return `Forbidden: continuation token scoped to session "${scopedSessionId}" requires cwd to match the scoped session workspace`;
-      }
-    }
+    if (!isOwn(textOf('sessionId'))) return denied;
+    if (method === 'session.update' && (paramsObj?.['worktreePath'] !== undefined || paramsObj?.['cwd'] !== undefined)) return ONLY_ITS_FOLDER;
+    if (method === 'git.checkpoint.create' && !isInOwnFolder()) return ONLY_ITS_FOLDER;
     return null;
   }
 
@@ -946,96 +896,26 @@ export function authorizePrincipalSessionScope(
       && !Array.isArray(paramsObj['checkpoint'])
         ? (paramsObj['checkpoint'] as Record<string, unknown>)
         : undefined;
-    const checkpointSid = typeof checkpoint?.['sessionId'] === 'string' ? checkpoint['sessionId'].trim() : '';
-    if (checkpointSid !== scopedSessionId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot restore checkpoint for session "${checkpointSid || 'unknown'}"`;
-    }
-    const rawCwd = typeof paramsObj?.['cwd'] === 'string' ? paramsObj['cwd'].trim() : '';
-    const expectedCwd = lookup?.resolveSessionCwd?.(scopedSessionId)?.trim() ?? '';
-    if (!rawCwd || !expectedCwd || canonicalizeFsPath(rawCwd) !== canonicalizeFsPath(expectedCwd)) {
-      return `Forbidden: continuation token scoped to session "${scopedSessionId}" requires cwd to match the scoped session workspace`;
-    }
-    const checkpointId = typeof checkpoint?.['id'] === 'string' ? checkpoint['id'].trim() : '';
-    const commitSha = typeof checkpoint?.['commitSha'] === 'string' ? checkpoint['commitSha'].trim() : '';
-    if (
-      !checkpointId
-      || !commitSha
-      || lookup?.hasSessionCheckpoint?.(scopedSessionId, checkpointId, commitSha) !== true
-    ) {
-      return `Forbidden: continuation token scoped to session "${scopedSessionId}" cannot restore unverified checkpoint "${checkpointId || 'unknown'}"`;
-    }
-    return null;
+    const partOf = (key: string): string => (typeof checkpoint?.[key] === 'string' ? checkpoint[key].trim() : '');
+    if (!isOwn(partOf('sessionId'))) return denied;
+    if (!isInOwnFolder()) return ONLY_ITS_FOLDER;
+    const checkpointId = partOf('id');
+    const commitSha = partOf('commitSha');
+    return checkpointId && commitSha && lookup?.hasSessionCheckpoint?.(scopedSessionId, checkpointId, commitSha) === true
+      ? null
+      : 'This chat has no such checkpoint.';
   }
 
-  if (method === 'fleet.register') {
-    const requestedSid = typeof paramsObj?.['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
-    if (requestedSid !== scopedSessionId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}"`;
-    }
-    if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'id') && paramsObj['id'] !== undefined) {
-      if (typeof paramsObj['id'] !== 'string') {
-        return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and received an invalid fleet node id`;
-      }
-      const trimmedId = paramsObj['id'].trim();
-      if (trimmedId.length > 0) {
-        const lowerId = trimmedId.toLowerCase();
-        const existingSid = resolveFleetNodeSessionIdWithFallback(trimmedId, lookup);
-        const alreadyExists = lookup?.hasFleetNode?.(trimmedId) === true;
-        if (existingSid !== undefined && existingSid !== scopedSessionId) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot overwrite fleet node "${trimmedId}"`;
-        }
-        if (alreadyExists && existingSid !== scopedSessionId) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot overwrite unscoped fleet node "${trimmedId}"`;
-        }
-        if (trimmedId.startsWith('session:') && trimmedId.slice('session:'.length).trim() !== scopedSessionId) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot register fleet node "${trimmedId}"`;
-        }
-        if (trimmedId.startsWith('sub_') && trimmedId.slice('sub_'.length).trim() !== scopedSessionId) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot register fleet node "${trimmedId}"`;
-        }
-        if (trimmedId.startsWith('turn_') && existingSid !== scopedSessionId) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot register turn fleet node "${trimmedId}"`;
-        }
-        if (lowerId.startsWith('svc_') || lowerId.startsWith('external-harness') || lowerId.startsWith('obs_')) {
-          return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot register host fleet node "${trimmedId}"`;
-        }
-      }
-    }
-    if (paramsObj && Object.prototype.hasOwnProperty.call(paramsObj, 'parentId') && paramsObj['parentId'] !== undefined) {
-      const parentId = typeof paramsObj['parentId'] === 'string' ? paramsObj['parentId'].trim() : '';
-      if (!parentId) {
-        return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and requires a valid parentId`;
-      }
-      const parentSid = resolveFleetNodeSessionIdWithFallback(parentId, lookup);
-      if (!parentSid || parentSid !== scopedSessionId) {
-        return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot attach to parent fleet node "${parentId}"`;
-      }
-    }
-    return null;
-  }
+  if (method === 'fleet.register') return isRegisteredForOwnChat(paramsObj, isOwn, lookup) ? null : denied;
 
   if (SESSION_SCOPED_FLEET_CONTROL_METHODS.has(method)) {
-    const nodeId = typeof paramsObj?.['nodeId'] === 'string' ? paramsObj['nodeId'].trim() : '';
-    if (!nodeId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and requires a valid nodeId`;
-    }
-    const resolvedSid = resolveFleetNodeSessionIdWithFallback(nodeId, lookup);
-    if (!resolvedSid || resolvedSid !== scopedSessionId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot control fleet node "${nodeId}"`;
-    }
-    return null;
+    const nodeId = textOf('nodeId');
+    return nodeId && isOwn(resolveFleetNodeSessionIdWithFallback(nodeId, lookup)) ? null : denied;
   }
 
   if (method === 'approval.resolve') {
-    const approvalId = typeof paramsObj?.['approvalId'] === 'string' ? paramsObj['approvalId'].trim() : '';
-    if (!approvalId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and requires a valid approvalId`;
-    }
-    const approvalSid = lookup?.resolveApprovalSessionId?.(approvalId);
-    if (!approvalSid || approvalSid !== scopedSessionId) {
-      return `Forbidden: continuation token is scoped to session "${scopedSessionId}" and cannot resolve approval "${approvalId}"`;
-    }
-    return null;
+    const approvalId = textOf('approvalId');
+    return approvalId && isOwn(lookup?.resolveApprovalSessionId?.(approvalId)) ? null : denied;
   }
 
   if (principal?.kind === 'guest') {
@@ -1046,20 +926,11 @@ export function authorizePrincipalSessionScope(
       || method === 'rooms.join'
       || method === 'rooms.leave'
     ) {
-      const requestedRoomId = typeof paramsObj?.['roomId'] === 'string' ? paramsObj['roomId'].trim() : '';
-      if (method === 'rooms.list') return null;
-      if (!principal.roomId || requestedRoomId !== principal.roomId) {
-        return `Forbidden: guest share "${principal.shareId}" is not authorized for room "${requestedRoomId || 'unknown'}"`;
-      }
-      return null;
+      return method === 'rooms.list' || (principal.roomId && textOf('roomId') === principal.roomId) ? null : denied;
     }
   }
 
-  if (SESSION_SCOPED_FILTERED_READ_METHODS.has(method)) {
-    return null;
-  }
-
-  return `Forbidden: continuation token scoped to session "${scopedSessionId}" cannot invoke "${method}"`;
+  return SESSION_SCOPED_FILTERED_READ_METHODS.has(method) ? null : denied;
 }
 
 export const SESSION_CEILING_SETTING_PREFIX = 'session.ceiling.';
@@ -1469,6 +1340,7 @@ export interface DaemonAuthDeps {
 }
 
 export interface DaemonAuthManager {
+  readonly eventStreams: EventStreams;
   readonly activeSseClients: Set<ActiveSseClient>;
   readonly activeLiveWsClients: Set<ActiveLiveWsClient>;
   readonly activeDeviceWsEntries: Set<ActiveDeviceWsEntry>;
@@ -2397,6 +2269,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   return {
+    eventStreams: new EventStreams(),
     activeSseClients,
     activeLiveWsClients,
     activeDeviceWsEntries,
@@ -2480,11 +2353,13 @@ function isNonFilesystemParam(method: string, key: string): boolean {
   return NON_FILESYSTEM_PARAM_EXCLUSIONS.some((rule) => rule.keys.has(key) && rule.match(method));
 }
 
+export const NOT_IN_ITS_PROJECTS = 'That folder is in none of the projects this connection may use.';
+const NOT_IN_THAT_FOLDER = 'That file is outside the folder of the project.';
+
 export interface WorkspaceContainmentTools {
-  assertContainedInRegisteredProject(rawPath: string, label?: string): string;
+  assertContainedInRegisteredProject(rawPath: string): string;
   assertNonAdminSubpathContained(
     method: string,
-    fieldLabel: string,
     rawTarget: string,
     baseWorkspaceRoot: string | undefined,
   ): string;
@@ -2513,12 +2388,12 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
     return undefined;
   };
 
-  const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
+  const assertContainedInRegisteredProject = (rawPath: string): string => {
     const caller = requestPrincipalStorage.getStore();
     if (caller && (isRestrictedDevicePrincipal(caller) || (caller.kind === 'user' && caller.workspaceIds !== undefined))) {
       const inside = findInside(caller, rawPath, sink.listProjects().filter(({ id }) => isPrincipalAllowedProject(caller, id)))
         ?? findInside(caller, rawPath, worktreesOfChats(caller));
-      if (inside === undefined) throw new Error(`Forbidden: ${label} path must be contained within a registered project workspace`);
+      if (inside === undefined) throw notAllowed(NOT_IN_ITS_PROJECTS);
       return inside;
     }
     return validateWorkspaceInUse(rawPath);
@@ -2526,18 +2401,13 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
 
   const assertNonAdminSubpathContained = (
     method: string,
-    fieldLabel: string,
     rawTarget: string,
     baseWorkspaceRoot: string | undefined,
   ): string => {
-    if (rawTarget.includes('\0')) {
-      throw new Error(`Forbidden: ${method} ${fieldLabel} contains invalid NUL byte`);
-    }
+    if (rawTarget.includes('\0')) throw new Error('No file has a name like that.');
     if (method.startsWith('git.') && baseWorkspaceRoot !== undefined && !isAbsolute(rawTarget)) {
       // For Git this is the name of a file, whatever it is: `:x` and `-x` too, and a link by its own name.
-      if (!isPathAtOrInside(resolve(baseWorkspaceRoot, rawTarget), resolve(baseWorkspaceRoot))) {
-        throw new Error(`Forbidden: ${method} ${fieldLabel} path must stay within workspace root`);
-      }
+      if (!isPathAtOrInside(resolve(baseWorkspaceRoot, rawTarget), resolve(baseWorkspaceRoot))) throw notAllowed(NOT_IN_THAT_FOLDER);
       return rawTarget;
     }
     let canonicalTarget: string;
@@ -2545,9 +2415,8 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
       let canonicalAbs: string;
       try {
         canonicalAbs = assertWithinWorkspace(baseWorkspaceRoot, rawTarget);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`Forbidden: ${method} ${fieldLabel} path must stay within workspace root: ${msg}`);
+      } catch {
+        throw notAllowed(NOT_IN_THAT_FOLDER);
       }
       if (isAbsolute(rawTarget)) {
         canonicalTarget = canonicalAbs;
@@ -2568,7 +2437,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
         }
       }
     } else {
-      canonicalTarget = assertContainedInRegisteredProject(rawTarget, `${method} ${fieldLabel}`);
+      canonicalTarget = assertContainedInRegisteredProject(rawTarget);
     }
     return canonicalTarget;
   };
@@ -2598,7 +2467,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   if (isNonFilesystemParam(reg.method, key)) continue;
                   const val = rec[key];
                   if (typeof val === 'string') {
-                    const contained = assertContainedInRegisteredProject(val, `${reg.method} ${key}`);
+                    const contained = assertContainedInRegisteredProject(val);
                     rec[key] = contained;
                     changed = true;
                     if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
@@ -2608,7 +2477,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                 const isNonAdminDevice = isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined);
                 if (isNonAdminDevice) {
                   if (typeof rec['rootDir'] === 'string') {
-                    const contained = assertContainedInRegisteredProject(rec['rootDir'], `${reg.method} rootDir`);
+                    const contained = assertContainedInRegisteredProject(rec['rootDir']);
                     rec['rootDir'] = contained;
                     changed = true;
                     if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
@@ -2616,12 +2485,11 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   if (Array.isArray(rec['roots'])) {
                     const checkedRoots: unknown[] = [];
                     let rootsChanged = false;
-                    for (let i = 0; i < rec['roots'].length; i += 1) {
-                      const item: unknown = rec['roots'][i];
+                    for (const item of rec['roots'] as readonly unknown[]) {
                       if (item && typeof item === 'object' && !Array.isArray(item)) {
                         const itemRec = item as Record<string, unknown>;
                         if (typeof itemRec['dir'] === 'string') {
-                          const containedDir = assertContainedInRegisteredProject(itemRec['dir'], `${reg.method} roots[${i}].dir`);
+                          const containedDir = assertContainedInRegisteredProject(itemRec['dir']);
                           checkedRoots.push({ ...itemRec, dir: containedDir });
                           rootsChanged = true;
                           continue;
@@ -2637,7 +2505,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   for (const key of SUBPATH_STRING_PARAM_KEYS) {
                     const val = rec[key];
                     if (typeof val === 'string') {
-                      const canonicalVal = assertNonAdminSubpathContained(reg.method, key, val, baseWorkspaceRoot);
+                      const canonicalVal = assertNonAdminSubpathContained(reg.method, val, baseWorkspaceRoot);
                       if (canonicalVal !== val) {
                         rec[key] = canonicalVal;
                         changed = true;
@@ -2648,7 +2516,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     typeof rec['path'] === 'string'
                     && (baseWorkspaceRoot !== undefined || !isNonFilesystemParam(reg.method, 'path'))
                   ) {
-                    const canonicalPath = assertNonAdminSubpathContained(reg.method, 'path', rec['path'], baseWorkspaceRoot);
+                    const canonicalPath = assertNonAdminSubpathContained(reg.method, rec['path'], baseWorkspaceRoot);
                     if (canonicalPath !== rec['path']) {
                       rec['path'] = canonicalPath;
                       changed = true;
@@ -2659,10 +2527,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     if (Array.isArray(val)) {
                       const checkedArr: unknown[] = [];
                       let arrChanged = false;
-                      for (let i = 0; i < val.length; i += 1) {
-                        const entry: unknown = val[i];
+                      for (const entry of val as readonly unknown[]) {
                         if (typeof entry === 'string') {
-                          const canonicalEntry = assertNonAdminSubpathContained(reg.method, `${key}[${i}]`, entry, baseWorkspaceRoot);
+                          const canonicalEntry = assertNonAdminSubpathContained(reg.method, entry, baseWorkspaceRoot);
                           checkedArr.push(canonicalEntry);
                           if (canonicalEntry !== entry) arrChanged = true;
                           continue;

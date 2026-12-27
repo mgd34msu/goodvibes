@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
@@ -164,8 +165,9 @@ const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readon
 /**
  * What can be closed of the worktrees of a repository, apart from the command's own one, before it is known what the command
  * does with them (see `worktree-check.ts` for the rest). Of one whose files the command can't change, only what Git writes
- * there from another worktree is open: when a branch gets another name, or old history is cleared. Of the others, the
- * settings stay as they are, but can be deleted together with the worktree.
+ * there from another worktree is open: when a branch gets another name, old history is cleared, or it is locked. `HEAD` can't
+ * be closed for that, so `KeptWorktree` looks after what is in it. Of the others, the settings stay as they are, but can be
+ * deleted together with the worktree.
  */
 function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
   const others = worktrees.filter(({ isOwn }) => !isOwn);
@@ -173,7 +175,7 @@ function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
     ...others.flatMap(({ folder, isOfAnother }) => macPathVariants(folder).map(escapeSbplString).flatMap((path) => (isOfAnother
       ? [
           `(deny file-write* (subpath "${path}"))`,
-          `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (subpath "${path}/logs") (subpath "${path}/refs"))`,
+          `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (literal "${path}/locked") (subpath "${path}/logs") (subpath "${path}/refs"))`,
           `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
         ]
       : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`)))),
@@ -211,6 +213,8 @@ export function buildSeatbeltRules(
     readonly worktrees?: readonly KnownWorktree[] | undefined;
     /** Folders in which GoodVibes puts something right after the command, so nothing in there may be locked. */
     readonly neverLocked?: readonly string[] | undefined;
+    /** Git folders in which no link can be made (see `WITHOUT_LINKS`). One that comes there in another way, `GitLinks` takes away. */
+    readonly withoutLinks?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -291,13 +295,6 @@ export function buildSeatbeltRules(
       || norm.startsWith('/applications/')
     );
   };
-  const isOtherUserHome = (candidate: string): boolean => {
-    const norm = normalizePathForCompare(candidate, true);
-    if (norm.startsWith('/home/') || norm.startsWith('/users/')) {
-      return !realHome || !isPathAtOrInside(candidate, realHome, true);
-    }
-    return false;
-  };
   const isForbiddenSystemTarget = (candidate: string, allowSystemRo: boolean): boolean => {
     const norm = normalizePathForCompare(candidate, true);
     if (
@@ -310,7 +307,7 @@ export function buildSeatbeltRules(
       || norm.startsWith('/private/var/tmp/')
       || norm === '/dev/shm'
       || norm.startsWith('/dev/shm/')
-      || isOtherUserHome(norm)
+      || isClosedInOtherHome(candidate, realHome, true)
     ) {
       return true;
     }
@@ -726,6 +723,11 @@ export function buildSeatbeltRules(
     ...ownWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...extraRoDenyWriteRules,
     ...worktreeRules(extra?.worktrees ?? []),
+    // The project can lie in a Git folder as well.
+    ...(extra?.withoutLinks ?? []).flatMap((folder) => macPathVariants(folder)).map((folder) => {
+      const own = cwdVariants.filter((shown) => isPathStrictlyInside(shown, folder)).map((shown) => ` (require-not (subpath "${escapeSbplString(shown)}"))`);
+      return `(when (defined? 'vnode-type) (deny file-write-create (require-all (subpath "${escapeSbplString(folder)}") (vnode-type SYMLINK)${own.join('')})))`;
+    }),
     // What is locked (`chflags uchg`), or has an entry in its access list that says so, not even its owner can delete.
     // Older systems have no name of its own for the second.
     ...variantsOf(extra?.neverLocked ?? []).flatMap((p) => [

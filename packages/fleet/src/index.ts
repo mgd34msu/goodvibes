@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  agentRows,
   defineModule,
   DriverIdSchema,
   firstChars,
+  notAllowed,
   type DriverId,
   type FleetNodeRecord,
   type GoodVibesModule,
@@ -20,6 +22,8 @@ import {
   isPeerVisibleFleetNode,
   isRemoteFleetNode,
   isRestrictedFleetFilter,
+  notInFleet,
+  notItsChat,
   RESERVED_OBSERVED_ID_RE,
   RESERVED_SERVICE_ID_RE,
   sessionAllowedByList,
@@ -121,6 +125,7 @@ const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_|sub_|svc_)/i;
 const MAX_LIVE_FLEET_NODES = 256;
 const MAX_LIVE_FLEET_NODES_PER_SESSION = 32;
 const MAX_LIVE_FLEET_NODES_PER_PRINCIPAL = 32;
+const tooManyAtWork = (most: number, where: string): string => `${most} are at work ${where} already. Clear those that are done first.`;
 const MAX_FLEET_LABEL_CHARS = 200;
 const MAX_CONTROL_FAILURE_CHARS = 300;
 
@@ -137,6 +142,15 @@ function assertNotWatchedProgram(node: { readonly id: string; readonly kind: str
     throw new Error(`"${node.label}" was started outside GoodVibes, which only watches it. Stop it where it was started.`);
   }
 }
+
+// Why something can't be done with an agent, for the person who asked for it.
+interface Named { readonly label: string }
+const hasEnded = ({ label }: Named): Error => new Error(`"${label}" has ended already.`);
+const cannotBePaused = ({ label }: Named): Error => new Error(`"${label}" can't be paused.`);
+const cannotBeResumed = ({ label }: Named): Error => new Error(`"${label}" can't be resumed.`);
+const isNotPaused = ({ label }: Named): Error => new Error(`"${label}" is not paused.`);
+export const takesNoMessages = ({ label }: Named): Error => new Error(`"${label}" takes no messages.`);
+const BEING_CHANGED = 'This is being paused, resumed or stopped right now. Try again in a moment.';
 
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
@@ -1205,7 +1219,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot ${verb} terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const prevState = meta.state;
@@ -1263,7 +1277,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot interrupt terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
@@ -1439,7 +1453,7 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot kill terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
@@ -1608,11 +1622,11 @@ export class FleetCoordinator {
     }
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot pause terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     if (!projected.capabilities.pausable || !this.handlers.onRemoteControl) {
-      throw new Error(`Node ${nodeId} is not pausable`);
+      throw cannotBePaused(existing);
     }
     const prevState = meta.state;
     const prevStatus = existing.status;
@@ -1657,13 +1671,13 @@ export class FleetCoordinator {
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     if (TERMINAL_STATES.has(meta.state)) {
-      throw new Error(`Cannot pause terminal node ${nodeId} (state=${meta.state})`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!remote) assertNotWatchedProgram(projected);
     if (!projected.capabilities.pausable || (!remote && !this.handlers.onPauseNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not pausable`);
+      throw cannotBePaused(existing);
     }
     const prevState = meta.state;
     const prevStatus = existing.status;
@@ -1762,19 +1776,19 @@ export class FleetCoordinator {
    */
   resumeNode(nodeId: string): FleetProcessNode | undefined {
     if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
-      throw new Error(`Control operation already in progress for node ${nodeId}`);
+      throw new Error(BEING_CHANGED);
     }
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     this.reconcileMetaWithStatus(nodeId, existing.status, meta);
     if (meta.state !== 'paused') {
-      throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
+      throw isNotPaused(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.resumable || (!remote && !this.handlers.onResumeNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not resumable`);
+      throw cannotBeResumed(existing);
     }
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
@@ -1939,19 +1953,19 @@ export class FleetCoordinator {
    */
   async resumeNodeAsync(nodeId: string): Promise<FleetProcessNode | undefined> {
     if (this.resumingNodeIds.has(nodeId) || this.pausingNodeIds.has(nodeId) || this.terminatingNodeIds.has(nodeId)) {
-      throw new Error(`Control operation already in progress for node ${nodeId}`);
+      throw new Error(BEING_CHANGED);
     }
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     this.reconcileMetaWithStatus(nodeId, existing.status, meta);
     if (meta.state !== 'paused') {
-      throw new Error(`Cannot resume node ${nodeId} from state "${meta.state}" (only paused nodes can be resumed)`);
+      throw isNotPaused(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.resumable || (!remote && !this.handlers.onResumeNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not resumable`);
+      throw cannotBeResumed(existing);
     }
     const prevState: ProcessState = meta.state;
     const prevStatus: FleetNodeRecord['status'] = existing.status;
@@ -2127,12 +2141,12 @@ export class FleetCoordinator {
     const meta = this.ensureMeta(existing);
     const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
     if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
-      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.steerable || (!remote && !this.handlers.onSteerNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not steerable`);
+      throw takesNoMessages(existing);
     }
     // Fence steering with `controlGen` + `steerSeq` (NOT coarse `generation`) so normal
     // `idle -> running` / `running -> running` transitions emitted by `onSteerNode` itself
@@ -2161,12 +2175,12 @@ export class FleetCoordinator {
     const meta = this.ensureMeta(existing);
     const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
     if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
-      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+      throw hasEnded(existing);
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
     if (!projected.capabilities.steerable || (!remote && !this.handlers.onSteerNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw new Error(`Node ${nodeId} is not steerable`);
+      throw takesNoMessages(existing);
     }
     const opControlGen = meta.controlGen;
     meta.steerSeq += 1;
@@ -2221,7 +2235,7 @@ export class FleetCoordinator {
 
   /**
    * Prune all in-memory metadata, termination tombstones, and archived entries belonging to
-   * `sessionId` (including `session:<id>`, `sub_<id>`, and any `turn_*`/custom nodes tracked
+   * `sessionId` (including `session:<id>`, `sub_<id>`, and any custom nodes tracked
    * with `sessionId`), even after SQLite `fleet_nodes` rows have already been deleted by `session.deleted`.
    */
   pruneBySessionId(sessionId: string): number {
@@ -2295,16 +2309,15 @@ export function createFleetModule(
       ctx.registerRpc({
         method: 'fleet.list',
         riskClass: 'read',
-        description: 'List active fleet nodes (hiding background services unless requested)',
-        inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
+        description: 'List the agents, those that have ended too (hiding background services unless requested). With includeResting also the row of every chat, whether or not something goes on in it',
+        inputSchema: z.object({ includeBackground: z.boolean().optional(), includeResting: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          return {
-            nodes: readFilter
-              ? fleet.listNodesForPrincipal(includeBackground, readFilter)
-              : fleet.listNodes(includeBackground),
-          };
+          const nodes = readFilter
+            ? fleet.listNodesForPrincipal(includeBackground, readFilter)
+            : fleet.listNodes(includeBackground);
+          return { nodes: p?.includeResting ? nodes : agentRows(nodes) };
         },
       });
       ctx.registerRpc({
@@ -2315,13 +2328,10 @@ export function createFleetModule(
         handler: async (p) => {
           const readFilter = options?.resolveReadFilter?.();
           const includeBackground = p?.includeBackground ?? false;
-          if (readFilter) {
-            return fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
-          }
-          return {
-            nodes: fleet.listProcessNodes(includeBackground),
-            aggregate: fleet.getAggregateUsage(includeBackground),
-          };
+          const { nodes, aggregate } = readFilter
+            ? fleet.listProcessNodesForPrincipal(includeBackground, readFilter)
+            : { nodes: fleet.listProcessNodes(includeBackground), aggregate: fleet.getAggregateUsage(includeBackground) };
+          return { nodes: agentRows(nodes), aggregate };
         },
       });
       const filterProcessNode = (node: FleetProcessNode | undefined): FleetProcessNode | undefined => {
@@ -2382,79 +2392,63 @@ export function createFleetModule(
             throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
           }
           const readFilter = options?.resolveReadFilter?.();
-          if (isGuestPrincipalFilter(readFilter)) {
-            throw new Error('Forbidden: guest principals cannot register fleet nodes');
-          }
           const isRestrictedCaller = isRestrictedFleetFilter(readFilter);
-          if (isRestrictedCaller && (p.kind === 'background-service' || p.kind === 'external-harness')) {
-            throw new Error(`Forbidden: only admin principals may register ${p.kind} fleet nodes`);
-          }
-          if (isRestrictedCaller && p.state === 'awaiting-approval') {
-            throw new Error('Forbidden: only admin principals may register fleet nodes in awaiting-approval state');
-          }
           const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
-          if (existing && isRestrictedCaller && isHostGlobalFleetNode(existing)) {
-            throw new Error(`Forbidden: only admin principals may update ${existing.kind} fleet nodes`);
+          if (
+            isGuestPrincipalFilter(readFilter)
+            || (isRestrictedCaller && (
+              p.kind === 'background-service' || p.kind === 'external-harness' || p.state === 'awaiting-approval'
+              || (existing && isHostGlobalFleetNode(existing))
+            ))
+          ) {
+            throw notInFleet(readFilter);
           }
           if (isNonOwnerUserPrincipalFilter(readFilter)) {
             const hasScope = readFilter?.sessionId !== undefined || readFilter?.allowedSessionIds !== undefined;
-            if (!hasScope || !p.sessionId) {
-              throw new Error('Forbidden: this sign-in can only add what runs in one of its chats');
-            }
+            if (!hasScope || !p.sessionId) throw notAllowed('This connection can only add what runs in one of its chats.');
           }
           const parentNode = p.parentId !== undefined ? fleet.getProcessNode(p.parentId) : undefined;
           if (
             isRestrictedCaller && p.parentId !== undefined
             && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && isHostGlobalFleetNode(parentNode)))
           ) {
-            throw new Error('Forbidden: restricted principals cannot attach fleet nodes to host-global or service parents');
+            throw notInFleet(readFilter);
           }
           const parentSidFromId =
             p.parentId !== undefined && p.parentId.startsWith('session:') && p.parentId.length > 'session:'.length
               ? p.parentId.slice('session:'.length)
               : undefined;
           if (readFilter?.allowedSessionIds !== undefined) {
-            if (!sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)) {
-              throw new Error('Forbidden: principal may only register fleet nodes within allowed sessions');
-            }
-            if (existing && !sessionAllowedByList(existing.sessionId, readFilter.allowedSessionIds)) {
-              throw new Error('Forbidden: cannot update fleet node outside caller allowed sessions');
+            if (
+              !sessionAllowedByList(p.sessionId, readFilter.allowedSessionIds)
+              || (existing && !sessionAllowedByList(existing.sessionId, readFilter.allowedSessionIds))
+            ) {
+              throw notItsChat(readFilter);
             }
             if (p.parentId !== undefined) {
               const parentAllowed = parentNode
                 ? sessionAllowedByList(parentNode.sessionId, readFilter.allowedSessionIds)
                   && (!isRestrictedCaller || !isHostGlobalFleetNode(parentNode))
                 : parentSidFromId !== undefined && sessionAllowedByList(parentSidFromId, readFilter.allowedSessionIds);
-              if (!parentAllowed) {
-                throw new Error('Forbidden: parentId must reference a fleet node or session within allowed sessions');
-              }
+              if (!parentAllowed) throw notItsChat(readFilter);
             }
           }
           if (readFilter?.sessionId !== undefined) {
-            if (p.sessionId !== readFilter.sessionId) {
-              throw new Error('Forbidden: session-scoped principal may only register fleet nodes bound to its own session');
-            }
-            if (existing && existing.sessionId !== readFilter.sessionId) {
-              throw new Error('Forbidden: cannot update fleet node outside caller session scope');
-            }
+            if (p.sessionId !== readFilter.sessionId || (existing && existing.sessionId !== readFilter.sessionId)) throw notItsChat(readFilter);
             if (p.parentId !== undefined) {
               const parentAllowed = parentNode
                 ? parentNode.sessionId === readFilter.sessionId && !isHostGlobalFleetNode(parentNode)
                 : parentSidFromId === readFilter.sessionId;
-              if (!parentAllowed) {
-                throw new Error('Forbidden: parentId must reference a fleet node or session within caller session scope');
-              }
+              if (!parentAllowed) throw notItsChat(readFilter);
             }
           }
           if (readFilter?.isPeer === true) {
-            if (!p.sessionId) {
-              throw new Error('Forbidden: peer principals must bind registered fleet nodes to a sessionId');
-            }
-            if (existing && !isPeerVisibleFleetNode(existing)) {
-              throw new Error('Forbidden: peer principals may only update session-bound non-host fleet nodes');
-            }
-            if (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode)))) {
-              throw new Error('Forbidden: peer principals may only attach fleet nodes to session-bound non-host parents');
+            if (!p.sessionId) throw notAllowed('Another computer can only add what runs in a chat (sessionId).');
+            if (
+              (existing && !isPeerVisibleFleetNode(existing))
+              || (p.parentId !== undefined && (RESERVED_OBSERVED_ID_RE.test(p.parentId) || RESERVED_SERVICE_ID_RE.test(p.parentId) || (parentNode && !isPeerVisibleFleetNode(parentNode))))
+            ) {
+              throw notInFleet(readFilter);
             }
           }
           if (p.kind === 'session' && !existing) {
@@ -2466,22 +2460,18 @@ export function createFleetModule(
           if (!existing) {
             const allLiveNodes = fleet.listNodes(true);
             if (allLiveNodes.length >= MAX_LIVE_FLEET_NODES) {
-              throw new Error(`Maximum live fleet nodes (${MAX_LIVE_FLEET_NODES}) reached; clean finished nodes first`);
+              throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES, 'here'));
             }
             if (p.sessionId !== undefined) {
               const sessionNodeCount = allLiveNodes.filter((n) => n.sessionId === p.sessionId).length;
               if (sessionNodeCount >= MAX_LIVE_FLEET_NODES_PER_SESSION) {
-                throw new Error(
-                  `Maximum live fleet nodes per session (${MAX_LIVE_FLEET_NODES_PER_SESSION}) reached for session "${p.sessionId}"; clean finished nodes first`,
-                );
+                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_SESSION, 'for this chat'));
               }
             }
             if (principalBucket !== undefined) {
               const principalNodes = getLivePrincipalNodes(principalBucket);
               if (principalNodes.size >= MAX_LIVE_FLEET_NODES_PER_PRINCIPAL) {
-                throw new Error(
-                  `Maximum live fleet nodes per principal (${MAX_LIVE_FLEET_NODES_PER_PRINCIPAL}) reached; clean finished nodes first`,
-                );
+                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_PRINCIPAL, 'from this connection'));
               }
             }
           }
@@ -2565,9 +2555,7 @@ export function createFleetModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           const readFilter = options?.resolveReadFilter?.();
-          if (isRestrictedFleetFilter(readFilter)) {
-            throw new Error('Forbidden: only admin principals may clean finished fleet nodes');
-          }
+          if (isRestrictedFleetFilter(readFilter)) throw notInFleet(readFilter);
           return { cleaned: fleet.cleanFinishedNodes() };
         },
       });

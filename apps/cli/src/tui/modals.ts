@@ -13,7 +13,7 @@ export {
 export {
   type ChangesViewScope,
   type ChangedFileEntry,
-  buildSteerMessageFromReviewComments,
+  withReviewComment,
   canStopCommit,
   commitViewOf,
   isUnstaging,
@@ -118,6 +118,7 @@ export {
   type SettingsLiveContext,
   filterSettingsEntries,
   isSettingsSidebarVisible,
+  isTypedField,
   buildSettingsModal,
   buildAutonomyModal,
   buildThemePickerModal,

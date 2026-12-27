@@ -74,6 +74,27 @@ export class RefusedError extends Error {
   }
 }
 
+/** What one that may not do everything is told when it is refused. A person reads it where it was asked for. */
+export const MAY_ONLY = {
+  chats: 'This connection may only use the chats.',
+  projects: 'This connection may only use its own projects.',
+  oneChat: 'This connection is for one chat only.',
+  read: 'This connection may only read.',
+  /** Read at the computer that asked. */
+  ofOtherComputer: 'The other computer doesn\'t let this one do that.',
+  shortTime: 'This connection only lasts for a short time, so devices, passkeys and other computers can\'t be changed with it.',
+  onlyThere: 'This can only be done on the computer GoodVibes runs on.',
+  noPasskeyOffer: 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.',
+} as const;
+
+export const notAllowed = (why: string): RefusedError => new RefusedError('FORBIDDEN', why);
+
+/** For a chat that was deleted meanwhile, and for an ID that no chat has. */
+export const noSuchChat = (): RefusedError => new RefusedError('SESSION_NOT_FOUND', 'There is no such chat here. It may have been deleted.');
+
+export const CHAT_IS_CLOSED = 'This chat is closed.';
+export const NO_LONGER_WAITS = 'This message no longer waits. It has been sent or removed.';
+
 /**
  * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
  * the connection broke. The client gives each call an id of its own for this.
@@ -86,6 +107,17 @@ export type CallFate =
    * made less than `knowsForMs` ago, which is how far back the service knows of all calls.
    */
   | { readonly state: 'unknown'; readonly canRepeat: boolean; readonly knowsForMs: number };
+
+/** What the service says about the reply to a message (`turn.outcome`), for a client that may have missed what became of it. */
+export interface TurnOutcome {
+  /** `waiting`: the message is in the queue, or its reply is paused. `gone`: it is neither in the chat nor in the queue. */
+  readonly state: 'waiting' | 'running' | 'completed' | 'cancelled' | 'failed' | 'gone';
+  /** The replies to it: none while it is in the queue, and several when one was cut off and it went on in the next. */
+  readonly replies: readonly { readonly turnId: string; readonly messageId: string; readonly content: string }[];
+  readonly error?: string | undefined;
+  /** The end of GoodVibes cut the last one off, and it does not go on by itself. */
+  readonly isCutOff?: boolean | undefined;
+}
 
 export interface RpcParts {
   readonly id: string;

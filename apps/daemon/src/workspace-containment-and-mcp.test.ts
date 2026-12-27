@@ -170,7 +170,7 @@ describe('regressions', () => {
       for (const tc of blockedCases) {
         const res = await callRpc(daemon.url, nonAdminToken, tc.method, tc.params);
         expect(res.ok).toBe(false);
-        expect(res.message ?? '').toMatch(/forbidden|workspace|registered project|pathspec|lacks "admin" scope/i);
+        expect(res.message ?? '').toMatch(/none of the projects|outside the folder of the project|workspace|pathspec|may only/i);
       }
 
       // 2. Non-admin valid inside-workspace calls still succeed
@@ -193,7 +193,7 @@ describe('regressions', () => {
         touchedPaths: ['tracked.txt'],
       });
       expect(deniedProof.ok).toBe(false);
-      expect(deniedProof.message ?? '').toMatch(/lacks "admin" scope/i);
+      expect(deniedProof.message ?? '').toMatch(/may only/);
 
       // Area 6 R35 P1-3: hooks.dispatch now requires admin scope (non-admin device refused even inside workspace)
       const deniedHook = await callRpc(daemon.url, nonAdminToken, 'hooks.dispatch', {
@@ -202,7 +202,7 @@ describe('regressions', () => {
         cwd: registeredRepo,
       });
       expect(deniedHook.ok).toBe(false);
-      expect(deniedHook.message ?? '').toMatch(/lacks "admin" scope/i);
+      expect(deniedHook.message ?? '').toMatch(/may only/);
 
       const okAdminHook = await callRpc(daemon.url, adminToken, 'hooks.dispatch', {
         stage: 'pre-tool',
@@ -225,7 +225,7 @@ describe('regressions', () => {
         touchedPaths: ['outside.txt'],
       });
       expect(adminOutsideProof.ok).toBe(false);
-      expect(adminOutsideProof.message ?? '').toMatch(/forbidden|workspace|registered project|match/i);
+      expect(adminOutsideProof.message ?? '').toMatch(/not the one this contract works in/);
 
       const adminPty = await callRpc<{ id: string }>(daemon.url, adminToken, 'pty.create', { cwd: outsideRepo });
       expect(adminPty.ok).toBe(true);
@@ -256,7 +256,7 @@ describe('regressions', () => {
       for (const tc of startupBlocked) {
         const res = await callRpc(restarted.url, nonAdminToken, tc.method, tc.params);
         expect(res.ok).toBe(false);
-        expect(res.message ?? '').toMatch(/forbidden|workspace|registered project|lacks "admin" scope/i);
+        expect(res.message ?? '').toMatch(/none of the projects|workspace|may only/i);
       }
     } finally {
       await restarted.stop();
@@ -517,13 +517,13 @@ describe('regressions', () => {
 
       // Peer probes nonexistent phantom session IDs, a closed session, a nonexistent queued itemId, and an invalid rewind anchor
       const badCalls: Array<{ readonly method: string; readonly params: Record<string, unknown>; readonly errPattern: RegExp }> = [
-        { method: 'turn.send', params: { sessionId: 'phantom-send-999', content: 'probe' }, errPattern: /session not found/i },
-        { method: 'turn.steer', params: { sessionId: 'phantom-steer-999', content: 'probe' }, errPattern: /session not found/i },
-        { method: 'queue.edit', params: { sessionId: 'phantom-queue-999', itemId: 'no-item', content: 'probe' }, errPattern: /session not found/i },
+        { method: 'turn.send', params: { sessionId: 'phantom-send-999', content: 'probe' }, errPattern: /no such chat/ },
+        { method: 'turn.steer', params: { sessionId: 'phantom-steer-999', content: 'probe' }, errPattern: /no such chat/ },
+        { method: 'queue.edit', params: { sessionId: 'phantom-queue-999', itemId: 'no-item', content: 'probe' }, errPattern: /no such chat/ },
         { method: 'turn.send', params: { sessionId: closedSess.result!.id, content: 'probe' }, errPattern: /closed/i },
         { method: 'turn.steer', params: { sessionId: closedSess.result!.id, content: 'probe' }, errPattern: /closed/i },
         { method: 'queue.edit', params: { sessionId: closedSess.result!.id, itemId: 'no-item', content: 'probe' }, errPattern: /closed/i },
-        { method: 'queue.edit', params: { sessionId: openSess.result!.id, itemId: 'missing-item-id', content: 'probe' }, errPattern: /queued message not found/i },
+        { method: 'queue.edit', params: { sessionId: openSess.result!.id, itemId: 'missing-item-id', content: 'probe' }, errPattern: /no longer waits/ },
         { method: 'session.rewind', params: { sessionId: openSess.result!.id, upToMessageId: 'missing-msg-anchor' }, errPattern: /message not found/i },
       ];
 

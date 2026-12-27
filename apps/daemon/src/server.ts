@@ -9,6 +9,8 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  MAY_ONLY,
+  notAllowed,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -52,6 +54,7 @@ import {
   chmodPrivateFile,
   createContainedKeychainRunner,
   ensurePrivateDir,
+  finishChanges,
   hasOsContainmentBackend,
   isDiskFull,
   isSandboxBeingTried,
@@ -167,6 +170,7 @@ import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
 import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -215,6 +219,7 @@ import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
+import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
 
 export {
@@ -311,6 +316,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         clearBackupLeftovers(dataDir);
         // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
         removeUnfinishedFiles(dataDir);
+        void finishChanges();
         clearWaiting(dataDir);
         rmSync(discoveryPath, { force: true });
         cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
@@ -352,6 +358,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     activePaymentsHandle: null,
     voice: null,
     mailFiles: null,
+    dateReminders: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -804,7 +811,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cleanupRefs.auth?.broadcastCustomEvent(event, { targetDeviceId: deviceId });
     });
     cleanupRefs.deviceRequests = deviceRequests;
+    const deviceNotices = new DeviceNotices(sink, live, phoneCommandStore, clockNow);
+    engine.registerOutboxHandler(deviceNotices.tryAgain.kind, deviceNotices.tryAgain.handler);
     const workflowCalls = new WorkflowCalls(live, sink);
+    const sessionWaits = new SessionWaits(sink, (sessionId) => engine.isCutOffByPause(sessionId));
     const failedBootModules = new FailedModules(() => {
       const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
       sink.setFailedModules(failedModules);
@@ -880,6 +890,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         }),
     });
     cleanupRefs.auth = auth;
+    sink.onUndelivered = () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'undelivered' });
+    };
     const containment = createWorkspaceContainmentTools(sink);
 
     const embeddings = createDaemonEmbeddingController({
@@ -918,7 +931,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         const eid = explicitProjectId.trim();
         const found = projects.find((p) => p.id === eid);
         if (!found) {
-          if (allProjects.some((p) => p.id === eid)) throw new Error(`Forbidden: principal cannot access workspace "${eid}" (${contextLabel})`);
+          if (allProjects.some((p) => p.id === eid)) throw notAllowed(MAY_ONLY.projects);
           throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
         }
         return found;
@@ -1043,6 +1056,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
       },
+      onPluginWaits: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading', pluginId, timestamp: clockNow() });
+      },
       onPluginEnded: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
       },
@@ -1050,11 +1066,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
       onHookRun: runningHooks.watch,
-      onUiNotify: (notification) => {
-        auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
-      },
-      onUiPrompt: (prompt) => {
-        auth.broadcastCustomEvent({ type: 'plugin.prompt', ...prompt }, { adminOnly: true });
+      onScreenChange: (event) => {
+        auth.broadcastCustomEvent({ ...event }, { adminOnly: true });
       },
       onPluginEvent: (eventName, payload, sourcePluginId) => {
         auth.broadcastCustomEvent(
@@ -1604,6 +1617,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runPreSessionHooks,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
       whenTriggerReplyEnded: provenance.whenTriggerReplyEnded,
@@ -1688,8 +1702,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       mcpPinStore,
       phoneCommandStore,
       lentDevices,
+      deviceNotices,
       deviceRequests,
       workflowCalls,
+      sessionWaits,
       failedBootModules,
       activePreviewTunnels,
       activeRemotePowerIds,

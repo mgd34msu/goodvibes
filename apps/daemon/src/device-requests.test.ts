@@ -21,7 +21,7 @@ function boot(name: string) {
   const store = new PhoneCommandStore(sink.db, now);
   const asked: string[] = [];
   const over: string[] = [];
-  const requests = new DeviceRequests(store, sink, { daemonStopped: false, remoteAccessService: undefined }, now, (_deviceId, event) => {
+  const requests = new DeviceRequests(store, sink, { daemonStopped: false, remoteAccessService: null }, now, (_deviceId, event) => {
     (event['type'] === 'phone.command' ? asked : over).push(String(event['commandId']));
   });
   const ask = (signal = new AbortController().signal) => requests.ask('s1', PHONE, 'camera', undefined, { signal, seen: () => {} });

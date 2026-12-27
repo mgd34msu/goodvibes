@@ -2,7 +2,7 @@
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
-import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
+import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere, whyNotOverRelay } from './host-address.ts';
 import { whyNotDone } from './not-reached.ts';
 import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
@@ -93,13 +93,8 @@ async function redeemDirectly(address: string, code: string, device: Device, sig
 }
 
 async function redeemOverRelay(relay: string, code: string, device: Device, signal?: AbortSignal): Promise<HostKey> {
-  try {
-    const { token, deviceId } = await redeemPairingCodeOverRelay({ pairing: relay, pairCode: code, ...device, ...(signal ? { signal } : {}) });
-    return { token, deviceId, relay };
-  } catch (err) {
-    if (err instanceof PairingRefusedError || signal?.aborted) throw err;
-    throw new Error(`The other computer can't be reached over the relay: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
-  }
+  const { token, deviceId } = await redeemPairingCodeOverRelay({ pairing: relay, pairCode: code, ...device, ...(signal ? { signal } : {}) });
+  return { token, deviceId, relay };
 }
 
 /** Pairs this computer with a host. A code is good for one time: what else can fail has to be tried before. */
@@ -192,13 +187,6 @@ export async function connectOrFail(client: GoodVibesClient, hostId: string): Pr
   }
 }
 
-/** What a relay says about a host, in plain words. */
-function whyNotOverRelay(said: Error): Error {
-  if (/daemon-(?:offline|disconnected|stopped|closed)/.test(said.message)) return new Error("it isn't connected to its relay right now", { cause: said });
-  if (/Relay WebSocket failed/.test(said.message)) return new Error('there is no connection to its relay', { cause: said });
-  return said;
-}
-
 /** A connection that isn't made gives no reason. This asks for it: the key may have been refused. */
 export async function whyNoConnection(err: unknown, host: NamedHost, { routes, token }: Pick<HostAccess, 'routes' | 'token'>): Promise<Error> {
   const refused = (removal?: DeviceRemovedError): HostNotPairedError => {
@@ -210,7 +198,10 @@ export async function whyNoConnection(err: unknown, host: NamedHost, { routes, t
   if (said instanceof DeviceRemovedError) return refused(said);
   if (routes.length === 0 || /\b401\b|unauthorized|relay-code-revoked/i.test(said.message)) return refused();
   const address = routes.find(({ kind }) => kind !== 'relay')?.httpBaseUrl;
-  if (address === undefined) return whyNotOverRelay(said);
+  if (address === undefined) {
+    const why = whyNotOverRelay(said.message);
+    return why === said.message ? said : new Error(why, { cause: said });
+  }
   try {
     const { status, removal } = await askWhyRefused(fetch, address, token, AbortSignal.timeout(ANSWER_WITHIN_MS));
     if (status === 401) return refused(removal);

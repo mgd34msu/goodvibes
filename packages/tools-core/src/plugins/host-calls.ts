@@ -100,6 +100,14 @@ export function onStopOfPlugin(tell: (reason: unknown) => void): () => void {
   return () => waiter.removeEventListener('abort', told);
 }
 
+const chats = new AsyncLocalStorage<string>();
+
+/** Has a plugin do something for a chat. What it asks the user meanwhile belongs to that chat. */
+export const runForChat = <T>(sessionId: unknown, work: () => T): T =>
+  (typeof sessionId === 'string' && sessionId ? chats.run(sessionId, work) : work());
+
+export const chatOfPluginCall = (): string | undefined => chats.getStore();
+
 interface Waiting {
   readonly stops: readonly AbortSignal[];
   readonly begin: () => void;

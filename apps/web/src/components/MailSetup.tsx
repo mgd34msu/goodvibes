@@ -2,13 +2,14 @@ import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
   awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, IMAP_SERVER_HELP, MAIL_PROVIDERS,
-  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, SMTP_SERVER_HELP, waitForMail,
+  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { TokenFields } from './TokenFields.tsx';
 
@@ -23,6 +24,7 @@ interface SetupProps {
 
 function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChanged, onNotify }: SetupProps & { readonly accounts: MailAccounts }) {
   const [draft, setDraft] = useState(EMPTY_MAIL_ACCOUNT);
+  const [toRemove, setToRemove] = useState<MailAccount>();
   const formRef = useRef<HTMLDivElement>(null);
   const problem = mailAccountProblem(draft);
   const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
@@ -93,18 +95,28 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
             className="gv-icon-btn"
             title="Remove"
             aria-label={`Remove email account ${acc.label}`}
-            onClick={() => void run(
-              (c) => c.call('email.accounts.remove', { id: acc.id }),
-              async () => {
-                await onChanged();
-                onNotify(`Removed email account ${acc.label}`, 'info');
-              },
-            )}
+            onClick={() => setToRemove(acc)}
           >
             <Trash2 size={12} />
           </button>
         </ConnectedRow>
       ))}
+      <ConfirmDialog
+        open={toRemove !== undefined}
+        title={`Remove "${toRemove?.label ?? ''}"?`}
+        message={REMOVING_MAILBOX}
+        confirmLabel="Remove"
+        danger
+        onCancel={() => setToRemove(undefined)}
+        onConfirm={() => {
+          if (!toRemove) return;
+          setToRemove(undefined);
+          void run((c) => c.call('email.accounts.remove', { id: toRemove.id }), async () => {
+            await onChanged();
+            onNotify(`Removed email account ${toRemove.label}`, 'info');
+          });
+        }}
+      />
     </>
   );
 }

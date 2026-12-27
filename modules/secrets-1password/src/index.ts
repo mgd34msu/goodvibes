@@ -31,7 +31,8 @@ export type OpCliRunner = (args: readonly string[]) => Promise<{
   readonly truncated?: boolean | undefined;
 }>;
 
-const SAFE_VAULT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$/;
+/** A name that 1Password can read in a reference. Any other stands there as its ID. */
+const NAME_IN_REFERENCE_RE = /^[A-Za-z0-9 ._-]+$/;
 const UNSAFE_SEG_RE = /[\r\n\0`$;&|<>]/;
 const EPHEMERAL_HMAC_KEY = randomBytes(32);
 
@@ -55,21 +56,24 @@ const WELL_KNOWN_OP_ENV_KEYS: readonly string[] = [
 
 const REFERENCE_SHAPE = 'A 1Password reference looks like op://vault/item/field. 1Password copies it with "Copy Secret Reference".';
 
+/** The vault, the entry, the section when there is one, and the field. What a question mark begins belongs to no name. */
+const namesIn = (ref: string): readonly string[] => ref.slice('op://'.length).replace(/\?.*$/s, '').split('/').map((name) => name.trim());
+
+const needsItsId = (name: string): string =>
+  `"${redactLocalText(name)}" can't be part of a 1Password reference: only the letters A to Z, digits, spaces and - _ . can. Put its ID there instead.`;
+
 export function validateOpSecretRef(raw: string): string {
   const ref = raw.trim();
   if (!ref.startsWith('op://')) {
     throw new Error(REFERENCE_SHAPE);
   }
-  const rest = ref.slice('op://'.length);
-  const parts = rest.split('/');
-  if (parts.length < 3 || parts.length > 4) {
+  const names = namesIn(ref);
+  if (names.length < 3 || names.length > 4 || names.includes('')) {
     throw new Error(REFERENCE_SHAPE);
   }
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.startsWith('-') || UNSAFE_SEG_RE.test(part)) {
-      throw new Error(trimmed ? `"${redactLocalText(trimmed)}" can't be part of a 1Password reference.` : REFERENCE_SHAPE);
-    }
+  for (const name of names) {
+    if (UNSAFE_SEG_RE.test(name)) throw new Error(needsItsId(name));
+    if (name === '.' || name === '..') throw new Error(`"${name}" can't be part of a 1Password reference.`);
   }
   return ref;
 }
@@ -78,14 +82,6 @@ export function validateOpSecretRef(raw: string): string {
 function said({ exitCode, stdout, stderr }: { readonly exitCode: number; readonly stdout: string; readonly stderr: string }, secrets: readonly string[]): string {
   const words = redactLocalText(stderr || stdout, secrets).trim();
   return words ? `1Password says: ${words}` : `The program of 1Password ended with ${exitCode} and said nothing.`;
-}
-
-function validateVaultName(raw: string): string {
-  const vault = raw.trim();
-  if (!SAFE_VAULT_RE.test(vault)) {
-    throw new Error(`"${redactLocalText(vault)}" can't be the name of a vault in 1Password.`);
-  }
-  return vault;
 }
 
 export interface OnePasswordServiceOptions {
@@ -233,7 +229,8 @@ export class OnePasswordService {
     this.validateConnectHost();
     const args = ['item', 'list', '--format', 'json'];
     if (vault !== undefined && vault.trim()) {
-      args.push('--vault', validateVaultName(vault));
+      // In one piece, so that a name that begins with a dash is no option
+      args.push(`--vault=${vault.trim()}`);
     }
     const secrets = this.getRedactionSecrets();
     const res = await this.runner(args);
@@ -272,7 +269,8 @@ export class OnePasswordService {
     const secrets = this.getRedactionSecrets();
     const res = await this.runner(['read', '--no-newline', '--', ref]);
     if (res.exitCode !== 0) {
-      throw new Error(said({ ...res, stdout: '' }, secrets));
+      const unread = namesIn(ref).find((name) => !NAME_IN_REFERENCE_RE.test(name));
+      throw new Error([said({ ...res, stdout: '' }, secrets), ...(unread === undefined ? [] : [needsItsId(unread)])].join('\n'));
     }
     if (res.truncated) {
       throw new Error('What 1Password keeps there is too long for a password or key.');

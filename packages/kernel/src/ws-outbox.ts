@@ -238,7 +238,8 @@ export class WebSocketOutbox {
   }
 
   private mostUnreadEvents(): number {
-    return this.isTold ? Math.min(this.pace.unreadBytes, MOST_EVENT_CHARS) : MOST_UNSENT_CHARS;
+    // Half a second of it. What waits here can't be left out any more once the client has loaded the session it is about.
+    return this.isTold ? Math.min(this.pace.unreadBytes / 4, MOST_EVENT_CHARS) : MOST_UNSENT_CHARS;
   }
 
   private tellRoom(): void {

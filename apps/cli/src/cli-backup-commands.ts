@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { isThisComputer } from '@goodvibes/contracts';
 import {
   acquireHomeSingleWriterLock,
   CORE_MIGRATIONS,
@@ -214,7 +215,8 @@ async function resolveBackupPassphrase(input: {
   }
   if (input.isTty) {
     const entered = await readHiddenSecretFromTty(PASSPHRASE, input.promptOut, input.stdin);
-    if (entered && entered.length > 0) return entered;
+    if (entered === null) throw new StoppedError('Stopped.');
+    if (entered) return entered;
     throw new Error('No passphrase was entered.');
   }
   throw new Error(
@@ -265,7 +267,8 @@ async function resolveTransferBearerToken(input: {
   }
   if (input.isTty) {
     const entered = await readHiddenSecretFromTty(TOKEN, input.promptOut, input.stdin);
-    if (entered && entered.trim().length > 0) return entered.trim();
+    if (entered === null) throw new StoppedError('Stopped.');
+    if (entered.trim()) return entered.trim();
     throw new Error('No token was entered.');
   }
 
@@ -366,11 +369,6 @@ async function* piecesUntilLost(body: ReadableStream<Uint8Array>, origin: string
   }
 }
 
-function isLoopbackTransferHost(rawHost: string): boolean {
-  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
-}
-
 function validateTransferHttpUrl(rawUrl: string): URL {
   if (/[\x00-\x1f\x7f\s]/.test(rawUrl)) {
     throw new Error(`"${rawUrl}" is no address.`);
@@ -384,7 +382,7 @@ function validateTransferHttpUrl(rawUrl: string): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`The address must begin with https:// or http://, not with ${parsed.protocol}`);
   }
-  if (parsed.protocol === 'http:' && !isLoopbackTransferHost(parsed.hostname)) {
+  if (parsed.protocol === 'http:' && !isThisComputer(parsed.hostname)) {
     throw new Error(
       `Over http:// the passphrase and the token could be read on the way to ${parsed.hostname}. Use its https:// address.`,
     );

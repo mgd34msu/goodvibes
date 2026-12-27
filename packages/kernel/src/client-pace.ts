@@ -10,8 +10,10 @@ const PIECE_SECONDS = 0.5;
 const LEAST_PIECE_BYTES = 4 * 1024;
 /** Until it is known how fast the client reads. */
 const FIRST_PIECE_BYTES = 8 * 1024;
-/** One report can come late or together with another one. */
+/** One report can come late. */
 const MOST_GROWTH = 4;
+/** Reports can be held up on the way and then come at once. Between those lies no time that the client took to read. */
+const TOGETHER_MS = 50;
 
 /**
  * A client that has taken nothing at all for so long, while something waits for it, is gone without a word: its computer
@@ -42,6 +44,18 @@ interface FrameUnderWay {
   readonly sentAtMs: number;
 }
 
+/** Reports that came close together, taken as one, and what was known before them. */
+interface ReportsTogether {
+  readonly atMs: number;
+  /** How long the client took for it. */
+  ms: number;
+  bytes: number;
+  charge: number;
+  hadToWait: boolean;
+  readonly piece: number;
+  readonly maxUnread: number;
+}
+
 export class ClientPace {
   private sentTotal = 0;
   private readTotal = 0;
@@ -51,6 +65,7 @@ export class ClientPace {
   private maxUnread: number;
   /** Whether something had to wait for the client since its last report. Otherwise a small pace only says that little was sent. */
   private hadToWait = false;
+  private reports: ReportsTogether | undefined;
 
   constructor(private limits: UnreadBytes) {
     this.maxUnread = limits.first;
@@ -94,19 +109,25 @@ export class ClientPace {
   clientHasRead(total: number): void {
     if (total <= this.readTotal || total > this.sentTotal) return;
     const now = performance.now();
-    const seconds = Math.max(1, now - Math.max(this.lastReportAtMs, this.underWay[0]?.sentAtMs ?? now)) / 1000;
-    let bytes = 0;
+    if (!this.reports || now - this.reports.atMs > TOGETHER_MS) {
+      this.reports = { atMs: now, ms: 0, bytes: 0, charge: 0, hadToWait: false, piece: this.piece, maxUnread: this.maxUnread };
+    }
+    const { reports } = this;
+    reports.ms += now - Math.max(this.lastReportAtMs, this.underWay[0]?.sentAtMs ?? now);
     let count = 0;
-    for (; count < this.underWay.length && this.underWay[count]!.total <= total; count += 1) bytes += this.underWay[count]!.bytes;
+    for (; count < this.underWay.length && this.underWay[count]!.total <= total; count += 1) reports.bytes += this.underWay[count]!.bytes;
     this.underWay.splice(0, count);
+    reports.charge += total - this.readTotal;
+    reports.hadToWait ||= this.hadToWait;
+    const seconds = Math.max(1, reports.ms) / 1000;
     const adjusted = (known: number, amount: number, forSeconds: number, least: number, most: number): number => {
-      const grown = (bytes / seconds) * forSeconds;
+      const grown = (reports.bytes / seconds) * forSeconds;
       if (grown > known) return Math.min(grown, most);
-      return this.hadToWait ? Math.max(Math.min((amount / seconds) * forSeconds, known), least) : known;
+      return reports.hadToWait ? Math.max(Math.min((amount / seconds) * forSeconds, known), least) : known;
     };
-    this.piece = adjusted(this.piece, bytes, PIECE_SECONDS, LEAST_PIECE_BYTES, this.piece * MOST_GROWTH);
+    this.piece = adjusted(reports.piece, reports.bytes, PIECE_SECONDS, LEAST_PIECE_BYTES, reports.piece * MOST_GROWTH);
     // Small frames can count for more than they are, which says nothing about how fast the line is: so it doesn't grow by that
-    this.maxUnread = adjusted(this.maxUnread, total - this.readTotal, UNREAD_SECONDS, this.limits.least, this.limits.most);
+    this.maxUnread = adjusted(reports.maxUnread, reports.charge, UNREAD_SECONDS, this.limits.least, this.limits.most);
     this.readTotal = total;
     this.lastReportAtMs = now;
     this.hadToWait = false;

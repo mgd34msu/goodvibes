@@ -13,7 +13,7 @@ import {
   type McpNotKept,
   type McpServerSignIn,
 } from '@goodvibes/contracts';
-import { keepChoice } from '../../limited-rights.ts';
+import { keepOrSay } from '../../limited-rights.ts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -33,7 +33,6 @@ import { openConnection } from '../connections.ts';
 import {
   canRemoveMcpField,
   changeMcpField,
-  eraseInMcpField,
   mcpFormAccess,
   mcpFormFields,
   mcpFormOf,
@@ -44,8 +43,10 @@ import {
 import { copyNotice, doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
+import { loadModelsOf, openProviderForm } from '../provider-form.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { MCP_OVER_SSH, PROGRAM_OVER_SSH } from '../setting-switches.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import {
@@ -320,13 +321,10 @@ export function handleMcpModalKey(
         tellOutcome(tui, actions, wm, failedNotice, 'It needs a name and a command or an address');
       }
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.form = eraseInMcpField(wm.form, field);
-      if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      const { char } = ev;
-      wm.form = changeMcpField(wm.form, field, (typed) => typed + char);
+    } else {
+      const press = pressedInLine(wm, ev);
+      if (!press) return;
+      wm.form = changeMcpField(wm.form, field, press);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     }
@@ -384,7 +382,7 @@ export function handleMcpModalKey(
         const read = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         showMcpServers(wm, read);
-        wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`All tools of "${cur.id}" are used now`);
+        wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`The new and changed tools of "${cur.id}" are used now`);
       })
       .catch((err: unknown) => {
         wm.statusNotice = failure(err, `The tools of "${cur.id}" could not be read`);
@@ -643,29 +641,13 @@ export function handleProvidersModalKey(
         const ticket = ++tui.modelCatalogLoadSeq;
         wm.loadTicket = ticket;
         const keyName = targetProv.apiKeyEnv ?? `${targetProv.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
-        wm.statusNotice = 'Saving the key and loading the models…';
+        wm.statusNotice = 'Saving the key…';
         wm.refreshing = true;
         actions.renderNow();
         void tui.client.call('secrets.set', { key: keyName, value: val })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const problem = await tui.client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: targetProv.id }).then(
-              (answer) => {
-                const notice = listNotices(answer)[targetProv.id.toLowerCase()];
-                return notice && failedNotice(`Saved the key for ${targetProv.displayName}. ${notice}`);
-              },
-              (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`),
-            );
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const updated = await actions.loadProvidersForModal();
-            if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
-              const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
-              wm.providers = updated;
-              reconcileProviderSelection(wm, currentFocusedId ?? targetProv.id);
-              wm.refreshing = false;
-              wm.statusNotice = problem ?? doneNotice(`Saved the key for ${targetProv.displayName}`);
-              actions.renderNow();
-            }
+            await loadModelsOf(tui, actions, wm, targetProv, `Saved the key for ${targetProv.displayName}`);
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -679,18 +661,9 @@ export function handleProvidersModalKey(
       }
       return;
     }
-    if (ev.name === 'backspace') {
-      wm.keyDraft = deleteLastCodePoint(wm.keyDraft);
-      actions.renderNow();
-      return;
-    }
-    if (ev.ctrl && ev.name === 'u') {
-      wm.keyDraft = '';
-      actions.renderNow();
-      return;
-    }
-    if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.keyDraft += ev.char;
+    const press = pressedInLine(wm, ev);
+    if (press) {
+      wm.keyDraft = press(wm.keyDraft);
       actions.renderNow();
     }
     return;
@@ -792,18 +765,9 @@ export function handleProvidersModalKey(
           });
         return;
       }
-      if (ev.name === 'backspace') {
-        wm.codeDraft = deleteLastCodePoint(wm.codeDraft);
-        actions.renderNow();
-        return;
-      }
-      if (ev.ctrl && ev.name === 'u') {
-        wm.codeDraft = '';
-        actions.renderNow();
-        return;
-      }
-      if (ev.char && !ev.ctrl && !ev.alt) {
-        wm.codeDraft += ev.char;
+      const press = pressedInLine(wm, ev);
+      if (press) {
+        wm.codeDraft = press(wm.codeDraft);
         actions.renderNow();
       }
     }
@@ -1006,6 +970,8 @@ export function handleProvidersModalKey(
       // entering masked `set-key` mode so stale callbacks can never flip `wm.mode` or swap modals mid-keystroke.
       tui.modalGen += 1;
       actions.cancelSubscriptionAuth(true);
+      wm.statusNotice = undefined;
+      if (openProviderForm(tui, actions, wm, focused)) return;
       wm.mode = 'set-key';
       wm.keyDraft = '';
       wm.setKeyTarget = {
@@ -1013,7 +979,6 @@ export function handleProvidersModalKey(
         displayName: focused.displayName,
         apiKeyEnv: focused.apiKeyEnv,
       };
-      wm.statusNotice = undefined;
       actions.renderNow();
     }
   } else if (ev.name === 'backspace') {
@@ -1059,8 +1024,10 @@ export function handleDriversModalKey(
     void tui.client.call('session.update', { sessionId: targetSessionId, driverId: picked.id as DriverId })
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        void keepChoice(tui.client, 'drivers.default', picked.id).catch(() => {});
         actions.setTransientStatus(`This chat now uses ${picked.displayName}`);
+        void keepOrSay(tui.client, 'drivers.default', picked.id).then((notKept) => {
+          if (notKept && !tui.closed) actions.setTransientStatus(notKept);
+        });
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
@@ -1119,18 +1086,9 @@ export function handlePermissionsModalKey(
       }
       return;
     }
-    if (ev.name === 'backspace') {
-      wm.neverRunDraft = deleteLastCodePoint(wm.neverRunDraft);
-      actions.renderNow();
-      return;
-    }
-    if (ev.ctrl && ev.name === 'u') {
-      wm.neverRunDraft = '';
-      actions.renderNow();
-      return;
-    }
-    if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.neverRunDraft += ev.char;
+    const press = pressedInLine(wm, ev);
+    if (press) {
+      wm.neverRunDraft = press(wm.neverRunDraft);
       actions.renderNow();
     }
     return;

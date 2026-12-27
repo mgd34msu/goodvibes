@@ -10,7 +10,9 @@ import {
   joinCommandLine,
   MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
+  notAllowed,
   type DriverId,
+  type McpLeftOutTool,
   type McpServerAfterCalls,
   type McpServerKey,
   type McpServerVariable,
@@ -56,6 +58,7 @@ import {
   requestRpcTransportStorage,
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
+  whyNot,
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
@@ -544,6 +547,8 @@ export function registerProviderRpcs(
         readonly notEnded?: string | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
+        /** Those it lists that can't be used; absent when there are none. */
+        readonly leftOutTools?: readonly McpLeftOutTool[] | undefined;
         /** The pages its tools have; absent when it has none. */
         readonly pages?: readonly PageOfServer[] | undefined;
         readonly digest: string;
@@ -577,6 +582,7 @@ export function registerProviderRpcs(
         const key = url ? shownKey(given(id, 'headers', place, entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
         const env = url ? {} : given(id, 'env', place, entry?.client.config.env);
         const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
+        const leftOutTools = entry?.client.getLeftOutTools() ?? [];
         servers.push({
           id,
           transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
@@ -596,6 +602,7 @@ export function registerProviderRpcs(
           attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry?.toolNames.length ?? 0,
           tools: entry?.toolNames ?? [],
+          ...(leftOutTools.length > 0 ? { leftOutTools } : {}),
           ...(pages.length > 0 ? { pages } : {}),
           digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
@@ -1089,10 +1096,10 @@ export function registerProviderRpcs(
 
   registerMcpSignInRpcs(ctx, daemon);
 
-  const assertPluginSurfaceCaller = (action: string): ReturnType<typeof requestPrincipalStorage.getStore> => {
+  const assertPluginSurfaceCaller = (): ReturnType<typeof requestPrincipalStorage.getStore> => {
     const caller = requestPrincipalStorage.getStore();
     if (isPeerPrincipal(caller) || isSessionScopedPrincipal(caller) || (caller?.kind === 'user' && !isAdminPrincipal(caller))) {
-      throw new Error(`Forbidden: peer-link and single-session principals cannot ${action}.`);
+      throw notAllowed(whyNot(caller));
     }
     return caller;
   };
@@ -1140,7 +1147,7 @@ export function registerProviderRpcs(
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      assertPluginSurfaceCaller('list plugin panels');
+      assertPluginSurfaceCaller();
       return {
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
@@ -1205,9 +1212,9 @@ export function registerProviderRpcs(
     inputSchema: z.object({ method: z.string().trim().min(1), args: z.unknown().optional() }),
     handler: async (p, call) => {
       const rpcTransport = requestRpcTransportStorage.getStore() ?? 'internal';
-      const caller = assertPluginSurfaceCaller('invoke plugin gateway methods');
+      const caller = assertPluginSurfaceCaller();
       if (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('session:write') && !caller.scopes.includes('*')) {
-        throw new Error('Forbidden: paired device lacks "session:write" scope required for plugin gateway methods.');
+        throw notAllowed(whyNot(caller));
       }
       const accessLevel: 'public' | 'authenticated' | 'operator' | 'internal' =
         rpcTransport === 'internal' && !caller
@@ -1228,7 +1235,7 @@ export function registerProviderRpcs(
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller('render plugin panels');
+      assertPluginSurfaceCaller();
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
       return sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables);
     },
@@ -1244,7 +1251,7 @@ export function registerProviderRpcs(
       limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
     }),
     handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
-      assertPluginSurfaceCaller('render plugin panels');
+      assertPluginSurfaceCaller();
       return { rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) };
     },
   });
@@ -1255,7 +1262,7 @@ export function registerProviderRpcs(
     description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional() }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller('invoke plugin panel actions');
+      assertPluginSurfaceCaller();
       const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, undefined, call?.signal);
       const raw = invoked.result;
       const msg = typeof raw === 'string'
@@ -1284,7 +1291,7 @@ export function registerProviderRpcs(
     description: 'Respond to an active interactive plugin UI prompt (select, confirm, or input)',
     inputSchema: z.object({ promptId: z.string().trim().min(1), value: z.union([z.string(), z.boolean()]).optional(), cancelled: z.boolean().optional() }),
     handler: async (p) => {
-      const resolved = pluginHost.respondPrompt(p.promptId, p.value, p.cancelled);
+      const resolved = pluginHost.screen.answer(p.promptId, p.cancelled === true ? undefined : p.value);
       return { ok: resolved, promptId: p.promptId, resolved };
     },
   });
@@ -1419,7 +1426,7 @@ export function registerProviderRpcs(
         || (caller?.kind === 'user' && !isAdminPrincipal(caller))
         || (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('network'));
       if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
-        throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
+        throw notAllowed(whyNot(caller));
       }
       // Only include host-saved custom endpoints (`providers.localEndpoints` / `decision.baseUrl`)
       // and host environment overrides for owner/admin/network callers.

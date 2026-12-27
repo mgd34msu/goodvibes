@@ -15,6 +15,9 @@ export const ledFromChannel = (what: string): string => `This chat is led by mes
 /** For what such a chat can do in part. */
 export const ledSoOnly = (can: string): string => `This chat is led by messages from a channel, so it can only ${can}.`;
 
+/** Why a tool was refused whose input doesn't say what would happen. */
+export const notRunUnchecked = (why: string): string => `It can't be checked what this would do, so it was not run: ${why}`;
+
 /** The chat something is done for, or why it is not done. `what` is what the chat wants to use, such as "your channels". */
 export function actingChat(named: string | undefined, checks: ChatChecks, what: string): ActingChat {
   const given = named?.trim();

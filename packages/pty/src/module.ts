@@ -20,6 +20,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],
     },
     setup(ctx) {
+      manager.onListChanged = () => ctx.listChanged?.('terminals');
       ctx.registerRpc({
         method: 'pty.create',
         riskClass: 'exec',
@@ -63,7 +64,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
       ctx.registerRpc({
         method: 'pty.list',
         riskClass: 'read',
-        description: 'List active terminal sessions',
+        description: 'List the terminals: those that are open, and those that have ended and were not closed',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ sessions: manager.list(caller()) }),
       });

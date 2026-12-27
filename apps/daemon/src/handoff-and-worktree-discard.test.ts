@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
 import { runContained } from '@goodvibes/sandbox';
@@ -360,6 +360,23 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
     });
     expect(nonGitHo.ok).toBe(true);
     expect(nonGitHo.result?.warnings?.some((w) => /not a Git repository/i.test(w))).toBe(true);
+
+    // What a phone without admin rights sends can't open a folder outside of the projects there
+    const outside = mkdtempSync(join(homedir(), 'letters-'));
+    tempDirs.push(outside);
+    expect((await callRpc(dstDaemon.url, dstAuth, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
+    const { code } = (await callRpc<{ code: string }>(dstDaemon.url, dstAuth, 'remote.createPairingCode', { scopes: ['session:read', 'session:write'] })).result!;
+    const phone = (await callRpc<{ bearerToken: string }>(dstDaemon.url, dstAuth, 'remote.redeemPairingCode', { code, deviceName: 'Phone', principalId: 'owner' })).result!;
+    for (const [targetBearerToken, attached] of [[phone.bearerToken, []], [dstDaemon.token, [outside]]] as const) {
+      const { id } = (await callRpc<{ id: string }>(srcDaemon.url, srcAuth, 'session.create', { projectId: nonGitProj.id, title: 'With a folder' })).result!;
+      expect((await callRpc(srcDaemon.url, srcAuth, 'session.workspace.attach', { sessionId: id, path: outside })).ok).toBe(true);
+      const sent = await callRpc<{ warnings?: readonly string[]; remote: { sessionId: string } }>(srcDaemon.url, srcAuth, 'session.handoff', {
+        sessionId: id, targetUrl: dstDaemon.url, targetBearerToken, targetProjectId: dstProj.id, version: 2, markReadOnly: false,
+      });
+      expect(sent.ok).toBe(true);
+      expect(dstDaemon.sink.listSessionWorkspaces(sent.result!.remote.sessionId).filter((w) => w.role === 'attached').map((w) => w.path)).toEqual([...attached]);
+      expect(sent.result?.warnings?.some((w) => w.includes('is not attached'))).toBe(attached.length === 0);
+    }
   });
 
   test('git.checkpoint.restore and session.restoreCheckpoint work for subdirectory projects and attached writable repos (and reject read-only repos)', async () => {
@@ -473,7 +490,7 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
       forceFilesystemOnly: true,
     });
     expect(restoreRoRes.ok).toBe(false);
-    expect(restoreRoRes.error).toMatch(/Forbidden/i);
+    expect(restoreRoRes.error).toBe('The chat doesn\'t work in that folder.');
   });
 
   test('Discard Preserved Worktree after session.delete actually removes worktree & branch on disk, and fails loudly on invalid/missing targets', async () => {

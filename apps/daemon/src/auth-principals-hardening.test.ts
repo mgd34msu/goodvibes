@@ -107,7 +107,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
         requestPrincipalStorage.run(devicePrincipal, () =>
           handlers.get('contracts.create')!({ projectPath: '/tmp/outside-unregistered' }),
         ),
-      ).rejects.toThrow(/Forbidden/i);
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     } finally {
       sink.close();
       rmSync(wsDir, { recursive: true, force: true });
@@ -131,7 +131,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
       };
       const { assertContainedInRegisteredProject } = createWorkspaceContainmentTools(sink);
       const nameless = (): ExportRedactionContext => ({ userName: 'alice', homeDirectory: join(base, 'alice') });
-      const signIn: AuthPrincipal = { kind: 'user', userId: 'u1', role: 'editor', workspaceIds: [project.id] };
+      const signIn: AuthPrincipal = { kind: 'user', userId: 'u1', role: 'editor', workspaceIds: [project.id], authSource: 'oidc' };
       const phone: AuthPrincipal = { kind: 'device', deviceId: 'dev_phone', scopes: ['session:read', 'session:write'] };
       for (const principal of [signIn, phone]) {
         registerPrincipalRedactionProvider(principal, nameless);
@@ -143,7 +143,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
       }
       const asSignIn = (folder: string) => (): string => requestPrincipalStorage.run(signIn, () => assertContainedInRegisteredProject(folder));
       for (const folder of [`[workspace]/${twin.id}/api`, '[workspace]/api', other, `[workspace]/${project.id}/api/../../old/api`]) {
-        expect(asSignIn(folder)).toThrow('Forbidden');
+        expect(asSignIn(folder)).toThrow('in none of the projects');
       }
     } finally {
       sink.close();

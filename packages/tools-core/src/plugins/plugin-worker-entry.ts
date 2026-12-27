@@ -171,10 +171,14 @@ function callMainSync(req: SyncBridgeOp): unknown {
   return parsed.value;
 }
 
-function callMainAsync<T>(req: AsyncHostCallPayload, handedOver?: ArrayBuffer[]): Promise<T> {
+/** `over` is aborted when the plugin doesn't wait for this any more. */
+function callMainAsync<T>(req: AsyncHostCallPayload, handedOver?: ArrayBuffer[], over?: AbortSignal): Promise<T> {
   const callId = nextAsyncCallId++;
   const parentCallId = activeVmCallIdStore.getStore();
   const workspaceRoot = resolveWorkerWorkspaceRoot();
+  over?.addEventListener('abort', () => {
+    if (pendingAsyncHostCalls.has(callId)) post({ type: 'host-async-over', callId });
+  }, { once: true });
   return new Promise<T>((resolve, reject) => {
     pendingAsyncHostCalls.set(callId, {
       resolve: (val) => resolve(val as T),
@@ -600,20 +604,20 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
         },
         ...(opts.hasUiSelect
           ? {
-              select: (prompt, choices) =>
-                callMainAsync<string | undefined>({ op: 'uiSelect', prompt, choices }),
+              select: (prompt, choices, { signal }) =>
+                callMainAsync<string | undefined>({ op: 'uiSelect', prompt, choices }, undefined, signal),
             }
           : {}),
         ...(opts.hasUiConfirm
           ? {
-              confirm: (prompt) =>
-                callMainAsync<boolean>({ op: 'uiConfirm', prompt }),
+              confirm: (prompt, { signal }) =>
+                callMainAsync<boolean | undefined>({ op: 'uiConfirm', prompt }, undefined, signal),
             }
           : {}),
         ...(opts.hasUiInput
           ? {
-              input: (prompt) =>
-                callMainAsync<string | undefined>({ op: 'uiInput', prompt }),
+              input: (prompt, { signal }) =>
+                callMainAsync<string | undefined>({ op: 'uiInput', prompt }, undefined, signal),
             }
           : {}),
       },
@@ -637,7 +641,6 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
         return typeof res === 'string' ? res : (opts.workspaceRoot ?? '');
       },
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      ...(opts.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: opts.uiPromptWaitTimeoutMs } : {}),
       ...(opts.memoryBytes !== undefined ? { memoryBytes: opts.memoryBytes } : {}),
       ...(opts.snapshot !== undefined ? { snapshot: opts.snapshot } : {}),
       ...(opts.bundle !== undefined ? { bundle: opts.bundle } : {}),

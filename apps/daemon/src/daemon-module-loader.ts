@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { reminderText } from '@goodvibes/client-runtime';
 import {
   defineModule,
+  noSuchChat,
+  notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
   type GoodVibesModule,
@@ -59,6 +62,7 @@ import {
   requestTransportStorage,
   sanitizeGitRpcOutputForPrincipal,
   toPrincipalKey,
+  whyNot,
   withKeyedLock,
   type DaemonAuthManager,
   type SessionScopeLookup,
@@ -99,6 +103,7 @@ import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
+import { whyNotIdle } from './turn-driver.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -243,24 +248,15 @@ export function createContractWorktreeTools(deps: {
     mergeWorktree: async (input) => {
       if (input.expectedHeadSha !== undefined) {
         const expectedSha = input.expectedHeadSha.trim().toLowerCase();
-        if (!/^[0-9a-f]{7,64}$/.test(expectedSha)) {
-          return {
-            ok: false,
-            conflicted: false,
-            conflictFiles: [],
-            error: `Invalid expectedHeadSha for branch "${input.branchName}"`,
-          };
-        }
         const revRes = await execHardenedGit(input.projectPath, ['rev-parse', '--verify', `${input.branchName}^{commit}`], {
           requireOsContainment: requireGitOsContainment,
         });
-        const actualSha = revRes.ok ? revRes.stdout.trim().toLowerCase() : '';
-        if (!actualSha || actualSha !== expectedSha) {
+        if (!expectedSha || !revRes.ok || revRes.stdout.trim().toLowerCase() !== expectedSha) {
           return {
             ok: false,
             conflicted: false,
             conflictFiles: [],
-            error: `Branch "${input.branchName}" HEAD SHA mismatch before merge (expected ${expectedSha}, got ${actualSha || 'unresolvable'})`,
+            error: `The branch ${input.branchName} changed after its check. Check it again, then take it.`,
           };
         }
       }
@@ -292,11 +288,11 @@ export function createContractWorktreeTools(deps: {
         const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
         const safeWorktreePath = assertSafeWorkspaceDir(input.worktreePath, 'worktreePath');
         if (safeWorktreePath === safeProjectPath) {
-          return { valid: false, reason: 'Worktree path cannot be the main repository root' };
+          return { valid: false, reason: 'That is the folder of the project, not a worktree of it.' };
         }
         // Whether it is one of this project is seen in the list below.
         if (!isMarkedProductWorktree(safeWorktreePath)) {
-          return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
+          return { valid: false, reason: 'GoodVibes didn\'t make this worktree.' };
         }
         const worktrees = await listWorktrees(safeProjectPath, {
           requireOsContainment: requireGitOsContainment,
@@ -310,7 +306,7 @@ export function createContractWorktreeTools(deps: {
           }
         });
         if (!matched || !matched.markedByProduct) {
-          return { valid: false, reason: 'Worktree is not a registered GoodVibes-managed worktree of the project' };
+          return { valid: false, reason: 'This is no worktree of the project that GoodVibes made.' };
         }
         const wtStatus = await getGitStatus(safeWorktreePath, {
           requireOsContainment: requireGitOsContainment,
@@ -333,10 +329,10 @@ export function createContractWorktreeTools(deps: {
           ...(!valid
             ? {
                 reason: !branchMatches
-                  ? `Branch mismatch: expected "${matched.branch}", got "${input.branchName}"`
+                  ? `Its worktree is not on the branch ${input.branchName} any more.`
                   : !shaMatches
-                    ? `Worktree HEAD SHA mismatch between list (${matched.headSha}) and status (${wtStatus.headSha})`
-                    : 'Worktree has no committed HEAD SHA',
+                    ? 'Its worktree changed while it was checked. Check it again.'
+                    : 'Its worktree has no commit yet.',
               }
             : {}),
         };
@@ -523,7 +519,7 @@ export function populateOptInCatalog(deps: {
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;
-  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
   messageSharing?.addTaker(() => mailNotices);
 
@@ -701,7 +697,7 @@ export function populateOptInCatalog(deps: {
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     onWorkflowRunRead: turnPipeline.noteRunRead,
     isReplyInterrupted: (sessionId) => engine.isTurnInterrupted(sessionId),
-    whileOthersWork: (sessionId, wait) => engine.whileOthersWork(sessionId, wait),
+    whileOthersWork: (sessionId, wait) => daemonCtx.sessionWaits.whileWorkflowRuns(sessionId, () => engine.whileOthersWork(sessionId, wait)),
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
@@ -779,6 +775,7 @@ export function populateOptInCatalog(deps: {
     },
     isIdle: isDaemonIdle,
     onObserveReady: (svc) => { live.observeService = svc; },
+    noticeHooks: daemonCtx.deviceNotices,
     onRemoteAccessReady: (svc) => {
       live.remoteAccessService = svc;
       if (live.relayReachabilityController) {
@@ -791,6 +788,8 @@ export function populateOptInCatalog(deps: {
         auth.disconnectSseDevice(undefined, 'device');
         auth.severRevokedRelayPipes('module-disabled');
       } else {
+        // Only then it can be said whether what a notification tells about is still so.
+        void daemonCtx.whenToolsReady([]).then(() => svc.resumeNotices()).catch(() => {});
         setRelayReachabilityController(createRelayReachabilityForService(svc));
         authoritySync.applyClusterStateToLocal();
         authoritySync.syncClusterDevices();
@@ -1059,6 +1058,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: 'Memories put in order',
         body: formatted,
+        about: 'memories',
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1085,21 +1085,17 @@ export function populateOptInCatalog(deps: {
       return () => live.secretListeners.delete(listener);
     },
     messageSharing,
-    onOccasionDue: (due) => {
-      if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
-      const lines = due.map(({ title, month, day, daysUntil, cadenceStage }) => {
-        const date = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }).format(Date.UTC(2024, month - 1, day));
-        const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days, on ${date}`;
-        const gift = cadenceStage === 'plan_gift' ? ' Time to think of a gift.' : cadenceStage === 'order_gift' ? ' Time to get the gift.' : '';
-        return `${title} is ${when}.${gift}`;
-      });
+    onOccasionDue: (due, reminders) => {
+      if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
-        body: lines.join(' '),
+        body: due.map(reminderText).join(' '),
         data: { kind: 'occasion-due' },
+        about: `dates:${reminders}`,
         requiredAnyScopes: ['admin'],
       });
     },
+    onDateReminders: (reminders) => { live.dateReminders = reminders; },
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
       if (currentTransport) {
@@ -1119,24 +1115,28 @@ export function populateOptInCatalog(deps: {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked more often than you set',
           body: alert.breaches.map((b) => `${b.budget}: ${b.actual} instead of at most ${b.maximum}`).join('; '),
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
         channelBridge.dispatchScopedPush({
           title: 'Not all decisions could be counted',
           body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'The decisions could not be counted',
           body: `The record of them can't be read (${alert.reason}).`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked less again',
           body: 'It is back within what you set.',
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       }
@@ -1309,9 +1309,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                 riskClass: 'admin',
                 handler: async (input) => {
                   const caller = requestPrincipalStorage.getStore();
-                  if (caller && !isAdminPrincipal(caller)) {
-                    throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for git.checkpoint.restore`);
-                  }
+                  if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
                   const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
                   const cp = rec?.['checkpoint'] && typeof rec['checkpoint'] === 'object'
                     ? (rec['checkpoint'] as Record<string, unknown>)
@@ -1325,12 +1323,8 @@ export async function registerCoreAndBuiltinModules(deps: {
                   }
                   return withKeyedLock(sessionMutationLocks, sessionId, async () => {
                     const sess = sink.getSession(sessionId);
-                    if (!sess) {
-                      throw new Error(`Session not found: ${sessionId}`);
-                    }
-                    if (sess.status !== 'idle' || sess.activeTurnId) {
-                      throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
-                    }
+                    if (!sess) throw noSuchChat();
+                    if (sess.status !== 'idle' || sess.activeTurnId) throw new Error(whyNotIdle(sess));
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
@@ -1339,27 +1333,23 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
                     ]);
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
-                    if (requestedDirs.length === 0) {
-                      throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);
-                    }
+                    if (requestedDirs.length === 0) throw notAllowed('The chat doesn\'t work in that folder.');
                     const trackedCp = sink.listCheckpoints(sessionId).find(
                       (c) => c.id === checkpointId && c.sessionId === sessionId && c.commitSha.toLowerCase() === commitSha,
                     );
                     if (!trackedCp) {
-                      throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
+                      throw new Error('This chat has no such checkpoint.');
                     }
                     const checkpointDirs = trackedCp.repoPath
                       ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
                       : requestedDirs;
                     if (checkpointDirs.length === 0) {
-                      throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
+                      throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${trackedCp.repoPath ?? rawCwd}`);
                     }
                     const restoreDirs = checkpointDirs.filter((dir) => requestedDirs.some(
                       (asked) => asked === dir || asked.startsWith(`${dir}/`) || dir.startsWith(`${asked}/`),
                     ));
-                    if (restoreDirs.length === 0) {
-                      throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
-                    }
+                    if (restoreDirs.length === 0) throw notAllowed('This checkpoint is of another folder.');
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
                       typeof rec?.['rollbackTurns'] === 'number'

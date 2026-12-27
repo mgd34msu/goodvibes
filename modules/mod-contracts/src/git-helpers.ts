@@ -20,6 +20,23 @@ import {
   type AttestedArtifact,
   type WorkspaceArtifactProof,
 } from './evidence.ts';
+import {
+  gitFailed,
+  hashWithoutFile,
+  NO_FILES,
+  NO_REPOSITORY,
+  noHash,
+  noPlainFile,
+  NOT_COMMITTED,
+  onOtherBranch,
+  otherContent,
+  outsideOfFolder,
+  tooManyFiles,
+  twoHashes,
+} from './words.ts';
+
+const noCommit = ({ stderr, stdout }: { readonly stderr: string; readonly stdout: string }): string =>
+  gitFailed('find a commit in its worktree', (stderr || stdout).trim() || 'there is none');
 
 export function isSafeGitBranchName(branchName: string): boolean {
   const trimmed = branchName.trim();
@@ -179,7 +196,7 @@ export async function verifyGitHeadArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'empty-touched-paths',
-      reason: 'At least one touched artifact path is required for execution proof',
+      reason: NO_FILES,
     };
   }
   if (new Set(wanted.map((w) => w.gitPath ?? w.rawPath)).size > MAX_PROOF_PATHS) {
@@ -187,7 +204,7 @@ export async function verifyGitHeadArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'too-many-paths',
-      reason: `Touched artifact paths exceed maximum allowed count (${MAX_PROOF_PATHS})`,
+      reason: tooManyFiles(MAX_PROOF_PATHS),
     };
   }
   if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
@@ -195,7 +212,7 @@ export async function verifyGitHeadArtifacts(
       verified: false,
       artifacts: [],
       failureCode: 'too-many-paths',
-      reason: `expectedDigests exceeds maximum allowed count (${MAX_PROOF_PATHS})`,
+      reason: tooManyFiles(MAX_PROOF_PATHS),
     };
   }
 
@@ -208,7 +225,7 @@ export async function verifyGitHeadArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'path-escape',
-          reason: `Invalid expectedDigests path: ${rawKey}`,
+          reason: outsideOfFolder(rawKey),
         };
       }
       if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
@@ -216,7 +233,7 @@ export async function verifyGitHeadArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Invalid expected digest for ${rawKey}: digest must be a non-empty string`,
+          reason: noHash(rawKey),
         };
       }
       const existing = canonicalExpectedDigests.get(canonicalRelKey);
@@ -225,7 +242,7 @@ export async function verifyGitHeadArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Conflicting expected digests for ${pathFromProject(projectFolder, canonicalRelKey)}`,
+          reason: twoHashes(pathFromProject(projectFolder, canonicalRelKey)),
         };
       }
       canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
@@ -241,7 +258,7 @@ export async function verifyGitHeadArtifacts(
     const committed = await listCommitted(safeWorktreePath, headSha, wanted.flatMap(({ gitPath }) => (gitPath ? [gitPath] : [])), requireOsContainment);
     for (const { rawPath, gitPath } of wanted) {
       if (!gitPath) {
-        failed = fail('path-escape', `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`);
+        failed = fail('path-escape', outsideOfFolder(rawPath));
         break;
       }
       const path = pathFromProject(projectFolder, gitPath);
@@ -252,7 +269,7 @@ export async function verifyGitHeadArtifacts(
       }
       const [mode, type, sha] = entry;
       if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) {
-        failed = fail('non-regular-file', `Committed artifact must be a regular git blob (got mode ${mode} type ${type}): ${path}`);
+        failed = fail('non-regular-file', noPlainFile(path));
         break;
       }
       files.set(gitPath, sha);
@@ -264,7 +281,7 @@ export async function verifyGitHeadArtifacts(
       const path = pathFromProject(projectFolder, gitPath);
       const expected = canonicalExpectedDigests.get(gitPath);
       if (expected !== undefined && expected.digest.toLowerCase() !== sha256) {
-        return fail('digest-mismatch', `Digest mismatch for committed blob ${path}: expected ${expected.digest}, got ${sha256}`);
+        return fail('digest-mismatch', otherContent(path, expected.digest, sha256));
       }
       artifacts.push({ path, sha256, sizeBytes, mtimeMs: 0 });
     }
@@ -279,7 +296,7 @@ export async function verifyGitHeadArtifacts(
         verified: false,
         artifacts,
         failureCode: 'missing-expected-digest-artifact',
-        reason: `Expected digest artifact was not referenced in touched paths: ${entry.rawKey}`,
+        reason: hashWithoutFile(entry.rawKey),
       };
     }
   }
@@ -289,7 +306,7 @@ export async function verifyGitHeadArtifacts(
 
 /** Of its submodules, Git compares only the commits: it would run what the settings of a submodule say to look at its files. */
 const STATUS_ARGS = ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=dirty', '-z'] as const;
-const HIDDEN_FROM_STATUS = 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly';
+const HIDDEN_FROM_STATUS = 'Files in its worktree are marked for Git as skip-worktree or assume-unchanged, so their changes do not show. Take the marks away and commit.';
 
 /**
  * Why the files of an attempt can't be taken for what its commit says, or undefined. `marked` is what `listMarkedFiles`
@@ -366,7 +383,7 @@ export async function inspectGitWorktreeState(
     return {
       isGitRepo: false,
       clean: false,
-      reason: 'Worktree is missing .git metadata',
+      reason: NO_REPOSITORY,
     };
   }
   let headRes;
@@ -387,19 +404,15 @@ export async function inspectGitWorktreeState(
     return {
       isGitRepo: true,
       clean: false,
-      reason: `Hardened git worktree inspection rejected: ${detail}`,
+      reason: gitFailed('read its worktree', detail),
     };
   }
   const headSha = headRes.stdout.trim();
   if (!headRes.ok || !isValidGitCommitSha(headSha)) {
-    return {
-      isGitRepo: true,
-      clean: false,
-      reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
-    };
+    return { isGitRepo: true, clean: false, reason: noCommit(headRes) };
   }
   if (!statusRes.ok) {
-    return { isGitRepo: true, clean: false, headSha, reason: `Failed to verify clean worktree status: ${statusRes.stderr.trim()}` };
+    return { isGitRepo: true, clean: false, headSha, reason: gitFailed('say what changed in its worktree', statusRes.stderr.trim()) };
   }
   const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { isGitRepo: true, clean: false, headSha, reason: hidden };
@@ -412,7 +425,7 @@ export async function inspectGitWorktreeState(
       clean: false,
       headSha,
       ...(branch ? { branch } : {}),
-      reason: 'Worktree has uncommitted or untracked changes; commit all changes on the branch before verification or merge',
+      reason: NOT_COMMITTED,
     };
   }
   let changeInSubmodule: string | undefined;
@@ -449,7 +462,7 @@ export async function autoCommitContractWorktree(
   | { readonly ok: false; readonly reason: string }
 > {
   if (!existsSync(join(safeWorktreePath, '.git'))) {
-    return { ok: false, reason: 'Worktree is missing .git metadata' };
+    return { ok: false, reason: NO_REPOSITORY };
   }
   let headRes;
   let statusRes;
@@ -468,29 +481,17 @@ export async function autoCommitContractWorktree(
     const detail = err instanceof GitHardeningError
       ? err.message
       : (err instanceof Error ? err.message : String(err));
-    return { ok: false, reason: `Hardened git worktree inspection rejected: ${detail}` };
+    return { ok: false, reason: gitFailed('read its worktree', detail) };
   }
   const headSha = headRes.stdout.trim();
-  if (!headRes.ok || !isValidGitCommitSha(headSha)) {
-    return {
-      ok: false,
-      reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
-    };
-  }
-  if (!statusRes.ok) {
-    return { ok: false, reason: `Failed to inspect worktree status before auto-commit: ${statusRes.stderr.trim()}` };
-  }
+  if (!headRes.ok || !isValidGitCommitSha(headSha)) return { ok: false, reason: noCommit(headRes) };
+  if (!statusRes.ok) return { ok: false, reason: gitFailed('say what changed in its worktree', statusRes.stderr.trim()) };
   const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { ok: false, reason: hidden };
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
-  if (!branch) {
-    return { ok: false, reason: `Worktree HEAD is detached (expected branch ${expectedBranch})` };
-  }
-  if (branch !== expectedBranch) {
-    return { ok: false, reason: `Worktree branch mismatch (expected ${expectedBranch}, got ${branch})` };
-  }
+  if (branch !== expectedBranch) return { ok: false, reason: onOtherBranch(expectedBranch, branch) };
   if (!unmergedRes.ok || unmergedRes.stdout.length > 0) {
-    return { ok: false, reason: 'Worktree has unmerged conflict entries; resolve conflicts before verification' };
+    return { ok: false, reason: 'Its worktree has merge conflicts that are not solved yet.' };
   }
   if (statusRes.stdout.length === 0) {
     return { ok: true, committed: false, headSha };
@@ -502,7 +503,7 @@ export async function autoCommitContractWorktree(
     try {
       leftOut = await stageFiles(safeWorktreePath, ['.'], { requireOsContainment });
     } catch (err) {
-      return { ok: false, reason: `Failed to stage contract attempt changes: ${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, reason: gitFailed('take in its changes', err instanceof Error ? err.message : String(err)) };
     }
     const [nameRes, emailRes] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['config', '--get', 'user.name'], { requireOsContainment }),
@@ -526,22 +527,19 @@ export async function autoCommitContractWorktree(
     // With that left out there may be nothing to commit.
     if (leftOut !== undefined && (commitRes.ok || commitRes.exitCode === 1)) return { ok: false, reason: leftOut };
     if (!commitRes.ok) {
-      return {
-        ok: false,
-        reason: `Failed to auto-commit contract attempt changes: ${(commitRes.stderr || commitRes.stdout).trim() || 'git commit failed'}`,
-      };
+      return { ok: false, reason: gitFailed('commit its changes', (commitRes.stderr || commitRes.stdout).trim() || `it ended with ${commitRes.exitCode}`) };
     }
     const newHeadRes = await runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment });
     const newHeadSha = newHeadRes.stdout.trim();
     if (!newHeadRes.ok || !isValidGitCommitSha(newHeadSha)) {
-      return { ok: false, reason: 'Auto-commit succeeded but failed to resolve new HEAD commit SHA' };
+      return { ok: false, reason: noCommit(newHeadRes) };
     }
     return { ok: true, committed: true, headSha: newHeadSha };
   } catch (err) {
     const detail = err instanceof GitHardeningError
       ? err.message
       : (err instanceof Error ? err.message : String(err));
-    return { ok: false, reason: `Auto-commit failed: ${detail}` };
+    return { ok: false, reason: gitFailed('commit its changes', detail) };
   }
 }
 

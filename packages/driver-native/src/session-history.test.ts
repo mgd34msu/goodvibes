@@ -7,6 +7,7 @@ test('a session opened again goes on from the conversation it is given', async (
   const driver = new NativeAgentDriver({
     tools: new ToolRegistry(),
     env: { OPENAI_API_KEY: 'test-key-rebuild' },
+    dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { input?: Array<{ role: string; content: string }> };
       sentMessages.push(body.input ?? []);

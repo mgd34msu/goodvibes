@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { z } from 'zod';
-import type { EventEnvelope } from '@goodvibes/contracts';
+import { MAY_ONLY, type EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverSession } from '@goodvibes/driver-core';
 import { readSessionCeiling } from './auth-principals.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
@@ -358,7 +358,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
       permissionMode: 'plan',
     });
     expect(adminDevAttempt.status).toBe(403);
-    expect(adminDevAttempt.body.message ?? '').toMatch(/owner-only/i);
+    expect(adminDevAttempt.body.message ?? '').toBe(MAY_ONLY.onlyThere);
 
     const oidcAdminAttempt = await callRpc(
       daemon.url,
@@ -367,7 +367,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
       { sessionId: sid, permissionMode: 'plan' },
     );
     expect(oidcAdminAttempt.status).toBe(403);
-    expect(oidcAdminAttempt.body.message ?? '').toMatch(/owner-only/i);
+    expect(oidcAdminAttempt.body.message ?? '').toBe(MAY_ONLY.onlyThere);
 
     // 2. Owner calling session.setOverrides with `replace: true` + `permissionMode: 'yolo'` MUST preserve turnInputParty AND ceiling (<= jev-decides)
     const replaceWiden = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {

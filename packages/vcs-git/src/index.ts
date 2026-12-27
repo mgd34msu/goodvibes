@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, type WorktreeLoss } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, type ModuleContext, type WorktreeLoss } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   type CommitHookRun,
@@ -2050,7 +2050,20 @@ export function createVcsGitModule(options?: {
         'git.checkpoint.restore',
       ],
     },
-    setup(ctx) {
+    setup(given) {
+      const ctx: ModuleContext = {
+        ...given,
+        registerRpc: (rpc) => given.registerRpc(rpc.riskClass === 'read' ? rpc : {
+          ...rpc,
+          handler: async (input, call) => {
+            try {
+              return await rpc.handler(input, call);
+            } finally {
+              given.listChanged?.('git');
+            }
+          },
+        }),
+      };
       ctx.registerRpc({
         method: 'git.status',
         riskClass: 'read',

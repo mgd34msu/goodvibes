@@ -1261,7 +1261,8 @@ describe('MCP clients, OAuth refresh/DCR, elicitation, and pinning hardening', (
     expect(() => new McpHttpSseClient({ id: 'bad:id', url: 'https://example.com/sse', cwd: process.cwd() })).toThrow();
     expect(() => new McpStdioPluginClient({ id: 'bad:id', command: ['echo'], cwd: process.cwd() })).toThrow();
 
-    // Reject non-string description / non-object inputSchema from remote tools/list
+    // A tool that can't be used is left out, and the others are used.
+    const deep = JSON.parse(`${'{"a":'.repeat(80)}1${'}'.repeat(80)}`) as unknown;
     const badMetaClient = new McpHttpClient(
       { id: 'bad-meta', url: 'https://mcp.example.com/mcp', cwd: process.cwd() },
       (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -1273,7 +1274,18 @@ describe('MCP clients, OAuth refresh/DCR, elicitation, and pinning hardening', (
           return Response.json({
             jsonrpc: '2.0',
             id: body.id,
-            result: { tools: [{ name: 'ok_tool', description: 12345, inputSchema: 'not-an-object' }] },
+            result: {
+              tools: [
+                { name: 'good', description: null, inputSchema: { type: 'object' }, annotations: null, title: 7 },
+                { name: 'bad:name' },
+                { name: '__proto__' },
+                { name: 'no_text', description: 12345 },
+                { name: 'no_input', inputSchema: 'not-an-object' },
+                { name: 'deep', inputSchema: deep },
+                { description: 'nameless' },
+                { name: 'good', description: 'Another one' },
+              ],
+            },
           });
         }
         return new Response(null, { status: 202 });
@@ -1281,7 +1293,9 @@ describe('MCP clients, OAuth refresh/DCR, elicitation, and pinning hardening', (
     );
     try {
       await badMetaClient.start();
-      await expect(badMetaClient.listTools()).rejects.toThrow(/description|inputSchema/i);
+      expect((await badMetaClient.listTools()).map((tool) => tool.name)).toEqual(['mcp:bad-meta:good']);
+      expect(badMetaClient.getOfferedTools()).toEqual([{ name: 'good', inputSchema: { type: 'object' } }]);
+      expect(badMetaClient.getLeftOutTools().map((tool) => tool.name)).toEqual(['bad:name', '__proto__', 'no_text', 'no_input', 'deep', undefined, 'good']);
     } finally {
       await badMetaClient.stop();
     }

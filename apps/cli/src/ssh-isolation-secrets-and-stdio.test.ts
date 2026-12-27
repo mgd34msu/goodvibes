@@ -292,26 +292,33 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
     // 1. Unit proof of bounded chunked line reader
     const stream = new PassThrough();
     const lines: string[] = [];
-    const oversized: number[] = [];
+    const refused: Array<string | number | null> = [];
     let closed = false;
     createBoundedStdioLineReader(stream, {
       maxLineChars: 32,
       onLine: (l) => lines.push(l),
-      onOversizedLine: (limit) => oversized.push(limit),
+      onOversizedLine: (id) => refused.push(id),
       onClose: () => { closed = true; },
     });
-    // Send 100 bytes across chunks with no newline — must trigger oversized immediately and discard until \n
-    stream.write('a'.repeat(20));
-    stream.write('b'.repeat(20));
-    stream.write('c'.repeat(60));
-    expect(oversized).toEqual([32]);
-    // Finish the oversized line and follow with a valid JSON-RPC line
-    stream.write('\n{"ok":true}\n');
+    const text = 'x'.repeat(10_000);
+    const tooLong = [
+      { jsonrpc: '2.0', id: 7, method: 'session/prompt', params: { id: 1, text } },
+      { method: 'tools/call', params: { id: 2, text }, jsonrpc: '2.0', id: 'last "one"' },
+      { jsonrpc: '2.0', method: 'notifications/progress', params: { text, id: 3 } },
+      { jsonrpc: '2.0', id: 9, result: { text } },
+    ];
+    for (const message of tooLong) {
+      const line = `${JSON.stringify(message)}\n`;
+      stream.write(line.slice(0, 20));
+      stream.write(line.slice(20, 9_000));
+      stream.write(line.slice(9_000));
+      stream.write('{"ok":true}\n');
+    }
     stream.end();
     await flushMicrotasks();
     expect(closed).toBe(true);
-    expect(oversized).toEqual([32]);
-    expect(lines).toEqual(['{"ok":true}']);
+    expect(refused).toEqual([7, 'last "one"', null, null]);
+    expect(lines).toEqual(tooLong.map(() => '{"ok":true}'));
 
     // 2. Live handleMcpServeCommand proof: oversized line returns -32600, subsequent ping works,
     //    and EOF while a long-running exec tool is in flight aborts promptly without hanging!

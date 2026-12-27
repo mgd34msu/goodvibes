@@ -946,7 +946,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         };
         ws.onerror = () => reject(new Error('WS error'));
       });
-      expect(wsFrames.some((f) => f['kind'] === 'error' && String(f['message'] ?? '').match(/lacks admin scope/i))).toBe(true);
+      expect(wsFrames.some((f) => f['kind'] === 'error' && String(f['message'] ?? '').match(/may only/))).toBe(true);
       expect(JSON.stringify(wsFrames)).not.toContain('TOP_SECRET_OWNER_TERMINAL_OUTPUT');
     } finally {
       if (savedGitlabBase === undefined) delete process.env['GITLAB_API_BASE'];

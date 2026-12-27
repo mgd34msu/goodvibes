@@ -21,13 +21,13 @@ import {
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
+import { pluginMessageIn } from '@goodvibes/contracts/plugin-screen';
 import {
   ClientStore,
   useConnectionState,
   useLastError,
 } from '../lib/client-store.ts';
 import type { ClusterNodeRouteEntry } from '../lib/cluster-routes.ts';
-import type { PluginPromptItem } from '../components/Overlays.tsx';
 import {
   bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
@@ -44,14 +44,7 @@ import { aboutToChange } from '../lib/click-place.ts';
 import { forgetDeletedDraft } from '../lib/kept-drafts.ts';
 import { loadPart, noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
-import {
-  applyPluginStatusUpdate,
-  applyPluginWidgetUpdate,
-  clearPluginUiState,
-  parsePluginNotifyEvent,
-  type PluginStatusEntry,
-  type PluginWidgetEntry,
-} from '../lib/plugin-ui-state.ts';
+import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import {
   ANOTHER_COMPUTER,
   askPageAddress,
@@ -141,12 +134,10 @@ export interface UseClientPoolParams {
   readonly setActiveEnvId: Dispatch<SetStateAction<string>>;
   readonly setHostEpoch: Dispatch<SetStateAction<number>>;
   readonly recentlyCreatedSessionRef: RefObject<{ readonly id: string; readonly hostEpoch: number } | null>;
-  readonly prevApprovalsRef: RefObject<number>;
   readonly initialPairPendingRef: RefObject<boolean>;
   readonly pendingPair: PendingPairInfo | null;
   readonly setPendingPair: Dispatch<SetStateAction<PendingPairInfo | null>>;
   readonly setBlockedExternalNotice: Dispatch<SetStateAction<ResolvedDaemonConnection['blockedExternalWs']>>;
-  readonly setPluginPromptQueue: Dispatch<SetStateAction<readonly PluginPromptItem[]>>;
   readonly requestGlobalStepUpAssertion: AskForPasskey;
   readonly cancelAllGlobalStepUps: () => void;
   readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
@@ -171,8 +162,6 @@ export interface UseClientPoolResult {
   readonly clientOfMachine: (envId: string) => GoodVibesClient | null;
   readonly signedOut: boolean;
   readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
-  readonly pluginStatuses: readonly PluginStatusEntry[];
-  readonly pluginWidgets: readonly PluginWidgetEntry[];
   /** `shareLink`: a share link has let the page in. */
   readonly handleReconnect: (wsUrl: string, token: string, shareLink?: boolean) => void;
   readonly handleReconnectRelay: (
@@ -184,7 +173,8 @@ export interface UseClientPoolResult {
       readonly label?: string | undefined;
     },
   ) => void;
-  readonly handleSwitchPoolEnvironment: (envId: string) => void;
+  /** False when the page stays where it is, which is said on the screen then. */
+  readonly handleSwitchPoolEnvironment: (envId: string) => boolean;
   readonly ensurePool: () => MultiEnvironmentConnectionPool;
   /** Goes to a host by its id or name. False when the window stays where it is, which is said on the screen then. */
   readonly handleSwitchHost: (hostId: string) => Promise<boolean>;
@@ -251,12 +241,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
     setBlockedExternalNotice,
-    setPluginPromptQueue,
     requestGlobalStepUpAssertion,
     cancelAllGlobalStepUps,
     notify,
@@ -298,8 +286,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
   const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId]);
   const [signedOut, setSignedOut] = useState(false);
-  const [pluginStatuses, setPluginStatuses] = useState<readonly PluginStatusEntry[]>([]);
-  const [pluginWidgets, setPluginWidgets] = useState<readonly PluginWidgetEntry[]>([]);
   const [phoneNodeVersion, setPhoneNodeVersion] = useState(0);
   const [activePhoneExecutor, setActivePhoneExecutor] = useState<PhoneNodeExecutor | undefined>(undefined);
 
@@ -467,10 +453,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const nextEpoch = hostEpochRef.current;
     setHostEpoch(nextEpoch);
     onConnectResetUi({ isInitialBootstrapConnect, nextEpoch, envId });
-    if (!isInitialBootstrapConnect) {
-      setPluginStatuses([]);
-      setPluginWidgets([]);
-    }
     rawClientRef.current = rawClient;
     clientRef.current = client;
     activeConnectionTargetRef.current = {
@@ -728,48 +710,16 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
-      } else if (evType === 'plugin.changed' && rawEv?.['reason'] === 'ended') {
-        const isOthers = ({ pluginId }: { readonly pluginId: string }): boolean => pluginId !== rawEv['pluginId'];
-        setPluginStatuses((prev) => prev.filter(isOthers));
-        setPluginWidgets((prev) => prev.filter(isOthers));
-      } else if (evType === 'plugin.notify' && rawEv) {
-        const parsed = parsePluginNotifyEvent(rawEv);
-        if (parsed?.kind === 'status') {
-          setPluginStatuses((prev) => applyPluginStatusUpdate(prev, parsed));
-        } else if (parsed?.kind === 'widget') {
-          setPluginWidgets((prev) => applyPluginWidgetUpdate(prev, parsed));
-        } else if (parsed?.kind === 'notify') {
-          notify(`[${parsed.pluginId}] ${parsed.message}`, parsed.tone);
-        }
-      } else if (evType === 'plugin.prompt' && rawEv) {
-        const promptId = typeof rawEv['promptId'] === 'string' ? rawEv['promptId'].trim() : '';
-        const promptText = typeof rawEv['prompt'] === 'string' ? rawEv['prompt'] : '';
-        const rawKind = rawEv['kind'];
-        if (promptId && promptText.trim() && (rawKind === 'select' || rawKind === 'confirm' || rawKind === 'input')) {
-          const pluginId = typeof rawEv['pluginId'] === 'string' && rawEv['pluginId'].trim()
-            ? rawEv['pluginId'].trim()
-            : 'plugin';
-          const choices = rawKind === 'select' && Array.isArray(rawEv['choices'])
-            ? rawEv['choices'].filter((c): c is string => typeof c === 'string')
-            : undefined;
-          const nextItem: PluginPromptItem = {
-            promptId,
-            pluginId,
-            kind: rawKind,
-            prompt: promptText,
-            ...(choices ? { choices } : {}),
-          };
-          setPluginPromptQueue((prev) =>
-            prev.some((p) => p.promptId === promptId) ? prev : [...prev, nextItem],
-          );
-        }
+      } else {
+        const said = pluginMessageIn(env.event);
+        if (said) notify(`[${said.pluginId}] ${said.message.trim()}`, said.level === 'error' || said.level === 'success' ? said.level : 'info');
       }
     });
     return () => {
       cancelled = true;
       unsubEvents();
     };
-  }, [activeClientState, activeEnvId, clientRef, connection, notify, setPluginPromptQueue, signedOut, syncClusterRoutesToPool]);
+  }, [activeClientState, activeEnvId, clientRef, connection, notify, signedOut, syncClusterRoutesToPool]);
 
   // Resume previously activated environments in the pool when the browser tab wakes or regains
   // network connectivity (never dialing unsolicited sockets to idle background cluster nodes).
@@ -1061,9 +1011,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     if (!goesOn) {
       clearPluginUiState(activeEnvIdRef.current);
       onReconnectResetUi();
-      setPluginPromptQueue([]);
-      setPluginStatuses([]);
-      setPluginWidgets([]);
       clientStore.setState(createInitialClientState(), true);
       safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     }
@@ -1110,7 +1057,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     onReconnectResetUi,
     setBlockedExternalNotice,
     setPendingPair,
-    setPluginPromptQueue,
   ]);
 
   const handleReconnectRelay = useCallback((
@@ -1139,9 +1085,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice(undefined);
     clearPluginUiState(activeEnvIdRef.current);
     onReconnectResetUi();
-    setPluginPromptQueue([]);
-    setPluginStatuses([]);
-    setPluginWidgets([]);
     clientStore.setState(createInitialClientState(), true);
     safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     manualRemoteOverrideRef.current = true;
@@ -1174,7 +1117,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     onReconnectResetUi,
     setBlockedExternalNotice,
     setPendingPair,
-    setPluginPromptQueue,
   ]);
 
   /** Has every screen begin anew with this connection. */
@@ -1208,9 +1150,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     initialPairPendingRef.current = false;
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
-    setPluginPromptQueue([]);
-    setPluginStatuses([]);
-    setPluginWidgets([]);
     safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     clientStore.setClient(rawClient);
   }, [
@@ -1228,30 +1167,29 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice,
     setHostEpoch,
     setPendingPair,
-    setPluginPromptQueue,
   ]);
 
-  const handleSwitchPoolEnvironment = useCallback((envId: string) => {
+  const handleSwitchPoolEnvironment = useCallback((envId: string): boolean => {
     const pool = poolRef.current;
-    if (!pool || pool.isDisposed) return;
+    if (!pool || pool.isDisposed) return false;
     const rawClient = pool.getClient(envId);
     const records = pool.listEnvironments();
     const record = records.find((e) => e.environmentId === envId);
     const machine = listMachines(records, envId).find(({ environmentId }) => environmentId === envId);
     if (!rawClient || !record) {
       notify('This connection is not in the list any more. Connect to the computer again.', 'error');
-      return;
+      return false;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
       notify(`${machine?.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
-      return;
+      return false;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
     if (primaryRoute) {
       const validatedPrimary = validateDaemonWsUrl(primaryRoute.url);
       if (!validatedPrimary.ok) {
         notify(validatedPrimary.error, 'error');
-        return;
+        return false;
       }
       // Keep manualRemoteOverrideRef active for ANY secondary host (envId !== 'default') or
       // any non-default loopback port/URL, only clearing when returning to the default local daemon.
@@ -1288,13 +1226,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
+    return true;
   }, [activeEnvIdRef, beginAnew, notify]);
 
   const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
-    const goTo = (envId: string): true => {
-      if (rawClientRef.current === null || rawClientRef.current !== poolRef.current?.getClient(envId)) handleSwitchPoolEnvironment(envId);
-      return true;
-    };
+    const goTo = (envId: string): boolean =>
+      (rawClientRef.current !== null && rawClientRef.current === poolRef.current?.getClient(envId)) || handleSwitchPoolEnvironment(envId);
     try {
       if (isTauriDesktop()) {
         const { openChosenHost, readHosts } = await loadPart(() => import('../lib/desktop-hosts.ts'));
@@ -1386,7 +1323,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         clientRef.current = null;
         activeConnectionTargetRef.current = null;
         setActiveClientState(null);
-        prevApprovalsRef.current = 0;
         reconciledPushRef.current = false;
         return prevClient;
       },
@@ -1419,9 +1355,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         setPendingPair(null);
         setBlockedExternalNotice(undefined);
         onSignOutResetUi();
-        setPluginPromptQueue([]);
-        setPluginStatuses([]);
-        setPluginWidgets([]);
         clientStore.setState(createInitialClientState(), true);
       },
       onNotReached: () => notify('GoodVibes can’t be reached right now. Your sign-in ends there as soon as this browser reaches it again.', 'info'),
@@ -1445,7 +1378,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     initialPairPendingRef,
     notify,
     onSignOutResetUi,
-    prevApprovalsRef,
     rawClientRef,
     recentlyCreatedSessionRef,
     setActiveClientState,
@@ -1453,7 +1385,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice,
     setHostEpoch,
     setPendingPair,
-    setPluginPromptQueue,
   ]);
 
   const handleSignOut = useCallback(() => signOut(false), [signOut]);
@@ -1484,8 +1415,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientOfMachine,
     signedOut,
     activePhoneExecutor,
-    pluginStatuses,
-    pluginWidgets,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,

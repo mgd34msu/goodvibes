@@ -9,6 +9,7 @@ import { loadAhead } from '../lib/lazy-part.ts';
 import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { NewVersion } from './NewVersion.tsx';
+import { NoticeRoom } from './NoticeRoom.tsx';
 import { RefusedEntries } from './RefusedEntries.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
@@ -65,6 +66,7 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
   useEffect(() => { if (isConnected) keepParts(); }, [isConnected]);
   return (
     <>
+      <NoticeRoom />
       <Ending store={store} />
       <WaitingCalls store={store} onNotify={onNotify} />
       <RefusedEntries />

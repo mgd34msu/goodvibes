@@ -32,6 +32,7 @@ import {
   snapshotForConnection,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
+  whyNot,
   type ActiveLiveWsClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -487,6 +488,7 @@ export function createBunWebsocketHandler(
           outbox.goByReads();
         },
         loadsFilesLater: ws.data.loadsFilesLater,
+        keepsTexts: ws.data.wantsTextsOnce,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
         getPrincipalScope: () => toPrincipalIdempotencyScope(ws.data.principal),
@@ -499,13 +501,13 @@ export function createBunWebsocketHandler(
           const livePrincipal = ws.data.principal;
           if (!livePrincipal) return 'Unauthorized';
           if (isPeerPrincipal(livePrincipal) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
-            return 'Peer links cannot subscribe to restricted event domains';
+            return whyNot(livePrincipal);
           }
           if (
             isRestrictedDevicePrincipal(livePrincipal)
             && domains?.some((d) => RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d))
           ) {
-            return 'Device lacks admin scope to subscribe to restricted event domains';
+            return whyNot(livePrincipal);
           }
           return null;
         },
@@ -696,6 +698,14 @@ export function createBunWebsocketHandler(
           );
         },
       });
+      const { handlers, stream } = ws.data;
+      if (handlers && textsOnce && stream) {
+        const forgetStream = auth.eventStreams.add(principal, stream, (detail) => {
+          handlers.onLoads(detail.session.id, detail.cursor);
+          textsOnce.loads(detail);
+        });
+        ws.data.handlers = { ...handlers, onClose: () => { forgetStream(); handlers.onClose(); } };
+      }
     },
     message(ws, message) {
       const closeNow = (code: number, reason: string): void => {
@@ -794,6 +804,10 @@ export function createBunWebsocketHandler(
           ),
         );
       if (isSubscribeFrame) {
+        // Before anything else waits for this connection, so that it goes out whole however much it is.
+        const shown = ws.data.hasSubscribed ? undefined : daemon.pluginHost.screen.noteFor(livePrincipal, daemon.clockNow());
+        if (shown) ws.data.liveWsClient?.sendCustomEvent(shown);
+        ws.data.hasSubscribed = true;
         const prev = pendingSubscribeBySocket.get(ws.data);
         const next: Promise<void> = (prev ? prev.catch(() => {}) : Promise.resolve())
           .then(() => {

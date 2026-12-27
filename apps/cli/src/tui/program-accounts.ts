@@ -66,7 +66,7 @@ import { getActiveSession, type TuiSessionActions, type TuiSessionState } from '
 
 type AccountPage =
   | { readonly at: 'list' | 'agents' }
-  | { readonly at: 'account' | 'off' | 'reset' | 'variables' | 'models'; readonly account: ProgramRef }
+  | { readonly at: 'account' | 'off' | 'reset' | 'sign-out' | 'variables' | 'models'; readonly account: ProgramRef }
   | { readonly at: 'field'; readonly account: ProgramRef; readonly field: string }
   | { readonly at: 'variable' | 'new-variable'; readonly account: ProgramRef; readonly name: string }
   | { readonly at: 'model'; readonly account: ProgramRef; readonly model: string };
@@ -370,15 +370,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
         ? [{ id: 'sign-in', label: status.state === 'signed-in' ? 'Sign in with another account…' : 'Sign in…', decides: true, run: (visit: AccountsVisit) => visit.signIn(account) }]
         : []),
       ...(account.isOn && status?.canSignOut
-        ? [{
-            id: 'sign-out',
-            label: 'Sign out',
-            decides: true,
-            run: (visit: AccountsVisit) => visit.attempt(async () => {
-              await signOutOfProgram(visit.call, account);
-              await visit.readStatus(account);
-            }, `Signed out of ${account.name}.`),
-          }]
+        ? [{ id: 'sign-out', label: 'Sign out…', run: (visit: AccountsVisit) => visit.open({ at: 'sign-out', account }) }]
         : []),
       ...(account.isOn && account.canReadAgain
         ? [{ id: 'read-again', label: 'Read the password manager again', run: (visit: AccountsVisit) => visit.attempt(() => visit.read(true)) }]
@@ -389,6 +381,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
             id: 'project',
             label: `Use it in ${project.name}`,
             right: isAccountOn(account, project.id) ? 'on' : 'off',
+            decides: true,
             run: (visit: AccountsVisit) => visit.change(account, { project: { id: project.id, isOn: isAccountOn(account, project.id) ? false : null } }),
           }]
         : []),
@@ -427,6 +420,26 @@ function resetView(account: ProgramAccountSettings): View {
           await visit.read();
           visit.back();
         }, `${account.name} is back at its defaults.`),
+      },
+    ],
+  };
+}
+
+function signOutView(account: ProgramAccountSettings): View {
+  return {
+    title: `Sign out of ${account.name}?`,
+    lines: [{ text: 'Running conversations of this account stop. Their history stays.' }],
+    rows: [
+      { id: 'keep', label: 'Stay signed in', run: (visit) => visit.back() },
+      {
+        id: 'sign-out',
+        label: 'Sign out',
+        decides: true,
+        run: (visit) => visit.attempt(async () => {
+          await signOutOfProgram(visit.call, account);
+          await visit.readStatus(account);
+          visit.back();
+        }, `Signed out of ${account.name}.`),
       },
     ],
   };
@@ -569,7 +582,7 @@ function variableView(account: ProgramAccountSettings, name: string): View {
         run: (visit) => visit.edit(valueEditor(account, name, isSecret, isForOther ? '' : value)),
       },
       ...(!isStored && value !== undefined
-        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
+        ? [{ id: 'secret', label: 'Secret', right: isSecret ? 'yes' : 'no', decides: true, run: (visit: AccountsVisit) => visit.change(account, { variables: [{ name, isSecret: !isSecret }] }) }]
         : []),
       {
         id: 'remove',
@@ -736,6 +749,8 @@ function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
       return offView(account);
     case 'reset':
       return resetView(account);
+    case 'sign-out':
+      return signOutView(account);
     case 'variables':
       return variablesView(account);
     case 'variable':

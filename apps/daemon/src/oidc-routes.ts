@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   firstChars,
   isAtServerOf,
+  notAllowed,
   UserWorkspaceRoleSchema,
   type ModuleContext,
   type UserWorkspaceRole,
@@ -24,6 +25,7 @@ import {
   requestPrincipalStorage,
   securityHeaders,
   toPrincipalKey,
+  whyNot,
   type AuthPrincipal,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -630,9 +632,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       }).strict(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may configure OIDC SSO');
-        }
+        if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
         const prevCfg = readStoredConfig(daemon.sink);
         // No form shows these two: they stay as they are while they are not named.
         const {
@@ -741,9 +741,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may revoke OIDC users');
-        }
+        if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
         const { epoch } = revokeUserLocally(p.userId, p.reason);
         propagateUserRevocationToCluster(p.userId, p.reason ?? 'oidc-user-revoked');
         return {
@@ -764,9 +762,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       }).strict(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        if (caller && !isAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may unrevoke OIDC users');
-        }
+        if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
         const { epoch, wasRevoked, unrevokedAt } = unrevokeUserLocally(p.userId);
         let clusterRevoked = false;
         const cluster = daemon.live.clusterService;

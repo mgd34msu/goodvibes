@@ -1086,7 +1086,11 @@ export class CliMultiHostController {
 
   async switchHost(
     rawTarget: string,
-    opts?: { readonly token?: string | undefined },
+    opts?: {
+      readonly token?: string | undefined;
+      /** What must have worked over there before the terminal leaves the host it is on. */
+      readonly getReady?: ((client: GoodVibesClient, snapshot: ShellSnapshot) => Promise<void>) | undefined;
+    },
   ): Promise<CliHostSwitchResult> {
     const target = rawTarget.trim();
     if (!target) {
@@ -1113,11 +1117,6 @@ export class CliMultiHostController {
     let savedAccess: HostAccess | undefined;
 
     if (matchedEnv) {
-      if (matchedEnv.powerState === 'sleeping' || matchedEnv.powerState === 'offline') {
-        throw new Error(
-          `"${sanitizeDisplayText(matchedEnv.label ?? matchedEnv.environmentId)}" is ${matchedEnv.powerState === 'sleeping' ? 'asleep. Wake it first.' : 'off. Start it first.'}`,
-        );
-      }
       savedAccess = await this.accessOfSaved(matchedEnv.environmentId);
       const safeRoutes = savedAccess?.routes ?? matchedEnv.routes.filter((r) => normalizeDaemonWsUrl(r.url) !== null);
       if (safeRoutes.length === 0) {
@@ -1171,9 +1170,11 @@ export class CliMultiHostController {
     const needsNewClient = !isSameHost || ((opts?.token !== undefined || savedAccess !== undefined) && targetToken !== prevToken);
     const nextClient = needsNewClient ? this.createBoundClient(targetEnvId, targetRoutes, targetToken) : this.client;
 
+    let hasAnswered = false;
     try {
       await connectOrFail(nextClient, targetEnvId);
       const snapshot = await nextClient.call<ShellSnapshot>('shell.snapshot', {});
+      hasAnswered = true;
       if (opts?.token !== undefined || savedAccess !== undefined || !this.tokenByEnv.has(targetEnvId)) {
         this.tokenByEnv.set(targetEnvId, {
           token: targetToken,
@@ -1200,6 +1201,7 @@ export class CliMultiHostController {
         this.pool.setRoutes(targetEnvId, targetRoutes);
         this.pool.setPowerState(targetEnvId, 'online');
       }
+      await opts?.getReady?.(nextClient, snapshot);
       const { previous, ...switched } = this.goOnWith(targetEnvId, targetLabel, targetRoutes, nextClient, snapshot);
       if (needsNewClient) {
         try {
@@ -1222,7 +1224,12 @@ export class CliMultiHostController {
       const host = this.nameOf(targetEnvId, targetLabel, targetRoutes);
       const why = await whyNoConnection(err, host, { routes: targetRoutes, token: targetToken });
       if (why instanceof HostNotPairedError && why.removal && !isSameHost) await this.forgetRemoved(host, targetToken, why.removal.serviceId, false);
-      throw why instanceof HostNotPairedError ? why : new Error(whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why), { cause: err });
+      if (why instanceof HostNotPairedError) throw why;
+      // What the other computers have heard of it can be old, so it is only told when nobody answers there.
+      const said = whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why);
+      const lastHeard = hasAnswered ? undefined : matchedEnv?.powerState === 'sleeping' ? 'The last thing heard of it is that it sleeps. Wake it first.'
+        : matchedEnv?.powerState === 'offline' ? 'The last thing heard of it is that it is off. Start it first.' : undefined;
+      throw new Error(lastHeard ? `${said.replace(/\.?$/, '.')} ${lastHeard}` : said, { cause: err });
     }
   }
 

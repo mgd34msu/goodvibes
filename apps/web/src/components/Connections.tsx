@@ -18,6 +18,7 @@ import {
   connectionStateLine,
   hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
+  modelFromNowhere,
   typedModels,
   type Connection,
   type ConnectionCheck,
@@ -320,10 +321,12 @@ function ConnectionRow({ client, connection, onEdit, onRemove }: {
 export function Connections(props: {
   readonly client: GoodVibesClient;
   readonly state: Pick<ClientRuntimeState, 'connection' | 'connectionChanges'>;
+  /** The settings were opened for the provider of a chat's model, and it is none of those there are. */
+  readonly gone: string | undefined;
   readonly onNotify: Notify;
   readonly onChanged: () => void;
 }) {
-  const { client, state, onNotify, onChanged } = props;
+  const { client, state, gone, onNotify, onChanged } = props;
   const [list, setList] = useState<ConnectionList>();
   const { readings, read } = useReadings(client);
   const [edited, setEdited] = useState<Connection | 'new'>();
@@ -365,6 +368,12 @@ export function Connections(props: {
           onRemove={() => setRemoving(connection)}
         />
       ))}
+      {gone !== undefined && list && list.problem === undefined && !connections.some(({ id }) => id === gone) && (
+        <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }} data-row={gone}>
+          <span style={{ ...WARNING, flex: '1 1 200px' }}>{modelFromNowhere(gone)}</span>
+          <button type="button" className="gv-btn" onClick={() => setEdited('new')}><Plus size={12} /> Add it as a connection</button>
+        </div>
+      )}
       {edited && (
         <ConnectionForm
           client={client}

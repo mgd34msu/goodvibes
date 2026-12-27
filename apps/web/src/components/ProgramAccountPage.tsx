@@ -123,24 +123,23 @@ export function ProgramAccountPage(props: {
 
   return (
     <SignInDialogFrame title={account.name} onClose={close}>
-      {account.isOn ? (
+      {account.isOn && account.problem === undefined ? (
         <ProgramAccountCard
-          key={JSON.stringify([account.fields, account.storedFields, account.variables, account.problem])}
+          key={JSON.stringify([account.fields, account.storedFields, account.variables])}
           client={client}
           program={account}
           onNotify={onNotify}
           showsAbsent
           beginsWithSignIn={props.isNew}
           controls={<Switch label={`Use ${account.name}`} isOn onChange={props.onTurn} />}
-        >
-          <AccountProblem account={account} onReadAgain={() => void read(true)} />
-        </ProgramAccountCard>
+        />
       ) : (
         <div className="gv-card">
           <div className="gv-row-between">
-            <span>This program is off. No conversation can use it.</span>
-            <Switch label={`Use ${account.name}`} isOn={false} onChange={props.onTurn} />
+            <span>{account.isOn ? 'No conversation can use this program now.' : 'This program is off. No conversation can use it.'}</span>
+            <Switch label={`Use ${account.name}`} isOn={account.isOn} onChange={props.onTurn} />
           </div>
+          {account.isOn && <AccountProblem account={account} onReadAgain={() => void read(true)} />}
         </div>
       )}
       {account.isOn && project && (

@@ -23,12 +23,15 @@ import {
 import {
   accountNameProblem,
   accountStateLabel,
+  agentToAddAgain,
   fieldProblem,
   isAccountOn,
+  isAgentGone,
   isSigningIn,
   movedOrder,
   programAccountLine,
   programKey,
+  programOfKey,
   runningLine,
   sameProgram,
   SAVED_FOR_OTHER,
@@ -94,8 +97,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
-  /** The programs that were asked how they stand. */
-  readonly asked: Set<string>;
+  /** The programs that were asked how they stand, with what kept each from being used then. */
+  readonly asked: Map<string, string | undefined>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
@@ -146,7 +149,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
-    this.screen.asked.add(keyOf(account));
+    this.screen.asked.set(keyOf(account), this.accounts.find((known) => sameProgram(known, account))?.problem);
     const status = await loadProgramAccount(this.call, account, (read) => {
       this.screen.statuses.set(keyOf(account), read);
       this.actions.renderNow();
@@ -176,13 +179,14 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
-  /** Asks those that were added or turned on elsewhere. One that was removed is asked anew when it comes back. */
+  /** Asks those that were added, turned on or can be used again. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
     const { asked, statuses } = this.screen;
     const { accounts } = this;
-    const known = new Set(accounts.map(keyOf));
-    for (const key of [...asked]) {
-      if (known.has(key)) continue;
+    const known = new Map(accounts.map((account) => [keyOf(account), account]));
+    for (const [key, problem] of [...asked]) {
+      const now = known.get(key);
+      if (now && now.problem === problem) continue;
       asked.delete(key);
       statuses.delete(key);
     }
@@ -247,9 +251,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     const { screen } = this;
     this.load(this.read().then(() => {
       if (this.isOver()) return;
-      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === screen.wanted || (acpAgentId ?? driverId) === screen.wanted);
-      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) {
-        screen.selectedIndex = at;
+      const { wanted } = screen;
+      const at = this.accounts.findIndex(({ driverId, acpAgentId }) => driverId === wanted || (acpAgentId ?? driverId) === wanted);
+      const isGone = wanted !== undefined && !programOfKey(wanted) && isAgentGone({ driverId: 'acp', acpAgentId: wanted }, this.accounts);
+      if (isGone) this.say(agentToAddAgain(wanted));
+      if ((at > 0 || isGone) && screen.path.length === 1 && screen.selectedIndex === 0) {
+        // Behind the last program stands the row that adds one.
+        screen.selectedIndex = isGone ? this.accounts.length : at;
         screen.underSelection = undefined;
       }
       screen.wanted = undefined;
@@ -409,7 +417,8 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
   const project = tui.client.getState().projects.find(({ id }) => id === projectId);
   const lines: PageLine[] = account.isOn
     ? [
-        ...(status ? [{ text: [programAccountLine(status).replace(/\.$/, ''), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
+        // Of one that can't be used the status says no more than the problem below.
+        ...(status && !account.problem ? [{ text: [programAccountLine(status).replace(/\.$/, ''), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
         ...(limits.length > 0
           ? [{ text: `Limits: ${limits.map(({ label, usedPct }) => `${label} ${usedPct === undefined ? 'ok' : `${Math.round(usedPct)}% used`}`).join(', ')}` }]
           : []),
@@ -862,7 +871,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     path: [{ page: { at: 'list' }, selectedIndex: 0 }],
     selectedIndex: 0,
     statuses: new Map(),
-    asked: new Set(),
+    asked: new Map(),
     limits: new Map(),
     installs: new Map(),
     signIns: new Set(),

@@ -42,6 +42,7 @@ import {
   acpSelection,
   beforeQuestions,
   DRIVER_IDS,
+  isAgentGone,
   PROGRAM_NAMES,
   programKey,
   type ApprovalRecord,
@@ -1387,10 +1388,12 @@ export function ChatView(props: {
   }, [client, activeDriverId, activeSessionId, programAccounts]);
 
   /** In the settings: where the model of the chat comes from, or its program. */
-  const openProviderSettings = (): void =>
-    onOpenSettings('providers', activeDriverId === 'native' ? activeSession?.model?.split('/', 1)[0] : programKey(activeDriverId, program.acpAgentId));
+  const openProviderSettings = (): void => {
+    const [provider, model] = activeSession?.model?.split('/', 2) ?? [];
+    onOpenSettings('providers', activeDriverId === 'native' ? model && provider : programKey(activeDriverId, program.acpAgentId));
+  };
   const signInToProgram = (): void => {
-    if (activeDriverId === 'native') openProviderSettings();
+    if (activeDriverId === 'native' || isAgentGone(program, programAccounts ?? [program])) openProviderSettings();
     else setSignInTo(program);
   };
 
@@ -2481,7 +2484,7 @@ export function ChatView(props: {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={hasEverything ? () => setSignInTo(program) : undefined}
+            onSignIn={hasEverything ? signInToProgram : undefined}
           />
         </Suspense>
       )}

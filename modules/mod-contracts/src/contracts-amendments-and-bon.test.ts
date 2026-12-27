@@ -532,7 +532,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           attemptA: { summary: 'A' },
           attemptB: { summary: 'B' },
         }),
-      ).rejects.toThrow(/not found/i);
+      ).rejects.toMatchObject({ code: 'CONTRACT_NOT_FOUND' });
       await expect(
         rpcs.get('contracts.judgeGroup')!({
           contractId: cancelledC.id,
@@ -1751,7 +1751,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           decisionIds: [],
           receipt: { ok: true },
         }),
-      ).toThrow(/Contract not found: ctr_does_not_exist/);
+      ).toThrow('There is no such contract here.');
 
       // 2. Receipt is the same in the return value and in SQLite storage
       const c = eng.createContract({

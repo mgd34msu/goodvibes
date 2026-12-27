@@ -8,6 +8,7 @@ mod kept_dictations;
 #[cfg(target_os = "linux")]
 mod links;
 pub mod media;
+mod notifications;
 mod outside;
 pub mod preview_window;
 pub mod routes;
@@ -69,7 +70,6 @@ pub use window_state::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -152,14 +152,6 @@ fn computer_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
 }
 
-pub(crate) fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| format!("Spawn failed: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
 pub(crate) fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control() || *c == ' ')
@@ -197,49 +189,61 @@ async fn open_external_url(url: String) -> Result<(), String> {
 
 /// Every window tells of the same thing with the same `tag`, and the first one is shown.
 #[tauri::command]
-fn send_notification(title: String, body: String, tag: String) -> Result<(), String> {
+fn send_notification(app: tauri::AppHandle, window: tauri::WebviewWindow, note: Note) -> Result<(), String> {
     static SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    if !SHOWN.lock().map_err(|e| e.to_string())?.insert(tag) {
+    if !SHOWN.lock().map_err(|e| e.to_string())?.insert(note.tag.clone()) {
         return Ok(());
     }
-    let safe_title = sanitize_notification_text(&title, 120);
-    let safe_body = sanitize_notification_text(&body, 300);
-    if safe_title.is_empty() && safe_body.is_empty() {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = outside::command("notify-send");
-        cmd.args([
-            "--app-name=GoodVibes",
-            "--",
-            if safe_title.is_empty() {
-                "GoodVibes"
-            } else {
-                &safe_title
-            },
-            &safe_body,
-        ]);
-        let _ = spawn_and_reap(cmd);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Escape AppleScript double quotes and backslashes cleanly
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(&safe_body),
-            esc(if safe_title.is_empty() {
-                "GoodVibes"
-            } else {
-                &safe_title
-            })
-        );
-        let mut cmd = outside::command("osascript");
-        cmd.args(["-e", &script]);
-        let _ = spawn_and_reap(cmd);
-    }
+    let shown = app.state::<WindowHosts>().0.lock().map_err(|e| e.to_string())?.by_window.get(window.label()).cloned();
+    let from = window.label().to_string();
+    let in_one_line = |text: &str, max: usize| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown = sanitize_notification_text(&text, max);
+        if text.chars().count() > max { format!("{shown}…") } else { shown }
+    };
+    let (title, body) = (in_one_line(&note.title, 120), in_one_line(&note.body, 300));
+    let handle = app.clone();
+    notifications::show(&app, title, body, Box::new(move |token| open_note(&handle, &note, &from, shown, token)));
     Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Note {
+    title: String,
+    body: String,
+    tag: String,
+    /// The chat it is about.
+    session_id: String,
+    /// What a window on that computer shows when it is pressed.
+    route: String,
+}
+
+/// Shows what a notification is about in a window on that computer: one with that chat, the one that told of it, any other, or
+/// a new one.
+fn open_note(app: &tauri::AppHandle, note: &Note, from: &str, on: Option<ShownHost>, token: Option<String>) {
+    let host = on.as_ref().and_then(|on| on.host_id.as_deref());
+    let chat = format!("session/{}", note.session_id);
+    let label = app.state::<WindowHosts>().0.lock().ok().and_then(|shown| {
+        let is_there = |shown: &&ShownHost| shown.host_id.as_deref() == host && (host.is_some() || Some(&shown.label) == on.as_ref().map(|on| &on.label));
+        let mut there: Vec<_> = shown.by_window.iter().filter(|(_, shown)| is_there(shown)).collect();
+        there.sort_by_key(|(label, shown)| (shown.shows.as_deref() != Some(&chat), *label != from));
+        there.first().map(|(label, _)| label.to_string())
+    });
+    if let Some(win) = label.and_then(|label| app.get_webview_window(&label)) {
+        #[cfg(target_os = "linux")]
+        if let (Some(token), Ok(window)) = (token, win.gtk_window()) {
+            use gtk::prelude::GtkWindowExt;
+            window.set_startup_id(&token);
+        }
+        deliver_deep_link_to_window(&win, &note.route);
+        return;
+    }
+    let route = host.map_or_else(|| "#/chat".to_string(), |host| format!("#/host/{host}/{chat}"));
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = build_new_window(&handle, Some(&route));
+    });
 }
 
 /// What the first window shows. The others that open with it have their own place in their address.

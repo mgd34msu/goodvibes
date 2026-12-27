@@ -22,7 +22,8 @@ export async function tellOfApproval({ id, sessionId, summary }: ApprovalRecord,
   const title = 'GoodVibes Asks for Your Approval';
   const tag = `approval-${id}`;
   if (isTauriDesktop()) {
-    await invokeTauri<void>('send_notification', { title, body: summary, tag });
+    const route = `#/work?approvalId=${encodeURIComponent(id)}`;
+    await invokeTauri<void>('send_notification', { note: { title, body: summary, tag, sessionId, route } });
     return;
   }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;

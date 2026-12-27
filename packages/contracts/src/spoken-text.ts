@@ -2,9 +2,9 @@
  * What is said when a message is read aloud: its words, without the signs of Markdown. A link is said by its text, a
  * block of code is left out. Used by the web app for the voice of the browser and by mod-voice for every speech service.
  */
+import { codeFence, endsCode, type CodeFence } from './code-fence.ts';
 
 const PUNCTUATION_RE = /[\p{P}\p{S}]/u;
-const FENCE_RE = /^[ \t]*(?:```|~~~)/;
 const RULE_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$/;
 const QUOTE_RE = /^(?:[ \t]{0,3}>[ \t]?)+/;
 const LIST_ITEM_RE = /^[ \t]*(?:[-*+][ \t]+|(\d{1,9}[.)][ \t]+))(?:\[[ xX]\][ \t]+)?/;
@@ -69,15 +69,16 @@ function withoutKeys(text: string): string {
 
 /** Leaves out code and keys. A block of code without an end reaches to the end of the text. */
 function withoutCodeBlocks(text: string): string {
-  let isCode = false;
+  let fence: CodeFence | undefined;
   const lines: string[] = [];
   for (const line of text.split('\n')) {
-    if (FENCE_RE.test(line)) {
-      isCode = !isCode;
-      if (isCode) lines.push('(code omitted)');
-    } else if (!isCode) {
-      lines.push(line);
+    if (fence) {
+      const end = endsCode(line, fence);
+      if (end) fence = undefined;
+      if (end !== 'before') continue;
     }
+    fence = codeFence(line);
+    lines.push(fence ? `${fence.lead}(code omitted)` : line);
   }
   return withoutKeys(lines.join('\n'));
 }

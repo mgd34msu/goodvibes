@@ -12,6 +12,10 @@
       "types": "./src/board.ts",
       "default": "./src/board.ts"
     },
+    "./code-fence": {
+      "types": "./src/code-fence.ts",
+      "default": "./src/code-fence.ts"
+    },
     "./connections": {
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"

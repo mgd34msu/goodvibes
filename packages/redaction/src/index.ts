@@ -320,6 +320,8 @@ function shouldRedactSingleUrlUserinfo(scheme: string, userinfo: string): boolea
  */
 type Reading = 'text' | 'log' | 'model' | 'command';
 
+const ONLY_QUOTES_RE = /^["'`\\]*$/;
+
 function findSecretSpans(text: string, secretValues: readonly string[], reading: Reading): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
   // then merge overlapping/contained spans in a single pass so short exact secrets (e.g. "test",
@@ -328,8 +330,24 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const exactSpans = findKnownValues(text, secretValues);
 
   const patternSpans: RedactionSpan[] = [];
+  const scan = new TextScan(text, reading === 'log');
+  const code = reading === 'model' || reading === 'command' ? new ShellCode(scan) : undefined;
+  /** Adds what `collect` finds. In a command, each value ends where something begins that a shell runs. */
+  const add = (isWord: boolean, collect: (outSpans: RedactionSpan[]) => void): void => {
+    if (!code) return collect(patternSpans);
+    const found: RedactionSpan[] = [];
+    collect(found);
+    for (const span of found) {
+      const start = span.start + (span.quotePrefix === '`' ? 0 : span.quotePrefix?.length ?? 0);
+      let { end } = span;
+      if (reading === 'command') end = isWord ? code.endOfWord(start, end) : code.endOfText(start, end);
+      else if (isWord && span.quotePrefix === undefined) end = scan.endInQuotes(start, start, end);
+      const hidden = endSpanAt(text, span, end);
+      if (hidden) patternSpans.push(hidden);
+    }
+  };
   // 1. Embedded URL passwords (`user:pass@`) and single-token URL credentials (`<pat>@`)
-  collectUrlLoginSpans(text, patternSpans, shouldRedactSingleUrlUserinfo);
+  add(false, (out) => collectUrlLoginSpans(text, out, shouldRedactSingleUrlUserinfo));
 
   // 2. Issuer-prefixed credentials, PEM private keys, and JWTs
   collectIssuedTokenSpans(text, patternSpans);
@@ -343,23 +361,25 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  const scan = new TextScan(text, reading === 'log');
-  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
-  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
+  const endOfHeader = (nameStart: number, start: number, lineEnd: number): number => {
+    if (reading === 'text') return lineEnd;
+    const end = quotedHeaderEnd(text, nameStart, start, lineEnd);
+    if (!code || reading !== 'command') return end;
+    const endBeforeCode = code.endOfHeader(nameStart, start, end);
+    return ONLY_QUOTES_RE.test(text.slice(start, endBeforeCode)) ? start : endBeforeCode;
+  };
+  collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, endOfHeader, patternSpans);
+  collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, endOfHeader, patternSpans);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
-  collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
+  add(true, (out) => collectAssignmentSpans(scan, preKeyIntervals, out));
   // Where the name is not joined to the value: `<password>...</password>`, `mysql -p...`, `IDENTIFIED BY '...'`
   if (reading !== 'text') {
-    const code = reading === 'log' ? undefined : new ShellCode(scan);
-    const fieldSpans: RedactionSpan[] = [];
-    collectFieldSpans(scan, fieldSpans);
-    collectStatementSpans(scan, fieldSpans);
+    add(false, (out) => {
+      collectFieldSpans(scan, out);
+      collectStatementSpans(scan, out);
+    });
     collectCommandSpans(scan, patternSpans, code);
-    for (const span of fieldSpans) {
-      const hidden = code && reading === 'command' ? endSpanAt(text, span, code.endOfText(span.start, span.end)) : span;
-      if (hidden) patternSpans.push(hidden);
-    }
   }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
@@ -373,8 +393,8 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
 
 /** The part of a span in front of `end`, or nothing when only quotes are left. */
 function endSpanAt(text: string, span: RedactionSpan, end: number): RedactionSpan | undefined {
-  if (end >= span.end) return span;
-  if (/^["'`\\]*$/.test(text.slice(span.start, end))) return undefined;
+  if (end >= span.end || (span.quotePrefix !== undefined && text.slice(end, span.end) === span.quotePrefix)) return span;
+  if (ONLY_QUOTES_RE.test(text.slice(span.start, end))) return undefined;
   return { ...span, end, ...(span.quotePrefix === undefined ? {} : { replacement: `${span.quotePrefix}[REDACTED]` }) };
 }
 
@@ -388,6 +408,7 @@ function collectHeaderSpans(
   headerRe: RegExp,
   replacement: string,
   preKeyIntervals: readonly Interval[],
+  endOfHeader: (nameStart: number, start: number, lineEnd: number) => number,
   outSpans: RedactionSpan[],
 ): void {
   const { text } = scan;
@@ -397,10 +418,9 @@ function collectHeaderSpans(
     const prefix = match[0];
     const keyStart = match.index;
     const start = keyStart + prefix.length;
-    const lineEnd = scan.next(HEADER_END_RE, start);
-    const end = scan.isLog ? quotedHeaderEnd(text, keyStart, start, lineEnd) : lineEnd;
+    const end = endOfHeader(keyStart, start, scan.next(HEADER_END_RE, start));
     headerRe.lastIndex = end;
-    if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
+    if (end === start || overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
     // Hidden before: another mark would say nothing more
     if (scan.isLog && /^\s*\[REDACTED\w*\]\s*$/.test(text.slice(start, end))) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];

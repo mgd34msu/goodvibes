@@ -10,6 +10,7 @@ import {
 } from '@goodvibes/client-runtime/usage-history';
 import { usagePeriod, USAGE_PERIODS, USAGE_PERIOD_NAMES, type UsageFigures, type UsagePeriod } from '@goodvibes/contracts/usage';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
+import { Fold } from './Fold.tsx';
 import { programColour, ProgramSwatch, UsageChart } from './UsageChart.tsx';
 import { Breakdown, Facts, UsageModelDialog, UsagePriceDialog } from './UsageDialogs.tsx';
 import '../styles/usage.css';
@@ -412,8 +413,7 @@ function Sources({ usage, onCount }: { readonly usage: JoinedUsage; readonly onC
   const { sources, countedOnce, names, leftOutModels, request } = usage;
   const isOneMachine = new Set(sources.map(({ machineId }) => machineId)).size < 2;
   return (
-    <details className="gv-card">
-      <summary>Where the figures come from</summary>
+    <Fold name="usage.sources" className="gv-card" title="Where the figures come from">
       <div className="gv-usage-scroll">
         <table>
           <thead><tr><th scope="col">Program</th><th scope="col">Records</th><th scope="col">Complete since</th></tr></thead>
@@ -440,6 +440,6 @@ function Sources({ usage, onCount }: { readonly usage: JoinedUsage; readonly onC
           <button type="button" className="gv-btn" onClick={() => onCount(model)}>Count it again</button>
         </div>
       ))}
-    </details>
+    </Fold>
   );
 }

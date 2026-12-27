@@ -9,6 +9,7 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { branchesOf, messagesAsOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
+import { Fold } from './Fold.tsx';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -171,8 +172,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
         </div>
       )}
       {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>{whyNotIdle(session)}</div>}
-      <details>
-        <summary>Leave out or replace a message</summary>
+      <Fold name={`chat.leaveOut ${sessionId}`} title="Leave out or replace a message">
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
           <ReadingLine reading={readings['messages']} what="The messages" onLoad={() => void loadMessages()} />
           <Field label="Message">
@@ -207,7 +207,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
             {status !== 'idle' && <span className="gv-muted" style={SMALL}>{whyNotIdle(session)}</span>}
           </span>
         </div>
-      </details>
+      </Fold>
     </div>
   );
 }

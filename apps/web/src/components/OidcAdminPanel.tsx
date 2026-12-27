@@ -10,6 +10,7 @@ import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import type { OidcStatusSnapshot } from './OidcSsoControls.tsx';
@@ -242,8 +243,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
             {ROLES.map(([role, can]) => <option key={role} value={role}>{role}: {can}</option>)}
           </select>
         </Field>
-        <details>
-          <summary>By group, and more</summary>
+        <Fold name="oidc.more" title="By group, and more">
           <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
             <Field label="Field in which the provider sends your groups">{text('roleClaim', 'groups')}</Field>
             <Field label="What each group can do" help={`One per line, as engineering=editor. There is ${ROLES.map(([role]) => role).join(', ')}.`}>
@@ -259,7 +259,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
             <Field label="Only these projects" help="Their IDs with a comma between them. Empty means all.">{text('projectIds')}</Field>
             <Field label="Scopes to ask the provider for" help="Empty means openid, profile and email.">{text('scopes', 'openid, profile, email')}</Field>
           </div>
-        </details>
+        </Fold>
         <div className="gv-row-wrap">
           <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !isReady}>{isBusy ? 'Saving…' : 'Save'}</button>
           {status?.configured && <span className="gv-muted" style={SMALL}>A change here ends the sessions that were opened this way.</span>}

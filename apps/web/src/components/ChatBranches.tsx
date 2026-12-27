@@ -7,6 +7,7 @@ import { shownMessage } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -158,8 +159,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
         </div>
       )}
       {past.length > 0 && (
-        <details>
-          <summary>Go on from an earlier message</summary>
+        <Fold name={`chat.earlier ${sessionId}`} title="Go on from an earlier message">
           <div className="gv-muted" style={{ ...SMALL, margin: '6px 0' }}>What came after it stays as a branch of its own.</div>
           <div className="gv-long-list" style={{ maxHeight: 320 }}>
             {past.slice(0, earlier).map((message) => (
@@ -180,7 +180,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             ))}
             <ListEnd shown={earlier} hasMore={past.length > earlier} onMore={() => setEarlier((now) => now + EARLIER_AT_ONCE)} />
           </div>
-        </details>
+        </Fold>
       )}
     </div>
   );

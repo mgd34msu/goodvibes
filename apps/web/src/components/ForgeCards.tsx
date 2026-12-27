@@ -10,6 +10,7 @@ import {
 import type { ForgeId, ProjectRemotes } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/kept-form.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { askingInTurn, type Asker } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -18,6 +19,7 @@ import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { useProjectRemotes, useReturns } from '../lib/use-project-remotes.ts';
 import { ElsewhereLine } from './ElsewhereLine.tsx';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -129,7 +131,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const [typed, type] = useKeptForm(hostId, formName);
   /** The repository that is shown while another one is typed. */
   const [held, setHeld] = useState<string>();
-  const [isSignInOpen, setSignInOpen] = useState<boolean>();
+  const [isSignInOpen, setSignInOpen] = usePlaceState<boolean | undefined>(`fold.signIn ${formName}`, undefined);
   const signInPart = useRef<HTMLDetailsElement>(null);
   /** How often something could not be sent without a sign-in. Its fields are below the lists, so they are brought into view. */
   const [refusals, setRefusals] = useState(0);
@@ -271,7 +273,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
           onLoad={reading.code === 'SIGN_IN_NEEDED' ? undefined : () => load(wanted, { isByPerson: true })}
         />
       ))}
-      {isShown && readChecks && !isMissingThere(checks.reading) && !isStillOut(checks) && <Checks list={checks} branch={branch} />}
+      {isShown && readChecks && !isMissingThere(checks.reading) && !isStillOut(checks) && <Checks name={formName} list={checks} branch={branch} />}
       {isShown && lists.map(({ label, list, reading, load: loadList }, i) => !isMissingThere(reading) && (
         <div key={label} className="gv-dest-stack" style={{ gap: 6 }}>
           {!isStillOut(list) && (
@@ -356,7 +358,7 @@ function ItemRow({ item: { name, title, state, url }, onReview }: { readonly ite
 }
 
 /** Those that say something first; the ones that passed are only counted until they are opened. */
-function Checks({ list, branch }: { readonly list: ForgeList<ShownCheck>; readonly branch: string | undefined }) {
+function Checks({ name, list, branch }: { readonly name: string; readonly list: ForgeList<ShownCheck>; readonly branch: string | undefined }) {
   const { items, isLoaded, reading } = list;
   const passed = items.filter(({ hasPassed }) => hasPassed);
   const others = items.filter(({ hasPassed }) => !hasPassed).sort((a, b) => Number(b.hasFailed) - Number(a.hasFailed));
@@ -374,10 +376,9 @@ function Checks({ list, branch }: { readonly list: ForgeList<ShownCheck>; readon
         ? <ForgeListRows list={{ ...list, reading: undefined }} noun="checks">{row}</ForgeListRows>
         : isLoaded && others.length > 0 && <div className="gv-long-list">{others.map(row)}</div>}
       {passed.length > 0 && (
-        <details>
-          <summary>{passed.length} passed</summary>
+        <Fold name={`checks.passed ${name}`} title={`${passed.length} passed`}>
           <div className="gv-long-list">{passed.map(row)}</div>
-        </details>
+        </Fold>
       )}
     </div>
   );

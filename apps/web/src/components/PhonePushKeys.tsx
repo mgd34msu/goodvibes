@@ -7,6 +7,7 @@ import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.t
 import { useAct } from '../lib/use-act.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -72,8 +73,12 @@ export function PhonePushKeys({ client, call, isConnected, devices, onNotify }: 
   });
 
   return (
-    <details className="gv-card" data-testid="phone-push-keys">
-      <summary><strong><Bell size={13} style={{ verticalAlign: 'middle' }} /> Notifications for your own app or address</strong></summary>
+    <Fold
+      name="places.pushKeys"
+      className="gv-card"
+      data-testid="phone-push-keys"
+      title={<strong><Bell size={13} style={{ verticalAlign: 'middle' }} /> Notifications for your own app or address</strong>}
+    >
       <div className="gv-dest-stack" style={{ marginTop: 8 }}>
         <div className="gv-muted" style={SMALL}>
           The web app on a phone needs none of this: switch its notifications on under Phone. The keys are stored encrypted, and you can delete them under Keys and Passwords.
@@ -133,6 +138,6 @@ export function PhonePushKeys({ client, call, isConnected, devices, onNotify }: 
           <button type="button" className="gv-btn" disabled={isOff || !device || !address.trim()} onClick={() => void addAddress()}>Send them there too</button>
         </div>
       </div>
-    </details>
+    </Fold>
   );
 }

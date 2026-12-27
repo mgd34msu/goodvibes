@@ -1849,7 +1849,7 @@ export function ChatView(props: {
                   </span>
                 </div>
                 {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
-                <DeletedPaths deletes={app.deletes} />
+                <DeletedPaths id={app.id} deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                 )}

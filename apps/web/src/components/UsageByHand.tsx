@@ -4,6 +4,7 @@ import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodv
 import { DRIVER_IDS, DriverIdSchema, type DriverId, type SessionRecord } from '@goodvibes/contracts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 
 interface Typed {
@@ -35,8 +36,7 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
   const change = (part: Partial<Typed>): void => setTyped((before) => ({ ...before, ...part }));
 
   return (
-    <details className="gv-card">
-      <summary>Add use that GoodVibes did not see</summary>
+    <Fold name="usage.byHand" className="gv-card" title="Add use that GoodVibes did not see">
       <div className="gv-dest-stack" style={{ gap: 8, marginTop: 8 }}>
         <Field label="Chat">
           <select className="gv-select" value={typed.sessionId} onChange={(event) => setTyped({ ...typed, sessionId: event.target.value, program: undefined, model: undefined })}>
@@ -74,6 +74,6 @@ export function UsageByHand({ client, call, isConnected, sessions, onNotify }: {
           Add it
         </button>
       </div>
-    </details>
+    </Fold>
   );
 }

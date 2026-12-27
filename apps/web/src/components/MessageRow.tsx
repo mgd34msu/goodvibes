@@ -21,6 +21,7 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
@@ -156,16 +157,17 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
-/** What the commands that were typed with `!` in the terminal before a message have put out. It went to the agent with it. */
-function CommandOutputs({ outputs }: { readonly outputs: readonly OutputInMessage[] }) {
-  return outputs.map(({ command, exit, output }, i) => (
-    <details key={i} style={{ marginTop: 6 }}>
+/** What a command that was typed with `!` in the terminal before a message has put out. It went to the agent with it. */
+function CommandOutput({ name, of: { command, exit, output } }: { readonly name: string; readonly of: OutputInMessage }) {
+  const [isOpen, setOpen] = usePlaceState(`fold.output ${name}`, false);
+  return (
+    <details open={isOpen} onToggle={(event) => setOpen(event.currentTarget.open)} style={{ marginTop: 6 }}>
       <summary className="gv-muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}>
         Output of !{command}{exit !== '0' && ` (${/^-?\d+$/.test(exit) ? 'exit ' : ''}${exit})`}
       </summary>
       <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto', overflowWrap: 'anywhere' }}>{output || 'It put out nothing.'}</pre>
     </details>
-  ));
+  );
 }
 
 /** The files that are named in a message with an `@`: those whose text went along, and why others didn't. Attached ones stand above it. */
@@ -475,7 +477,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <div className="gv-markdown">
           <MarkdownMessage content={displayContent} />
           <NamedFiles files={namedFiles} />
-          <CommandOutputs outputs={outputs} />
+          {outputs.map((output, i) => <CommandOutput key={i} name={`${m.id} ${i}`} of={output} />)}
         </div>
       ) : isStreaming && items.at(-1)?.kind !== 'text' ? (
         <div className="gv-markdown"><span className="gv-streaming-cursor" /></div>

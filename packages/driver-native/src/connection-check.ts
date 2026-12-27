@@ -307,6 +307,8 @@ export class ConnectionListError extends Error {
     readonly hasNoList: boolean,
     /** There is a server, but what it has for models did not come. */
     readonly isKeptBack: boolean,
+    /** It refused the key, or asks for one. */
+    readonly needsKey: boolean,
   ) {
     super(message);
     this.name = 'ConnectionListError';
@@ -326,7 +328,7 @@ export async function readConnectionModels(connection: ConnectionAddress, net: C
   }
   const answer = tellingAnswer(answers);
   const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
-  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack);
+  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack, answer?.kind === 'refused');
 }
 
 export interface ConnectionQuestion {

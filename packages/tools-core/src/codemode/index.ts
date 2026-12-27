@@ -5,6 +5,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
@@ -33,8 +34,6 @@ import {
   CODEMODE_INTERRUPT_TIMEOUT,
   CODEMODE_JOBS_PER_POLL,
   CODEMODE_MAX_CONCURRENT_TOOL_CALLS,
-  CODEMODE_MAX_STORE_KEYS,
-  CODEMODE_MAX_STORE_TOTAL_BYTES,
   CODEMODE_MAX_TOTAL_TOOL_CALLS,
   executeCodemodeInQuickJS,
   type CodemodeDeterministicOptions,
@@ -42,6 +41,7 @@ import {
   type CodemodeToolCaller,
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
+import { StoredValues } from './stored-values.ts';
 
 export {
   canonicalJsonStringify,
@@ -266,8 +266,10 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       graceTimer = setTimeout(() => {
         graceTimer = undefined;
+        // Nobody can say any more whether it has stored something.
         finish({
           ...FAILED,
+          hasStoreLost: true,
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
           ...(aborted ? { aborted: true } : {}),
@@ -409,6 +411,8 @@ export interface CodemodeHostOptions {
   readonly registry: ToolRegistry;
   readonly settings?: CodemodeSettings | undefined;
   readonly journal?: CodemodeJournalPort | undefined;
+  /** Has what the scripts store. */
+  readonly memory?: ChatMemory | undefined;
   readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>) | undefined;
   readonly generateImages?: ((
     input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined },
@@ -419,10 +423,8 @@ export interface CodemodeHostOptions {
 /**
  * Create `codemode`, `codemode_classify`, and `codemode_generate_images` core tools.
  */
-const MAX_CODEMODE_SESSIONS = 128;
-
 export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefinition[] {
-  const sessionStores = new Map<string, Record<string, unknown>>();
+  const storedValues = new StoredValues(host.memory ?? new ChatMemoryHere());
   const maxTimeoutMs = host.settings?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS;
   const maxMemoryMb = host.settings?.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
   const maxOutputTokensDefault = host.settings?.maxOutputTokens ?? DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS;
@@ -572,20 +574,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           ...(t.exposure ? { exposure: t.exposure } : {}),
         }));
 
-      let sessionStore = sessionStores.get(ctx.sessionId);
-      if (sessionStore) {
-        // Refresh LRU order
-        sessionStores.delete(ctx.sessionId);
-      } else {
-        sessionStore = Object.create(null) as Record<string, unknown>;
-      }
-      sessionStores.set(ctx.sessionId, sessionStore);
-      while (sessionStores.size > MAX_CODEMODE_SESSIONS) {
-        const oldestKey = sessionStores.keys().next().value;
-        if (oldestKey === undefined) break;
-        sessionStores.delete(oldestKey);
-      }
-
       const localAbort = new AbortController();
       const onParentAbort = (): void => {
         localAbort.abort(ctx.signal.reason ?? new Error('codemode execution aborted'));
@@ -613,11 +601,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         return res.output;
       };
 
-      const initialStoreSnapshot: Record<string, unknown> = Object.assign(
-        Object.create(null) as Record<string, unknown>,
-        sessionStore,
-      );
-
       const all = host.registry.longAnswer(maxChars, ctx.sessionId);
       const shownOutput = async (): Promise<string> => (await all.finish()).replace(/\n$/, '');
       let result: CodemodeSandboxResult;
@@ -625,7 +608,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         result = await runCodemodeSandbox({
           code: input.code,
           toolDescriptors: descriptors,
-          initialStore: initialStoreSnapshot,
+          initialStore: storedValues.of(ctx.sessionId),
           timeoutMs: effectiveTimeout,
           maxMemoryMb,
           signal: localAbort.signal,
@@ -651,26 +634,13 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
 
       const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
       if (result.ok) {
-        let totalStoreBytes = 0;
-        for (const existingVal of Object.values(sessionStore)) {
-          totalStoreBytes += Buffer.byteLength(JSON.stringify(existingVal) ?? 'null', 'utf8');
+        try {
+          for (const key of storedValues.add(ctx.sessionId, result.storeUpdates)) notes.push(`[store("${key}") was not kept: the store is full.]`);
+        } catch (err) {
+          notes.push(`[What this script stored was not kept: ${err instanceof Error ? err.message : String(err)}]`);
         }
-        for (const [k, v] of Object.entries(result.storeUpdates)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          const isNew = !(k in sessionStore);
-          const nextBytes = Buffer.byteLength(JSON.stringify(v) ?? 'null', 'utf8');
-          const prevBytes = !isNew ? Buffer.byteLength(JSON.stringify(sessionStore[k]) ?? 'null', 'utf8') : 0;
-          // Another script of the session may have filled the store in the meantime.
-          if (
-            (isNew && Object.keys(sessionStore).length >= CODEMODE_MAX_STORE_KEYS)
-            || totalStoreBytes - prevBytes + nextBytes > CODEMODE_MAX_STORE_TOTAL_BYTES
-          ) {
-            notes.push(`[store("${k}") was not kept: the store is full.]`);
-            continue;
-          }
-          sessionStore[k] = v;
-          totalStoreBytes = totalStoreBytes - prevBytes + nextBytes;
-        }
+      } else if (result.hasStoreLost || Object.keys(result.storeUpdates).length > 0) {
+        notes.push('[What this script stored was not kept, because it failed or was stopped.]');
       }
 
       if (result.returnValue !== undefined) {

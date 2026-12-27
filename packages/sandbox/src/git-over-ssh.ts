@@ -8,7 +8,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { ONLY_NAMED, type CommandAccess } from './git-access.ts';
 import { standInFor } from './git-over-http.ts';
 import { addressOf, type ServerRepository } from './git-remotes.ts';
-import { partsOf, portFlags, sshArgv, sshOfPerson, targetName, whatHelpsSsh } from './git-ssh.ts';
+import { NEEDS_BASH, onlyFolder, partsOf, placeOverSsh, portFlags, sshArgv, sshOfPerson, targetName, whatHelpsSsh } from './git-ssh.ts';
 import type { Arriving } from './held-request.ts';
 import { write } from './passed-on.ts';
 import { quote } from './shell.ts';
@@ -21,6 +21,10 @@ export interface Opened {
 /** The file beside the one with `sshScript` that says how it finds GoodVibes: the port, and in the next line who asks. */
 export const ASKS_BY = 'asks';
 
+const NOT_STARTED = `[ "\${BASH_VERSION-}" ] || echo '${NEEDS_BASH}' >&2
+  echo 'GoodVibes has not started SSH for this.' >&2
+  exit 128`;
+
 /**
  * Git starts this in place of `ssh`. Only bash can open a connection by itself. Whatever GoodVibes doesn't do for a command goes to
  * the `ssh` of the sandbox, which has none of the person's keys. For a Git of GoodVibes itself, `isOwn`, it goes nowhere: what that runs
@@ -29,7 +33,7 @@ export const ASKS_BY = 'asks';
  */
 export const sshScript = (isOwn: boolean): string => `#!/bin/sh
 gv_other() {
-  ${isOwn ? 'echo \'GoodVibes has not started SSH for this.\' >&2; exit 128' : 'exec ssh "$@"'}
+  ${isOwn ? NOT_STARTED : 'exec ssh "$@"'}
 }
 if [ -z "\${BASH_VERSION-}" ]; then
   command -v bash > /dev/null 2>&1 && exec bash "$0" "$@"
@@ -266,12 +270,16 @@ export async function answerForSsh(control: Opened, args: readonly string[], pro
     socket.end('no\n');
     return;
   }
-  const whyNot = what.isWrite ? access.whyNotWritten(repository) : undefined;
-  if (whyNot !== undefined) {
-    socket.end(`refused ${access.tell(whyNot)}\n`);
-    return;
-  }
   try {
+    let whyNot = what.isWrite ? access.whyNotWritten(repository) : undefined;
+    if (whyNot === undefined) {
+      const { folder } = await placeOverSsh(repository, access.signal);
+      if (folder !== undefined) whyNot = onlyFolder(repository, folder);
+    }
+    if (whyNot !== undefined) {
+      socket.end(`refused ${access.tell(whyNot)}\n`);
+      return;
+    }
     await run(access, control, listener, repository, call, what, /^version=[012]$/.test(protocol) ? protocol : '');
   } catch (err) {
     socket.end();

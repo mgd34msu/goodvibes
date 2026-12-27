@@ -3,7 +3,7 @@
  * soon as it needs it. For that of GoodVibes, the person's own Git does it outside of the sandbox, see `prepareContents`. When
  * that fails, it is said what isn't there, and why.
  */
-import { forgetGitSettings, inOneLine, lineFor, NOT_STORED, quietSsh, whatHelpsSshFrom, type ContentsSource } from '@goodvibes/sandbox';
+import { forgetGitSettings, inOneLine, lineFor, NOT_STORED, type ContentsSource } from '@goodvibes/sandbox';
 import { listAllGit, nameText } from './file-names.ts';
 import { commandIn, explainWay, waysOfItsOwn, type DiscoveredRepoLayout, type PartialRepository, type WayToServer } from './hardening.ts';
 import { pickContainment, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
@@ -75,7 +75,6 @@ export function contentsFor(folder: string, layout: DiscoveredRepoLayout, { serv
   const remotes = [...new Set(servers.flatMap(({ section, subsection }) => (section === 'remote' && subsection !== undefined ? [subsection] : [])))];
   return {
     ...person,
-    env: { ...person.env, ...quietSsh(folder) },
     remotes,
     config: [
       `[core]\n\trepositoryformatversion = ${hasSha256 ? '1' : '0'}\n\tbare = true\n\thooksPath = /dev/null\n`, hasSha256 ? '[extensions]\n\tobjectFormat = sha256\n' : '', FETCHES,
@@ -88,15 +87,18 @@ export function contentsFor(folder: string, layout: DiscoveredRepoLayout, { serv
   };
 }
 
-/** Why something could not be fetched: `said` by the Git that was to fetch it, if that has failed, and `stderr` by the one that needed it. */
-export function whyNotFetched(said: string | undefined, stderr: string, folder: string, ways: readonly WayToServer[]): string {
+/**
+ * Why something could not be fetched: `said` by the Git that was to fetch it, if that has failed, and `stderr` by the one that needed it.
+ * `reasons` are what GoodVibes says itself about SSH.
+ */
+export function whyNotFetched(said: string | undefined, stderr: string, folder: string, ways: readonly WayToServer[], reasons: readonly string[] = []): string {
   if (said === undefined) {
     const lines = stderr.split('\n').filter((line) => line.startsWith(NOT_STORED));
     return lines.length > 0
       ? `They came from the server but could not be stored: ${inOneLine(lines.map((line) => line.slice(NOT_STORED.length)))}`
       : 'This Git doesn\'t ask GoodVibes for them. Git 2.29 and later does.';
   }
-  const text = whatHelpsSshFrom(folder, said) ?? inOneLine(said.split('\n'));
+  const text = reasons.length > 0 ? reasons.join(' ') : inOneLine(said.split('\n'));
   const signIn = /terminal prompts disabled|could not read (?:Username|Password)/.test(said) ? ' Your Git has no sign-in for it that works without asking.' : '';
   const [own] = waysOfItsOwn(folder, ways);
   forgetGitSettings();

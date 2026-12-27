@@ -31,6 +31,7 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
+  mayGoToUsual,
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
@@ -218,6 +219,12 @@ export const CANONICAL_EMBEDDING_PROVIDER_ORIGINS: Readonly<Record<string, strin
   mistral: 'https://api.mistral.ai',
 };
 
+const EMBEDDING_PROVIDER_KEYS: Readonly<Record<string, string>> = {
+  openai: 'OPENAI_API_KEY',
+  gemini: 'GEMINI_API_KEY',
+  mistral: 'MISTRAL_API_KEY',
+};
+
 export const ALLOWED_REPLICATED_EMBEDDING_ORIGINS: ReadonlySet<string> = new Set<string>([
   'https://api.openai.com',
   'https://generativelanguage.googleapis.com',
@@ -386,20 +393,23 @@ export function createDaemonEmbeddingController(deps: {
     return providerVaultKey;
   };
 
+  /** The name of the provider's own key. It goes to nothing but the provider's own server, and there only when it was saved for that. */
+  const keyOfEmbeddingProvider = (cfg: NonNullable<ReturnType<typeof resolveEffectiveEmbeddingConfig>>): string | undefined => {
+    const name = EMBEDDING_PROVIDER_KEYS[cfg.providerId];
+    return name && cfg.origin === CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId] && mayGoToUsual(name, process.env, (key) => secrets.savedFor(key))
+      ? name
+      : undefined;
+  };
+
   const resolveEmbeddingProvider = (): EmbeddingProvider => {
     const cfg = resolveEffectiveEmbeddingConfig();
     if (!cfg) return HASHED_EMBEDDING_PROVIDER;
-    // Bind default provider API keys (OPENAI/GEMINI/MISTRAL) strictly to their canonical origins
-    // and bind EMBEDDINGS_API_KEY / embeddings.apiKey strictly to its locally configured provider/origin.
-    const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
-    const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
+    // Bind EMBEDDINGS_API_KEY / embeddings.apiKey strictly to its locally configured provider/origin.
     const explicitKey =
       secrets.resolveRef('EMBEDDINGS_API_KEY')
       ?? secrets.resolveRef('embeddings.apiKey');
-    const providerVaultKey =
-      (allowProviderVaultKey && cfg.providerId === 'openai' ? secrets.resolveRef('OPENAI_API_KEY') : undefined)
-      ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? secrets.resolveRef('GEMINI_API_KEY') : undefined)
-      ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? secrets.resolveRef('MISTRAL_API_KEY') : undefined);
+    const ownKey = keyOfEmbeddingProvider(cfg);
+    const providerVaultKey = ownKey && secrets.resolveRef(ownKey);
     const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
     return buildEmbeddingProviderWithApiKey(cfg, apiKey);
   };
@@ -407,15 +417,11 @@ export function createDaemonEmbeddingController(deps: {
   const resolveEmbeddingProviderAsync = async (): Promise<EmbeddingProvider> => {
     const cfg = resolveEffectiveEmbeddingConfig();
     if (!cfg) return HASHED_EMBEDDING_PROVIDER;
-    const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
-    const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
     const explicitKey =
       (await secrets.resolveRefAsync('EMBEDDINGS_API_KEY').catch(() => undefined))
       ?? (await secrets.resolveRefAsync('embeddings.apiKey').catch(() => undefined));
-    const providerVaultKey =
-      (allowProviderVaultKey && cfg.providerId === 'openai' ? await secrets.resolveRefAsync('OPENAI_API_KEY').catch(() => undefined) : undefined)
-      ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? await secrets.resolveRefAsync('GEMINI_API_KEY').catch(() => undefined) : undefined)
-      ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? await secrets.resolveRefAsync('MISTRAL_API_KEY').catch(() => undefined) : undefined);
+    const ownKey = keyOfEmbeddingProvider(cfg);
+    const providerVaultKey = ownKey && await secrets.resolveRefAsync(ownKey).catch(() => undefined);
     const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
     return buildEmbeddingProviderWithApiKey(cfg, apiKey);
   };
@@ -753,6 +759,7 @@ export function createDaemonDrivers(deps: {
       secretResolver: (k) => secrets.resolveRef(k),
       secretResolverAsync: (k) => secrets.resolveRefAsync(k),
       outsideKey: (k) => secrets.outsideKey(k),
+      savedFor: (k) => secrets.savedFor(k),
       saveSecrets: (changes) => { secrets.setAll(changes); },
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -1006,7 +1013,9 @@ export function createDaemonDrivers(deps: {
       dataDir,
       requireOsContainment: requireOsContainmentFn,
       mayHaveFullAccess: () => policy.clampPermissionMode('yolo') === 'yolo',
-      readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
+      readKey: async (name) => (mayGoToUsual(name, process.env, (key) => secrets.savedFor(key))
+        ? secrets.resolveRefAsync(name).catch(() => undefined)
+        : undefined),
     };
     drivers.register(claudeCode(accountDeps, claudeDriver));
     drivers.register(codex(accountDeps));

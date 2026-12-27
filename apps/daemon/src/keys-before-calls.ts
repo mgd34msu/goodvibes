@@ -2,7 +2,7 @@
  * Some modules read their keys without waiting. What 1Password and the like hold for these is fetched before their
  * calls, and nothing else: 1Password asks the user to unlock it, and until then only what needs one of its keys waits.
  */
-import type { GoodVibesModule, ModuleContext } from '@goodvibes/contracts';
+import { serversIn, type GoodVibesModule, type ModuleContext } from '@goodvibes/contracts';
 import { SEARCH_KEYS } from '@goodvibes/tools-core';
 
 interface KeyStore {
@@ -47,7 +47,7 @@ const DOES_WITHOUT: ReadonlySet<string> = new Set([
 export async function fetchKeys(store: KeyStore | undefined, names: RegExp): Promise<void> {
   try {
     const stored = (store?.list?.() ?? []).map(({ key }) => key).filter((name) => names.test(name));
-    const servers = stored.flatMap((name) => store?.savedFor?.(name) || []);
+    const servers = stored.flatMap((name) => serversIn(store?.savedFor?.(name) ?? ''));
     const mine = new Set([...stored, ...Object.keys(process.env).filter((name) => names.test(name)), ...servers]);
     if (mine.size > 0) await store?.warmExternalRefsAsync?.([...mine], process.env);
   } catch {

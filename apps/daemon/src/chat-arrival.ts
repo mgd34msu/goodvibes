@@ -33,6 +33,7 @@ import { chatFromOlder } from './handoff-older.ts';
 import { applyArrivedSecurity, choose, fromHandoffContextEdits } from './handoff-security.ts';
 import { isPageRecord } from './mcp-pages.ts';
 import { filesOfPart, keepMovedPart, type MovedPart } from './model-conversation.ts';
+import { keepMovedMemory } from './moved-memory.ts';
 import { ArrivingSummary } from './moved-summaries.ts';
 import { moveCopyPaths, removeWorkingCopies } from './working-copies.ts';
 
@@ -564,9 +565,10 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
 
   /** What a session of a chat that is here now needs besides what is stored of it. */
   const settle = ({ id, depth, parentId, messageIds, sent }: ArrivingSession, caller: AuthPrincipal | undefined): void => {
-    const { session: { title, driverId }, isAgent, security, contextEdits } = sent;
+    const { session: { title, driverId }, isAgent, security, contextEdits, memory } = sent;
     applyArrivedSecurity(daemon, id, security, caller, parentId);
     choose(daemon, id, sent);
+    if (memory) keepMovedMemory(sink, id, memory);
     if (depth > 0) {
       if (isAgent) shareSessionFolder(parentId!, id, dataDir);
       // How deep it is counts for the agents it starts; it does not work, so it takes no place among those that do.

@@ -52,9 +52,9 @@ function sameKinds(known: readonly KnownKey[]): string[] {
   return wanted.length > 0 ? ['-o', `HostKeyAlgorithms=^${wanted.join(',')}`] : [];
 }
 
-async function saidBy(argv: readonly string[]): Promise<string> {
+async function saidBy(argv: readonly string[], signal: AbortSignal | undefined): Promise<string> {
   try {
-    const { stdout } = await runContained(argv, { cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh') });
+    const { stdout } = await runContained(argv, { cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh'), signal });
     return stdout;
   } catch {
     return '';
@@ -77,25 +77,25 @@ export class HostKeys {
 
   /**
    * The name to look a host up by. One on another port than 22 is also known by its name alone, as for ssh, as long as
-   * there is no key for that port.
+   * there is no key for that port. When `signal` ends it, what it gives doesn't count.
    */
-  async nameFor(host: string, port: number): Promise<string> {
+  async nameFor(host: string, port: number, signal?: AbortSignal): Promise<string> {
     const name = nameInSsh(host, port);
-    if (port === 22 || (await this.known(name)).length > 0) return name;
+    if (port === 22 || (await this.known(name, signal)).length > 0) return name;
     const bare = nameInSsh(host, 22);
-    return (await this.known(bare)).length > 0 ? bare : name;
+    return (await this.known(bare, signal)).length > 0 ? bare : name;
   }
 
   /** The key that a host shows at one of its addresses, when that is not one that is known for it. */
   async unknownAt(target: SshTarget, address: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
-    const known = await this.known(target.knownAs);
+    const known = await this.known(target.knownAs, signal);
     const { key } = await this.ask(target, address, known, signal);
     return key === undefined ? undefined : this.compared(target, key, known);
   }
 
   /** The same at the first address that answers. */
   async check(target: SshTarget, signal?: AbortSignal): Promise<SshHostKey | undefined> {
-    const known = await this.known(target.knownAs);
+    const known = await this.known(target.knownAs, signal);
     for (const [index, address] of target.addresses.entries()) {
       const { key, said } = await this.ask(target, address, known, signal);
       if (key !== undefined) return this.compared(target, key, known);
@@ -187,22 +187,22 @@ export class HostKeys {
   }
 
   /** ssh takes the home folder of the account, whatever `HOME` says, so it is asked. */
-  private async files(): Promise<{ readonly own: readonly string[]; readonly forAll: readonly string[] }> {
+  private async files(signal?: AbortSignal): Promise<{ readonly own: readonly string[]; readonly forAll: readonly string[] }> {
     if (this.places) return this.places;
-    const said = await saidBy(['ssh', '-F', '/dev/null', '-G', '--', 'any']);
+    const said = await saidBy(['ssh', '-F', '/dev/null', '-G', '--', 'any'], signal);
     const places = { own: filesIn(said, 'user'), forAll: filesIn(said, 'global') };
     if (places.own.length > 0) this.places = places;
     return places;
   }
 
-  /** All keys under a name, in the files of the person and in those for the whole computer. */
-  private async known(name: string): Promise<KnownKey[]> {
-    const { own, forAll } = await this.files();
+  /** All keys under a name, in the files of the person and in those for the whole computer. When `signal` ends it, some can be missing. */
+  private async known(name: string, signal?: AbortSignal): Promise<KnownKey[]> {
+    const { own, forAll } = await this.files(signal);
     const keys: KnownKey[] = [];
     for (const file of [...own, ...forAll]) {
       if (!existsSync(file)) continue;
       let line = 0;
-      for (const text of (await saidBy(['ssh-keygen', '-F', name, '-f', file])).split('\n')) {
+      for (const text of (await saidBy(['ssh-keygen', '-F', name, '-f', file], signal)).split('\n')) {
         const found = /^# Host .* found: line (\d+)/.exec(text)?.[1];
         if (found) line = Number(found);
         // The other lines that begin with @ are about certificates.

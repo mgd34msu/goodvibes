@@ -17,6 +17,9 @@ export function changesLfs(key: string, value: string | null): boolean {
   return key.startsWith('lfs.extension.') || (way !== undefined && OF_LFS[way]?.test(value ?? '') === false);
 }
 
+/** Whether a filter with this name and this program is Git LFS, however it is started. */
+export const isLfsFilter = (name: string, command: string): boolean => name === 'lfs' || /\blfs\b/.test(command);
+
 /**
  * What a program answers that Git keeps running for all files of one filter, in Git's protocol for these: that it wants none of
  * them. Git asks once for the files it stores and once for those it checks out, and reads an answer when it has sent a file.

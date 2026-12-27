@@ -12,6 +12,7 @@ import { addressOf, type CommandRepositories, type ServerRepository } from './gi
 import { personIn } from './git-ways.ts';
 import type { HeaderLines } from './passed-on.ts';
 import { makeWorkFolder } from './private-folder.ts';
+import type { AskProgram } from './ssh-here.ts';
 
 /** Where a server wants the files of Git LFS to be sent to, or has them, and what it wants to see there. */
 export interface FilesPlace {
@@ -41,18 +42,26 @@ const start = (argv: readonly string[], env: Readonly<Record<string, string>>, i
 
 const end = (proc: Bun.Subprocess): void => { try { process.kill(-proc.pid, 'SIGKILL'); } catch { /* It has ended. */ } };
 
-/** What a program of the person says that they use from this folder. Empty when it fails. `work` is an empty folder for it. */
-export async function runAsPerson(argv: readonly string[], folder: string, work: string, signal?: AbortSignal): Promise<string> {
-  signal?.throwIfAborted();
-  const proc = start(argv, environmentOfPerson(personIn(folder), work), '');
-  const stop = (): void => end(proc);
-  signal?.addEventListener('abort', stop, { once: true });
+/** For questions to programs of the person that they use from this folder. */
+export async function askAsPerson<T>(folder: string, signal: AbortSignal | undefined, use: (ask: AskProgram) => Promise<T>): Promise<T> {
+  const work = makeWorkFolder();
   try {
-    const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    signal?.throwIfAborted();
-    return code === 0 ? out : '';
+    const env = environmentOfPerson(personIn(folder), work);
+    return await use(async (argv) => {
+      signal?.throwIfAborted();
+      const proc = start(argv, env, '');
+      const stop = (): void => end(proc);
+      signal?.addEventListener('abort', stop, { once: true });
+      try {
+        const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+        signal?.throwIfAborted();
+        return code === 0 ? out : '';
+      } finally {
+        signal?.removeEventListener('abort', stop);
+      }
+    });
   } finally {
-    signal?.removeEventListener('abort', stop);
+    rmSync(work, { recursive: true, force: true });
   }
 }
 

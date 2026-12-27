@@ -68,6 +68,8 @@ export interface CodemodeExecutionResult {
   readonly returnValue?: unknown;
   readonly images: readonly CodemodeImageOutput[];
   readonly storeUpdates: Readonly<Record<string, unknown>>;
+  /** The script stored something and then failed, so that is not kept. */
+  readonly hasStoreLost?: boolean | undefined;
   /** What of the printed or returned output isn't in it. */
   readonly missingOutput?: readonly string[] | undefined;
   readonly error?: string | undefined;
@@ -317,17 +319,22 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     });
   const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, 'The returned value');
 
+  const withoutStore = (): Pick<CodemodeExecutionResult, 'storeUpdates' | 'hasStoreLost'> => ({
+    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...(storeWrites > 0 ? { hasStoreLost: true } : {}),
+  });
+
   const makeFailedResult = (error: string): CodemodeExecutionResult => ({
     ok: false,
     ...output(),
-    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...withoutStore(),
     error,
   });
 
   const makeStoppedResult = (): CodemodeExecutionResult => ({
     ok: false,
     ...output(),
-    storeUpdates: Object.create(null) as Record<string, unknown>,
+    ...withoutStore(),
     error: hostOom
       ? 'codemode execution failed: out of memory'
       : aborted

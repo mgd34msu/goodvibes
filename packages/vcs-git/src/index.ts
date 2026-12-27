@@ -64,6 +64,7 @@ export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
 export { sendLfsFiles } from './lfs-files.ts';
+export { isTrustedRepository } from './sign-in.ts';
 export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, serverAddress, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
 export interface GitFileStatus {
   readonly path: string;
@@ -506,6 +507,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly objects?: readonly string[] | undefined;
   /** Git can reach other computers by HTTPS. */
   readonly allowHttps?: boolean | undefined;
+  /** With `allowHttps`, also without encryption. For the person's own network. */
+  readonly allowHttp?: boolean | undefined;
   /** It can reach those over SSH that `signInTo` names. Without either of the two it can reach none. */
   readonly allowSsh?: boolean | undefined;
   /** The addresses that Git goes to. It may sign in there as the person, in a folder that they trust. */

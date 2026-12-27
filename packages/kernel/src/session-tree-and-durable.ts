@@ -6,6 +6,7 @@ import {
   firstChars,
   noSuchChat,
   sentParts,
+  whyNotIdle,
   type AcpAgentRecord,
   type AttachmentRecord,
   type BranchSummaryRecord,
@@ -1178,8 +1179,7 @@ export function rewindEntryWithBridge(
   bridge.flushStreamingDeltas();
   const sess = bridge.getSession(sessionId);
   if (!sess) throw noSuchChat();
-  if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-  if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
+  if (sess.status === 'closed' || sess.status === 'suspended') throw new Error(whyNotIdle(sess));
   let removedCount: number;
   let activeLeafId: string | undefined;
   if (upToMessageId !== null) {
@@ -1416,8 +1416,7 @@ export function switchSessionBranchWithBridge(
   bridge.commitAtomic(() => {
     const session = bridge.getSession(sessionId);
     if (!session) throw noSuchChat();
-    if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-    if (session.status === 'suspended') throw new Error(`Cannot switch branch while session "${sessionId}" is suspended`);
+    if (session.status === 'closed' || session.status === 'suspended') throw new Error(whyNotIdle(session));
     const exists = bridge.db.query<{ id: string }, [string, string]>(
       'SELECT id FROM messages WHERE session_id = ? AND id = ?',
     ).get(sessionId, targetLeafId);

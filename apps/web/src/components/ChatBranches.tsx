@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { BranchSummaryRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { shownMessage } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -106,7 +106,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
   const { branches, shown } = tree ? branchesOf(tree) : { branches: [], shown: [] };
   const isAtEnd = !tree?.activeLeafId || branches.some(({ end }) => end.id === tree.activeLeafId);
   const canSwitch = status === 'idle' && !isBusy && isConnected;
-  const why = status === 'idle' ? undefined : 'This works when nothing runs in the chat.';
+  const why = status === 'idle' ? undefined : whyNotIdle(session);
 
   const goTo = (message: TreeMessage, said: string): void => void act(async () => {
     await call('session.branch.switch', { sessionId, targetLeafId: message.id });

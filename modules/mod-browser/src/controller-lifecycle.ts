@@ -135,7 +135,7 @@ export async function tryOpenViaCdpImpl(
           resolvedCdpBase = verFetch.resolvedBase;
           const expectedOrigin = new URL(resolvedCdpBase);
           if (verFetch.resp.ok) {
-            const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'CDP /json/version')) as {
+            const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'The browser')) as {
               webSocketDebuggerUrl?: string;
             };
             if (verInfo.webSocketDebuggerUrl) {
@@ -240,7 +240,7 @@ export async function tryOpenViaCdpImpl(
           await targetResp.body?.cancel().catch(() => {});
           return null;
         }
-        const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'CDP target')) as { id?: string; webSocketDebuggerUrl?: string };
+        const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'The browser')) as { id?: string; webSocketDebuggerUrl?: string };
         if (!target.webSocketDebuggerUrl) return null;
         targetId = target.id;
         if (targetId) host.ownPrimaryTargetIds.add(targetId);

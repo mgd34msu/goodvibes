@@ -98,7 +98,7 @@ async function addServer(list: ServerList, spec: DriverMcpServerSpec, signal: Ab
     signal,
   });
   if (!response.ok) throw new Error(await refusalOf(response));
-  const status = record(record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode MCP servers'))[spec.id]);
+  const status = record(record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'))[spec.id]);
   if (status['status'] === 'failed') throw new Error(typeof status['error'] === 'string' ? status['error'] : 'no connection');
 }
 
@@ -129,7 +129,7 @@ export async function listServers(list: ServerList, signal?: AbortSignal): Promi
   const isV2 = list.generation === 'v2';
   const response = await askAboutServers(list, 'GET', isV2 ? `/api/mcp?${inFolder(list.directory)}` : '/mcp', { signal });
   if (!response.ok) throw new Error(`OpenCode did not list its MCP servers (${await refusalOf(response)}).`);
-  const answer = record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode MCP servers'));
+  const answer = record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'));
   const listed = answer['data'];
   const states: ReadonlyArray<readonly [unknown, unknown]> = isV2
     ? (Array.isArray(listed) ? listed : []).map((entry: unknown) => [record(entry)['name'], record(entry)['status']] as const)

@@ -9,6 +9,7 @@ import {
   PUBLIC_AGENTS_URL,
   RefusedError,
   shownMessage,
+  whyNotIdle,
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
@@ -373,12 +374,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       assertSessionAccess(p.sessionId, 'session.branch.switch');
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
-      if (sess.status === 'running' || sess.activeTurnId) {
-        throw new Error(`Cannot switch branch while session "${p.sessionId}" is running an active turn`);
-      }
-      if (sess.status === 'suspended' || sess.status === 'closed') {
-        throw new Error(`Cannot switch branch while session "${p.sessionId}" is ${sess.status}`);
-      }
+      if (sess.status !== 'idle' || sess.activeTurnId) throw new Error(whyNotIdle(sess));
 
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId);

@@ -13,7 +13,7 @@ import {
   type SendingStatus,
   type TypedSending,
 } from '@goodvibes/client-runtime/measurements';
-import { typedSecret } from '@goodvibes/contracts';
+import { typedSecret, unrefTimer } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
 import { switchedOff } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
@@ -32,6 +32,8 @@ class MeasurementScreen extends PagesScreen<Page> {
   private isOff = false;
   /** Counts the readings; the newest is shown. */
   private turn = 0;
+  /** The notice of the last sending that did not get everything through. */
+  private notSent: string | undefined;
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'start' });
@@ -40,6 +42,17 @@ class MeasurementScreen extends PagesScreen<Page> {
   begin(): void {
     this.show();
     void this.load();
+    // What waits is sent by itself, and the program that takes it can go away or come back at any time.
+    let isReading = false;
+    const timer = setInterval(() => {
+      if (this.isOver()) {
+        clearInterval(timer);
+      } else if (this.status?.enabled && !isReading) {
+        isReading = true;
+        void this.load().finally(() => { isReading = false; });
+      }
+    }, 5_000);
+    unrefTimer(timer);
   }
 
   protected leave(): void {
@@ -52,11 +65,16 @@ class MeasurementScreen extends PagesScreen<Page> {
 
   private put(status: SendingStatus): void {
     this.turn += 1;
+    const isFirst = this.status === undefined;
     this.keepingRows(() => {
       this.status = status;
       this.problem = undefined;
       this.isOff = false;
+      // What could not be sent has arrived since.
+      if (status.lastError === undefined && this.screen.statusNotice === this.notSent) this.screen.statusNotice = undefined;
     });
+    // Until then there was only the last row.
+    if (isFirst && !this.isTouched && this.page.at === 'start') this.beginAt(0);
   }
 
   private async load(): Promise<void> {
@@ -147,7 +165,10 @@ class MeasurementScreen extends PagesScreen<Page> {
     this.work('Sending', async () => {
       const { status, said, problem } = await sendNow(this.call);
       this.put(status);
-      if (problem !== undefined) throw new Error(problem);
+      if (problem !== undefined) {
+        this.notSent = failedNotice(problem);
+        throw new Error(problem);
+      }
       return said;
     });
   }

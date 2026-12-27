@@ -744,8 +744,8 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       expect(sink.getSession(suspSess.id)?.status).toBe('suspended');
 
       // 4. switchSessionBranch & rewindSessionMessages reject suspended sessions
-      expect(() => sink.switchSessionBranch(suspSess.id, 'sm1')).toThrow(/suspended/i);
-      expect(() => sink.rewindSessionMessages(suspSess.id, 'sm1')).toThrow(/suspended/i);
+      expect(() => sink.switchSessionBranch(suspSess.id, 'sm1')).toThrow(/waits for something/);
+      expect(() => sink.rewindSessionMessages(suspSess.id, 'sm1')).toThrow(/waits for something/);
 
       // 5. Closing a suspended session prevents resumeSuspension from resuming it
       const closingSess = engine.createSession({ projectId: proj.id, title: 'CloseWhileSuspended' });

@@ -45,7 +45,7 @@ export async function isOpenCodeV2Before(server: OpenCodeServer, first: readonly
     await discardBody(answer);
     return false;
   }
-  const version = versionIn(await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode answer'));
+  const version = versionIn(await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode'));
   return version !== undefined && isOlder(version, first);
 }
 
@@ -65,7 +65,7 @@ export async function checkGivenServer(server: OpenCodeServer, signal?: AbortSig
       await discardBody(answer);
       continue;
     }
-    const version = versionIn(await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode answer').catch(() => undefined));
+    const version = versionIn(await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode').catch(() => undefined));
     if (version === undefined || (generation === 'v2' && Number.parseInt(version, 10) < 2)) continue;
     const first = FIRST_VERSIONS[generation];
     if (isOlder(version, first)) {

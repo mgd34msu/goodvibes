@@ -5,7 +5,7 @@ import {
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
-import { changesLfs, insteadOfFilter } from './command-filters.ts';
+import { changesLfs, insteadOfFilter, isLfsFilter } from './command-filters.ts';
 import { relayed, relayedMerge, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
@@ -521,6 +521,8 @@ export interface GitSettings {
   readonly ignoreLists: ReadonlyMap<string, string>;
   /** The folder with the programs of the person's filters, for `relayed`. Null when there are none. */
   readonly filters: string | null;
+  /** Those among them that are Git LFS, by their names there. */
+  readonly lfsFilters: ReadonlyMap<string, string>;
   /** The programs that join two versions of a file, each byte as one character. The first one is `m1` for `relayedMerge`. */
   readonly mergePrograms: readonly string[];
   /** Where Git LFS keeps its files. */
@@ -554,6 +556,7 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   // Git looks for them at their usual place otherwise, and gives up when it may not read them.
   const usualLists = LIST_KINDS.map((kind) => listOf(kind, usualList(kind, home))).join('');
   const programs: string[] = [];
+  const lfsFilters = new Map<string, string>();
   const mergePrograms: string[] = [];
   let lfsStorage: string | undefined;
   const write = (startedBy: 'relay' | 'git' | null) => (setting: Setting, file: string): string | boolean => {
@@ -573,8 +576,12 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
     }
     if (!key.startsWith('filter.')) return lineFor(key, value);
     if (startedBy !== 'relay') return '';
-    const way = /^filter\.[^]+\.(clean|smudge|process)$/.exec(key)?.[1];
-    return lineFor(key, way === undefined || !value?.trim() ? value : relayed(`p${programs.push(relayProgram(value, way === 'process'))}`, way === 'process'));
+    const [, filter = '', way] = /^filter\.([^]+)\.(clean|smudge|process)$/.exec(key) ?? [];
+    if (way === undefined || !value?.trim()) return lineFor(key, value);
+    const program = relayProgram(value, way === 'process');
+    const name = `p${programs.push(program)}`;
+    if (isLfsFilter(filter, value)) lfsFilters.set(name, program);
+    return lineFor(key, relayed(name, way === 'process'));
   };
   const all = ([['', 'relay'], ['without-', 'git'], ['plain-', null]] as const).flatMap(([prefix, startedBy]) =>
     writeOut(files, home, write(startedBy), prefix).map((text, i) => [`${prefix}${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const));
@@ -583,7 +590,7 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   if (folder === null || (programs.length > 0 && filters === null)) throw new Error('the settings for Git could not be written down');
   const settings: GitSettings = {
     file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), withoutPrograms: join(folder, 'plain-0'), folders: [folder, ...folders], ignoreLists,
-    filters, mergePrograms, lfsStorage,
+    filters, lfsFilters, mergePrograms, lfsStorage,
   };
   lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings };
   return settings;

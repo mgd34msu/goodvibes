@@ -57,8 +57,12 @@ export function explainSignIn(folder: string, stderr: string, signIn: GitFilterP
   return [...lines, `${why}${own ? ` The repository has settings of its own for that: ${explainWay(own)}.` : ''}`].join('\n');
 }
 
-/** The same behind Git's words for a filter of the person, as the one of Git LFS, that has failed for want of a sign-in. */
-export function explainFilters(folder: string, stderr: string, { layout, ways }: Pick<RepositoryFilters, 'layout' | 'ways'>): string {
+/**
+ * The same behind Git's words for a filter of the person, as the one of Git LFS, that has failed for want of a sign-in. `reasons` are
+ * those for which GoodVibes could not reach a server for it.
+ */
+export function explainFilters(folder: string, said: string, { layout, ways }: Pick<RepositoryFilters, 'layout' | 'ways'>, reasons: readonly string[] = []): string {
+  const stderr = [said, ...reasons.filter((reason) => !said.includes(reason))].join('\n');
   if (!/^fatal: .+: (?:clean|smudge) filter .+ failed$| goes through the filter "/m.test(stderr) || !/authenti|authoriz|credential|sign.?in/i.test(stderr)) return stderr;
   const [own] = waysOfItsOwn(folder, ways);
   const server = /\bcredentials for (https?:\/\/[^/\s]+)/.exec(stderr)?.[1];

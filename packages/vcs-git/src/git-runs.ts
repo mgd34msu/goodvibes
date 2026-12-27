@@ -207,7 +207,8 @@ const isFolderOfObjects = (path: string): boolean => existsSync(join(path, 'info
 function alternatesOf(objects: string, links: Set<string>, found = new Set<string>()): ReadonlySet<string> {
   let lines: readonly string[] = [];
   try {
-    lines = readFileSync(join(objects, 'info', 'alternates'), 'utf8').split('\n');
+    const list = realpathSync(join(objects, 'info', 'alternates'));
+    if (statSync(list).isFile() && !isClosed(list)) lines = readFileSync(list, 'utf8').split('\n');
   } catch {
     // It names none.
   }
@@ -276,6 +277,14 @@ function findElsewhere({ gitDir, commonDir = gitDir, worktreeRoot }: DiscoveredR
     if (real === undefined || isClosed(real) || (name !== '.git' && folders.some((git) => isPathAtOrInside(real, git)))) return [];
     return [{ named: path, real, open: openFor(real, worktreeRoot ?? gitDir) }];
   });
+}
+
+/** Where a repository finds what isn't in its own folder. Beside what others have stored, Git LFS finds their files. */
+function sharedWith({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout, elsewhere: readonly Elsewhere[]): { readonly folders: readonly string[]; readonly links: readonly string[] } {
+  if (commonDir === undefined) return { folders: [], links: [] };
+  const links = new Set<string>();
+  const others = [...alternatesOf(join(commonDir, 'objects'), links)].flatMap((objects) => [objects, join(dirname(objects), 'lfs')]);
+  return { folders: [...elsewhere.map(({ real }) => real), ...realPathsThere(others).filter((path) => !isClosed(path))], links: [...links] };
 }
 
 /** What Git writes to for nearly every change. */
@@ -422,7 +431,11 @@ async function runGitOnce(
   const filters = await planGitFilters({
     cwd: safeCwd, safetyFlags, args: [...flags, ...args], env, ...repository, worktree: options.filesWorktree, exactFiles, contained: keeper === 'policy',
     ...(isApart && settings ? {
-      relay: { own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms },
+      relay: {
+        own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms,
+        // No command works in a folder of the system, so none has put a link there, and there is no sandbox for it either.
+        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: { settings, shared: () => sharedWith(repository.layout, elsewhere) } }),
+      },
     } : {}),
     settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),
     // What signs in never sees the repository, so it is no part of what has to stay in the sandbox.
@@ -449,7 +462,7 @@ async function runGitOnce(
       : runInSandbox(run, settings, keeper === 'policy'));
     if (!res.ok) {
       said = filters.contents?.failure();
-      res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository) };
+      res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
     }
   } finally {
     const { commonDir = repository.layout.gitDir } = repository.layout;

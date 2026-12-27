@@ -16,12 +16,14 @@ import { makePipe } from './held-folder.ts';
 import { HELPER } from './mount-helper.ts';
 import { quote } from './shell.ts';
 
-/** Tells the script where the folder is. */
-const FOLDER = 'GOODVIBES_RELAY';
+/** The variable that tells the script where the folder is. */
+export const RELAY_FOLDER = 'GOODVIBES_RELAY';
+const FOLDER = RELAY_FOLDER;
 
 /**
  * For the settings of Git, in place of a program: a filter of the person (`p…`), one from the settings of the computer (`s…`), or
- * one of the repository (`f…`). A hook is called by its name (`h…`).
+ * one of the repository (`f…`). A hook is called by its name (`h…`), and Git LFS calls programs of the person (`t…`). What the shell
+ * outside starts for a filter of the person that runs in the sandbox is in the file `in-p…`, see `LfsSandbox`.
  */
 export const relayed = (name: string, isProcess = false): string => `/bin/sh "$${FOLDER}/ask" ${name}${isProcess ? '' : ' %f'}`;
 const ASKED = /\/bin\/sh "\$GOODVIBES_RELAY\/ask" ([fs]\d+)( %f)?/;
@@ -174,7 +176,7 @@ exit "$code"
  * for the person.
  */
 const RELAY = `gv_pipes=$1 gv_own=$2 gv_filters=$3 gv_hooks=$4 gv_contents=$5 gv_programs=$6 gv_git_dir=$7 gv_common=$8 gv_top=$9 gv_joins=\${10} gv_fetches= gv_joiner=
-gv_sign_in=\${11} gv_secrets=\${12} gv_signs_in=
+gv_sign_in=\${11} gv_secrets=\${12} gv_signs_in= gv_inside= gv_outside=
 shift 12
 gv_had_all=\${LC_ALL+x} gv_all=\${LC_ALL-}
 exec 3<>"$gv_pipes/calls" 4<"$gv_pipes/calls" 5<&0 6<>"$gv_pipes/free"
@@ -244,6 +246,17 @@ gv_end_below() {
   done
   [ -z "$gv_all" ] || kill -9 $gv_all 2>/dev/null
   [ -z "$gv_helpers" ] || kill -CONT $gv_helpers 2>/dev/null
+}
+# Tells all that is below a process to end.
+gv_tell_below() {
+  gv_all=
+  set -- $(gv_below "$1")
+  while [ "$#" -gt 0 ]; do
+    gv_all="$gv_all $*" gv_level=
+    for gv_each; do gv_level="$gv_level $(gv_below "$gv_each")"; done
+    set -- $gv_level
+  done
+  [ -z "$gv_all" ] || kill $gv_all 2>/dev/null
 }
 # The sandbox for the programs that join files, in the background. It can also end before its time, or not begin. This shell passes over
 # a signal, so that what is below it is still found.
@@ -315,8 +328,19 @@ gv_serve() {
     esac
     case $gv_name in
       h*) gv_run "$gv_call" "$gv_hooks/\${gv_name#h}" hook ;;
-      p[0-9]*) gv_run "$gv_call" "\${gv_own:-$gv_filters}/$gv_name" outside & ;;
-      s[0-9]*) gv_run "$gv_call" "$gv_filters/$gv_name" outside & ;;
+      p[0-9]*)
+        if [ -e "$gv_filters/in-$gv_name" ]; then
+          gv_run "$gv_call" "$gv_filters/in-$gv_name" filter &
+          gv_inside="$gv_inside $!"
+        else
+          gv_run "$gv_call" "\${gv_own:-$gv_filters}/$gv_name" outside &
+          gv_outside="$gv_outside $!"
+        fi
+        ;;
+      [st][0-9]*)
+        gv_run "$gv_call" "$gv_filters/$gv_name" outside &
+        gv_outside="$gv_outside $!"
+        ;;
       ${CONTENTS})
         gv_run "$gv_call" "$gv_contents" contents &
         gv_fetches="$gv_fetches $!"
@@ -325,7 +349,10 @@ gv_serve() {
         gv_run "$gv_call" "$gv_sign_in" sign-in &
         gv_signs_in=$!
         ;;
-      f[0-9]*) gv_run "$gv_call" "$gv_filters/$gv_name" filter & ;;
+      f[0-9]*)
+        gv_run "$gv_call" "$gv_filters/$gv_name" filter &
+        gv_inside="$gv_inside $!"
+        ;;
       *) gv_run "$gv_call" "$gv_filters/none" filter & ;;
     esac
     [ "$gv_next" ] || continue
@@ -362,6 +389,12 @@ if [ "$gv_joins" ]; then
   [ -z "$gv_joiner" ] || wait "$gv_joiner"
 fi
 exec 3<&- 5<&- 6<&- 7<&- 8<&- 9<&-
+# Nor what a filter is still working on, which can be waiting for a server. A program of the person is told to end, as in a terminal.
+if [ "$gv_code" -gt 128 ]; then
+  for gv_one in $gv_outside; do gv_tell_below "$gv_one"; done
+  for gv_one in $gv_inside; do gv_end_below "$gv_one"; done
+  [ -z "$gv_inside" ] || wait $gv_inside
+fi
 # Nobody takes any more what is still being fetched. As long as that goes on, there is a folder with the number of the process.
 if [ "$gv_fetches" ]; then
   echo > "\${gv_contents%/*}/over"

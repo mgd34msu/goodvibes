@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isPlaceInHomes } from './account-homes.ts';
 import { openFolder } from './held-folder.ts';
@@ -359,6 +360,13 @@ export function foldersOfPerson(home: string): readonly string[] {
     ...[...others, '/var/tmp'].filter((path) => isApart(path) && existsSync(path)),
     ...inHomes,
   ];
+}
+
+/** Those of these paths that a program with the folder of a session doesn't see anyway. */
+export function outOfSight(paths: readonly string[]): readonly string[] {
+  if (paths.length === 0) return paths;
+  const inSight = foldersOfPerson(realpathSync(process.env['HOME']?.trim() || homedir()));
+  return paths.filter((path) => !inSight.some((folder) => isPathAtOrInside(path, folder)));
 }
 
 /** Links that lead to folders a command sees: the ones at the top of the computer, and `more`. */

@@ -11,7 +11,8 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import { followEvent } from './test-live-state.ts';
 import { stringToLine } from './tui/cell-grid.ts';
 import { TerminalInputDecoder } from './tui/compositor.ts';
-import { placeDisplayText, renderMermaidBlock } from './tui/mermaid.ts';
+import { renderMermaidBlock } from './tui/mermaid.ts';
+import { placeDisplayText } from './tui/sequence-diagram.ts';
 import { OscPaletteFilter, sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -596,10 +597,11 @@ describe('tui session sync', () => {
     const rendered = renderMermaidBlock(codeLines, 36);
     expect(rendered).not.toBeNull();
     const rowStrings = rendered!.map((line) => line.map((c) => c.char).join(''));
-    // Row 0 is the `mermaid · sequence` header; row 1 is participants, row 2 is lifelines, row 3 is message label
+    // Row 0 is the `mermaid · sequence` header; then come the participants, their lifelines, and the first message's label
+    const lifelines = rowStrings.findIndex((row) => row.includes('│'));
     const headerRow = rowStrings[1]!;
-    const lifelineRow = rowStrings[2]!;
-    const msgRow = rowStrings[3]!;
+    const lifelineRow = rowStrings[lifelines]!;
+    const msgRow = rowStrings[lifelines + 1]!;
 
     // Header and message rows must never exceed the diagram width and must preserve clean column alignment
     expect(getDisplayWidth(headerRow)).toBeLessThanOrEqual(36);

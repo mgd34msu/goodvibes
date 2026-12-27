@@ -124,7 +124,7 @@ import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { isTouchEnter, useTouch } from '../lib/touch-keyboard.ts';
+import { isTouchEnter, useTouch, useWithKey } from '../lib/touch-keyboard.ts';
 import {
   loadPersistedTurnFailures,
   prepareFailedAssistantDisplay,
@@ -312,7 +312,7 @@ export function ChatView(props: {
   const rights = stateProp ? stateProp.rights : storeRights;
   const hasEverything = mayDoEverything(rights);
   const isTouch = useTouch();
-  const withKey = (text: string, key: string): string => (isTouch ? text : `${text} (${key})`);
+  const withKey = useWithKey();
   const sessions = stateProp ? stateProp.sessions : storeSessions;
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
@@ -1843,6 +1843,7 @@ export function ChatView(props: {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;
             const isHotkeyTarget = hotkeyApproval?.id === app.id;
+            const namesKeys = isHotkeyTarget && !isTouch;
             const choices = approvalChoices(app);
             return (
               <div
@@ -1897,7 +1898,7 @@ export function ChatView(props: {
                       className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
                     >
-                      {isHotkeyTarget
+                      {namesKeys
                         ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
                         : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
                     </button>
@@ -1908,7 +1909,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
                     >
-                      {isHotkeyTarget ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
+                      {namesKeys ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
                     </button>
                   )}
                   {choices.includes('workspace') && (
@@ -1917,7 +1918,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
                     >
-                      {isHotkeyTarget ? 'Approve for This Project (w)' : 'Approve for This Project'}
+                      {namesKeys ? 'Approve for This Project (w)' : 'Approve for This Project'}
                     </button>
                   )}
                   {choices.includes('always') && (
@@ -1935,7 +1936,7 @@ export function ChatView(props: {
                     className="gv-btn gv-btn-danger"
                     onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
                   >
-                    {isHotkeyTarget ? 'Deny (n)' : 'Deny'}
+                    {namesKeys ? 'Deny (n)' : 'Deny'}
                   </button>
                 </div>
                 )}

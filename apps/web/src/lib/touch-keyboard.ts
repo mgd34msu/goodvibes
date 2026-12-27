@@ -19,10 +19,22 @@ export function isTouchEnter({ key, ctrlKey, metaKey, nativeEvent: { code } }: K
   return touch?.matches === true && mouse?.matches !== true;
 }
 
+/** A tablet with a real keyboard, known as above. The pen of some phones looks like a mouse too, so the size counts. */
+const tabletWithKeys = globalThis.matchMedia?.(
+  '(any-pointer: fine) and (any-hover: hover) and (min-device-width: 600px) and (min-device-height: 600px)',
+);
+
 function subscribe(tell: () => void): () => void {
-  touch?.addEventListener('change', tell);
-  return () => touch?.removeEventListener('change', tell);
+  for (const list of [touch, tabletWithKeys]) list?.addEventListener('change', tell);
+  return () => { for (const list of [touch, tabletWithKeys]) list?.removeEventListener('change', tell); };
 }
 
-/** Whether this device is used with the fingers, so that a text names the button and not the key. */
-export const useTouch = (): boolean => useSyncExternalStore(subscribe, () => touch?.matches === true, () => false);
+/** Whether this device is used with the fingers alone, so that a text names the button and not the key. */
+export const useTouch = (): boolean =>
+  useSyncExternalStore(subscribe, () => touch?.matches === true && tabletWithKeys?.matches !== true, () => false);
+
+/** Puts the key that does the same behind a text, on devices that have it. */
+export function useWithKey(): (text: string, key: string) => string {
+  const isTouch = useTouch();
+  return (text, key) => (isTouch ? text : `${text} (${key})`);
+}

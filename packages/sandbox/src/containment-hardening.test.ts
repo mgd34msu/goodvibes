@@ -23,6 +23,7 @@ import {
   discoverOpenAiModels,
   ensurePrivateDir,
   hasNetworkIsolationBackend,
+  isPathAtOrInside,
   isWindowsStylePath,
   matchesForbiddenSystemPath,
   readFileNoFollowSync,
@@ -276,14 +277,14 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       mkdirSync(join(dotfiles, 'config', 'gh'), { recursive: true });
       mkdirSync(join(dotfiles, 'config', 'nvim'), { recursive: true });
       mkdirSync(project, { recursive: true });
-      writeFileSync(join(dotfiles, 'bashrc'), '# host bashrc\n');
+      writeFileSync(join(dotfiles, 'npmrc'), '# host npmrc\n');
       writeFileSync(join(dotfiles, 'ssh', 'id_ed25519'), 'PRIVATE_SSH_KEY_MATERIAL\n');
       writeFileSync(join(dotfiles, 'config', 'gh', 'hosts.yml'), 'oauth_token: secret\n');
       writeFileSync(join(dotfiles, 'config', 'nvim', 'init.lua'), '-- benign nvim\n');
       writeFileSync(join(project, 'kube.yaml'), 'client-key-data: secret\n');
 
       // Dotfiles manager symlinks from fake $HOME into ~/dotfiles and ~/project
-      symlinkSync(join(dotfiles, 'bashrc'), join(fakeHome, '.bashrc'));
+      symlinkSync(join(dotfiles, 'npmrc'), join(fakeHome, '.npmrc'));
       symlinkSync(join(dotfiles, 'ssh'), join(fakeHome, '.ssh'));
       symlinkSync(join(dotfiles, 'config'), join(fakeHome, '.config'));
       symlinkSync(join(project, 'kube.yaml'), join(fakeHome, 'kube-link'));
@@ -298,7 +299,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       });
       expect(wrappedDotfiles.sandboxBackend).toBe('bwrap');
       const cmdStr = shownArgs(wrappedDotfiles).join(' ');
-      expect(cmdStr).toContain(`--ro-bind /dev/null ${join(dotfiles, 'bashrc')}`);
+      expect(cmdStr).toContain(`--ro-bind /dev/null ${join(dotfiles, 'npmrc')}`);
       expect(cmdStr).toContain(`--tmpfs ${join(dotfiles, 'ssh')}`);
       expect(cmdStr).toContain(`--tmpfs ${join(dotfiles, 'config')}`);
       expect(cmdStr).toContain(`--tmpfs ${join(dotfiles, 'config', 'gh')}`);
@@ -319,8 +320,8 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           [
             `test ! -f "${join(dotfiles, 'ssh', 'id_ed25519')}"`,
             `test ! -f "${join(dotfiles, 'config', 'gh', 'hosts.yml')}"`,
-            `test ! -s "${join(dotfiles, 'bashrc')}"`,
-            `! (echo pwn >> "${join(dotfiles, 'bashrc')}" 2>/dev/null)`,
+            `test ! -s "${join(dotfiles, 'npmrc')}"`,
+            `! (echo pwn >> "${join(dotfiles, 'npmrc')}" 2>/dev/null)`,
             `! mv "${join(dotfiles, 'config')}" "${join(dotfiles, 'config.moved')}" 2>/dev/null`,
             `grep -q "benign nvim" "${join(dotfiles, 'config', 'nvim', 'init.lua')}"`,
             'echo LIVE_BWRAP_OK',
@@ -533,7 +534,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(modelsFromNull).toEqual(['llama-local']);
   });
 
-  test('cwd = $HOME blocks host-persistence writes to ~/.config/git/config, ~/.cargo/config*, and absent dotfiles across Seatbelt, Landlock, and bwrap', async () => {
+  test('cwd = $HOME keeps files with sign-ins closed across Seatbelt, Landlock, and bwrap, and ~/.cargo/config* open', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-sandbox-home-persist-')));
     const origHome = process.env['HOME'];
     const origXdg = process.env['XDG_CONFIG_HOME'];
@@ -550,7 +551,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       mkdirSync(xdgCfg, { recursive: true });
       mkdirSync(customCargo, { recursive: true });
       mkdirSync(workSubdir, { recursive: true });
-      // Existing host ~/.cargo/config.toml must stay readable while writes are denied
       writeFileSync(join(cargoDir, 'config.toml'), '[net]\ngit-fetch-with-cli = true\n', 'utf8');
 
       process.env['HOME'] = fakeHome;
@@ -558,20 +558,19 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       process.env['CARGO_HOME'] = customCargo;
       process.env['GIT_CONFIG_GLOBAL'] = customGitCfg;
 
-      // 1. macOS Seatbelt profile: denies ~/.config/git/config (read+write), write-denies ~/.cargo/config* (keeping read allow),
-      //    and covers relocated XDG_CONFIG_HOME/git/config, GIT_CONFIG_GLOBAL, and CARGO_HOME/config*
+      // 1. macOS Seatbelt profile: denies ~/.config/git/config (read+write), relocated XDG_CONFIG_HOME/git/config and GIT_CONFIG_GLOBAL
       const sbpl = buildSeatbeltProfile(fakeHome, true, fakeHome, join(dir, 'tmp'));
       expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.config/git/config')}") (literal "${join(fakeHome, '.config/git/config')}"))`);
       expect(sbpl).toContain(`(deny file-read* (subpath "${join(fakeHome, '.config/git/config')}") (literal "${join(fakeHome, '.config/git/config')}"))`);
-      expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.cargo/config.toml')}") (literal "${join(fakeHome, '.cargo/config.toml')}"))`);
-      expect(sbpl).toContain(`(deny file-write* (subpath "${join(fakeHome, '.cargo/config')}") (literal "${join(fakeHome, '.cargo/config')}"))`);
-      expect(sbpl).not.toContain(`(deny file-read* (subpath "${join(fakeHome, '.cargo/config.toml')}")`);
+      for (const folder of [cargoDir, customCargo]) {
+        expect(sbpl).not.toContain(`(deny file-write* (subpath "${join(folder, 'config.toml')}")`);
+        expect(sbpl).toContain(`(deny file-write* (subpath "${join(folder, 'credentials.toml')}")`);
+      }
       expect(sbpl).toContain(`(deny file-write* (subpath "${join(xdgCfg, 'git/config')}") (literal "${join(xdgCfg, 'git/config')}"))`);
       expect(sbpl).toContain(`(deny file-write* (subpath "${customGitCfg}") (literal "${customGitCfg}"))`);
-      expect(sbpl).toContain(`(deny file-write* (subpath "${join(customCargo, 'config.toml')}") (literal "${join(customCargo, 'config.toml')}"))`);
       expect(sbpl).toContain(`(deny file-write-unlink (literal "${customCargo}"))`);
 
-      // 2. Linux Landlock: excludes ~/.cargo, customCargo, and customGitCfg from rwSet when cwd = $HOME or cwd = ~/.cargo
+      // 2. Linux Landlock: ~/.cargo and customCargo hold credentials, so neither is open as a whole, but what else is in them is
       const llHome = buildLandlockWrappedCommand(['/bin/true'], {
         launcherPath: process.execPath,
         abiVersion: 4,
@@ -594,30 +593,27 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       });
       const llCargoCfg = landlockFolders(llCargo);
       expect(llCargoCfg.rw).not.toContain(cargoDir);
-      expect(llCargoCfg.rw).not.toContain(join(cargoDir, 'config.toml'));
+      expect(llCargoCfg.rw).toContain(join(cargoDir, 'config.toml'));
 
-      // 3. Linux bwrap: covers ~/.config/git/config, ~/.cargo/config*, and absent dotfiles (.yarnrc.yml, .cargo/credentials.toml, .gem/credentials, .config/hub, .local/share/keyrings)
+      // 3. Linux bwrap: covers ~/.config/git/config and absent dotfiles (.yarnrc.yml, .cargo/credentials.toml, .gem/credentials, .config/hub, .local/share/keyrings)
       if (detectBubblewrapPath() !== null) {
         const wrapped = wrapContainedCommand(['/bin/sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
         for (const covered of [
           join(fakeHome, '.config/git/config'),
           join(fakeHome, '.config/git/credentials'),
           join(fakeHome, '.config/hub'),
-          join(fakeHome, '.cargo/config.toml'),
-          join(fakeHome, '.cargo/config'),
           join(fakeHome, '.cargo/credentials.toml'),
           join(fakeHome, '.yarnrc'),
           join(fakeHome, '.yarnrc.yml'),
           join(fakeHome, '.gem/credentials'),
           join(fakeHome, '.local/share/keyrings'),
           join(xdgCfg, 'git/config'),
-          join(customCargo, 'config.toml'),
           customGitCfg,
         ]) {
           expect(shownArgs(wrapped)).toContain(covered);
         }
 
-        // Live bwrap proof: existing ~/.cargo/config.toml stays readable while writes to it and absent persistence targets fail closed
+        // Live bwrap proof: ~/.cargo/config.toml can be read and written, and writes to what holds sign-ins fail closed
         const liveRes = await runContained(
           [
             '/bin/sh',
@@ -635,8 +631,8 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           { cwd: fakeHome, useBubblewrap: true },
         );
         expect(liveRes.sandboxedWithBwrap).toBe(true);
-        expect(liveRes.stdout).toMatch(/^0,[1-9],[1-9],[1-9],[1-9],0$/);
-        expect(readFileSync(join(cargoDir, 'config.toml'), 'utf8')).toBe('[net]\ngit-fetch-with-cli = true\n');
+        expect(liveRes.stdout).toMatch(/^0,0,[1-9],[1-9],[1-9],0$/);
+        expect(readFileSync(join(cargoDir, 'config.toml'), 'utf8')).toBe('[net]\ngit-fetch-with-cli = true\n[build]\n');
         expect(existsSync(join(fakeHome, '.config/git/config'))).toBe(false);
         expect(existsSync(join(fakeHome, '.yarnrc.yml'))).toBe(false);
         expect(existsSync(join(cargoDir, 'credentials.toml'))).toBe(false);
@@ -708,7 +704,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('cwd = $HOME keeps executable toolchain and PATH directories read-only across Seatbelt, Landlock, and bwrap', async () => {
+  test('commands can install programs: toolchain and PATH directories in $HOME are writable across Seatbelt, Landlock, and bwrap', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-sandbox-toolchains-ro-')));
     const origHome = process.env['HOME'];
     const origBunInstall = process.env['BUN_INSTALL'];
@@ -736,11 +732,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       process.env['RUSTUP_HOME'] = relocatedRustup;
       process.env['CARGO_HOME'] = relocatedCargo;
 
-      // 1. Seatbelt: write-denies all $HOME executable toolchain/bin dirs and relocated dirs, and refuses extraRwBinds into them
-      const sbpl = buildSeatbeltProfile(fakeHome, true, fakeHome, join(dir, 'tmp'), {
-        extraRwBinds: [join(fakeHome, '.bun'), join(fakeHome, '.local/bin'), homeBin],
-      });
-      for (const roTarget of [
+      // 1. Seatbelt
+      const sbpl = buildSeatbeltProfile(fakeHome, true, fakeHome, join(dir, 'tmp'));
+      for (const folder of [
         join(fakeHome, '.bun'),
         join(fakeHome, '.cargo/bin'),
         join(fakeHome, '.local/bin'),
@@ -749,55 +743,40 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         relocatedRustup,
         join(relocatedCargo, 'bin'),
       ]) {
-        expect(sbpl).toContain(`(deny file-write* (subpath "${roTarget}") (literal "${roTarget}"))`);
+        expect(sbpl).not.toContain(`(deny file-write* (subpath "${folder}")`);
       }
 
-      // 2. Landlock: keeps toolchain dirs in roSet and strictly excludes them from rwSet
-      const ll = buildLandlockWrappedCommand(['/bin/true'], {
+      // 2. Landlock: writable where the command may write, and readable for a command in any other folder
+      const inFolder = (cwd: string) => landlockFolders(buildLandlockWrappedCommand(['/bin/true'], {
         launcherPath: process.execPath,
         abiVersion: 4,
-        cwd: fakeHome,
+        cwd,
         homeDir: fakeHome,
         privateTmpDir: join(dir, 'tmp'),
-        extraRwBinds: [join(fakeHome, '.bun'), homeBin],
-      });
-      const llCfg = landlockFolders(ll);
-      expect(llCfg.rw).not.toContain(join(fakeHome, '.bun'));
-      expect(llCfg.rw).not.toContain(join(fakeHome, '.local'));
-      expect(llCfg.rw).not.toContain(join(fakeHome, '.cargo'));
-      expect(llCfg.rw).not.toContain(homeBin);
-      expect(llCfg.rw).not.toContain(relocatedBun);
-      expect(llCfg.rw).not.toContain(relocatedRustup);
-      expect(llCfg.rw).toContain(workSubdir);
-      expect(llCfg.ro).toContain(join(fakeHome, '.bun'));
-      expect(llCfg.ro).toContain(localBin);
-      expect(llCfg.ro).toContain(homeBin);
+      }));
+      for (const folder of [join(fakeHome, '.bun'), localBin, cargoBin, homeBin, relocatedBun, relocatedRustup]) {
+        expect([folder, inFolder(fakeHome).rw.some((open) => isPathAtOrInside(folder, open))]).toEqual([folder, true]);
+        expect(inFolder(workSubdir).ro).toContain(folder);
+      }
 
-      // 3. Live bwrap proof: existing toolchain dirs stay readable while writes fail closed
+      // 3. Live bwrap proof
       if (detectBubblewrapPath() !== null) {
         const liveRes = await runContained(
           [
             '/bin/sh',
             '-c',
             [
-              'cat .bun/bin/bun >/dev/null 2>&1; r_bun_r=$?',
-              'echo pwn > .bun/bin/bun 2>/dev/null; r_bun_w=$?',
-              'echo pwn > .local/bin/evil 2>/dev/null; r_local_w=$?',
-              'echo pwn > .cargo/bin/evil 2>/dev/null; r_cargo_w=$?',
-              'echo pwn > bin/evil 2>/dev/null; r_bin_w=$?',
-              'echo ok > project/ok.txt 2>/dev/null; r_proj_w=$?',
-              'printf "%s,%s,%s,%s,%s,%s" "$r_bun_r" "$r_bun_w" "$r_local_w" "$r_cargo_w" "$r_bin_w" "$r_proj_w"',
-            ].join('; '),
+              'set -e',
+              'echo new > .bun/bin/bun',
+              'for folder in .local/bin .cargo/bin bin relocated-bun relocated-cargo/bin project; do echo new > "$folder/new"; done',
+            ].join('\n'),
           ],
           { cwd: fakeHome, useBubblewrap: true },
         );
-        expect(liveRes.sandboxedWithBwrap).toBe(true);
-        expect(liveRes.stdout).toMatch(/^0,[1-9],[1-9],[1-9],[1-9],0$/);
-        expect(readFileSync(join(bunBin, 'bun'), 'utf8')).toBe('#!/bin/sh\necho ok\n');
-        expect(existsSync(join(localBin, 'evil'))).toBe(false);
-        expect(existsSync(join(cargoBin, 'evil'))).toBe(false);
-        expect(existsSync(join(homeBin, 'evil'))).toBe(false);
-        expect(readFileSync(join(workSubdir, 'ok.txt'), 'utf8').trim()).toBe('ok');
+        expect([liveRes.sandboxedWithBwrap, liveRes.exitCode, liveRes.stderr]).toEqual([true, 0, '']);
+        for (const path of [join(bunBin, 'bun'), ...[localBin, cargoBin, homeBin, relocatedBun, join(relocatedCargo, 'bin'), workSubdir].map((folder) => join(folder, 'new'))]) {
+          expect([path, readFileSync(path, 'utf8')]).toEqual([path, 'new\n']);
+        }
       }
     } finally {
       if (origHome === undefined) delete process.env['HOME'];
@@ -821,7 +800,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         '/USERS/bob/x/..',
         '/Users/alice/.GoodVibes/v4',
         '/Users/alice/.SSH',
-        '/Users/alice/.BUN',
         '/ETC/x/..',
       ],
       extraRoBinds: ['/USERS/bob/data', '/Users/alice/.GoodVibes/v4'],
@@ -830,7 +808,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(profile).not.toContain('/Users/alice/.GoodVibes/v4") (literal "/Users/alice/.GoodVibes/v4"))');
     expect(profile).not.toContain('(subpath "/USERS/bob")');
     expect(profile).not.toContain('(subpath "/Users/alice/.SSH")');
-    expect(profile).not.toContain('(subpath "/Users/alice/.BUN")');
     expect(profile).not.toContain('(allow file-write* /Users/alice/proj');
   });
 

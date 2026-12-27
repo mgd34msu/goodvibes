@@ -1102,36 +1102,14 @@ export interface OwnProfile {
 }
 
 /** Without the folders of browsers, see `closedInHome`. */
-export const CLOSED_HOME_SUBPATHS: readonly string[] = [
+const CLOSED_HOME_SUBPATHS: readonly string[] = [
   HARNESS_PROFILES,
   '.ssh',
-  // Password managers that are an SSH agent as well have their socket there. Which of them it is stands in `~/.ssh/config`.
-  '.1password',
-  '.bitwarden-ssh-agent.sock',
-  'snap/bitwarden',
-  '.var/app/com.bitwarden.desktop',
-  '.goldwarden-ssh-agent.sock',
-  'Library/Group Containers/2BUA8C4S2C.com.1password',
-  'Library/Containers/com.bitwarden.desktop',
-  'Library/Containers/com.maxgoedjen.Secretive.SecretAgent',
   '.aws',
   '.gnupg',
   '.kube',
   '.docker',
   '.goodvibes',
-  '.bashrc',
-  '.zshrc',
-  '.profile',
-  '.bash_profile',
-  '.zprofile',
-  '.zshenv',
-  '.zlogin',
-  '.zlogout',
-  '.bash_login',
-  '.bash_logout',
-  '.bash_aliases',
-  '.envrc',
-  '.direnvrc',
   '.gitconfig',
   '.npmrc',
   '.netrc',
@@ -1147,11 +1125,6 @@ export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   '.config/git/config',
   '.config/git/credentials',
   '.config/gcloud',
-  '.config/fish',
-  '.config/direnv',
-  '.config/autostart',
-  '.config/systemd',
-  '.config/environment.d',
   '.azure',
   '.config/op',
   '.password-store',
@@ -1167,7 +1140,6 @@ export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   'Library/Cookies',
   'Library/Messages',
   'Library/Mail',
-  'Library/LaunchAgents',
 ];
 
 /** Everything in this home folder that commands can't read or write, by its path there. */
@@ -1342,11 +1314,6 @@ const XDG_CONFIG_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; reado
   { sub: 'gh', kind: 'dir' },
   { sub: 'hub', kind: 'file' },
   { sub: 'op', kind: 'dir' },
-  { sub: 'fish', kind: 'dir' },
-  { sub: 'direnv', kind: 'dir' },
-  { sub: 'autostart', kind: 'dir' },
-  { sub: 'systemd', kind: 'dir' },
-  { sub: 'environment.d', kind: 'dir' },
   { sub: 'git/config', kind: 'file' },
   { sub: 'git/credentials', kind: 'file' },
 ];
@@ -1356,20 +1323,12 @@ const XDG_DATA_SENSITIVE_SUBPATHS: ReadonlyArray<{ readonly sub: string; readonl
   { sub: 'fish/fish_history', kind: 'file' },
 ];
 
-const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
-  '.zshrc',
-  '.zprofile',
-  '.zshenv',
-  '.zlogin',
-  '.zlogout',
-];
-
 /**
  * Collect relocated sensitive credential/state/dotfile paths configured via environment
  * variables (`GNUPGHOME`, `KUBECONFIG`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
  * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
- * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`, `SSH_AUTH_SOCK`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ * `XDG_CACHE_HOME`, `CARGO_HOME`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
  * `allBrowsersOf` and `has`: see `browserFoldersIn`.
  */
 export function collectRelocatedSensitiveEnvPaths(
@@ -1414,10 +1373,6 @@ export function collectRelocatedSensitiveEnvPaths(
   for (const fileVar of ['AWS_SHARED_CREDENTIALS_FILE', 'AWS_CONFIG_FILE', 'NPM_CONFIG_USERCONFIG', 'HISTFILE', 'GIT_CONFIG_GLOBAL'] as const) {
     add(resolveEnvTarget(env[fileVar]), 'file');
   }
-  // The socket of the SSH agent. Whoever knows its path signs in with the keys of the person. Those in `/tmp` and `/run/user` are
-  // out of reach anyway. One that has ended can have taken its folder along, and that isn't to be made anew.
-  const agent = resolveEnvTarget(env['SSH_AUTH_SOCK']);
-  if (agent && pathEntryLstat(dirname(agent))) for (const path of [agent, resolveRealOrParent(agent)]) add(path, 'file');
   const rawKube = env['KUBECONFIG']?.trim();
   if (rawKube) {
     for (const part of rawKube.split(delimiter)) {
@@ -1450,26 +1405,16 @@ export function collectRelocatedSensitiveEnvPaths(
     add(join(cargoHome, 'credentials'), 'file');
     add(join(cargoHome, 'credentials.toml'), 'file');
   }
-  const zdotdir = resolveEnvTarget(env['ZDOTDIR']);
-  if (zdotdir) {
-    for (const rcFile of ZDOTDIR_SENSITIVE_FILES) {
-      add(join(zdotdir, rcFile), 'file');
-    }
-  }
 
   return [...map.entries()].map(([path, kind]) => ({ path, kind }));
 }
 
 /**
- * Collect relocated execution-persistence config and executable toolchain paths (e.g.
- * `$CARGO_HOME/config.toml`, `$CARGO_HOME/config`, `$CARGO_HOME/bin`, `$RUSTUP_HOME`,
- * `$BUN_INSTALL`, `$GOBIN`, `$NVM_DIR`, `$VOLTA_HOME`, `$PYENV_ROOT`, `$RBENV_ROOT`)
- * that remain readable by toolchains but must be write-denied across Seatbelt, `bwrap`, and Landlock.
+ * Where the person's variables have moved their programs and what tool managers start them with (`$CARGO_HOME/config.toml`,
+ * `$CARGO_HOME/config`, `$CARGO_HOME/bin`, `$RUSTUP_HOME`, `$BUN_INSTALL`, `$GOBIN`, `$NVM_DIR`, `$VOLTA_HOME`, `$PYENV_ROOT`,
+ * `$RBENV_ROOT` and others).
  */
-export function collectRelocatedWriteDeniedEnvPaths(
-  homeDir: string | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): RelocatedSensitiveEntry[] {
+export function collectRelocatedToolPaths(homeDir: string | undefined, env: NodeJS.ProcessEnv = process.env): readonly string[] {
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const lexHome = homeDir ? resolve(homeDir) : '';
   const isHomeOrAncestor = (candidate: string): boolean => {
@@ -1495,22 +1440,13 @@ export function collectRelocatedWriteDeniedEnvPaths(
     return norm;
   };
 
-  const map = new Map<string, 'file' | 'dir'>();
-  const add = (target: string | null, kind: 'file' | 'dir'): void => {
-    if (!target) return;
-    if (isProtectedCoverRoot(target) || isHomeOrAncestor(target)) return;
-    const prev = map.get(target);
-    if (!prev || (prev === 'file' && kind === 'dir')) {
-      map.set(target, kind);
-    }
+  const found = new Set<string>();
+  const add = (target: string | null): void => {
+    if (target && !isProtectedCoverRoot(target) && !isHomeOrAncestor(target)) found.add(target);
   };
 
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
-  if (cargoHome) {
-    add(join(cargoHome, 'config.toml'), 'file');
-    add(join(cargoHome, 'config'), 'file');
-    add(join(cargoHome, 'bin'), 'dir');
-  }
+  if (cargoHome) for (const name of ['config.toml', 'config', 'bin']) add(join(cargoHome, name));
   for (const dirVar of [
     'RUSTUP_HOME',
     'BUN_INSTALL',
@@ -1523,7 +1459,7 @@ export function collectRelocatedWriteDeniedEnvPaths(
     'PYENV_ROOT',
     'RBENV_ROOT',
   ] as const) {
-    add(resolveEnvTarget(env[dirVar]), 'dir');
+    add(resolveEnvTarget(env[dirVar]));
   }
-  return [...map.entries()].map(([path, kind]) => ({ path, kind }));
+  return [...found];
 }

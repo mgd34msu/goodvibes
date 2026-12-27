@@ -266,6 +266,8 @@ export interface ToolExecutionContext {
     readonly targetPaths: readonly string[];
     readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
   } | undefined;
+  /** The user approved exactly this call. What a script calls has an answer of its own, never the one for the script. */
+  readonly confirmedByUser?: true | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -1777,6 +1779,7 @@ export class ToolRegistry {
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
+          confirmedByUser: ctx.confirmedByUser,
           onProgress: ctx.onProgress,
           openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),

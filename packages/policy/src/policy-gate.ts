@@ -40,7 +40,7 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
-import { sameThing, type KeptAnswer } from './kept-answers.ts';
+import { isKeptAsWhole, sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
 import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
@@ -634,6 +634,11 @@ export class PolicyGate {
       if (same.matchKey === rule.matchKey) return rule;
     }
     return action === 'allow' ? this.matchTool(req, 'allow') : undefined;
+  }
+
+  /** Whether the user allowed exactly this for longer than once. A tool they allowed as a whole, or with any text, doesn't count. */
+  hasConfirmed(req: PolicyRequest, deletes: readonly string[]): boolean {
+    return this.matchKept(req, deletes, 'allow')?.matchKey !== undefined && isKeptAsWhole(req);
   }
 
   /** The rules of all packs with this action. A path in one that doesn't allow counts from every folder of the session. */

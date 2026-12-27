@@ -341,7 +341,7 @@ class MachineScreen extends PagesScreen<Page> {
     const { id, name, isThis, isConnected, isDisconnected } = machine;
     const worker = this.workerOf(machine);
     const connect: Row = isDisconnected
-      ? { id: 'connect', label: WORDS.connectAgain, run: () => this.connect(machine) }
+      ? { id: 'connect', label: WORDS.connectAgain, decides: true, run: () => this.connect(machine) }
       : isConnected
         ? { id: 'disconnect', label: WORDS.disconnect, decides: true, run: () => this.change(`Disconnecting "${name}"`, () => disconnectMachine(this.call, machine)) }
         : { id: 'address', label: WORDS.connect, run: () => this.connectByAddress(machine) };
@@ -354,6 +354,7 @@ class MachineScreen extends PagesScreen<Page> {
           id: 'work',
           label: WORDS.takesWork,
           right: onOrOff(!worker.draining),
+          decides: true,
           run: () => this.change('Changing it', () => changeTakesWork(this.call, worker, name)),
         }] : []),
         ...(isThis ? [] : [{ id: 'remove', label: WORDS.remove, isDanger: true, run: () => this.open({ at: 'remove', id }) }]),
@@ -482,6 +483,7 @@ class MachineScreen extends PagesScreen<Page> {
           {
             id: 'request',
             label: `1. ${WORDS.request}…`,
+            decides: true,
             run: () => this.change('Making the request', async () => {
               this.ownRequest = { text: await requestToJoin(this.call) };
               if (!this.isOver() && this.page.at === 'join') this.open({ at: 'request' });

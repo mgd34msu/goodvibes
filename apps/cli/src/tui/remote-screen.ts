@@ -393,7 +393,7 @@ class RemoteScreen extends PagesScreen<Page> {
           id: `lent:${device.deviceId}`, label: `Stop lending "${device.name}"`, detail: lentLine(device), isDanger: true, run: () => this.open({ at: 'takeBack', lent: device }),
         }))),
         ...(relay ? headed('Through a relay', [
-          { id: 'relay', label: 'Reach this computer through a relay', right: isOn ? 'on' : 'off', run: () => this.turn(!isOn, relayUrl) },
+          { id: 'relay', label: 'Reach this computer through a relay', right: isOn ? 'on' : 'off', decides: true, run: () => this.turn(!isOn, relayUrl) },
           {
             id: 'relayUrl', label: 'Address of the relay', right: relayUrl || 'missing', run: () => this.typeRelay(relayUrl, (address) => {
               this.change('Saving it', async () => {

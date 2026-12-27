@@ -259,7 +259,7 @@ class DatesScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'reminders' }, draft.actionKind ? REMINDERS.indexOf(draft.actionKind) : 0),
         },
         this.field({ id: 'notes', label: 'Notes', value: draft.notes, whenEmpty: '' }, (notes) => this.fill({ notes })),
-        { id: 'save', label: date ? 'Save' : 'Add it', run: () => this.saveDate(date) },
+        { id: 'save', label: date ? 'Save' : 'Add it', decides: true, run: () => this.saveDate(date) },
       ],
     };
   }

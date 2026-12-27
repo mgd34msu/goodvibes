@@ -464,7 +464,7 @@ class CalendarScreen extends PagesScreen<Page> {
               },
             }]
           : []),
-        { id: 'save', label: event ? 'Save' : 'Add it', run: () => this.save(event) },
+        { id: 'save', label: event ? 'Save' : 'Add it', decides: true, run: () => this.save(event) },
       ],
       ...(draft.notes.trim() ? { written: { text: draft.notes } } : {}),
     };
@@ -564,6 +564,7 @@ class CalendarScreen extends PagesScreen<Page> {
         label: name,
         right: isOn ? 'on' : 'off',
         ...(text === undefined ? {} : { detail: text, isDanger: problem !== undefined }),
+        decides: true,
         run: () => this.change(isOn ? 'Removing its events here' : 'Switching it on', async () => {
           await turnCalendar(this.client, account, calendar, !isOn);
           return isOn ? `The events of ${name} are not here any more.` : `${name} is switched on.`;
@@ -643,7 +644,7 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(isCalDav
           ? [this.field({ id: 'password', label: 'Password', value: account.password, isSecret: true }, (password) => this.fillAccount({ password }))]
           : tokenRows(this, account.provider, account.tokens, (tokens) => this.fillAccount({ tokens }))),
-        { id: 'connect', label: again ? 'Sign in' : 'Connect', run: () => this.connect(again) },
+        { id: 'connect', label: again ? 'Sign in' : 'Connect', decides: true, run: () => this.connect(again) },
       ],
     };
   }

@@ -312,7 +312,7 @@ class SshScreen extends PagesScreen<SshPage> {
       lines: [],
       rows: [
         ...SSH_HOST_FIELDS.map((field) => this.field({ ...field, value: this.draft[field.id] }, (text) => { this.draft = { ...this.draft, [field.id]: text }; })),
-        { id: 'save', label: host ? 'Save' : 'Add it', run: () => this.saveHost(host?.id) },
+        { id: 'save', label: host ? 'Save' : 'Add it', decides: true, run: () => this.saveHost(host?.id) },
       ],
     };
   }

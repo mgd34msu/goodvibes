@@ -277,6 +277,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
             id: 'others',
             label: 'What other accounts write',
             right: quarantineNonOwner ? 'waits for you' : 'is left out',
+            decides: true,
             run: (visit: ChannelVisit) => visit.change(
               { quarantineNonOwner: !quarantineNonOwner },
               quarantineNonOwner ? 'What other accounts write is left out' : 'What other accounts write waits for you',
@@ -287,6 +288,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         ? [{
             id: 'code',
             label: waitingCode(channel) ? 'Make a new code' : isWarning ? 'Make a code that adds your account' : 'Make a code that adds another account of yours',
+            decides: true,
             run: (visit: ChannelVisit) => visit.createCode(channel),
           }]
         : []),
@@ -295,6 +297,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
             id: 'listen',
             label: isListening ? 'Stop listening' : 'Start listening',
             right: isListening ? 'listening' : 'not listening',
+            decides: true,
             run: (visit: ChannelVisit) => visit.setListening(channel, isListening ? listener.stop : listener.start, !isListening),
           }]
         : []),
@@ -315,6 +318,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
       {
         id: 'enabled',
         label: enabled ? 'Turn it off' : 'Turn it on',
+        decides: true,
         run: (visit) => visit.change({ enabled: !enabled }, `${label} is ${enabled ? 'off' : 'on'}`),
       },
       {

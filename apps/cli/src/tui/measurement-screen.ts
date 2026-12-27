@@ -13,7 +13,7 @@ import {
   type SendingStatus,
   type TypedSending,
 } from '@goodvibes/client-runtime/measurements';
-import { typedSecret } from '@goodvibes/contracts';
+import { typedSecret, unrefTimer } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
 import { switchedOff } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
@@ -40,6 +40,17 @@ class MeasurementScreen extends PagesScreen<Page> {
   begin(): void {
     this.show();
     void this.load();
+    // What waits is sent by itself, and the program that takes it can go away or come back at any time.
+    let isReading = false;
+    const timer = setInterval(() => {
+      if (this.isOver()) {
+        clearInterval(timer);
+      } else if (this.status?.enabled && !isReading) {
+        isReading = true;
+        void this.load().finally(() => { isReading = false; });
+      }
+    }, 5_000);
+    unrefTimer(timer);
   }
 
   protected leave(): void {

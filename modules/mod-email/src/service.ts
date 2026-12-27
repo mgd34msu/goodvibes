@@ -5,7 +5,7 @@ import {
   addressNotSaved, fileText, firstChars, HeldKeys, unrefTimer, whyNotRead, whyNotSent, type FoundFile, type OutsideKey, type PdfQuestion,
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
-import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 
 const MOD_EMAIL_V1_DDL = `
@@ -205,7 +205,7 @@ import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-s
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
 import { sameForAddress } from './mail-address.ts';
 import { assertFileFits, MailEndUnknownError, sendWithGmail, type Sending } from './mail-handover.ts';
-import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
+import { MAIL_LIST_MIGRATION, pageOfMails, readsOfMails, type MailRows } from './mail-list.ts';
 import {
   dropWalks,
   GAP,
@@ -232,6 +232,7 @@ import { OlderMails, type MailboxOnServer, type OnServer } from './older-mails.t
 import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
 import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 import {
+  attachmentsOfListed,
   attachmentsOfMails,
   keepReceivedAttachments,
   type AttachmentPlace,
@@ -441,9 +442,22 @@ interface DraftOfSent {
 
 export type SentMail = EmailMessageRecord & DraftOfSent;
 
+/** One page of a folder or a search. */
+interface WantedMails {
+  readonly folder?: EmailFolder | undefined;
+  readonly query?: string | undefined;
+  readonly limit: number;
+  readonly offset?: number | undefined;
+  /** So much of each text is given, with "…" where it goes on; all of it when left out. */
+  readonly previewChars?: number | undefined;
+  readonly sessionId?: string | undefined;
+}
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
+  /** For the lists of mails. */
+  private readonly reads: TableReads;
   /** The mails that are still only on their server. */
   readonly older: OlderMails;
   private readonly disposeController = new AbortController();
@@ -551,6 +565,7 @@ export class EmailService {
       this.transport?.onTriageNotice,
       { secretResolverAsync: refResolverAsync },
     );
+    this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
@@ -737,9 +752,9 @@ export class EmailService {
   private mailsFor(
     rows: ReadonlyArray<Parameters<EmailService['mapEmailRow']>[0]>,
     sessionId: string | undefined,
+    attached = attachmentsOfMails(this.db, rows.map((row) => row.id)),
   ): EmailMessageRecord[] {
     const isVerified = sessionId !== undefined && rows.some(isForeignMail) && this.isVerifiedSession(sessionId);
-    const attached = attachmentsOfMails(this.db, rows.map((row) => row.id));
     const idsIn = (folder: EmailFolder): string[] => rows.filter((row) => row.folder === folder).map((row) => row.id);
     const mayBeOut = this.sentMails.maybeSent(idsIn('drafts').filter((id) => !this.draftsOnTheWay.has(id)));
     const withoutCopy = this.sentMails.problemsWithCopies(idsIn('sent'));
@@ -2493,7 +2508,7 @@ export class EmailService {
     readonly evaluatedBy: 'system-one' | 'heuristic';
     readonly sampleCount: number;
   }> {
-    const sent = this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
+    const sent = await this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
     const samples = firstChars(sent.map((m) => m.body).join('\n—\n'), 4_000);
     const port = this.transport?.judgmentPort?.();
     if (port && samples.trim() && !this.disposed) {
@@ -2617,54 +2632,64 @@ export class EmailService {
    * One page of the mails, the newest first, and how many there are in all; with a query, of those that hold every word
    * of it. Listing received messages records external exposure for the calling session.
    */
-  page(wanted: {
-    readonly folder?: EmailFolder | undefined;
-    readonly query?: string | undefined;
-    readonly limit: number;
-    readonly offset?: number | undefined;
-    /** So much of each text is given, with "…" where it goes on; all of it when left out. */
-    readonly previewChars?: number | undefined;
-    readonly sessionId?: string | undefined;
-  }): { readonly messages: EmailMessageRecord[]; readonly total: number } {
-    const { folder, query, limit, offset = 0, previewChars, sessionId } = wanted;
+  async page(wanted: WantedMails, signal?: AbortSignal): Promise<{ readonly messages: EmailMessageRecord[]; readonly total: number }> {
+    const { rowIds, total } = await this.rowsOf(wanted, signal);
+    return { messages: await this.mailsInRows(rowIds, wanted, signal), total };
+  }
+
+  private async rowsOf({ folder, query, limit, offset = 0 }: WantedMails, signal: AbortSignal | undefined): Promise<MailRows> {
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const { rowIds, total } = pageOfMails(this.db, { folder, query, limit, offset });
+    return pageOfMails(this.reads, { folder, query, limit, offset }, signal);
+  }
+
+  private async mailsInRows(
+    rowIds: readonly number[],
+    { previewChars, sessionId }: WantedMails,
+    signal: AbortSignal | undefined,
+  ): Promise<EmailMessageRecord[]> {
     const chars = previewChars === undefined ? undefined : Math.max(0, Math.floor(previewChars) || 0);
     const body = chars === undefined
       ? 'body'
       : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
-    const rows = this.db.query<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }, [string]>(
+    const found = await this.reads.rows<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }>(
       `SELECT rowid AS r, id, folder, from_addr, to_addr, reply_to, subject, ${body}, received_at, account_id, thread_id, message_id,
               in_reply_to, references_hdr, uid, flags_json, triage_status
        FROM mod_emails WHERE rowid IN (SELECT value FROM json_each(?))`,
-    ).all(JSON.stringify(rowIds));
-    const byRowId = new Map(rows.map((row) => [row.r, row]));
-    return { messages: this.mailsFor(rowIds.flatMap((r) => byRowId.get(r) ?? []), normalizeEmailSessionId(sessionId)), total };
+      [JSON.stringify(rowIds)],
+      signal,
+    );
+    const byRowId = new Map([...found].map((row) => [row.r, row]));
+    const rows = rowIds.flatMap((r) => byRowId.get(r) ?? []);
+    const attached = await attachmentsOfListed(this.reads, rows.map((row) => row.id), signal);
+    return this.mailsFor(rows, normalizeEmailSessionId(sessionId), attached);
   }
 
   /**
    * One page of the mails, for which older ones are fetched from their servers until it is full or there are no more.
    * `hasOlder` tells that some are left there, `problems` which mailboxes could not be asked for this page.
    */
-  async wholePage(wanted: Parameters<EmailService['page']>[0], signal?: AbortSignal): Promise<ReturnType<EmailService['page']> & {
+  async wholePage(wanted: WantedMails, signal?: AbortSignal): Promise<Awaited<ReturnType<EmailService['page']>> & {
     readonly hasOlder: boolean;
     readonly problems: readonly OnServer[];
   }> {
     for (let isFirst = true; ; isFirst = false) {
-      const { rowIds, lastAt = 0 } = pageOfMails(this.db, { ...wanted, offset: wanted.offset ?? 0 });
+      // Looked at before the list, or mails that come in meanwhile would be in neither
       const missing = this.older.missingIn(wanted);
+      const { rowIds, lastAt = 0, total } = await this.rowsOf(wanted, signal);
       const isFull = rowIds.length >= wanted.limit;
       const inPage = missing.filter(({ before }) => !isFull || lastAt < before);
       const problems = inPage.filter(({ error }) => error !== undefined);
-      if (inPage.length === (isFirst ? 0 : problems.length)) return { ...this.page(wanted), hasOlder: missing.length > problems.length, problems };
+      if (inPage.length === (isFirst ? 0 : problems.length)) {
+        return { messages: await this.mailsInRows(rowIds, wanted, signal), total, hasOlder: missing.length > problems.length, problems };
+      }
       await this.older.fetchNext(wanted, { retry: isFirst, signal });
     }
   }
 
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
-    return this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId }).messages;
+  async list(folder?: EmailFolder, limit = 50, sessionId?: string): Promise<EmailMessageRecord[]> {
+    return (await this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId })).messages;
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */

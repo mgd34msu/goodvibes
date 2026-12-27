@@ -5,10 +5,13 @@
  * a signed-in app. Everything else goes through to the dev server as it is.
  *
  * Cloudflare leads names here instead of ports. So there each dev server gets a name of its own, and one port is for all.
+ *
+ * The desktop app opens a port on its own computer instead, and carries what comes there to the dev server (`preview-pipes.ts`).
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { createServer, type Server, type Socket } from 'node:net';
-import { RefusedError } from '@goodvibes/contracts';
+import { createServer, type Server } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { isThisComputer, RefusedError } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import type { OpenedPreview } from '@goodvibes/preview';
@@ -23,7 +26,9 @@ import {
   type DaemonAuthManager,
 } from './auth-principals.ts';
 import { OIDC_TX_COOKIE_NAME } from './oidc-routes.ts';
-import { keepPreviewAddress, keepUsedPreviewNames, previewAddresses, usedPreviewNames, type UsedPreviewName } from './preview-addresses.ts';
+import {
+  keepCarriedPreview, keepPreviewAddress, keepUsedPreviewNames, previewAddresses, usedPreviewNames, type UsedPreviewName,
+} from './preview-addresses.ts';
 import { hasPreviewTunnelScope, validatePreviewTunnelRequest } from './preview-tunnel.ts';
 
 export interface OpenPreviewRequest {
@@ -33,6 +38,8 @@ export interface OpenPreviewRequest {
   readonly at: string;
   /** The app has got an address before, and nothing answers there. */
   readonly isLost?: boolean | undefined;
+  /** `at` is a port that the app has opened on its own computer, and it carries the connections from there to here. */
+  readonly isCarried?: boolean | undefined;
 }
 
 /** Where Tailscale takes this port over https, for an app that is opened over https itself. */
@@ -106,7 +113,7 @@ interface Gate {
 
 type GateOf = (headers: HeaderLines) => Gate | undefined;
 
-interface FoundGate extends Pick<OpenedPreview, 'address' | 'port' | 'atCloudflare'> {
+interface FoundGate extends Pick<OpenedPreview, 'address' | 'port' | 'atCloudflare' | 'pipe'> {
   readonly gate: Gate;
 }
 
@@ -182,6 +189,39 @@ function ownedBy({ name, server, hadOther }: Gate, headers: HeaderLines): Header
   ];
 }
 
+/** Where everything that hangs on a sign-in is told that it has ended. The function it returns takes this out again. */
+export function whenSignedOut(
+  { activeCookieWsClosers: closers, activeDeviceWsEntries: devices, activeRelayCodeWsEntries: codes }: DaemonAuthManager,
+  { principal, cookieId, relayCode }: CallLogin, close: () => void,
+): () => void {
+  const undo: (() => void)[] = [];
+  if (cookieId !== undefined) {
+    const ofCookie = closers.get(cookieId) ?? new Set();
+    closers.set(cookieId, ofCookie.add(close));
+    undo.push(() => {
+      ofCookie.delete(close);
+      if (ofCookie.size === 0 && closers.get(cookieId) === ofCookie) closers.delete(cookieId);
+    });
+  }
+  if (principal.kind === 'device' || principal.kind === 'user') {
+    const principalKey = toPrincipalKey(principal);
+    const entry = {
+      deviceId: principal.kind === 'device' ? principal.deviceId : principalKey,
+      authKind: isPeerPrincipal(principal) ? 'peer' as const : 'device' as const,
+      principalKey,
+      close,
+    };
+    devices.add(entry);
+    undo.push(() => devices.delete(entry));
+  }
+  if (relayCode !== undefined) {
+    const entry = { relayCode, close };
+    codes.add(entry);
+    undo.push(() => codes.delete(entry));
+  }
+  return () => { for (const one of undo) one(); };
+}
+
 const originOf = (address: string | undefined): string | undefined => (address !== undefined && URL.canParse(address) ? new URL(address).origin : undefined);
 const portOf = ({ port, protocol }: URL): number => Number(port) || (protocol === 'https:' ? 443 : 80);
 
@@ -190,6 +230,8 @@ export class PreviewGates {
   private readonly byPort = new Map<string, Promise<{ readonly gate: Gate; readonly port: number }>>();
   /** Those with a name at Cloudflare. */
   private readonly byName = new Map<string, Gate>();
+  /** Those that apps carry connections to, by what an app calls them. It gives nobody anything without a key. */
+  private readonly byPipe = new Map<string, Gate>();
   /** Where all names lead to, once one was asked for. */
   private portOfNames: Promise<number> | undefined;
   /** A name is given to one dev server at a time. */
@@ -197,7 +239,7 @@ export class PreviewGates {
   private readonly listeners = new Map<Server, number>();
   private readonly keys = new Map<string, Key>();
   private readonly visitors = new Map<string, Visitor>();
-  private readonly connections = new Set<Socket>();
+  private readonly connections = new Set<Duplex>();
   private isClosed = false;
 
   constructor(private readonly deps: PreviewGatesDeps) {}
@@ -207,7 +249,7 @@ export class PreviewGates {
     return port === this.deps.getBoundPort() || [...this.listeners.values()].includes(port);
   }
 
-  async open({ server: asked, at, isLost = false }: OpenPreviewRequest, login: CallLogin | undefined): Promise<OpenedPreview> {
+  async open({ server: asked, at, isLost = false, isCarried = false }: OpenPreviewRequest, login: CallLogin | undefined): Promise<OpenedPreview> {
     if (!login) throw new RefusedError('FORBIDDEN', 'A preview is opened by an app, for the person who uses it.');
     const url = new URL(asked);
     if (!/^https?:$/.test(url.protocol)) throw new RefusedError('FORBIDDEN', 'Only what a dev server shows over http or https can be a preview.');
@@ -231,14 +273,25 @@ export class PreviewGates {
     if (this.isOwn(server.port)) throw new RefusedError('FORBIDDEN', 'GoodVibes itself listens at this port.');
     const from = new URL(at);
     const cloudflare = from.protocol === 'https:' ? this.deps.cloudflare() : undefined;
-    const { gate, address, port, atCloudflare } = cloudflare && cloudflare.previewNames().hostname === from.hostname
-      ? await this.atName(cloudflare, server, login, isLost)
-      : await this.atPort(server, from);
+    const { gate, address, port, atCloudflare, pipe } = isCarried ? this.atPipe(server, from)
+      : cloudflare && cloudflare.previewNames().hostname === from.hostname ? await this.atName(cloudflare, server, login, isLost)
+        : await this.atPort(server, from);
     const now = this.deps.clockNow();
     for (const [key, { until }] of this.keys) if (until < now) this.keys.delete(key);
     const key = secret();
     this.keys.set(key, { gate, login, address, until: now + (atCloudflare ? KEY_FOR_NAME_LASTS_MS : KEY_LASTS_MS) });
-    return { address, openPath: `${OPEN_PATH}?key=${key}`, port, computer: this.deps.computer, ...(atCloudflare ? { atCloudflare } : {}) };
+    return {
+      address, openPath: `${OPEN_PATH}?key=${key}`, port, computer: this.deps.computer,
+      ...(atCloudflare ? { atCloudflare } : {}), ...(pipe === undefined ? {} : { pipe }),
+    };
+  }
+
+  /** A connection that an app has carried here. */
+  take(pipe: string, connection: Duplex): void {
+    const gate = this.byPipe.get(pipe);
+    if (gate) this.serve(connection, () => gate);
+    // The service was started again since then. The app hears so when it asks whether it is still let in.
+    else connection.destroy();
   }
 
   close(): void {
@@ -251,6 +304,19 @@ export class PreviewGates {
     this.listeners.clear();
     this.byPort.clear();
     this.byName.clear();
+    this.byPipe.clear();
+  }
+
+  private atPipe(server: DevServer, at: URL): FoundGate {
+    const port = portOf(at);
+    if (at.protocol !== 'http:' || !isThisComputer(at.hostname)) throw new RefusedError('FORBIDDEN', 'A preview can only be carried to a port of the computer that the app runs on.');
+    // A page there would pass for one of GoodVibes itself.
+    if (port === this.deps.getBoundPort()) throw new RefusedError('PORT_NOT_POSSIBLE', `A preview can't be at port ${port}, because GoodVibes has that number on ${this.deps.computer}.`);
+    const known = [...this.byPipe].find(([, { server: { name } }]) => name === server.name);
+    const [pipe, gate] = known ?? [secret(), { server, running: 0, usedAt: this.deps.clockNow() }];
+    this.byPipe.set(pipe, gate);
+    keepCarriedPreview(this.deps.sink, at.origin);
+    return { gate, port, address: at.origin, pipe };
   }
 
   private async atPort(server: DevServer, at: URL): Promise<FoundGate> {
@@ -352,15 +418,8 @@ export class PreviewGates {
   private listen(gateOf: GateOf, port: number, host: string): Promise<Server> {
     return new Promise((resolve, reject) => {
       const listener = createServer((client) => {
-        this.connections.add(client);
-        client.on('error', () => {});
-        client.on('close', () => this.connections.delete(client));
         client.setTimeout(STRANGER_MS, () => client.destroy());
-        void answerConnection(client, async (asked) => {
-          const answer = this.answer(gateOf(asked.headers), asked);
-          if (!('status' in answer)) client.setTimeout(0);
-          return answer;
-        });
+        this.serve(client, gateOf, () => client.setTimeout(0));
       });
       listener.once('error', reject);
       listener.listen({ host, port }, () => {
@@ -368,6 +427,18 @@ export class PreviewGates {
         listener.on('error', () => {});
         resolve(listener);
       });
+    });
+  }
+
+  /** `isKnown` hears when somebody asks over it who is let in. */
+  private serve(client: Duplex, gateOf: GateOf, isKnown?: () => void): void {
+    this.connections.add(client);
+    client.on('error', () => {});
+    client.on('close', () => this.connections.delete(client));
+    void answerConnection(client, async (asked) => {
+      const answer = this.answer(gateOf(asked.headers), asked);
+      if (!('status' in answer)) isKnown?.();
+      return answer;
     });
   }
 
@@ -422,7 +493,7 @@ export class PreviewGates {
     const id = secret();
     const end = new AbortController();
     this.visitors.set(id, { gate, login, address, end });
-    end.signal.addEventListener('abort', this.whenSignedOut(login, () => end.abort()), { once: true });
+    end.signal.addEventListener('abort', whenSignedOut(this.deps.auth, login, () => end.abort()), { once: true });
     end.signal.addEventListener('abort', () => this.visitors.delete(id), { once: true });
     return { id, address };
   }
@@ -430,37 +501,6 @@ export class PreviewGates {
   private cookieOf({ id, address }: { readonly id: string; readonly address: string }): string {
     const url = new URL(address);
     return `${COOKIE}${portOf(url)}=${id}; Path=/; HttpOnly; SameSite=Strict${url.protocol === 'https:' ? '; Secure' : ''}`;
-  }
-
-  /** Where everything that hangs on a sign-in is told that it has ended. The function it returns takes this out again. */
-  private whenSignedOut({ principal, cookieId, relayCode }: CallLogin, close: () => void): () => void {
-    const { activeCookieWsClosers: closers, activeDeviceWsEntries: devices, activeRelayCodeWsEntries: codes } = this.deps.auth;
-    const undo: (() => void)[] = [];
-    if (cookieId !== undefined) {
-      const ofCookie = closers.get(cookieId) ?? new Set();
-      closers.set(cookieId, ofCookie.add(close));
-      undo.push(() => {
-        ofCookie.delete(close);
-        if (ofCookie.size === 0 && closers.get(cookieId) === ofCookie) closers.delete(cookieId);
-      });
-    }
-    if (principal.kind === 'device' || principal.kind === 'user') {
-      const principalKey = toPrincipalKey(principal);
-      const entry = {
-        deviceId: principal.kind === 'device' ? principal.deviceId : principalKey,
-        authKind: isPeerPrincipal(principal) ? 'peer' as const : 'device' as const,
-        principalKey,
-        close,
-      };
-      devices.add(entry);
-      undo.push(() => devices.delete(entry));
-    }
-    if (relayCode !== undefined) {
-      const entry = { relayCode, close };
-      codes.add(entry);
-      undo.push(() => codes.delete(entry));
-    }
-    return () => { for (const one of undo) one(); };
   }
 
   /** What a device may do can change at any time. */
@@ -476,9 +516,11 @@ export class PreviewGates {
 
   /** The page of another dev server is at the same computer for the browser, which sends the cookie along for it. */
   private isFromAnotherPage({ address }: Visitor, headers: HeaderLines): boolean {
+    const site = headerOf(headers, 'sec-fetch-site');
+    // Of a form in the page WebKit says so only here, and names no origin.
+    if (site === 'same-origin') return false;
     const origin = headerOf(headers, 'origin');
     if (origin !== undefined) return origin !== new URL(address).origin;
-    const site = headerOf(headers, 'sec-fetch-site');
     return (site === 'same-site' || site === 'cross-site') && headerOf(headers, 'sec-fetch-mode') !== 'navigate';
   }
 

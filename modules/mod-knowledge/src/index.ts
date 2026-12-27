@@ -11,15 +11,11 @@ import {
   textPiece,
 } from '@goodvibes/contracts';
 import {
-  matchOfWord,
-  queryForWord,
   runSchemaMigrations,
   searchedWords,
   TableReads,
-  wordsOf,
   type IndexedTexts,
   type ReadApart,
-  type RowWithWord,
 } from '@goodvibes/kernel';
 import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
@@ -1091,15 +1087,13 @@ export class KnowledgeGraphStore {
     const terms = searchedWords(query);
     if (terms.length > 0) {
       try {
-        const words = wordsOf(this.db, 'mod_knowledge_fts');
-        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         // With CROSS JOIN SQLite asks the index only once
         const rows = [...await this.reads.rows<RawKnowledgeNodeRow & { readonly bm25_rank: number }>(`
           SELECT k.*, bm25(mod_knowledge_fts) AS bm25_rank
           FROM mod_knowledge_fts f CROSS JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
           WHERE mod_knowledge_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, k.updated_at DESC, k.rowid DESC
-          LIMIT ?`, [match, ...params, limit], signal)];
+          LIMIT ?`, [...params, limit], signal, { index: 'mod_knowledge_fts', words: terms })];
         if (rows.length > 0) {
           const normScores = normalizeBm25Scores(rows.map((r) => r.bm25_rank));
           return rows.map((row, idx) => ({ node: rowToKnowledgeNode(row), score: normScores[idx] ?? 1 / (1 + idx) }));
@@ -1154,27 +1148,23 @@ export class KnowledgeGraphStore {
     const { clauses, params } = buildNodeFilterWhere('', opts);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const pace = new Pace();
-    const idsOf = (rows: Iterable<RowWithWord>, isIn: (row: RowWithWord) => boolean = () => true): Promise<Set<number>> => doInSteps((function* () {
-      const ids = new Set<number>();
-      for (const row of rows) {
-        if (isIn(row)) ids.add(row.r);
-        yield;
-      }
-      return ids;
-    })(), undefined, pace);
     const terms = searchedWords(opts.query ?? '');
     if (terms.length === 0) {
       const [count] = await this.reads.rows<{ c: number }>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`, params);
-      const rows = await this.reads.rows<RowWithWord>(
+      const rows = await this.reads.rows<{ r: number }>(
         `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
         [...params, limit, offset],
       );
-      return { rowIds: [...await idsOf(rows)], total: count?.c ?? 0 };
+      const rowIds: number[] = [];
+      for (const { r } of rows) {
+        rowIds.push(r);
+        if (pace.isDue()) await pace.rest();
+      }
+      return { rowIds, total: count?.c ?? 0 };
     }
     const words: Array<{ readonly folded: string; readonly rows: ReadonlySet<number> }> = [];
     for (const term of terms) {
-      const { sql, param, holdsIt } = queryForWord(this.db, NODE_TEXTS, term);
-      words.push({ folded: foldSearchText(term), rows: await idsOf(await this.reads.rows<RowWithWord>(sql, [param]), holdsIt) });
+      words.push({ folded: foldSearchText(term), rows: await this.reads.rowsWithWord(NODE_TEXTS, term) });
     }
     const titles = await this.reads.rows<{ r: number; title: string }>(
       `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`, params,

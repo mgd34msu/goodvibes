@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
+import { firstChars, programEnded, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -17,6 +17,7 @@ import {
   formatHandoffPrefix,
   readOnlyFoldersNote,
   isPathWithinAnyBindRoot,
+  lastWordsRead,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
   programCommand,
@@ -809,11 +810,6 @@ export class AcpAgentDriver implements AgentDriver {
       });
     };
 
-    const disconnectSuffix = (): string => {
-      const tail = stderrRing.tail();
-      return tail ? ` (stderr: ${tail})` : '';
-    };
-
     /** Why GoodVibes gave the program up. Every request still open ends with it. */
     let failure: Error | undefined;
     const giveUp = (err: Error): void => {
@@ -838,7 +834,7 @@ export class AcpAgentDriver implements AgentDriver {
     /** Why nothing can be sent any more: the program ended, or the session was closed. */
     const goneError = (stage: 'session' | 'prompt'): Error =>
       disconnected && !closed && !stopping
-        ? failure ?? new AcpHostError(stage, `ACP driver "${this.id}" disconnected${disconnectSuffix()}`)
+        ? failure ?? new AcpHostError(stage, programEnded(this.displayName, stderrRing.tail()))
         : new AcpHostError(stage, `ACP session "${sessionOpts.sessionId}" is closed`);
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
@@ -847,9 +843,7 @@ export class AcpAgentDriver implements AgentDriver {
         proc.stdin.write(`${JSON.stringify(payload)}\n`);
         return { ok: true };
       } catch (err) {
-        const writeErr = err instanceof Error ? err : new Error(String(err));
-        stderrRing.append(`stdin write failed: ${writeErr.message}`);
-        return { ok: false, error: writeErr };
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
       }
     };
 
@@ -1573,6 +1567,7 @@ export class AcpAgentDriver implements AgentDriver {
         disconnected = true;
         await cancelReaderOnce();
         reader.releaseLock();
+        await lastWordsRead(stderrRead);
         streamAbort.abort();
         permissionWire.dispose('ACP process stdout closed');
         if ((readLoopErrored || failure) && !closed && !stopping) {
@@ -1587,7 +1582,7 @@ export class AcpAgentDriver implements AgentDriver {
           clearTimeout(timer);
           failure = this.options.exitError(code);
         }
-        const gone = failure ?? new Error(`ACP driver "${this.id}" exited${disconnectSuffix()}`);
+        const gone = failure ?? new Error(programEnded(this.displayName, stderrRing.tail()));
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.onSettle?.();
@@ -1610,7 +1605,7 @@ export class AcpAgentDriver implements AgentDriver {
     let startNotes = '';
     let hasInstructions = false;
     let stderrRest = '';
-    void drainStream(proc.stderr, {
+    const stderrRead = drainStream(proc.stderr, {
       tail: () => stderrRing.tail(),
       append: (text) => {
         stderrRing.append(text);
@@ -1802,9 +1797,7 @@ export class AcpAgentDriver implements AgentDriver {
         await settings.apply(model ? { id: model, isPicked: Boolean(sessionOpts.model) } : undefined, sessionOpts);
       }
 
-      if (disconnected) {
-        throw new Error(`ACP driver "${this.id}" disconnected during startup${disconnectSuffix()}`);
-      }
+      if (disconnected) throw goneError('session');
     } catch (err) {
       await cleanupOnStartupError();
       if (err instanceof ProgramSignInNeededError) throw err;
@@ -2042,22 +2035,19 @@ export class AcpAgentDriver implements AgentDriver {
                 hardCancelKillTimer = setTimeout(() => {
                   hardCancelKillTimer = null;
                   if (openPrompts.size === 0) return;
+                  const stuck = new AcpHostError('prompt', `${this.displayName} did not stop when it was told to, so GoodVibes ended it. Send your message again.`);
                   for (const rpcId of [...openPrompts]) {
                     const leaked = pending.get(rpcId);
                     if (leaked) {
                       pending.delete(rpcId);
                       if (leaked.timer) clearTimeout(leaked.timer);
                       leaked.onSettle?.();
-                      leaked.reject(new AcpHostError('prompt', `ACP driver "${this.id}" hung after session/cancel`));
+                      leaked.reject(stuck);
                     }
                   }
-                  disconnected = true;
-                  streamAbort.abort();
+                  giveUp(stuck);
                   permissionWire.dispose('ACP process hung after session/cancel');
                   notifyAbortedPromptDrainWaiters();
-                  if (!closed && !stopping) {
-                    void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
-                  }
                 }, 5_000);
                 unrefTimer(hardCancelKillTimer);
               }

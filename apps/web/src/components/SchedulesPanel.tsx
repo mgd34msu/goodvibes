@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useId, useState } from 'react';
 import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { FleetNodeRecord, ProjectRecord } from '@goodvibes/contracts';
@@ -21,7 +21,7 @@ import {
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -189,9 +189,7 @@ export function SchedulesPanel(props: {
   const { readings: { schedules: reading }, read } = useReadings(client);
   const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => read<ScheduleList>('schedules', 'schedules.list', {}, setListed, why);
   useReadingByItself(client, isConnected, changes, (why) => void load(why));
-  useEffect(() => {
-    if (reading?.isOff) onModuleOff();
-  }, [reading?.isOff]);
+  useModuleOff(reading, onModuleOff);
 
   const schedules = listed?.schedules ?? [];
   const defaultTimeZone = listed?.defaultTimeZone;

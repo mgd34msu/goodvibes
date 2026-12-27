@@ -23,6 +23,17 @@ export class CloudflareControlPlaneError extends Error {
   }
 }
 
+/** Cloudflare was asked for a change and did not say whether it made it. `said` is without what the person is to do now. */
+export class CloudflareUnansweredError extends CloudflareControlPlaneError {
+  readonly said: string;
+
+  constructor(message: string, said: string) {
+    super(message, 'CLOUDFLARE_NO_ANSWER', 502);
+    this.name = 'CloudflareUnansweredError';
+    this.said = said;
+  }
+}
+
 /** Nothing is begun any more once this is over, and what had been begun ends with it. */
 export const cloudflareIsOver = (): CloudflareControlPlaneError => new CloudflareControlPlaneError(
   'This was not done, because Cloudflare was switched off in GoodVibes in the meantime, or GoodVibes is stopping.',
@@ -635,6 +646,5 @@ export interface CloudflareClientOptions {
   readonly fetchImpl?: CloudflareFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly baseUrl?: string | undefined;
-  readonly timeoutMs?: number | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }

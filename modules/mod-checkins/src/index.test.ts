@@ -7,10 +7,13 @@ describe('mod-checkins', () => {
     const db = new Database(':memory:');
     try {
       const store = new CheckinStore(db);
-      const c = store.record({ mood: 'focused', energy: 8, note: 'Shipped Milestone 3' });
-      expect(store.list().length).toBe(1);
-      expect(c.energy).toBe(8);
-      expect(store.delete(c.id)).toBe(true);
+      const older = store.record({ mood: 'focused', energy: 8, note: 'Shipped Milestone 3' });
+      const newer = store.record({ note: 'Rested' });
+      // Also when both were written in the same millisecond
+      expect(store.page(1)).toEqual({ checkins: [newer], total: 2 });
+      expect(store.page(1, 1)).toEqual({ checkins: [older], total: 2 });
+      expect(store.delete(newer.id)).toBe(true);
+      expect(store.page(50)).toEqual({ checkins: [older], total: 1 });
     } finally {
       db.close();
     }

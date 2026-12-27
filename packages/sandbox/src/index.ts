@@ -46,6 +46,7 @@ export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
 } from './held-folder.ts';
+export { filesBelow, type FileBelow } from './folder-files.ts';
 export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
 export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
@@ -231,7 +232,9 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
-export type { AsPerson } from './git-as-person.ts';
+export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
+export { personIn } from './git-ways.ts';
+export { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
 export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
@@ -270,6 +273,7 @@ export {
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
+  inputOf,
   keepLauncher,
   launchDetachedCommand,
   readPieces,

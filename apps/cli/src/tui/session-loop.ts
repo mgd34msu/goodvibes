@@ -222,6 +222,7 @@ import { sayBelowChat } from './below-chat.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
+import { openCheckInScreen } from './check-in-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openFleetScreen } from './fleet-screen.ts';
@@ -1092,6 +1093,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'mail',
     'calendar',
     'dates',
+    'check-ins',
     'home',
     'purchases',
     'import',
@@ -1288,6 +1290,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
+    if (kind === 'check-ins') { openCheckInScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
@@ -1606,6 +1609,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: DATES_ENTRY,
           description: 'Birthdays and other dates GoodVibes reminds you of, the gifts there were for them, and your plans.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:check-ins',
+          category: 'Workspace',
+          label: 'Check-ins',
+          description: 'A journal of your days: write down how you are, and read what you wrote before.',
           kind: 'action',
           value: 'Open',
         },
@@ -2571,6 +2582,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
@@ -2637,6 +2649,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
     if (picked.id === '__modal:dates') { await openWorkspaceModal('dates'); return; }
+    if (picked.id === '__modal:check-ins') { await openWorkspaceModal('check-ins'); return; }
     if (picked.id === '__modal:home') { await openWorkspaceModal('home'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }

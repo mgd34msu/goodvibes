@@ -57,6 +57,7 @@ export type RefusalCode =
   | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'
+  | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
   | 'NEEDS_CLIENT_ID'
   | 'NEEDS_HTTPS'
@@ -65,6 +66,7 @@ export type RefusalCode =
   | 'NO_TAILSCALE'
   | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
+  | 'PORT_NOT_POSSIBLE'
   | 'SERVICE_REFUSED'
   | 'SESSION_NOT_FOUND'
   | 'SIGN_IN_NEEDED';

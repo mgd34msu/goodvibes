@@ -46,6 +46,7 @@ import {
   workForSession,
   type DriverSession,
   type DriverSessionOptions,
+  type DriverShellCommand,
   type DriverTurnUsage,
   type ProgramAccount,
 } from '@goodvibes/driver-core';
@@ -658,7 +659,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   /** Has the checks watched of what a command of a session has pushed. */
-  const watchPushes = ({ sessionId, ...command }: EndedCommand): void => {
+  const watchPushes = ({ sessionId, ...command }: EndedCommand & Pick<DriverShellCommand, 'output'>): void => {
     if (!live.ciWatchService) return;
     const folders = command.pushes ? null : daemon.execution?.getSessionWorkspaceContext(sessionId);
     const otherFolders = folders ? [folders.primaryCwd, ...folders.additionalWorkspaceRoots] : [];

@@ -32,7 +32,7 @@ import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
-import type { CiCheckRun, CiForgeKind, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiForgeKind, CiRef, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -929,7 +929,7 @@ export function createDefaultOptInCatalog(deps: {
         await keysFor(forge);
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
-      const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiWatchTarget): Promise<string | undefined> => {
+      const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
         // GitLab names the commit with the pipelines that decide.
         if (forge === 'gitlab') return undefined;
         await keysFor(forge);

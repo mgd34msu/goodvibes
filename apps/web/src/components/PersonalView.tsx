@@ -325,6 +325,10 @@ export function PersonalView(props: {
     }
     payCheckGenRef.current += 1;
   }, [tab]);
+  // It may have been switched on elsewhere, and the page finds out by itself.
+  useEffect(() => {
+    if (state.connection === 'connected') setPageOff(undefined);
+  }, [tab, state.connection]);
 
   /** Another number whenever the agent, another app or a calendar that was read again changed what this tab shows. */
   const news = tab === 'calendar' ? state.calendarChanges

@@ -173,6 +173,16 @@ export function useReadingByItself(
   }, [client, isConnected, changes, shown]);
 }
 
+/** Tells the page around a tab that the part it reads is switched off. */
+export function useModuleOff(reading: Reading | undefined, onModuleOff: () => void): void {
+  /** What the tab held when it was opened. The part may have been switched on since, and is read again anyway. */
+  const atOpening = useRef<Reading>(undefined);
+  useEffect(() => { atOpening.current = reading; }, []);
+  useEffect(() => {
+    if (reading?.isOff && reading !== atOpening.current) onModuleOff();
+  }, [reading]);
+}
+
 export interface ListReading<T, A = undefined> {
   readonly list: PagedList<T, A>;
   readonly reading: Reading | undefined;

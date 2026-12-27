@@ -452,6 +452,7 @@ export interface SessionProvenanceTracker {
   readonly deleteSessionProvenance: (sessionId: string) => void;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
+  /** An agent of `parentSessionId` or a copy of it is answered by the user when that one is. */
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   /** The user started the workflow this session works for, so what it asks goes to them although no person began it. */
@@ -581,7 +582,9 @@ export function createSessionProvenanceTracker(deps: {
 
   const markTriggerOrigin = (sessionId: string, parentSessionId?: string): void => {
     triggerOriginSessions.add(sessionId);
-    persistSessionProvenance(sessionId, { isTriggerOrigin: true });
+    const isAnswered = parentSessionId !== undefined && answeredByUser.has(parentSessionId);
+    if (isAnswered) answeredByUser.add(sessionId);
+    persistSessionProvenance(sessionId, { isTriggerOrigin: true, ...(isAnswered ? { isAnsweredByUser: true } : {}) });
     if (live.triggersEngine) {
       try {
         live.triggersEngine.markTriggerOriginSession(sessionId, {

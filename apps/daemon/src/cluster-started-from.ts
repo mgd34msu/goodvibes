@@ -46,14 +46,14 @@ const placesOf = (exposures: readonly ConversationExposure[]): StartedFrom['expo
   exposures.map(({ surface, origin }) => ({ surface, origin: firstChars(origin, MAX_ORIGIN_CHARS) }));
 
 /** `sessionId` stands here for the agent, and has taken over what the session that started it had read. */
-export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string, parentSessionId: string | undefined): StartedFrom {
+export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string): StartedFrom {
   const own = daemon.engine.getSessionOverrides(sessionId);
   return {
     exposure: placesOf(daemon.exposure.get(sessionId)),
     ...(own?.turnInputParty ? { turnInputParty: own.turnInputParty } : {}),
     ...chosenIn(own),
     isTriggerOrigin: daemon.isTriggerOrigin(sessionId),
-    isInteractiveOwner: parentSessionId !== undefined && daemon.isAnsweredByUser(parentSessionId),
+    isInteractiveOwner: daemon.isAnsweredByUser(sessionId),
   };
 }
 

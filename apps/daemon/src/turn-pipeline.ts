@@ -333,7 +333,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     markTriggerOrigin,
     isTriggerOrigin,
     markAnsweredByUser,
-    isAnsweredByUser,
     isUnattended,
     markDelegatedChild,
     releaseDelegatedChild,
@@ -595,7 +594,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (isTriggerOrigin(req.parentSessionId)) {
             markTriggerOrigin(child.id, req.parentSessionId);
           }
-          if (isAnsweredByUser(req.parentSessionId)) markAnsweredByUser(child.id);
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
         markDelegatedChild(child.id, parentDepth + 1);

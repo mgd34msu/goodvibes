@@ -6,10 +6,12 @@ import {
   acpSelection,
   APPROVAL_SCOPES,
   boundToolOutput,
+  CHAT_IS_CLOSED,
   describeToolOutput,
   endedInCopy,
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
+  noSuchChat,
   OptionValueSchema,
   permissionModeToAutonomyLevel,
   type ApprovalAnswer,
@@ -859,8 +861,8 @@ export class SessionEngine {
     },
   ): SessionRecord {
     const existing = this.sink.getSession(sessionId);
-    if (!existing) throw new Error(`Session not found: ${sessionId}`);
-    if (existing.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (!existing) throw noSuchChat();
+    if (existing.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const base: SessionRecord = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -887,7 +889,7 @@ export class SessionEngine {
   /** Changes where a chat stands in the list, also of a closed one. That is no news of it, so its time stays. */
   placeSession(sessionId: string, place: { readonly pinned?: boolean | undefined; readonly archived?: boolean | undefined }): SessionRecord {
     const existing = this.sink.getSession(sessionId);
-    if (!existing) throw new Error(`Session not found: ${sessionId}`);
+    if (!existing) throw noSuchChat();
     const { pinned = false, archived = false, ...rest } = existing;
     const isPinned = place.pinned ?? pinned;
     const isArchived = place.archived ?? archived;
@@ -950,8 +952,8 @@ export class SessionEngine {
     readonly turnId?: string;
   } {
     const session = this.sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (!session) throw noSuchChat();
+    if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Message content cannot be empty');
     const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
@@ -1042,8 +1044,8 @@ export class SessionEngine {
     options?: { readonly explicitOwnerTurn?: boolean | undefined } | undefined,
   ): { readonly messageId: string; readonly steered: boolean } {
     const session = this.sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (!session) throw noSuchChat();
+    if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Steer content cannot be empty');
 
@@ -1074,8 +1076,8 @@ export class SessionEngine {
   /** Without `attachments` it keeps those it has. */
   editQueuedMessage(sessionId: string, itemId: string, content: string, attachments?: readonly AttachmentRecord[] | undefined): boolean {
     const session = this.sink.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (!session) throw noSuchChat();
+    if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Queued message content cannot be empty');
     const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
@@ -1087,7 +1089,7 @@ export class SessionEngine {
   }
 
   deleteQueuedMessage(sessionId: string, itemId: string): boolean {
-    if (this.sink.getSession(sessionId)?.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (this.sink.getSession(sessionId)?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
     if (!item) return false;
     this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
@@ -2388,7 +2390,7 @@ export class SessionEngine {
   ): Promise<SessionRecord> {
     const { sink } = this;
     const src = sink.getSession(sourceSessionId);
-    if (!src) throw new Error(`Session not found: ${sourceSessionId}`);
+    if (!src) throw noSuchChat();
     sink.flushStreamingDeltas();
     const srcMessages = sink.listMessages(sourceSessionId);
     let anchorIdx = srcMessages.length - 1;
@@ -2443,7 +2445,7 @@ export class SessionEngine {
         yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
         for (const note of notes) yield sink.storeNote(note);
       })());
-      if (!sink.getSession(sourceSessionId)) throw new Error(`Session not found: ${sourceSessionId}`);
+      if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {
         if (copied.length > 0) copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);

@@ -899,6 +899,10 @@ const CORE_V21_DELETED_SESSIONS_SQL = `
   INSERT OR IGNORE INTO deleted_sessions SELECT session_id FROM events WHERE type = 'session.deleted' AND session_id IS NOT NULL;
 `;
 
+const CORE_V25_ROWS_OF_REPLIES_SQL = `
+  DELETE FROM fleet_nodes WHERE kind = 'external-harness' AND id GLOB 'turn_*';
+`;
+
 /**
  * The summaries of a chat, and what left the chat for each (zstd-compressed JSON). Both belong to a chat that is there: when
  * something takes that away without them, it fails instead of taking the only copy of these messages along.
@@ -1147,6 +1151,13 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'sessions', 'pinned', 'INTEGER');
       ensureColumn(db, 'sessions', 'archived', 'INTEGER');
     },
+  },
+  {
+    // Up to version 4.4.0 every reply of an outside program left a row behind, beside that of its chat.
+    version: 25,
+    name: 'core_v4_rows_of_replies',
+    checksumSource: CORE_V25_ROWS_OF_REPLIES_SQL,
+    up: (db) => runStatements(db, CORE_V25_ROWS_OF_REPLIES_SQL),
   },
 ];
 

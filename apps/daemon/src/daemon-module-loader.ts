@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
 import {
   defineModule,
+  noSuchChat,
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
@@ -102,6 +103,7 @@ import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 import { noteWhatKeysAreFor } from './save-with-keys.ts';
+import { whyNotIdle } from './turn-driver.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -1321,12 +1323,8 @@ export async function registerCoreAndBuiltinModules(deps: {
                   }
                   return withKeyedLock(sessionMutationLocks, sessionId, async () => {
                     const sess = sink.getSession(sessionId);
-                    if (!sess) {
-                      throw new Error(`Session not found: ${sessionId}`);
-                    }
-                    if (sess.status !== 'idle' || sess.activeTurnId) {
-                      throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
-                    }
+                    if (!sess) throw noSuchChat();
+                    if (sess.status !== 'idle' || sess.activeTurnId) throw new Error(whyNotIdle(sess));
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);

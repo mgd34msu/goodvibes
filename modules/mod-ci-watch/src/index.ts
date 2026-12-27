@@ -323,6 +323,8 @@ function parseForgeKind(raw: string | null | undefined): CiForgeKind {
   return 'github';
 }
 
+const notWatched = (id: string): string => `Nothing is watched here under "${id}". It may have been removed.`;
+
 function isPassedCheck(c: CiCheckRun): boolean {
   return c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion);
 }
@@ -1113,7 +1115,7 @@ export class CiWatchService {
   whyNoRepair(watchId: string, expectedPolicyRevision?: string): string | undefined {
     if (this.disposed) return 'CiWatchService is disposed';
     const target = this.targets.get(watchId);
-    if (!target) return `Unknown CI watch target: ${watchId}`;
+    if (!target) return notWatched(watchId);
     if (target.retiredAt !== undefined) return `CI watch ${target.id} is already retired`;
     if (expectedPolicyRevision !== undefined) {
       const expected = expectedPolicyRevision.trim();
@@ -1303,7 +1305,7 @@ export class CiWatchService {
     },
   ): CiCheckResult {
     const latest = this.targets.get(id);
-    if (!latest) throw new Error(`Unknown CI watch target: ${id}`);
+    if (!latest) throw new Error(notWatched(id));
     const isCompleteSnapshot = options?.complete ?? true;
     const scopedRawChecks = latest.forge === 'gitlab' && isCompleteSnapshot
       ? selectLatestGitLabPipelineChecks(rawChecks)
@@ -1537,7 +1539,7 @@ export class CiWatchService {
   async check(id: string): Promise<CiCheckResult> {
     if (this.disposed) throw new Error('CiWatchService is disposed');
     const existing = this.targets.get(id);
-    if (!existing) throw new Error(`Unknown CI watch target: ${id}`);
+    if (!existing) throw new Error(notWatched(id));
     const gen = this.stateGeneration;
     const startMutationRev = this.targetMutationRevs.get(id) ?? 0;
     const myCheckSeq = (this.targetCheckSeqs.get(id) ?? 0) + 1;
@@ -1561,7 +1563,7 @@ export class CiWatchService {
       throw new Error('CiWatchService disposed or cleared during check');
     }
     const latest = this.targets.get(id);
-    if (!latest) throw new Error(`Unknown CI watch target: ${id}`);
+    if (!latest) throw new Error(notWatched(id));
     const currentMutationRev = this.targetMutationRevs.get(id) ?? 0;
     const appliedCheckSeq = this.targetAppliedCheckSeqs.get(id) ?? 0;
     if (currentMutationRev !== startMutationRev || myCheckSeq < appliedCheckSeq) {

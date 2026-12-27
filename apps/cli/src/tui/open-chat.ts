@@ -44,3 +44,20 @@ export async function openChat(
   if (isThere) actions.resyncActiveSession();
   return 'shown';
 }
+
+/** Goes to the chat of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
+export async function openChatOfAgent(tui: TuiSessionState, actions: OpenChatActions, sessionId: string, openedFrom: readonly string[]): Promise<void> {
+  const titleOf = (id: string | undefined): string | undefined => tui.client.getState().sessions.find((session) => session.id === id)?.title;
+  const outcome = await openChat(tui, actions, { id: sessionId, title: titleOf(sessionId) });
+  if (outcome === 'past') return;
+  if (outcome === 'failed') {
+    // There is nothing to go back to any more.
+    if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
+    return;
+  }
+  tui.openedFrom.push(...openedFrom);
+  const back = openedFrom.at(-1);
+  const title = titleOf(sessionId) ?? 'the chat';
+  const backTitle = titleOf(back);
+  actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
+}

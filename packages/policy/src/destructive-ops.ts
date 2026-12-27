@@ -586,22 +586,28 @@ export function hasCatastrophicRmInPrograms(
   return false;
 }
 
-export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
-  if (!command.includes('rm')) return false;
-  const homeDir = process.env['HOME']?.trim() || homedir();
+/** The commands of a text, each by itself. Where a line ends in a backslash, the next one belongs to it. */
+function commandsIn(text: string): string[] {
+  const joined = text.replace(/\\\r?\n/g, '');
   const savedParams: string[] = [];
-  const withSavedParams = command.includes('${') && command.includes('}')
-    ? command.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
+  const withSavedParams = joined.includes('${') && joined.includes('}')
+    ? joined.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
         const idx = savedParams.length;
         savedParams.push(m);
         return `__GV_PARAM_${idx}__`;
       })
-    : command;
-  const normalized = withSavedParams
+    : joined;
+  return withSavedParams
     .replace(/\$\(/g, ' ; ')
     .replace(/[()`{}]/g, ' ; ')
-    .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
-  for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+    .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
+    .split(/(?:&&|\|\||[;|\r\n])/);
+}
+
+export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
+  if (!command.includes('rm')) return false;
+  const homeDir = process.env['HOME']?.trim() || homedir();
+  for (const seg of commandsIn(command)) {
     if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
@@ -868,19 +874,7 @@ function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
 export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
   if (!command.includes('chmod')) return undefined;
   const homeDir = process.env['HOME']?.trim() || homedir();
-  const savedParams: string[] = [];
-  const withSavedParams = command.includes('${') && command.includes('}')
-    ? command.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
-        const idx = savedParams.length;
-        savedParams.push(m);
-        return `__GV_PARAM_${idx}__`;
-      })
-    : command;
-  const normalized = withSavedParams
-    .replace(/\$\(/g, ' ; ')
-    .replace(/[()`{}]/g, ' ; ')
-    .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
-  for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+  for (const seg of commandsIn(command)) {
     if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');

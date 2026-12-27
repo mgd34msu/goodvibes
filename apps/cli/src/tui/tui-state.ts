@@ -90,6 +90,7 @@ import {
 import type { ContextUse } from './context-use.ts';
 import { DateReminders } from './date-reminders.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './far-replies.ts';
@@ -508,8 +509,10 @@ export type TranscriptBlock =
     /** The message, once the session has it. */
     readonly messageId?: string | undefined;
     readonly text: string;
-    /** Which files and outputs of commands it came with. */
+    /** Which texts of files and outputs of commands it came with. */
     readonly withIt: string;
+    /** The message, when it has files to open or save. */
+    readonly withFiles?: MessageRecord | undefined;
     readonly sent?: SentPrompt | undefined;
     renderedCount: number;
     /** The rows of the text, and what they were made for. */
@@ -1870,7 +1873,10 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
     && (b.sent.messageId === undefined ? b.sent.content !== undefined && sentParts(b.sent.content).text === text : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
   const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
-  putBlock(s, { kind: 'card', messageId: m.id, text, withIt: withItNotice(sent), renderedCount: 0, ...(drawn ? { drawn } : {}) });
+  putBlock(s, {
+    kind: 'card', messageId: m.id, text, withIt: withItNotice(sent), renderedCount: 0,
+    ...(m.attachments?.length ? { withFiles: m } : {}), ...(drawn ? { drawn } : {}),
+  });
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */
@@ -1892,8 +1898,9 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   sent.messageId = messageId;
   const card = s.transcriptBlocks.find((b): b is CardBlock => b.kind === 'card' && b.sent === sent);
   if (!card) return;
-  if (messageId !== undefined && s.shownMessages.has(messageId)) {
-    // It came back worded differently before its id was known here.
+  const waiting = s.client.getState().queuedBySession[s.activeSessionId] ?? [];
+  if (messageId !== undefined && (s.shownMessages.has(messageId) || waiting.some(({ id }) => id === messageId))) {
+    // It came back worded differently before its id was known here, or waits for the reply to end and stands with the others that do.
     putBlock(s, undefined, (b) => b === card);
     return;
   }
@@ -1901,7 +1908,7 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
   if (withIt !== card.withIt) putBlock(s, { ...card, withIt }, (b) => b === card);
 }
 
-/** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
+/** A message that was not sent, or waits for its turn, is no longer shown in the chat. */
 export function dropSentPrompt(s: TuiSessionState, sent: SentPrompt | string): void {
   const card = s.transcriptBlocks.find((b) => b.kind === 'card' && b.sent && (b.sent === sent || b.sent.messageId === sent));
   if (card) putBlock(s, undefined, (b) => b === card);
@@ -2086,7 +2093,7 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const hiding: HidingGroup[] = [];
   const failedReply = replyToMendNow(s);
   const canSelect = (row: TranscriptRow): row is Line =>
-    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way) !== undefined;
+    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
   if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
@@ -2116,8 +2123,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
     group.select(selected, selectedLook);
   };
   const pushSelectable = (line: Line): void => {
-    const { opens, folds, offers } = line[0]!;
-    const source = (opens ?? folds)?.id ?? `${offers?.replyId}:${offers?.way}`;
+    const { opens, folds, offers, file } = line[0]!;
+    const source = (opens ?? folds)?.id ?? (file ? `${file.messageId}:${file.fileId}` : `${offers?.replyId}:${offers?.way}`);
     const nth = (timesSeen.get(source) ?? 0) + 1;
     timesSeen.set(source, nth);
     const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
@@ -2353,7 +2360,12 @@ function cardRows(s: TuiSessionState, block: CardBlock): readonly TranscriptRow[
   const { cols } = s.getSize();
   const look = `${cols} ${themeKeyOf(s, theme)}`;
   if (block.drawn?.look !== look) block.drawn = { look, rows: userMessageRows(block.text, cols, theme, s.deps.noColor, 'message') };
-  return block.withIt ? [...block.drawn.rows, ...pushRenderedLines(s, block.withIt)] : block.drawn.rows;
+  const card = block.drawn.rows;
+  const files = block.withFiles ? messageFileRows(block.withFiles, theme, s.deps.noColor, cols) : [];
+  const gap = files.length > 0 && card.at(-1) === '' ? [''] : [];
+  return files.length > 0 || block.withIt
+    ? [...card.slice(0, card.length - gap.length), ...files, ...gap, ...(block.withIt ? pushRenderedLines(s, block.withIt) : [])]
+    : card;
 }
 
 /** The rows a block takes in `transcriptLines`. */

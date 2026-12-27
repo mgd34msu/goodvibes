@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { closeSync, fsyncSync, openSync } from 'node:fs';
 import {
+  agentRows,
   AUTONOMY_LEVELS,
   foldedSearchTerms,
   foldSearchText,
@@ -348,7 +349,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       projects,
       sessions,
       approvals,
-      fleet,
+      fleet: [...agentRows(fleet)],
     };
   });
 }

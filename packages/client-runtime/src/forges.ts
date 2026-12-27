@@ -1,6 +1,7 @@
 /** The services that hold repositories, as the apps show and use them. */
 import type { ForgeId, ForgeRepository, RemoteRepository } from '@goodvibes/contracts';
 import type { ListPage } from '@goodvibes/contracts/paged-list';
+import { checkWords } from './check-words.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
 
@@ -219,28 +220,10 @@ const azureWorkItem = (row: unknown): ForgeItem => {
   return { id, name: `${workItemType} ${id}`, title, state, url };
 };
 
-const CHECK_STATES: Readonly<Record<string, string>> = {
-  success: 'passed',
-  failure: 'failed',
-  error: 'failed',
-  startup_failure: 'failed',
-  timed_out: 'took too long',
-  cancelled: 'canceled',
-  neutral: 'no result',
-  in_progress: 'running',
-  queued: 'waiting',
-  requested: 'waiting',
-  created: 'waiting',
-  preparing: 'waiting',
-  pending: 'waiting',
-  waiting_for_resource: 'waiting',
-  action_required: 'waits for you',
-  manual: 'waits for you',
-};
 const FAILED: ReadonlySet<string> = new Set(['failure', 'failed', 'error', 'startup_failure', 'timed_out']);
 
 const checked = (name: string, state: string, url: string | undefined): ForgeCheck => ({
-  name, url, state: CHECK_STATES[state] ?? state.replaceAll('_', ' '), hasPassed: state === 'success', hasFailed: FAILED.has(state),
+  name, url, state: checkWords(state), hasPassed: state === 'success', hasFailed: FAILED.has(state),
 });
 
 const OWNER_AND_NAME = ['owner', 'repo'] as const;

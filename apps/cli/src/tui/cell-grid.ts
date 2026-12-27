@@ -26,6 +26,7 @@ export interface Cell {
   opens?: FullTable | undefined; // on row[0]: the link under a table with columns left out opens this
   folds?: FoldedCode | undefined; // on row[0]: the last row of long code in a reply, where the rest is shown or put away
   offers?: OfferedWay | undefined; // on row[0]: a row under a failed reply that does something about it
+  file?: MessageFile | undefined; // on row[0]: a row under a message that stands for one of its files
 }
 
 /** Long code in a reply. */
@@ -52,6 +53,16 @@ export interface OfferedWay {
   /** What the row does. The one that only tells how to choose has none. */
   readonly way?: WayOn | undefined;
   readonly reason: string;
+}
+
+/** A file that came with a message, or that a tool call brought to a reply, as the service knows it. */
+export interface MessageFile {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly fileId: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
 }
 
 /** Text that several screen rows stand for together; rows that share the same object are one row of the table. */
@@ -142,6 +153,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.opens !== undefined ? { opens: c.opens } : {}),
     ...(c.folds !== undefined ? { folds: c.folds } : {}),
     ...(c.offers !== undefined ? { offers: c.offers } : {}),
+    ...(c.file !== undefined ? { file: c.file } : {}),
   };
 }
 

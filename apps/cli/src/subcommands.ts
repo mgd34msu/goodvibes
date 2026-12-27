@@ -3,11 +3,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { WatchedCheck } from '@goodvibes/client-runtime/check-words';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
+  isAtWork,
   pastedSecret,
   PERMISSION_MODE_MEANINGS,
   scheduleTimeText,
@@ -78,7 +80,6 @@ import {
   type ListedSshHost,
   type ListedWorkflow,
   type OpenPage,
-  type ReadCheck,
   type TailscaleDevice,
   type WatchedChecks,
 } from './list-lines.ts';
@@ -935,7 +936,7 @@ export async function handleExtendedSubcommand(input: {
     const action = firstArg && !firstArg.startsWith('-') ? firstArg : 'list';
     /** The agent at work whose ID this is, or begins with it when only one does. */
     const findAgent = async (prefix: string): Promise<FleetNodeRecord | { readonly problem: string }> => {
-      const { nodes } = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true });
+      const { nodes } = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true, includeResting: true });
       const exact = nodes.find((n) => n.id === prefix);
       const matches = exact ? [exact] : nodes.filter((n) => n.id.startsWith(prefix));
       if (matches.length > 1) return { problem: `More than one ID begins with "${prefix}": ${matches.map(({ id }) => id).join(', ')}` };
@@ -1081,13 +1082,18 @@ export async function handleExtendedSubcommand(input: {
         return 0;
       });
       if (output === 'json') { printVal({ nodes: sorted }); return; }
+      const listed = includeBackground ? sorted : sorted.filter(isAtWork);
       if (quiet) {
-        for (const n of sorted) out(`${sanitizeDisplayText(n.id)}\n`);
+        for (const n of listed) out(`${sanitizeDisplayText(n.id)}\n`);
         return;
       }
-      if (sorted.length === 0) { out('No agent is at work.\n'); return; }
+      const ended = sorted.length - listed.length;
+      const sayEnded = (): void => {
+        if (ended > 0) out(`${ended.toLocaleString('en-US')} ${ended === 1 ? 'has' : 'have'} ended. \`goodvibes ps --all\` shows ${ended === 1 ? 'it' : 'them'} too.\n`);
+      };
+      if (listed.length === 0) { out('No agent is at work.\n'); sayEnded(); return; }
       if (wide || flat) {
-        for (const n of sorted) {
+        for (const n of listed) {
           const prefix = !flat && n.parentId ? '  └─ ' : '';
           const safeId = sanitizeDisplayText(n.id);
           const safeStatus = sanitizeDisplayText(stateWords(n.status));
@@ -1096,9 +1102,11 @@ export async function handleExtendedSubcommand(input: {
           const safeSessionId = n.sessionId ? sanitizeDisplayText(n.sessionId) : '';
           out(`${prefix}${safeId.padEnd(20)} ${safeStatus.padEnd(10)} ${safeDriverOrKind.padEnd(14)} ${safeLabel}${wide && safeSessionId ? ` [session:${safeSessionId}]` : ''}\n`);
         }
+        sayEnded();
         return;
       }
-      out(renderAgentCockpitPane(true, sorted, { theme: fleetTheme }));
+      out(renderAgentCockpitPane(true, listed, { theme: fleetTheme }));
+      sayEnded();
     };
 
     const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
@@ -1684,7 +1692,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
       }
       show(
-        await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }>(
+        await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly WatchedCheck[] }>(
           client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false },
         ),
         checkLines,

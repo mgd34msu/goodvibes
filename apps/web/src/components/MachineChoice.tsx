@@ -1,4 +1,5 @@
-import type { OtherMachine, OtherMachines } from '../lib/machines.ts';
+import type { OtherMachine } from '@goodvibes/client-runtime/agents-at-work';
+import type { OtherMachines } from '../lib/machines.ts';
 import { ReadingLine } from './ReadingLine.tsx';
 
 /** Chooses one of the user's other machines by its name. `value` is its ID, or empty for none in particular. */

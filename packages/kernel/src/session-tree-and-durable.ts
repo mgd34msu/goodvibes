@@ -1,8 +1,10 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import {
+  CHAT_IS_CLOSED,
   failureInWords,
   firstChars,
+  noSuchChat,
   sentParts,
   type AcpAgentRecord,
   type AttachmentRecord,
@@ -147,7 +149,7 @@ function rowToSessionWorkspace(r: RawSessionWorkspaceRow): SessionWorkspaceRoot 
 export function assertSessionNotClosedInDb(db: Database, sessionId: string): void {
   const row = db.query<{ status: string }, [string]>('SELECT status FROM sessions WHERE id = ?').get(sessionId);
   if (row?.status === 'closed') {
-    throw new Error(`Session "${sessionId}" is closed`);
+    throw new Error(CHAT_IS_CLOSED);
   }
 }
 
@@ -1173,8 +1175,8 @@ export function rewindEntryWithBridge(
 ): { readonly sessionId: string; readonly event: Extract<SessionEvent, { readonly type: 'session.rewound' }> } {
   bridge.flushStreamingDeltas();
   const sess = bridge.getSession(sessionId);
-  if (!sess) throw new Error(`Session not found: ${sessionId}`);
-  if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+  if (!sess) throw noSuchChat();
+  if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
   if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
   let removedCount: number;
   let activeLeafId: string | undefined;
@@ -1262,8 +1264,8 @@ export function suspendTurnWithBridge(bridge: SessionTreeAndDurableBridge, input
   let rec: TurnSuspensionRecord | undefined;
   bridge.commitAtomic(() => {
     const sess = bridge.getSession(input.sessionId);
-    if (!sess) throw new Error(`Session not found: ${input.sessionId}`);
-    if (sess.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
+    if (!sess) throw noSuchChat();
+    if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     rec = suspendTurnInDb(bridge.db, input);
     bridge.purgeSessionDeltaTracking(input.sessionId);
     const settledMsgs = settleStreamingMessagesInDb(bridge.db, input.sessionId, 'sent', rec.createdAt);
@@ -1340,7 +1342,7 @@ export function recordTurnSignalWithBridge(
   let res: { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } | undefined;
   bridge.commitAtomic(() => {
     const sess = bridge.getSession(input.sessionId);
-    if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
+    if (sess?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     res = recordTurnSignalInDb(bridge.db, input);
     if (res.deduplicated) return null;
     return {
@@ -1368,7 +1370,7 @@ export function appendMessageWithBridge(
   bridge.commitAtomic(() => {
     const now = Date.now();
     const sess = bridge.getSession(input.sessionId);
-    if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
+    if (sess?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
     const parentId = input.parentId ?? fallbackParentId;
     message = {
@@ -1411,8 +1413,8 @@ export function switchSessionBranchWithBridge(
   let result: SwitchSessionBranchResult | undefined;
   bridge.commitAtomic(() => {
     const session = bridge.getSession(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    if (!session) throw noSuchChat();
+    if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     if (session.status === 'suspended') throw new Error(`Cannot switch branch while session "${sessionId}" is suspended`);
     const exists = bridge.db.query<{ id: string }, [string, string]>(
       'SELECT id FROM messages WHERE session_id = ? AND id = ?',

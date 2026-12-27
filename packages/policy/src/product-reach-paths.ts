@@ -187,6 +187,52 @@ export function lineHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp
   return false;
 }
 
+/** Where the command ends that goes on at `from`. What stands in the quotes that are open there is read as a command as well. */
+function endOfCommand(line: string, from: number, open: string): { readonly end: number; readonly open: string } {
+  let around = open;
+  let quote = '';
+  let depth = 0;
+  for (let i = from; i < line.length; i += 1) {
+    const char = line[i]!;
+    if (char === '\\' && quote !== "'") i += 1;
+    else if (quote !== '') quote = char === quote ? '' : quote;
+    else if (around !== '' && char === around) around = '';
+    else if (/["'`]/.test(char)) quote = char;
+    else if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth < 0) return { end: i, open: around };
+    } else if (depth === 0 && /[;|&]/.test(char)) {
+      const isRedirect = char !== ';' && (/[<>]/.test(line[i - 1] ?? '') || (char === '&' && line[i + 1] === '>'));
+      if (!isRedirect) return { end: i, open: around };
+    }
+  }
+  return { end: line.length, open: '' };
+}
+
+/** Whether a match of `headRe` stands before one of `tailRe` in the same command, not only in the same line. */
+export function commandHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp): boolean {
+  if (!headRe.test(text)) return false;
+  const heads = new RegExp(headRe, 'g');
+  for (const line of text.split(/\r?\n/)) {
+    let end = 0;
+    let open = '';
+    for (const { index, 0: head } of line.matchAll(heads)) {
+      if (index < end) continue;
+      for (let i = end; i < index; i += 1) {
+        const char = line[i]!;
+        if (char === '\\' && open !== "'") i += 1;
+        else if (open === '' && /["'`]/.test(char)) open = char;
+        else if (char === open) open = '';
+      }
+      const from = index + head.length;
+      ({ end, open } = endOfCommand(line, from, open));
+      if (tailRe.test(line.slice(from, end))) return true;
+    }
+  }
+  return false;
+}
+
 const RECURSIVE_CMD_VALUE_SHORT_CHARS = new Set(['I', 'T', 'w']);
 const RECURSIVE_CMD_VALUE_LONG_FLAGS = new Set([
   '--ignore', '--hide', '--tabsize', '--width', '--block-size', '--format',

@@ -765,7 +765,7 @@ function isRegisteredForOwnChat(
   if (!isOwn(textOf('sessionId')) || (params?.['id'] !== undefined && typeof params['id'] !== 'string')) return false;
   if (id) {
     const existing = resolveFleetNodeSessionIdWithFallback(id, lookup);
-    const mustBeOwn = existing !== undefined || id.startsWith('turn_') || lookup?.hasFleetNode?.(id) === true;
+    const mustBeOwn = existing !== undefined || lookup?.hasFleetNode?.(id) === true;
     if (/^(?:svc_|external-harness|obs_)/i.test(id) || (mustBeOwn && !isOwn(existing))) return false;
     for (const prefix of ['session:', 'sub_']) {
       if (id.startsWith(prefix) && !isOwn(id.slice(prefix.length).trim())) return false;

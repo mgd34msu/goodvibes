@@ -32,6 +32,8 @@ export const CHANGING_LISTS = [
   'git',
   /** The user's shells: one is opened, ends, or is closed. */
   'terminals',
+  /** What a restart cut off, and what failed at every try: something is added, done again, or left as it is. */
+  'undelivered',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

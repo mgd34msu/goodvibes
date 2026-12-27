@@ -4,6 +4,7 @@ import {
   DriverIdSchema,
   firstChars,
   GuestAccessRoleSchema,
+  noSuchChat,
   notAllowed,
   PermissionModeSchema,
   type DriverId,
@@ -638,7 +639,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         assertMayShare(caller);
         const sess = daemon.sink.getSession(p.sessionId);
         if (!sess) {
-          throw new Error(`Session not found: ${p.sessionId}`);
+          throw noSuchChat();
         }
         assertPrincipalCanAccessSession(caller, sess);
         if (p.roomId) roomFor(caller, p.roomId);
@@ -737,7 +738,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (p.sessionId) {
           const sess = daemon.sink.getSession(p.sessionId);
           if (!sess) {
-            throw new Error(`Session not found: ${p.sessionId}`);
+            throw noSuchChat();
           }
           if (sess.status === 'closed') {
             throw new Error(`Session "${p.sessionId}" is closed and cannot be attached to a room`);
@@ -963,7 +964,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (backingSessionId) {
           const existingSess = daemon.sink.getSession(backingSessionId);
           if (!existingSess) {
-            throw new Error(`Session not found: ${backingSessionId}`);
+            throw noSuchChat();
           }
           if (existingSess.status === 'closed') {
             throw new Error(`Session "${backingSessionId}" is closed and cannot be attached to a room agent`);

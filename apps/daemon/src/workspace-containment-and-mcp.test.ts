@@ -517,13 +517,13 @@ describe('regressions', () => {
 
       // Peer probes nonexistent phantom session IDs, a closed session, a nonexistent queued itemId, and an invalid rewind anchor
       const badCalls: Array<{ readonly method: string; readonly params: Record<string, unknown>; readonly errPattern: RegExp }> = [
-        { method: 'turn.send', params: { sessionId: 'phantom-send-999', content: 'probe' }, errPattern: /session not found/i },
-        { method: 'turn.steer', params: { sessionId: 'phantom-steer-999', content: 'probe' }, errPattern: /session not found/i },
-        { method: 'queue.edit', params: { sessionId: 'phantom-queue-999', itemId: 'no-item', content: 'probe' }, errPattern: /session not found/i },
+        { method: 'turn.send', params: { sessionId: 'phantom-send-999', content: 'probe' }, errPattern: /no such chat/ },
+        { method: 'turn.steer', params: { sessionId: 'phantom-steer-999', content: 'probe' }, errPattern: /no such chat/ },
+        { method: 'queue.edit', params: { sessionId: 'phantom-queue-999', itemId: 'no-item', content: 'probe' }, errPattern: /no such chat/ },
         { method: 'turn.send', params: { sessionId: closedSess.result!.id, content: 'probe' }, errPattern: /closed/i },
         { method: 'turn.steer', params: { sessionId: closedSess.result!.id, content: 'probe' }, errPattern: /closed/i },
         { method: 'queue.edit', params: { sessionId: closedSess.result!.id, itemId: 'no-item', content: 'probe' }, errPattern: /closed/i },
-        { method: 'queue.edit', params: { sessionId: openSess.result!.id, itemId: 'missing-item-id', content: 'probe' }, errPattern: /queued message not found/i },
+        { method: 'queue.edit', params: { sessionId: openSess.result!.id, itemId: 'missing-item-id', content: 'probe' }, errPattern: /no longer waits/ },
         { method: 'session.rewind', params: { sessionId: openSess.result!.id, upToMessageId: 'missing-msg-anchor' }, errPattern: /message not found/i },
       ];
 

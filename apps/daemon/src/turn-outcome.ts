@@ -2,19 +2,12 @@ import type { MessageRecord } from '@goodvibes/contracts';
 import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { CutOffWork } from './cut-off-work.ts';
+import { writtenOf } from './failed-reply.ts';
 
 interface TurnOutcomeDeps {
   readonly sink: EventSink;
   readonly engine: Pick<SessionEngine, 'isCutOffByPause'>;
   readonly cutOffWork: Pick<CutOffWork, 'turnAfter'>;
-}
-
-/** What was written of a reply, without the reason it failed for, which stands under it. */
-function writtenOf({ content, error, deliveryState }: MessageRecord): string {
-  if (deliveryState !== 'failed' || !error) return content;
-  if (content === `Error: ${error}`) return '';
-  const reason = `\n\n> **Error:** ${error}`;
-  return content.endsWith(reason) ? content.slice(0, -reason.length) : content;
 }
 
 /**

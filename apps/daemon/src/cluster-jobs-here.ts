@@ -31,11 +31,16 @@ import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
 import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
+import { writtenOf } from './failed-reply.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 /** With fewer characters no link breaks off five times while the result is sent. */
 const LONG_RESULT_CHARS = 100_000;
+/** These are read on the machine that gave the job away, after "The agent on … did not finish:" or by themselves. */
+const STOPPED = 'It was stopped there.';
+const CHAT_DELETED = 'Its chat was deleted there.';
+const SAID_NOTHING = 'It failed there without saying why.';
 const RESTARTED = 'GoodVibes was restarted there while it worked on this.';
 const FROM_BACKUP = 'GoodVibes was set up there again from a backup that was made while it worked on this. It may be done in part or in full, so it was not run again.';
 
@@ -167,7 +172,7 @@ export class JobsHere {
     try {
       if (method === 'delegate.spawn') await this.beginAgent(job);
       else if (isStep(job.frame)) await this.runStep(job);
-      else this.finish(job, false, undefined, `Unsupported cluster job method: "${method}"`);
+      else this.finish(job, false, undefined, `GoodVibes there does not know this kind of work ("${method}"). Update it there.`);
     } catch (err) {
       this.finish(job, false, undefined, err instanceof Error ? err.message : String(err));
     }
@@ -187,7 +192,7 @@ export class JobsHere {
       return;
     }
     for (const message of this.daemon.sink.listMessages(sessionId)) {
-      if (message.role === 'assistant') job.written.set(message.id, message.content);
+      if (message.role === 'assistant') job.written.set(message.id, writtenOf(message));
       else if (goesOnAfterRestart(message)) job.restarts += 1;
     }
     job.hasSeveralTurns = job.written.size > 1;
@@ -200,7 +205,7 @@ export class JobsHere {
     const toolName = textOf(paramsOf(job.frame)['toolName']);
     await this.daemon.whenToolsReady(toolName ? [toolName] : [], job.abort.signal);
     if (job.isOver || this.isClosing()) return;
-    if (job.isStopped) this.finishStopped(job, 'Stopped');
+    if (job.isStopped) this.finishStopped(job, STOPPED);
     else await this.start(job);
   }
 
@@ -210,9 +215,10 @@ export class JobsHere {
     if (job.isOver || this.isClosing()) return;
     const sessionId = job.agentSessionId;
     const session = sessionId === undefined ? undefined : this.daemon.sink.getSession(sessionId);
-    if (job.isStopped) this.finishStopped(job, 'Stopped');
+    if (job.isStopped) this.finishStopped(job, STOPPED);
     else if (sessionId === undefined) await this.start(job);
-    else if (!session || session.status === 'closed') this.finishStopped(job, 'Remote delegated session deleted');
+    else if (!session) this.finishStopped(job, CHAT_DELETED);
+    else if (session.status === 'closed') this.finishStopped(job, 'Its chat was closed there.');
     else this.goOnIn(job, session, otherwise);
     for (const frame of job.waitingControls.splice(0)) this.control(frame);
   }
@@ -275,7 +281,7 @@ export class JobsHere {
     if (!job || job.frame.fencingEpoch !== frame.fencingEpoch || job.frame.ownerNodeId !== frame.senderNodeId || this.isClosing()) return;
     if (frame.action === 'kill' || frame.action === 'interrupt') {
       this.stopWork(job, frame.action);
-      if (!this.isReplying(job) && (job.agentSessionId || job.isCutOff)) this.finishStopped(job, 'Stopped');
+      if (!this.isReplying(job) && (job.agentSessionId || job.isCutOff)) this.finishStopped(job, STOPPED);
     } else if (job.isCutOff || (!job.agentSessionId && !isStep(job.frame))) {
       // The agent begins, or goes on, first.
       job.waitingControls.push(frame);
@@ -403,10 +409,10 @@ export class JobsHere {
     const { frame } = job;
     const params = paramsOf(frame);
     const prompt = textOf(params['prompt']);
-    if (!prompt) throw new Error('Remote delegate.spawn job.claim is missing prompt');
+    if (!prompt) throw new Error('It arrived there without a task.');
     const rawDriver = textOf(params['driverId']);
     const parsedDriver = rawDriver ? DriverIdSchema.safeParse(rawDriver) : undefined;
-    if (parsedDriver && !parsedDriver.success) throw new Error(`Invalid driverId for remote delegate: "${rawDriver}"`);
+    if (parsedDriver && !parsedDriver.success) throw new Error(`GoodVibes there does not know the program "${rawDriver}". Update it there.`);
     const driverId: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
     daemon.assertDriverAllowedByManagedPolicy(driverId);
 
@@ -431,7 +437,7 @@ export class JobsHere {
     });
     if (job.isOver || this.isClosing()) return;
     if (job.isStopped) {
-      this.finishStopped(job, 'Stopped');
+      this.finishStopped(job, STOPPED);
       return;
     }
     const session = daemon.engine.createSession({
@@ -515,7 +521,7 @@ export class JobsHere {
           if (event.sessionId === sessionId) this.replied(job, sessionId, event.assistantMessageId, event.content);
           return;
         case 'turn.failed':
-          if (event.sessionId === sessionId) this.finish(job, false, undefined, event.error || 'Remote delegated turn failed');
+          if (event.sessionId === sessionId) this.finish(job, false, undefined, event.error || SAID_NOTHING);
           return;
         case 'turn.cancelled':
           if (event.sessionId !== sessionId) return;
@@ -526,7 +532,7 @@ export class JobsHere {
           else this.cutOff(job, sessionId);
           return;
         case 'session.deleted':
-          if (event.sessionId === sessionId) this.finishStopped(job, 'Remote delegated session deleted');
+          if (event.sessionId === sessionId) this.finishStopped(job, CHAT_DELETED);
       }
     }));
   }
@@ -561,7 +567,7 @@ export class JobsHere {
       }),
     );
     if (invoked.ok) this.finish(job, true, invoked.result);
-    else this.finish(job, false, undefined, invoked.message || 'Remote workflow step execution failed');
+    else this.finish(job, false, undefined, invoked.message || SAID_NOTHING);
   }
 
   /** Follow what a session of the job, or an agent it started, asks here. */
@@ -674,7 +680,7 @@ export class JobsHere {
   private cutOff(job: JobHere, sessionId: string): void {
     // A reply that was stopped for a message goes on with that message.
     if (!job.isStopped && this.daemon.sink.listQueued(sessionId).length > 0) job.hasSeveralTurns = true;
-    else this.finishStopped(job, 'Remote delegated turn cancelled');
+    else this.finishStopped(job, STOPPED);
   }
 
   /** The user has ended it, here or on the machine that sent it. */

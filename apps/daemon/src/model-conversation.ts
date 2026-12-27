@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { isWaitRow, partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
 import { boundToolImages, fillerBefore, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
@@ -20,6 +21,7 @@ import {
 import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
+import { writtenOf } from './failed-reply.ts';
 import { keepSeenFile, readSeenFile } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -251,16 +253,12 @@ function notKept(sink: EventSink, reply: MessageRecord, given: readonly Conversa
   return rest.length === 1 && rest[0]?.content === given.findLast((m) => m.role === 'assistant')?.content ? [] : rest;
 }
 
-/** A failed reply has its error in its text, which the model did not say. */
-function saidText(m: MessageRecord): string {
-  if (m.deliveryState !== 'failed' || !m.error) return m.content;
-  if (m.content === `Error: ${m.error}`) return '';
-  const error = `\n\n> **Error:** ${m.error}`;
-  return m.content.endsWith(error) ? m.content.slice(0, -error.length) : m.content;
-}
-
 function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessage[] {
   if (m.role === 'assistant') {
+    // Whoever goes on here has to know that this was done on another computer, and that it may still go on there.
+    if (m.deliveryState === 'failed' && m.error && aboutElsewhere(m.error)) {
+      return [{ id: m.id, turnMessageId: m.id, role: 'assistant', content: [writtenOf(m), `[${m.error}]`].filter(Boolean).join('\n\n') }];
+    }
     const reply = fromReply(sink, m);
     return m.attachments?.length && reply.length === 0 ? [{ id: m.id, role: 'assistant', content: '', attachments: m.attachments }] : reply;
   }
@@ -275,7 +273,8 @@ function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessa
  * of the calls were not kept; what a call did is said with its output.
  */
 function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet<string> = new Set()): ConversationMessage[] {
-  const content = saidText(reply);
+  // The model did not say what the reply failed for.
+  const content = writtenOf(reply);
   const all: readonly MessagePart[] = partsOf({ ...reply, content });
   const texts = partTexts(all, content);
   const parts = all.slice(all.findLastIndex((p) => p.kind === 'tool' && keptCalls.has(p.callId)) + 1);

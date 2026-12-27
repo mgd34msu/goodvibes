@@ -4,6 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { firstChars, ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { failedThere, heldBackThere, lostThere, stillComes, unlinkedThere } from '@goodvibes/contracts/agent-elsewhere';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
   ClusterJobLeaseManager,
@@ -16,6 +17,7 @@ import type {
 import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
 import { z } from 'zod';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { failedReply, writtenOf } from './failed-reply.ts';
 import { machineName } from './mesh-asker.ts';
 import { noteReadOutside } from './workflow-sources.ts';
 
@@ -28,13 +30,6 @@ const UNANSWERED_STOP_MS = 10 * 60_000;
 const KEPT_STOP_MS = 7 * 24 * 60 * 60_000;
 /** Begins what an agent's message says while the link is off, and goes again when the link is back. */
 const LINK_IS_OFF = '[The link to the other machines is off.';
-/** Begins and ends what an agent's message says while its machine is lost. */
-const LOST = '[Remote worker "';
-const MAY_GO_ON = 'It may still be working on it.]';
-/** Ends it when its machine was removed from the linked ones. */
-const NOT_LINKED = 'is not linked with this machine any more, so what the agent does there does not arrive here.]';
-/** Ends it when its machine has finished and an earlier version there did not hand the text over. */
-const COMES_WITH_UPDATE = 'and the text arrives here.]';
 /** The ids of what the agent has written, and of what the user has written to it from the fleet. */
 const FROM_AGENT = 'rmsg_';
 const TO_AGENT = 'rsteer_';
@@ -48,13 +43,14 @@ export const BETWEEN_REPLIES = '\n\n';
 /** For an agent here that waited for one whose machine was lost. */
 export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
 
-/** Whether what an agent's message says of its machine leaves its result still to come. */
-const isResultToCome = (written: string): boolean => written.endsWith(MAY_GO_ON) || written.endsWith(COMES_WITH_UPDATE);
+/** Whether the agent that wrote this counts as failed here and its result can still come. */
+const isResultToCome = ({ deliveryState, error }: MessageRecord): boolean =>
+  deliveryState === 'failed' && error !== undefined && stillComes(error);
 
 /** Keeps that an agent here was told that the one it waits for was lost. False when that one is over. */
 export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPort, 'sink' | 'engine'>, parentSessionId: string, sessionId: string): boolean {
-  const written = sink.lastMessage(sessionId, (message) => message.id.startsWith(FROM_AGENT))?.content ?? '';
-  if (!isResultToCome(written) && !written.includes(LINK_IS_OFF)) return false;
+  const written = sink.lastMessage(sessionId, (message) => message.id.startsWith(FROM_AGENT));
+  if (!written || !(isResultToCome(written) || written.content.includes(LINK_IS_OFF))) return false;
   engine.addNote({
     sessionId,
     id: `${RESULT_FOR}${parentSessionId}`,
@@ -137,6 +133,15 @@ export interface AgentElsewhere {
   readonly isBeside?: boolean | undefined;
   /** Told once when the agent is over here, with what went wrong if anything did. */
   readonly onEnd?: ((failure: string | undefined) => void) | undefined;
+}
+
+/** Why an agent did not get to its end, as far as is known here. */
+interface FailureElsewhere {
+  readonly reason: string;
+  /** The user has stopped it on its machine. */
+  readonly isStopped?: boolean | undefined;
+  /** Only its machine is lost, or can't hand the result over yet. */
+  readonly isResultToCome?: boolean | undefined;
 }
 
 /** A workflow step here that waits for what another machine makes of it. */
@@ -289,7 +294,7 @@ export class JobsElsewhere {
       nodeId: lease.workerNodeId,
       fencingEpoch: lease.fencingEpoch,
       messageId: written?.id ?? newAgentMessageId(),
-      text: earlier + (written ? withoutNotice(written.content) : ''),
+      text: earlier + (written ? withoutNotice(writtenOf(written)) : ''),
       startsAt: earlier.length,
       replies: earlierReplies.length + 1,
       isWrittenTo: all.findLastIndex((message) => message.id.startsWith(TO_AGENT)) > all.findLastIndex((message) => message.id === written?.id),
@@ -354,7 +359,7 @@ export class JobsElsewhere {
   async control(node: FleetProcessNode, verb: FleetControlVerb, text: string | undefined): Promise<void> {
     const agent = [...this.agents.values()].find((a) => a.remoteSessionId === node.remoteSessionId || a.sessionId === node.sessionId);
     if (!agent) {
-      throw new Error(`Cannot forward "${verb}" to remote fleet node "${node.id}": no active cluster job lease found`);
+      throw new Error('This agent does not work on another machine any more.');
     }
     if (verb === 'kill' || verb === 'interrupt') {
       await this.stopAgent(agent, verb);
@@ -449,28 +454,19 @@ export class JobsElsewhere {
   }
 
   private stepLostReason(lease: JobLeaseRecord): string {
-    const { workerNodeId } = lease;
-    if (!isOverToken(lease)) return this.lostReason(lease, 'this step');
-    return this.svc.coordinator.listNodes().some(({ id }) => id === workerNodeId)
-      ? `${this.labelOf(workerNodeId)} can't tell any more what became of this step. It may be done there in part or in full, so it was not run again.`
-      : 'The machine that worked on this step is not in the list of machines any more. The step may be done there in part or in full, so it was not run again.';
-  }
-
-  private lostReason({ jobId, workerNodeId }: JobLeaseRecord, what: string): string {
+    const { jobId, workerNodeId } = lease;
     const label = this.labelOf(workerNodeId);
+    if (isOverToken(lease)) {
+      return this.svc.coordinator.listNodes().some(({ id }) => id === workerNodeId)
+        ? `${label} can't tell any more what became of this step. It may be done there in part or in full, so it was not run again.`
+        : 'The machine that worked on this step is not in the list of machines any more. The step may be done there in part or in full, so it was not run again.';
+    }
     const isRemoved = this.isRemoved(workerNodeId);
     if (this.leases.isUnconfirmed(jobId)) {
-      return `${label} ${isRemoved ? 'is not linked with this machine any more' : 'could not be reached any more'}. It had not said yet whether ${what} arrived there, so it was not run again.`;
+      return `${label} ${isRemoved ? 'is not linked with this machine any more' : 'could not be reached any more'}. It had not said yet whether this step arrived there, so it was not run again.`;
     }
-    if (isRemoved) return `${label} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
-    return `${label} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
-  }
-
-  /** Its machine has finished the job, and what came of it only arrives when GoodVibes is updated there. */
-  private updateReason(nodeId: string, isStep: boolean): string {
-    const label = this.labelOf(nodeId);
-    return `${label} has finished this${isStep ? ' step' : ''}, and the text is in the session there. Its version of GoodVibes could not hand it over, `
-      + `because it has more than 4 MB or the link broke off too often. Update GoodVibes on ${label}, and ${isStep ? 'the workflow goes on here' : 'the text arrives here'}.`;
+    if (isRemoved) return `${label} is not linked with this machine any more. It worked on this step, which may be done there in part or in full, so it was not run again.`;
+    return `${label} could not be reached any more while it worked on this step. It may be done there in part or in full, so it was not run again.`;
   }
 
   waitNotice(nodeId: string): string {
@@ -557,7 +553,7 @@ export class JobsElsewhere {
     if (!isUpdated && (step.comesWithUpdate || this.leases.isResultHeldBack(step.lease))) {
       step.comesWithUpdate = true;
       step.heardAt = now;
-      step.context.onWaiting?.(this.updateReason(workerNodeId, true));
+      step.context.onWaiting?.(heldBackThere(this.labelOf(workerNodeId), true));
     } else if (step.comesWithUpdate) {
       step.comesWithUpdate = false;
       step.context.onWaiting?.(undefined);
@@ -634,7 +630,7 @@ export class JobsElsewhere {
 
   private async stopAgent(agent: AgentElsewhere, verb: 'kill' | 'interrupt'): Promise<void> {
     await this.dispatchStop(agent.jobId, agent.nodeId, verb);
-    this.settle(agent, 'cancelled', agent.text);
+    this.settle(agent, 'cancelled');
     this.show();
   }
 
@@ -810,8 +806,14 @@ export class JobsElsewhere {
       daemon.exposure.record(agent.sessionId, 'mcp', origin);
       if (text) daemon.policy.taintLedger.recordRead(agent.sessionId, 'mcp', origin, text);
     }
-    if (!frame.ok && frame.error) text = [text, `[Remote worker error: ${frame.error}]`].filter(Boolean).join('\n\n');
-    this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`, result?.['isStopped'] === true);
+    if (frame.ok) {
+      this.settle(agent, 'sent');
+    } else {
+      this.settle(agent, 'failed', {
+        reason: failedThere(this.labelOf(agent.nodeId), frame.error || 'It failed there without saying why.'),
+        isStopped: result?.['isStopped'] === true,
+      });
+    }
     const taken = result?.['steers'];
     if (frame.ok && typeof taken === 'number' && taken < (agent.steers ?? 0)) {
       daemon.engine.addNote({
@@ -827,10 +829,16 @@ export class JobsElsewhere {
   private applyExpiry(lease: JobLeaseRecord): void {
     const agent = this.current(lease);
     if (!agent) return;
-    const isDoneThere = this.leases.isResultHeldBack(lease) === true;
-    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(lease, 'this');
-    if (!isDoneThere && !this.isRemoved(agent.nodeId)) this.lost.set(lease.jobId, lease);
-    this.settle(agent, 'failed', [agent.text, isDoneThere ? `[${reason}]` : this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), reason);
+    const label = this.labelOf(agent.nodeId);
+    const hasArrived = agent.text !== '' || !this.leases.isUnconfirmed(lease.jobId);
+    if (this.leases.isResultHeldBack(lease) === true) {
+      this.settle(agent, 'failed', { reason: heldBackThere(label, false), isResultToCome: true });
+    } else if (this.isRemoved(agent.nodeId)) {
+      this.settle(agent, 'failed', { reason: unlinkedThere(label, hasArrived) });
+    } else {
+      this.lost.set(lease.jobId, lease);
+      this.settle(agent, 'failed', { reason: lostThere(label, hasArrived), isResultToCome: true });
+    }
   }
 
   /** An agent whose machine was lost has finished there, as is known now that the machine is back. */
@@ -838,18 +846,11 @@ export class JobsElsewhere {
     this.lost.delete(lease.jobId);
     const { sink } = this.daemon;
     const written = sink.lastMessage(lease.sessionId, (message) => message.id.startsWith(FROM_AGENT));
-    if (!sink.getSession(lease.sessionId) || !written?.content.endsWith(MAY_GO_ON)) return;
-    const reason = this.updateReason(lease.workerNodeId, false);
-    const content = [withoutNotice(written.content), `[${reason}]`].filter(Boolean).join('\n\n');
-    sink.commit([{ event: { type: 'message.upserted', message: { ...written, content, updatedAt: this.daemon.clockNow() } }, sessionId: lease.sessionId }]);
+    if (!sink.getSession(lease.sessionId) || !written || !isResultToCome(written)) return;
+    const reason = heldBackThere(this.labelOf(lease.workerNodeId), false);
+    const message: MessageRecord = { ...written, ...failedReply(writtenOf(written), reason), updatedAt: this.daemon.clockNow() };
+    sink.commit([{ event: { type: 'message.upserted', message }, sessionId: lease.sessionId }]);
     this.tellWaiting(lease.sessionId, `rupdate_${lease.jobId}`, 'failed', reason);
-  }
-
-  private lostNotice(nodeId: string): string {
-    const label = this.labelOf(nodeId);
-    return this.isRemoved(nodeId)
-      ? `[${label} ${NOT_LINKED}`
-      : `${LOST}${label}" disconnected before completing the delegated task. ${MAY_GO_ON}`;
   }
 
   private current(of: { readonly jobId: string; readonly fencingEpoch: number }): AgentElsewhere | undefined {
@@ -895,15 +896,23 @@ export class JobsElsewhere {
     });
   }
 
-  /** `text` is all the agent has written, with what is to be said about it. */
-  private write(agent: AgentElsewhere, text: string, deliveryState: 'streaming' | 'sent' | 'failed' | 'cancelled'): void {
+  /** `text` is all the agent has written. `failure` says why there is no more of it. */
+  private write(agent: AgentElsewhere, text: string, deliveryState: 'streaming' | 'sent' | 'failed' | 'cancelled', failure?: string): void {
     const { sink } = this.daemon;
     const now = this.daemon.clockNow();
     const content = text.slice(agent.startsAt);
     const written = sink.getMessage(agent.messageId);
-    const message: MessageRecord = written
-      ? { ...written, content, deliveryState, updatedAt: now }
-      : { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now };
+    const known: MessageRecord = written
+      ?? { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now };
+    const message: MessageRecord = {
+      ...known,
+      // An agent that had been given up may go on: nothing of its failure stays. The store and the apps keep what is left out here.
+      ...(failure === undefined
+        ? { content, parts: content.trim() ? [{ kind: 'text', at: 0 }] : [], ...(known.error ? { error: '' } : {}) }
+        : failedReply(content, failure)),
+      deliveryState,
+      updatedAt: now,
+    };
     sink.commit(written ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }] : sink.asNewestMessage(message));
     agent.writtenTo = deliveryState === 'streaming' ? text.length : undefined;
   }
@@ -922,13 +931,16 @@ export class JobsElsewhere {
     }, agent.sessionId);
   }
 
-  /** The agent is over here. Whoever stopped it settles its node in the fleet; `isStopped` is by the user on its machine. */
-  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', text: string, failure?: string, isStopped = state === 'cancelled'): void {
+  /** The agent is over here. Whoever stopped it settles its node in the fleet. */
+  private settle(agent: AgentElsewhere, state: 'sent' | 'cancelled'): void;
+  private settle(agent: AgentElsewhere, state: 'failed', failure: FailureElsewhere): void;
+  private settle(agent: AgentElsewhere, state: 'sent' | 'failed' | 'cancelled', failure?: FailureElsewhere): void {
     if (!this.agents.delete(agent.jobId)) return;
     const { daemon } = this;
+    const isStopped = state === 'cancelled' || failure?.isStopped === true;
     this.answered.clear();
     if (daemon.sink.getSession(agent.sessionId)) {
-      if (text || state !== 'sent' || daemon.sink.getMessage(agent.messageId)) this.write(agent, text, state);
+      if (agent.text || state !== 'sent' || daemon.sink.getMessage(agent.messageId)) this.write(agent, agent.text, state, failure?.reason);
       this.setIdle(agent);
     }
     if (state !== 'cancelled') {
@@ -945,9 +957,9 @@ export class JobsElsewhere {
       }
     }
     daemon.releaseDelegatedChild(agent.sessionId);
-    agent.onEnd?.(state === 'failed' ? failure : undefined);
+    agent.onEnd?.(failure?.reason);
     daemon.live.ciWatchService?.sessionEnded(agent.sessionId, state === 'sent' ? 'completed' : isStopped ? 'stopped' : 'failed', true);
-    if (!isStopped && !isResultToCome(text)) this.giveLateResult(agent, state === 'sent', failure);
+    if (!isStopped && !failure?.isResultToCome) this.giveLateResult(agent, failure?.reason);
     // What the user wrote meanwhile is next.
     daemon.engine.drainSessionQueue(agent.sessionId);
   }
@@ -964,9 +976,12 @@ export class JobsElsewhere {
   }
 
   /** Whoever was told that the agent was lost gets what became of it. */
-  private giveLateResult(agent: AgentElsewhere, isDone: boolean, failure: string | undefined): void {
-    const end = isDone ? `${this.labelOf(agent.nodeId)} has handed it over now. This is its answer:` : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
-    this.tellWaiting(agent.sessionId, `${LATE_RESULT}${agent.jobId}`, isDone ? 'finished' : 'failed', end, agent.text || '(nothing)');
+  private giveLateResult(agent: AgentElsewhere, failure: string | undefined): void {
+    const label = this.labelOf(agent.nodeId);
+    const hasText = agent.text.trim() !== '';
+    const end = failure !== undefined ? `${failure}${hasText ? '\nThis is what it wrote:' : ''}`
+      : hasText ? `${label} has handed it over now. This is its answer:` : `It has finished on ${label}, but wrote no answer.`;
+    this.tellWaiting(agent.sessionId, `${LATE_RESULT}${agent.jobId}`, failure === undefined ? 'finished' : 'failed', end, hasText ? agent.text : '');
   }
 
   /** Whoever was told that the agent was lost hears more of it, as a message to work on. `written` is what the agent wrote. */
@@ -1016,12 +1031,10 @@ export class JobsElsewhere {
   }
 }
 
-/** What the agent wrote itself. Its machine may have been renamed since it was lost. */
+/** What the agent wrote itself, without what was said here while the link was off. */
 function withoutNotice(content: string): string {
   const linkIsOff = content.lastIndexOf(LINK_IS_OFF);
-  const written = (linkIsOff < 0 ? content : content.slice(0, linkIsOff)).trimEnd();
-  const begin = written.endsWith(MAY_GO_ON) ? LOST : written.endsWith(NOT_LINKED) || written.endsWith(COMES_WITH_UPDATE) ? '[' : undefined;
-  return begin ? written.slice(0, Math.max(0, written.lastIndexOf(begin))).trimEnd() : written;
+  return linkIsOff < 0 ? content : content.slice(0, linkIsOff).trimEnd();
 }
 
 /** The last line that is written to its end, or what there is of the first. */

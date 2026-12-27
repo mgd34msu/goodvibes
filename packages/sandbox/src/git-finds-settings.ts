@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, readdirSync, utimesSync } from 'node
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closedGitSettings, hashOf, inBytes, keptFolder, keptIn, quoted, systemHooksPath } from './git-identity.ts';
-import { hasSeparateSettings, hooksPathOf } from './worktree-git.ts';
+import { hasSeparateSettings, hooksPathOf, settledStamp, type Submodule } from './worktree-git.ts';
 
 /**
  * The person's own settings for Git are closed to commands, and Git ends when it can't read a file with settings. So a command
@@ -181,6 +181,26 @@ function hooksOf({ real, top }: Repository): { readonly named: string | null; re
   }
 }
 
+/** For each submodule in which there were no hooks: when something in that folder last changed before. */
+const without = new WeakMap<Submodule, string>();
+
+/** Those submodules in which Git runs hooks. A repository can have thousands, so one without any isn't read again as long as nothing has changed there. */
+export function withHooks(submodules: readonly Submodule[]): readonly Submodule[] {
+  if (submodules.length === 0 || systemHooksPath() !== null) return submodules;
+  return submodules.filter((git) => {
+    const hooks = join(git.path, 'hooks');
+    try {
+      const stamp = settledStamp(hooks);
+      if (stamp !== undefined && without.get(git) === stamp) return false;
+      if (hooksPathOf(git.path, git.top) !== null || !readdirSync(hooks).every((name) => name.endsWith('.sample'))) return true;
+      if (stamp !== undefined && !hasSeparateSettings(git.path)) without.set(git, stamp);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
 export interface HooksThatFindGit {
   /** They belong into the folder of the `git`. */
   readonly files: readonly OwnFile[];
@@ -200,9 +220,15 @@ export interface HooksThatFindGit {
 export function hooksFindGit(own: string, settings: string, repositories: readonly Repository[]): HooksThatFindGit {
   // Shells can go by whole seconds.
   const began = Math.floor(Date.now() / 1000) - 1;
-  const all = repositories.flatMap((repository, i) => {
-    const hooks = hooksOf(repository);
-    return hooks === null || hooks.names.length === 0 ? [] : [{ ...repository, ...hooks, scripts: `hooks-${i}` }];
+  // Those that go by the settings of the computer have the same hooks.
+  const scriptsFor = new Map<string, string>();
+  const all = repositories.flatMap(({ real, top }, i) => {
+    const hooks = hooksOf({ real, top });
+    if (hooks === null || hooks.names.length === 0) return [];
+    const scripts = (hooks.folder.startsWith('/') ? scriptsFor.get(hooks.folder) : undefined) ?? `hooks-${i}`;
+    const isFirst = scripts === `hooks-${i}`;
+    if (isFirst) scriptsFor.set(hooks.folder, scripts);
+    return [{ real, ...hooks, scripts, isFirst }];
   });
   if (all.length === 0) return { files: [], first: TAKE_BACK, lines: '', date: () => {} };
   /** Not the submodules of the repository, whose folders lie in the same one. */
@@ -212,7 +238,7 @@ export function hooksFindGit(own: string, settings: string, repositories: readon
   const knows = ({ folder, scripts }: (typeof all)[number]): string => `gv_knows ${inShell(folder)} ${inShell(join(own, scripts))}`;
   return {
     files: [
-      ...all.flatMap(({ folder, names, scripts }): readonly OwnFile[] => [
+      ...all.filter(({ isFirst }) => isFirst).flatMap(({ folder, names, scripts }): readonly OwnFile[] => [
         ...names.map((name) => {
           // Git runs a hook in the top folder of the worktree, whichever that is.
           const hook = inShell(folder.startsWith('/') ? join(folder, name) : `./${join(folder, name)}`);
@@ -254,7 +280,7 @@ case $gv_name:\${GIT_CONFIG_GLOBAL-} in
   # Nobody is to see it.
   config:* | rev-parse:* | var:*) ;;
   *:${inShell(settings)})
-${byFile.length === 0 ? '' : `    ! { ${byFile.map(knows).join(' && ')}; } || GIT_CONFIG_GLOBAL=${inShell(withHooks)}\n`}${byVariable.map((each) => {
+${byFile.length === 0 ? '' : `    ! { ${[...new Set(byFile.map(knows))].join(' && ')}; } || GIT_CONFIG_GLOBAL=${inShell(withHooks)}\n`}${byVariable.map((each) => {
       const path = join(own, `${each.scripts}.path`);
       return `    if ${knows(each)} && gv_says ${[each.real, path, each.named ?? '', each.isApart ? '1' : ''].map(inShell).join(' ')}; then
 ${conditions(each.real).map((condition) => `      gv_tell ${inShell(`includeIf.${condition}.path`)} ${inShell(path)}\n`).join('')}    fi

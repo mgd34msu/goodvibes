@@ -5,7 +5,8 @@ import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { KeptWorktree } from './kept-worktree.ts';
-import { FolderRights, giveBackMode, isRefused, openForOwner, setMode } from './rights.ts';
+import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
+import { hasChanged, worktreesOf, type GitFolder, type Submodule } from './worktree-git.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -78,6 +79,8 @@ export interface Worktrees {
   /** For the Git folder of each repository: the settings for its own files alone, if there are any. */
   readonly shared: ReadonlyMap<string, Text | null>;
   readonly rights: FolderRights;
+  /** Submodules without worktrees. A repository can have thousands, so only those that something changes in are looked at. */
+  readonly submodules: readonly Submodule[];
 }
 
 /** What the sandbox itself keeps as it is: all of a worktree, only its settings, or nothing. */
@@ -302,9 +305,14 @@ export class WorktreeCheck {
 
   /** What stays of those the command can't change, where the sandbox can't keep it from deleting anything there. */
   private readonly kept = new Map<string, KeptWorktree>();
+  /** The repositories that are looked at, as in `Worktrees`, and the submodules in which nothing has changed yet. */
+  private readonly folders: string[];
+  private readonly shared: Map<string, Text | null>;
+  private readonly submodules: Set<Submodule>;
 
   /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. `mayDelete`: see `KeptWorktree`. */
   constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart, mayDelete = false) {
+    [this.folders, this.shared, this.submodules] = [[...worktrees.folders], new Map(worktrees.shared), new Set(worktrees.submodules)];
     for (const worktree of worktrees.all) {
       this.known.set(worktree.folder, worktree);
       if (mayDelete && worktree.isOfAnother && worktree.pointer) this.kept.set(worktree.folder, KeptWorktree.open(worktree.folder, worktree.pointer));
@@ -322,12 +330,33 @@ export class WorktreeCheck {
     WorktreeCheck.open.add(this);
   }
 
-  /** The worktrees in these folders. `own` are the ones the command works in, and `mayWrite` says what else it can change. */
-  static worktreesIn(folders: readonly string[], own: ReadonlySet<string>, mayWrite: (path: string) => boolean): Worktrees {
-    const others = [...WorktreeCheck.open].filter((check) => check.worktrees.folders.some((folder) => folders.includes(folder)));
-    // Something may have been in the way after the last command that no longer is.
-    for (const check of others) if (check.leftWrong) check.finish();
+  /** Looks from now on at those of the submodules in which something has changed. */
+  private findChanged(): void {
+    for (const git of this.submodules) {
+      if (!hasChanged(git)) continue;
+      this.submodules.delete(git);
+      this.folders.push(worktreesOf(git));
+      this.shared.set(git.path, null);
+    }
+  }
+
+  /** The worktrees of these repositories. `own` are the ones the command works in, and `mayWrite` says what else it can change. */
+  static worktreesIn(repositories: readonly GitFolder[], submodules: readonly Submodule[], own: ReadonlySet<string>, mayWrite: (path: string) => boolean): Worktrees {
+    const isWithout = ({ folders, files, mode }: Submodule): boolean => !folders.includes('worktrees') && !files.includes('config.worktree') && (mode & OWNER) === OWNER;
+    const folders = [...repositories, ...submodules.filter((git) => !isWithout(git))].map(worktreesOf);
+    const isHere = new Set(WorktreeCheck.open.size === 0 ? [] : [...repositories, ...submodules].map(({ path }) => path));
+    const others = [...WorktreeCheck.open].filter((check) => check.folders.some((folder) => isHere.has(dirname(folder))) || [...check.submodules].some(({ path }) => isHere.has(path)));
+    for (const check of others) {
+      // Something may have been in the way after the last command that no longer is.
+      if (check.leftWrong) check.finish();
+      else check.findChanged();
+    }
     const rights = new FolderRights(others.map((check) => check.worktrees.rights));
+    const without = submodules.filter(isWithout);
+    for (const { path, mode } of without) {
+      rights.noteAs(path, mode);
+      rights.note(dirname(path));
+    }
     const all = folders.flatMap((parent) => {
       rights.note(parent);
       return (orNull(() => rights.use(parent, () => readdirSync(parent), true)) ?? []).flatMap((id): readonly KnownWorktree[] => {
@@ -357,15 +386,16 @@ export class WorktreeCheck {
     const shared = new Map(folders.map(dirname).map((repository) => {
       const text = orNull(() => textOf(join(repository, 'config.worktree'), Infinity)) ?? null;
       const before = text === null ? undefined : others.find((check) => check.isWrongForAll(repository, text));
-      return [repository, before ? before.worktrees.shared.get(repository) ?? null : text];
+      return [repository, before ? before.shared.get(repository) ?? null : text];
     }));
-    return { folders, all, shared, rights };
+    return { folders, all, shared, rights, submodules: without };
   }
 
   /** Puts right what is wrong. Until the command has ended, Git may be about to write one of the files. */
   look(isLast = false): void {
     this.failed.clear();
-    for (const parent of this.worktrees.folders) {
+    this.findChanged();
+    for (const parent of this.folders) {
       const repository = dirname(parent);
       this.attempt(repository, () => this.lookAtRepository(repository, isLast));
       let names: readonly string[] = [];
@@ -401,7 +431,7 @@ export class WorktreeCheck {
     }
     const path = join(repository, 'config.worktree');
     // One that was there is closed. Git makes one for the files of the repository itself in the same way as for a worktree.
-    const before = this.worktrees.shared.get(repository);
+    const before = this.shared.get(repository);
     if (!this.areSettingsOfCommand(repository) || typeof before === 'string') return;
     // One that is new and that the command has closed. One that was closed before stays so.
     if (before === null) this.worktrees.rights.giveBackFile(path);
@@ -437,8 +467,7 @@ export class WorktreeCheck {
 
   /** Whether the settings for all worktrees of a repository have become others than Git would write. */
   private isWrongForAll(repository: string, text: Text): boolean {
-    const { shared } = this.worktrees;
-    return shared.has(repository) && !isSame(text, shared.get(repository))
+    return this.shared.has(repository) && !isSame(text, this.shared.get(repository))
       && (isUnread(text) || settingsToKeep(text, this.settings, false).trim() !== text.trim());
   }
 
@@ -586,9 +615,9 @@ export class WorktreeCheck {
   /** For the next start: if GoodVibes ends before the command, or something could not be put right. */
   toText(): string {
     const noted: Noted = {
-      folders: this.worktrees.folders,
+      folders: [...this.folders, ...[...this.submodules].map(worktreesOf)],
       worktrees: this.worktrees.all.filter(({ closedSince }) => closedSince === undefined).map(({ folder, texts, pointer }) => ({ folder, texts, pointer, birth: birthOf(folder) })),
-      shared: [...this.worktrees.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
+      shared: [...this.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
       modes: this.worktrees.rights.noted(),
       since: this.worktrees.rights.since,
       leftWrong: this.leftWrong ? [...this.leftWrong] : null,
@@ -620,6 +649,7 @@ export class WorktreeCheck {
         number: '',
       })),
       shared: new Map([...noted.folders.map((folder) => [dirname(folder), null] as const), ...noted.shared]),
+      submodules: [],
       rights,
     }, () => 'nothing');
     check.leftWrong = noted.leftWrong ? new Set(noted.leftWrong) : undefined;

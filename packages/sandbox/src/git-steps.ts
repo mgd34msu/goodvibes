@@ -205,6 +205,13 @@ export function writeStepsLibrary(folders: readonly string[]): string | null {
   return null;
 }
 
+/** `real` is the folder of a repository, and `top` one with its files. `hasOthers`: not everything in its folder with worktrees is open to the command. */
+export interface RepositoryForSteps {
+  readonly real: string;
+  readonly top: string;
+  readonly hasOthers: boolean;
+}
+
 /** The questions of the Gits of one command. */
 export class GitSteps {
   /** With the pipes for questions and answers. The command can do with it what it wants. */
@@ -223,10 +230,19 @@ export class GitSteps {
   private readonly notes = new Set<string>();
   private stop: (() => void) | undefined;
 
-  /** `real` is the folder of a repository, and `top` one with its files. `hasOthers`: it has worktrees that the command can't change. */
-  constructor(dir: string, private readonly repositories: readonly { readonly real: string; readonly top: string; readonly hasOthers: boolean }[]) {
+  private readonly repositories: RepositoryForSteps[];
+
+  constructor(dir: string, repositories: readonly RepositoryForSteps[]) {
+    this.repositories = [...repositories];
     this.folder = join(dir, STEPS);
     mkdirSync(this.folder, { mode: 0o700 });
+  }
+
+  /** One that the command turns out to use while it runs, and what it may change in there. */
+  add(repository: RepositoryForSteps, { held, writable }: LandlockRights): void {
+    this.repositories.push(repository);
+    this.rights = { held: new Map([...this.rights.held, ...held]), writable: new Set([...this.rights.writable, ...writable]) };
+    if (this.tops) this.tops = [...this.tops, ...this.topsOf([repository])];
   }
 
   begin(library: string | null): void {
@@ -263,6 +279,16 @@ export class GitSteps {
       isOver = true;
       void reader.cancel().catch(() => {}).then(() => listening);
     };
+  }
+
+  /** Whether this Git gets everything done with the library that it isn't allowed to do. */
+  canHelp(program: string | null): boolean {
+    if (this.library === null) return false;
+    try {
+      return program === null || canBeHelped(program);
+    } catch {
+      return false;
+    }
   }
 
   /** What the command may change. Until this is known it gets no help. */
@@ -442,9 +468,12 @@ export class GitSteps {
 
   /** The top folders of the worktrees and the folders of Git's own for these, where they are held. */
   private findTops(): readonly Top[] {
-    if (this.tops) return this.tops;
+    return this.tops ??= this.topsOf(this.repositories);
+  }
+
+  private topsOf(repositories: readonly RepositoryForSteps[]): readonly Top[] {
     const found = new Map<string, string>();
-    for (const { real, top } of this.repositories) {
+    for (const { real, top } of repositories) {
       found.set(real, real);
       found.set(join(real, 'worktrees'), real);
       found.set(top, real);
@@ -461,7 +490,7 @@ export class GitSteps {
         // There are none.
       }
     }
-    return this.tops = [...found].flatMap(([path, real]) => {
+    return [...found].flatMap(([path, real]) => {
       if (!this.rights.held.has(path)) return [];
       try {
         const fd = openPlace(path);

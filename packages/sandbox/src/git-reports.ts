@@ -247,7 +247,8 @@ function track(place: Place, settings: Settings, branch: string, [remote, merge]
 
 /** One of the repositories of a command, seen from the worktree that a Git worked in. */
 class Place {
-  constructor(readonly repository: GitSettingsCopy, private readonly own: string) {}
+  /** `real` is the Git folder of the repository. `repository` is missing for one that nothing is ready for yet. */
+  constructor(readonly real: string, private readonly own: string, readonly repository: GitSettingsCopy | undefined) {}
 
   ask(...args: readonly string[]): string {
     return askGitIn(this.own, ...args)?.trimEnd() ?? '';
@@ -277,9 +278,8 @@ class Place {
 
   /** What Git has noted about a branch since then, the last first. */
   history(ref: string, since: number): readonly string[] {
-    const real = dirname(this.repository.file);
     // Nearly every other name here is the one of a file.
-    if (ref !== 'HEAD' && !existsSync(join(real, 'reftable')) && !existsSync(join(real, 'logs', ref))) return [];
+    if (ref !== 'HEAD' && !existsSync(join(this.real, 'reftable')) && !existsSync(join(this.real, 'logs', ref))) return [];
     return this.ask('reflog', 'show', '--date=unix', '--format=%gd %gs', ref, '--').split('\n').flatMap((line) => {
       const [, time, what] = /@\{(\d+)\} (.*)$/.exec(line) ?? [];
       return what !== undefined && Number(time) >= since ? [what] : [];
@@ -523,6 +523,7 @@ class Entrance {
   private server: { stop: (closeActive?: boolean) => void } | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private outlook: ReturnType<typeof setTimeout> | undefined;
+  private unheard: ReturnType<typeof setTimeout> | undefined;
   private isToCheck = false;
   /** How long it took last time to see whether a Git starts. A command can make any number of files there. */
   private searchMs = 0;
@@ -564,8 +565,17 @@ class Entrance {
     });
   }
 
-  /** Something has changed in the folder with the reports of a command. A Git writes its report in several pieces. */
+  /**
+   * Something has changed in the folder with the reports of a command. A Git writes its report in several pieces. Bun says nothing
+   * of what changes within two milliseconds after that, and it can be another Git that starts. So it is looked again after them.
+   */
   hear(): void {
+    clearTimeout(this.unheard);
+    this.unheard = setTimeout(() => this.checkSoon(), 3);
+    this.checkSoon();
+  }
+
+  private checkSoon(): void {
     if (this.isToCheck) return;
     this.isToCheck = true;
     const check = (): void => {
@@ -600,7 +610,7 @@ class Entrance {
     this.server?.stop(true);
     this.server = undefined;
     this.starting.clear();
-    for (const timer of [this.timer, this.outlook]) clearTimeout(timer);
+    for (const timer of [this.timer, this.outlook, this.unheard]) clearTimeout(timer);
   }
 
   isWaitedFor(): boolean {
@@ -633,6 +643,27 @@ export interface GitWatcher {
   /** Before it goes on. False while it has to wait. `isLast`: it has waited for as long as Git waits for a lock. */
   begin: (pid: number, isLast: boolean) => boolean;
   end: (pid: number) => void;
+}
+
+/** What makes every Git report, and what the command must be able to write to for it. `isGated`: each one waits until it may go on. */
+export interface Gate {
+  readonly env: Readonly<Record<string, string>>;
+  readonly writable: readonly string[];
+  readonly socket?: string | undefined;
+  readonly isGated: boolean;
+}
+
+/**
+ * What the file begins with in which the `git` of a command names the Git folder of a submodule that it is about to use (see
+ * `git-later.ts`). A zero is at the end of that.
+ */
+export const ASKS = 'asks-';
+
+/** The repositories of a command that nothing is ready for yet, by their Git folders. */
+export interface LaterRepositories {
+  has: (real: string) => boolean;
+  settingsOf: (real: string) => GitSettingsCopy | undefined;
+  answer: (real: string) => void;
 }
 
 /** For how long Git tries to get the lock of a branch (`core.filesRefLockTimeout`), and how often it is tried here. */
@@ -674,6 +705,8 @@ export class GitReports {
   heardBy: 'socket' | 'watching' | 'looking';
   private folderWatch: FSWatcher | undefined;
 
+  later: LaterRepositories | undefined;
+
   constructor(private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[], private readonly watcher?: GitWatcher | undefined) {
     this.folder = join(dir, REPORTS);
     this.gate = join(dir, GATE);
@@ -681,8 +714,7 @@ export class GitReports {
     this.heardBy = watcher ? 'watching' : 'socket';
   }
 
-  /** The variables that make every Git report, and what the command must be able to write to for it. `isGated`: each one waits until it may go on. */
-  begin(): { readonly env: Readonly<Record<string, string>>; readonly writable: readonly string[]; readonly socket?: string | undefined; readonly isGated: boolean } {
+  begin(): Gate {
     mkdirSync(this.folder, { mode: 0o700 });
     const env = { GIT_TRACE2: this.folder, GIT_TRACE2_BRIEF: '1' };
     // The folder of a command is called like this process, with a number.
@@ -831,6 +863,10 @@ export class GitReports {
         this.left.push(name);
         break;
       }
+      if (name.startsWith(ASKS)) {
+        this.answer(name, path);
+        continue;
+      }
       let report: Report | undefined;
       try {
         openIfPossible(path, 0o600);
@@ -868,6 +904,20 @@ export class GitReports {
     }, this.left.length > 0 ? 0 : LOCK_STEP_MS);
   }
 
+  /** Whoever has written that is still running, and starts a Git next, which waits. */
+  private answer(name: string, path: string): void {
+    try {
+      openIfPossible(path, 0o600);
+      const text = readFileAt(path).text.toString();
+      // It is just being written. That Git says when all of it is there.
+      if (!text.endsWith('\0')) return;
+      this.later?.answer(text.slice(0, -1));
+    } catch {
+      // Then its Git goes on without an answer.
+    }
+    if (!removeIfPossible(path)) this.done.add(name);
+  }
+
   private letBegin(name: string): void {
     if (!this.watcher || this.begun.has(name)) return;
     const now = performance.now();
@@ -880,12 +930,15 @@ export class GitReports {
 
   private save(report: Report): void {
     const place = this.placeOf(report.worktree);
-    place?.repository.giveBackRights();
-    const wish = place && wishOf(report, place);
-    place?.repository.checkIsOpen();
+    if (!place) return;
+    place.repository?.giveBackRights();
+    const wish = wishOf(report, place);
+    place.repository?.checkIsOpen();
     if (!wish) return;
-    const branches = place.repository.change(wish.edit);
-    if (branches.length > 0) place.repository.look();
+    const repository = place.repository ?? this.later?.settingsOf(place.real);
+    if (!repository) return;
+    const branches = repository.change(wish.edit);
+    if (branches.length > 0) repository.look();
     if (report.isRefused && branches.length > 0) this.notes.add(`Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
     const branch = wish.checkOut;
     const before = place.current() || 'HEAD';
@@ -902,8 +955,10 @@ export class GitReports {
     const own = realpathSync(statSync(pointer).isDirectory()
       ? pointer
       : resolve(worktree, /^gitdir: (.+)$/m.exec(readFileAt(pointer).text.toString())?.[1] ?? '.git'));
-    const repository = this.repositories.find(({ file }) => own === dirname(file) || dirname(own) === join(dirname(file), 'worktrees'));
-    return repository && lstatSync(own).isDirectory() ? new Place(repository, own) : undefined;
+    const isOf = (real: string): boolean => own === real || dirname(own) === join(real, 'worktrees');
+    const repository = this.repositories.find(({ file }) => isOf(dirname(file)));
+    const real = repository ? dirname(repository.file) : [own, dirname(dirname(own))].find((one) => isOf(one) && this.later?.has(one));
+    return real !== undefined && lstatSync(own).isDirectory() ? new Place(real, own, repository) : undefined;
   }
 
   /** Once the command has ended. Returns what the person or the model should know. */
